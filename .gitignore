@@ -13,6 +13,7 @@ Directory.Build.props.user
 # Logs & runtime
 *.log
 .mcp-autocad/
+/dist
 
 # OS & editors
 .DS_Store
