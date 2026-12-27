@@ -158,11 +158,21 @@ try {
         $inspId.entities[0].persistent_id -eq "kts:$($id1.assignments[0].kts_object_id)"
     ) "kts_id=$($inspId.entities[0].kts_object_id), persistent_id=$($inspId.entities[0].persistent_id)"
 
-    # Clean up testbed entities via rollback
-    $null = Call-Tool "rollback_operations" @{ execution_id = $geoLines.report.execution_id }
-    $null = Call-Tool "rollback_operations" @{ execution_id = $splRes.report.execution_id }
-    $null = Call-Tool "rollback_operations" @{ execution_id = $arcRes.report.execution_id }
-    Assert-Live "10_v020_rollback_cleanup" $true "All v0.2.0 test entities rolled back cleanly"
+    # Clean up testbed entities via rollback and RE-INSPECT every handle + drawing state (Req #1: no $true assertion!)
+    $rbGeo = Call-Tool "rollback_operations" @{ execution_id = $geoLines.report.execution_id }
+    $rbSpl = Call-Tool "rollback_operations" @{ execution_id = $splRes.report.execution_id }
+    $rbArc = Call-Tool "rollback_operations" @{ execution_id = $arcRes.report.execution_id }
+    $allTestHandles = @($lh + @($hSpl, $hArc))
+    $reInsp = Call-Tool "inspect_entities" @{ handles = $allTestHandles }
+    $reQuery = Call-Tool "query_entities" @{ layers = @("V02_LIVE"); limit = 50 }
+    Assert-Live "10_v020_rollback_cleanup" (
+        $rbGeo.rolled_back -and $rbGeo.verified -and
+        $rbSpl.rolled_back -and $rbSpl.verified -and
+        $rbArc.rolled_back -and $rbArc.verified -and
+        @($reInsp.entities).Count -eq 0 -and
+        @($reInsp.missing_handles).Count -eq $allTestHandles.Count -and
+        $reQuery.total_matched -eq 0
+    ) "inspected_remaining=$(@($reInsp.entities).Count), missing=$(@($reInsp.missing_handles).Count)/$($allTestHandles.Count), layer_remaining=$($reQuery.total_matched)"
 
     # 9. Live 100k Indexed-Cursor Benchmark (comparing against v0.1.1 3,747.6 ms!)
     if ($Include100kBenchmark) {

@@ -3,6 +3,20 @@
 All notable changes to `MCP_AutoCAD` will be documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [0.2.1] - 2026-12-27
+
+### Added (Reliability & Verification)
+- **Exact 2D Narrow-Phase Geometry Verification (`crates/geometry-core/src/narrow_phase.rs`):** Added Liang-Barsky segment-box intersection, circle-box perimeter intersection, polyline/arc/spline exact window checks, and exact 2D point-to-entity distance. `spatial_query` now explicitly distinguishes `broad_phase_window_count` vs `exact_window_match_count`, `bbox_intersects` vs `exact_geometry_intersects`, `bbox_distance` vs `exact_distance`, and supports `exact_geometry_only: true`.
+- **Explicit 2D XY Planar Spatial-Index Scope:** Documented and surfaced `index_dimensions: "2d_xy"` across `spatial-index`, `spatial_query`, `ARCHITECTURE.md`, `README.md`, and `docs/MCP_TOOLS.md` (no unsupported 3D spatial query claims).
+- **Duplicate `KTS_DATA_ID` Audit & Deterministic Remint Policy:** `assign_persistent_ids` now supports `audit_all_model_space` and `remint_duplicates` (default `true`), detecting clones from `COPY`, `COPYCLIP`/`PASTECLIP`, `ARRAY`, `WBLOCK`, and `INSERT`+`EXPLODE`, preserving the oldest entity's UUID (lowest DWG handle), reminting fresh UUIDs on newer clones, and recording `KTS_PARENT_ID` lineage in `ExtensionDictionary`.
+- **Strictly Disjoint `StageTimings`:** Refactored C# `PipeServer` & Rust `mcp-server` telemetry (`bridge_request_read_ms`, `bridge_dispatch_wait_ms`, `autocad_read_ms`, `autocad_execute_ms`, `bridge_serialize_ms`, `bridge_total_ms`, `ipc_roundtrip_ms`, `rust_processing_ms`, `total_tool_wall_ms`) to eliminate serialization/IPC overlap.
+- **VN2000/UTM Millimeter Coordinate Support:** Raised `ValidationPolicy.max_abs_coordinate` to `1.5e10` mm (preserving `large_coordinate_warning` at `1e6` mm) so real Vietnamese VN2000/UTM drawings (`580,000,000, 1,195,000,000` mm) draft and benchmark cleanly.
+- **Sandboxed Live AutoCAD 2026 Reliability Suite (`scripts/test-live-v021-reliability.ps1`):** 37/37 live tests on isolated temp DWG sandboxes with guaranteed `try/finally` cleanup, raw logs (`docs/logs/v0.2.1-live-autocad-2026.log`), and provenance report (`docs/TEST_REPORT_v0.2.1.md`).
+
+### Fixed
+- **Strict Rollback Verification (`scripts/test-live-v020-full.ps1`):** Replaced vacuous `$true` assertion in `10_v020_rollback_cleanup` with full post-rollback handle re-inspection and layer count verification.
+- **Rotation, OCS, UCS & Units Precision Tests (`crates/geometry-core/tests/v021_precision_tests.rs`):** Added unit + live tests for non-origin pivot rotation, tilted OCS normal, rotated UCS (30°), and `mm` vs `m` units.
+
 ## [0.2.0] - 2026-12-27
 
 ### Added

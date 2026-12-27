@@ -57,7 +57,7 @@ impl Default for ValidationPolicy {
         Self {
             max_operations_per_plan: 64,
             max_entities_per_operation: 500,
-            max_abs_coordinate: 1e9,
+            max_abs_coordinate: 1.5e10,
             large_coordinate_warning: 1e6,
             min_line_length: 1e-4,
             min_circle_radius: 1e-4,

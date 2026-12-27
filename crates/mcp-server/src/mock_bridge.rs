@@ -1067,12 +1067,16 @@ impl BridgeTransport for MockAutoCadBridge {
                         kts_object_id: kts_id.clone(),
                         persistent_id: format!("kts:{kts_id}"),
                         newly_assigned,
+                        reminted_from_duplicate: false,
+                        parent_kts_id: None,
                     });
                 }
                 d.bump_revision();
                 let out = AssignPersistentIdsResult {
                     drawing_token_after: d.info.drawing_token.clone(),
                     assignments,
+                    duplicate_groups_found: vec![],
+                    reminted_count: 0,
                     timings: None,
                 };
                 Ok(serde_json::to_value(out).unwrap())

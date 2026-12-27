@@ -519,6 +519,8 @@ public static class WriteHandlers
         }
     }
 
+    private const string KtsParentIdKey = "KTS_PARENT_ID";
+
     public static AssignPersistentIdsResultDto AssignKtsIds(
         DocumentRouter router,
         JsonElement paramsElem,
@@ -533,31 +535,132 @@ public static class WriteHandlers
         }
 
         var handles = new List<string>();
-        if (paramsElem.ValueKind == JsonValueKind.Object &&
-            paramsElem.TryGetProperty("handles", out var arr) &&
-            arr.ValueKind == JsonValueKind.Array)
+        bool remintDuplicates = true;
+        bool auditAllModelSpace = false;
+
+        if (paramsElem.ValueKind == JsonValueKind.Object)
         {
-            foreach (var item in arr.EnumerateArray())
+            if (paramsElem.TryGetProperty("handles", out var arr) && arr.ValueKind == JsonValueKind.Array)
             {
-                if (item.ValueKind == JsonValueKind.String && item.GetString() is { } s)
-                    handles.Add(s.Trim());
+                foreach (var item in arr.EnumerateArray())
+                {
+                    if (item.ValueKind == JsonValueKind.String && item.GetString() is { } s)
+                        handles.Add(s.Trim());
+                }
+            }
+            if (paramsElem.TryGetProperty("remint_duplicates", out var rdProp) &&
+                (rdProp.ValueKind == JsonValueKind.True || rdProp.ValueKind == JsonValueKind.False))
+            {
+                remintDuplicates = rdProp.GetBoolean();
+            }
+            if (paramsElem.TryGetProperty("audit_all_model_space", out var amProp) &&
+                amProp.ValueKind == JsonValueKind.True)
+            {
+                auditAllModelSpace = true;
             }
         }
-        if (handles.Count == 0 || handles.Count > 200)
+
+        if (!auditAllModelSpace && (handles.Count == 0 || handles.Count > 200))
         {
-            throw new BridgeException("INVALID_PARAMETERS", "assign_kts_ids requires 1..=200 handles.");
+            throw new BridgeException("INVALID_PARAMETERS", "assign_kts_ids requires 1..=200 handles (or audit_all_model_space=true).");
         }
 
         var doc = router.RequireActiveDocument();
         var db = doc.Database;
         var assignments = new List<AssignedPersistentIdDto>();
+        var duplicateGroups = new List<DuplicateKtsIdGroupDto>();
+        int remintedCount = 0;
 
         using (doc.LockDocument())
         using (var tr = db.TransactionManager.StartTransaction())
         {
+            // Phase 1: Scan ModelSpace for existing KTS_DATA_ID occurrences to detect clone duplicates
+            // (e.g., created by AutoCAD COPY, COPYCLIP/PASTECLIP, ARRAY, or INSERT+EXPLODE).
+            var idToEntities = new Dictionary<string, List<(long HandleVal, string HandleStr, ObjectId Id)>>(StringComparer.OrdinalIgnoreCase);
+            if (remintDuplicates || auditAllModelSpace)
+            {
+                var bt = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
+                var ms = (BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForRead);
+                foreach (ObjectId oid in ms)
+                {
+                    if (oid.IsErased) continue;
+                    if (tr.GetObject(oid, OpenMode.ForRead, false) is Entity msEnt)
+                    {
+                        var existingId = ReadHandlers.TryReadKtsObjectId(msEnt, tr);
+                        if (existingId is not null)
+                        {
+                            if (!idToEntities.TryGetValue(existingId, out var list))
+                            {
+                                list = new List<(long, string, ObjectId)>();
+                                idToEntities[existingId] = list;
+                            }
+                            list.Add((msEnt.Handle.Value, msEnt.Handle.ToString(), oid));
+                        }
+                    }
+                }
+            }
+
+            // Phase 2: Remint Policy — preserve the oldest (lowest handle value) entity and remint all newer clones,
+            // recording KTS_PARENT_ID for lineage tracking.
+            var remintedHandleSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (remintDuplicates)
+            {
+                foreach (var kv in idToEntities)
+                {
+                    if (kv.Value.Count <= 1) continue;
+                    var ordered = kv.Value.OrderBy(x => x.HandleVal).ToList();
+                    var preserved = ordered[0];
+                    var dupHandles = new List<string>();
+
+                    for (int i = 1; i < ordered.Count; i++)
+                    {
+                        ctx.ThrowIfCancelledOrExpired();
+                        var dup = ordered[i];
+                        dupHandles.Add(dup.HandleStr);
+
+                        // Skip locked/Xref entities safely during full-space audit; raise on explicitly targeted handles
+                        Entity ent;
+                        try
+                        {
+                            ent = ResolveMutableEntity(db, tr, dup.HandleStr);
+                        }
+                        catch (BridgeException) when (auditAllModelSpace && !handles.Contains(dup.HandleStr, StringComparer.OrdinalIgnoreCase))
+                        {
+                            continue;
+                        }
+
+                        var freshUuid = Guid.NewGuid().ToString("D");
+                        WriteXrecordString(ent, tr, ReadHandlers.KtsDataIdKey, freshUuid);
+                        WriteXrecordString(ent, tr, KtsParentIdKey, kv.Key);
+                        remintedCount++;
+                        remintedHandleSet.Add(dup.HandleStr);
+
+                        assignments.Add(new AssignedPersistentIdDto
+                        {
+                            Handle = dup.HandleStr,
+                            KtsObjectId = freshUuid,
+                            PersistentId = $"kts:{freshUuid}",
+                            NewlyAssigned = false,
+                            RemintedFromDuplicate = true,
+                            ParentKtsId = kv.Key
+                        });
+                    }
+
+                    duplicateGroups.Add(new DuplicateKtsIdGroupDto
+                    {
+                        KtsObjectId = kv.Key,
+                        PreservedHandle = preserved.HandleStr,
+                        DuplicateHandles = dupHandles
+                    });
+                }
+            }
+
+            // Phase 3: Assign KTS_DATA_ID to explicitly requested handles (skipping already-reminted clones)
             foreach (var raw in handles)
             {
                 ctx.ThrowIfCancelledOrExpired();
+                if (remintedHandleSet.Contains(raw)) continue;
+
                 var ent = ResolveMutableEntity(db, tr, raw);
                 var existing = ReadHandlers.TryReadKtsObjectId(ent, tr);
                 if (existing is not null)
@@ -567,31 +670,23 @@ public static class WriteHandlers
                         Handle = ent.Handle.ToString(),
                         KtsObjectId = existing,
                         PersistentId = $"kts:{existing}",
-                        NewlyAssigned = false
+                        NewlyAssigned = false,
+                        RemintedFromDuplicate = false,
+                        ParentKtsId = null
                     });
                     continue;
                 }
 
-                if (ent.ExtensionDictionary.IsNull)
-                {
-                    ent.CreateExtensionDictionary();
-                }
-
-                var extDict = (DBDictionary)tr.GetObject(ent.ExtensionDictionary, OpenMode.ForWrite);
                 var ktsUuid = Guid.NewGuid().ToString("D");
-                var xrec = new Xrecord
-                {
-                    Data = new ResultBuffer(new TypedValue((int)DxfCode.Text, ktsUuid))
-                };
-                extDict.SetAt(ReadHandlers.KtsDataIdKey, xrec);
-                tr.AddNewlyCreatedDBObject(xrec, true);
-
+                WriteXrecordString(ent, tr, ReadHandlers.KtsDataIdKey, ktsUuid);
                 assignments.Add(new AssignedPersistentIdDto
                 {
                     Handle = ent.Handle.ToString(),
                     KtsObjectId = ktsUuid,
                     PersistentId = $"kts:{ktsUuid}",
-                    NewlyAssigned = true
+                    NewlyAssigned = true,
+                    RemintedFromDuplicate = false,
+                    ParentKtsId = null
                 });
             }
 
@@ -606,8 +701,34 @@ public static class WriteHandlers
         return new AssignPersistentIdsResultDto
         {
             DrawingTokenAfter = tokenAfter,
-            Assignments = assignments
+            Assignments = assignments,
+            DuplicateGroupsFound = duplicateGroups,
+            RemintedCount = remintedCount
         };
+    }
+
+    private static void WriteXrecordString(Entity ent, Transaction tr, string key, string value)
+    {
+        if (ent.ExtensionDictionary.IsNull)
+        {
+            ent.CreateExtensionDictionary();
+        }
+        var extDict = (DBDictionary)tr.GetObject(ent.ExtensionDictionary, OpenMode.ForWrite);
+        if (extDict.Contains(key))
+        {
+            var recId = extDict.GetAt(key);
+            var existingRec = (Xrecord)tr.GetObject(recId, OpenMode.ForWrite);
+            existingRec.Data = new ResultBuffer(new TypedValue((int)DxfCode.Text, value));
+        }
+        else
+        {
+            var xrec = new Xrecord
+            {
+                Data = new ResultBuffer(new TypedValue((int)DxfCode.Text, value))
+            };
+            extDict.SetAt(key, xrec);
+            tr.AddNewlyCreatedDBObject(xrec, true);
+        }
     }
 
     private static void HandleModifyEntities(

@@ -79,7 +79,7 @@
       ]
     },
     "StageTimings": {
-      "description": "Per-stage timing breakdown for end-to-end performance profiling.",
+      "description": "Strictly disjoint, non-overlapping per-stage timing breakdown (in milliseconds).\n\nAccounting invariant:\n`total_tool_wall_ms ≈ bridge_total_ms + ipc_transport_ms + rust_processing_ms`,\nwhere `bridge_total_ms ≈ bridge_request_read_ms + bridge_dispatch_wait_ms + autocad_read_ms + autocad_execute_ms + bridge_serialize_ms`.",
       "type": "object",
       "properties": {
         "autocad_execute_ms": {
@@ -88,6 +88,16 @@
           "default": 0.0
         },
         "autocad_read_ms": {
+          "type": "number",
+          "format": "double",
+          "default": 0.0
+        },
+        "bridge_dispatch_wait_ms": {
+          "type": "number",
+          "format": "double",
+          "default": 0.0
+        },
+        "bridge_request_read_ms": {
           "type": "number",
           "format": "double",
           "default": 0.0
@@ -103,11 +113,18 @@
           "default": 0.0
         },
         "ipc_roundtrip_ms": {
+          "description": "Disjoint wire + OS pipe scheduling time (`client_wall_ms - bridge_total_ms`, excluding bridge serialization).",
           "type": "number",
           "format": "double",
           "default": 0.0
         },
         "rust_processing_ms": {
+          "type": "number",
+          "format": "double",
+          "default": 0.0
+        },
+        "total_tool_wall_ms": {
+          "description": "Full server-side end-to-end wall clock for this tool invocation.",
           "type": "number",
           "format": "double",
           "default": 0.0

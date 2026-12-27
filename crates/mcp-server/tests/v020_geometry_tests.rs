@@ -126,13 +126,16 @@ async fn v020_arcs_splines_measure_spatial_quality_ops_and_kts_ids() {
             }),
             Some(Point3D::xy(1500.0, 0.0)),
             2,
+            true,
             1000,
         )
         .await
         .unwrap();
+    assert_eq!(sq.index_dimensions, "2d_xy");
     assert!(sq.indexed_entity_count >= 5);
     assert!(!sq.window_matches.is_empty());
     assert_eq!(sq.nearest_matches[0].handle, handles[2]);
+    assert!(sq.nearest_matches[0].exact_distance.unwrap() < 1e-6);
 
     // 6. Compute geometry operations (offset, trim, split)
     let off = svc
@@ -158,14 +161,14 @@ async fn v020_arcs_splines_measure_spatial_quality_ops_and_kts_ids() {
 
     // 7. Assign persistent KTS_DATA_ID (idempotent on second call)
     let id1 = svc
-        .assign_persistent_ids(vec![handles[0].clone(), arc_h.clone()])
+        .assign_persistent_ids(vec![handles[0].clone(), arc_h.clone()], true, false)
         .await
         .unwrap();
     assert_eq!(id1.assignments.len(), 2);
     assert!(id1.assignments[0].newly_assigned);
 
     let id2 = svc
-        .assign_persistent_ids(vec![handles[0].clone()])
+        .assign_persistent_ids(vec![handles[0].clone()], true, false)
         .await
         .unwrap();
     assert!(!id2.assignments[0].newly_assigned);

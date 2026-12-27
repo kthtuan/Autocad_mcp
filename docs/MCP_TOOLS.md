@@ -1,6 +1,6 @@
-# MCP_AutoCAD v0.1 — Tool API Reference
+# MCP_AutoCAD v0.2.1 — Tool API Reference
 
-All 17 tools are exposed by `autocad-mcp-server` over MCP `stdio` with strongly typed `schemars` JSON Schemas and structured error payloads (`ErrorCode`, `message`, optional `handle` and `layer`).
+All 24 tools are exposed by `autocad-mcp-server` over MCP `stdio` with strongly typed `schemars` JSON Schemas and structured error payloads (`ErrorCode`, `message`, optional `handle` and `layer`).
 
 ---
 
@@ -118,16 +118,19 @@ Every direct mutation tool internally runs the full `Inspect -> Validate -> Plan
 - **Parameters:** `layers?: string[]`, `window?: BoundingBox3D`, `snap_tolerance?: number` (default `0.01`), `max_gap_distance?: number` (default `50.0`), `max_entities?: number` (default `20000`)
 
 ### 22. `spatial_query`
-- Execute R-tree (`spatial-index`) bounding-window intersection and/or K-nearest neighbor queries against live AutoCAD entities.
-- **Parameters:** `layers?: string[]`, `window?: BoundingBox3D`, `nearest_point?: Point3D`, `nearest_k?: number` (default `10`), `max_entities?: number` (default `20000`)
+- Execute **2D XY planar** R-tree (`spatial-index`) broad-phase queries followed by **exact 2D narrow-phase geometry verification** (`geometry-core`) against live AutoCAD entities.
+- **2D Scope Note:** Indexing, window intersection, and nearest-neighbor distances operate strictly in the **2D XY plane** (`index_dimensions: "2d_xy"`). Z elevation is ignored and exact 3D spatial queries are **not** claimed.
+- **Parameters:** `layers?: string[]`, `window?: BoundingBox3D`, `nearest_point?: Point3D`, `nearest_k?: number` (default `10`), `exact_geometry_only?: boolean` (default `false` — when `true`, filters out broad-phase AABB false positives), `max_entities?: number` (default `20000`)
+- **Returns:** `index_dimensions: "2d_xy"`, `broad_phase_window_count`, `exact_window_match_count`, `rtree_build_ms`, `rtree_query_ms`, `narrow_phase_ms`, `window_matches[]` (`bbox_intersects`, `exact_geometry_intersects`), `nearest_matches[]` (`bbox_distance`, `exact_distance`).
 
 ### 23. `compute_geometry_operation`
 - Pure deterministic Rust CAD geometry calculation (`offset`, `trim`, `extend`, `split`, `join`) on live AutoCAD handles. Does not mutate the drawing; returns ready-to-plan `resulting_lines` / `resulting_polylines` specs.
 - **Parameters:** discriminated by `kind` (`offset` | `trim` | `extend` | `split` | `join`).
 
 ### 24. `assign_persistent_ids`
-- Write or read durable `KTS_DATA_ID` UUIDs stored inside each entity's AutoCAD `ExtensionDictionary` (`Xrecord`), surviving `SAVEAS` and `WBLOCK`. Refuses locked layers and Xrefs.
-- **Parameters:** `handles: string[]` (1..=200)
+- Write, read, or audit durable `KTS_DATA_ID` UUIDs stored inside each entity's AutoCAD `ExtensionDictionary` (`Xrecord`), with deterministic duplicate detection and remint policy for clones produced by `COPY`, `COPYCLIP`/`PASTECLIP`, `ARRAY`, `WBLOCK`, and `INSERT`+`EXPLODE`.
+- **Remint Policy:** When `remint_duplicates: true` (default), scans ModelSpace for duplicate `KTS_DATA_ID` values, preserves the original UUID on the oldest entity (lowest numeric DWG handle), mints a fresh UUID on every newer clone, and stores the source UUID in a companion `KTS_PARENT_ID` `Xrecord` for lineage tracking. Refuses locked layers and Xrefs.
+- **Parameters:** `handles?: string[]` (1..=200 unless `audit_all_model_space: true`), `remint_duplicates?: boolean` (default `true`), `audit_all_model_space?: boolean` (default `false`)
 
 ---
 

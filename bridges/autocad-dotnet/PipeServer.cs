@@ -139,7 +139,9 @@ public sealed class PipeServer : IDisposable
 
             try
             {
+                var swRead = Stopwatch.StartNew();
                 var request = await ReadFrameAsync<BridgeRequest>(pipe, serverCt).ConfigureAwait(false);
+                swRead.Stop();
                 requestId = request.RequestId ?? string.Empty;
 
                 if (request.ProtocolVersion != ProtocolJson.ProtocolVersion)
@@ -154,10 +156,9 @@ public sealed class PipeServer : IDisposable
                 reqCts.CancelAfter(timeoutMs);
                 var execCtx = new RequestExecutionContext(requestId, reqCts.Token, TimeSpan.FromMilliseconds(timeoutMs));
                 timings = execCtx.Timings;
+                timings.BridgeRequestReadMs = swRead.Elapsed.TotalMilliseconds;
 
                 var result = await _handler(request, execCtx).ConfigureAwait(false);
-                swTotal.Stop();
-                timings.BridgeTotalMs = swTotal.Elapsed.TotalMilliseconds;
 
                 response = new BridgeResponse
                 {
@@ -215,18 +216,31 @@ public sealed class PipeServer : IDisposable
 
             try
             {
+                // Serialize result payload first to measure exact serialization cost WITHOUT double-counting in ipc_roundtrip_ms
                 var swSer = Stopwatch.StartNew();
-                var body = JsonSerializer.SerializeToUtf8Bytes(response, ProtocolJson.Options);
+                var resultBytes = JsonSerializer.SerializeToUtf8Bytes(response.Result, ProtocolJson.Options);
                 swSer.Stop();
                 if (response.Timings is not null)
                 {
                     response.Timings.BridgeSerializeMs = swSer.Elapsed.TotalMilliseconds;
-                    // Re-serialize only the tiny timings field if payload is modest, or accept first-pass for huge frames
-                    if (body.Length < 1024 * 1024)
-                    {
-                        body = JsonSerializer.SerializeToUtf8Bytes(response, ProtocolJson.Options);
-                    }
+                    response.Timings.BridgeTotalMs = swTotal.Elapsed.TotalMilliseconds;
+                    response.DurationMs = (ulong)swTotal.ElapsedMilliseconds;
                 }
+                // Embed pre-serialized result via JsonElement or serialize envelope with exact timings included
+                var envelope = new
+                {
+                    protocol_version = response.ProtocolVersion,
+                    request_id = response.RequestId,
+                    ok = response.Ok,
+                    result = JsonDocument.Parse(resultBytes).RootElement,
+                    error = response.Error,
+                    duration_ms = response.DurationMs,
+                    timings = response.Timings
+                };
+                var swEnv = Stopwatch.StartNew();
+                var body = JsonSerializer.SerializeToUtf8Bytes(envelope, ProtocolJson.Options);
+                swEnv.Stop();
+                swTotal.Stop();
                 await WriteRawFrameAsync(pipe, body, serverCt).ConfigureAwait(false);
             }
             catch

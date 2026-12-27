@@ -221,14 +221,17 @@ fn default_max_entities() -> usize {
 pub struct SpatialQueryArgs {
     #[serde(default)]
     pub layers: Option<Vec<String>>,
-    /// Optional 2D/3D bounding window for R-tree intersection query.
+    /// Optional 2D XY bounding window for R-tree broad-phase + narrow-phase exact intersection query.
     #[serde(default)]
     pub window: Option<BoundingBox3D>,
-    /// Optional 2D query point for K-nearest entity lookup.
+    /// Optional 2D XY query point for exact K-nearest entity lookup.
     #[serde(default)]
     pub nearest_point: Option<Point3D>,
     #[serde(default = "default_nearest_k")]
     pub nearest_k: usize,
+    /// When true (default false), filters out AABB-only false positives where narrow-phase exact geometry intersection is false.
+    #[serde(default)]
+    pub exact_geometry_only: bool,
     #[serde(default = "default_max_entities")]
     pub max_entities: usize,
 }
@@ -246,8 +249,15 @@ pub struct ComputeGeometryOpArgs {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct AssignPersistentIdsArgs {
-    /// 1..=200 hexadecimal DWG handles to assign durable KTS_DATA_ID UUIDs (ExtensionDictionary Xrecord).
+    /// 1..=200 hexadecimal DWG handles to assign durable KTS_DATA_ID UUIDs (ExtensionDictionary Xrecord). May be empty if audit_all_model_space=true.
+    #[serde(default)]
     pub handles: Vec<String>,
+    /// When true (default), detects duplicate KTS_DATA_ID values created by COPY/COPYCLIP/ARRAY/INSERT, preserves the oldest handle, and remints fresh UUIDs on clones with KTS_PARENT_ID lineage.
+    #[serde(default = "default_true")]
+    pub remint_duplicates: bool,
+    /// When true, audits all ModelSpace entities for duplicate KTS_DATA_ID values across the drawing.
+    #[serde(default)]
+    pub audit_all_model_space: bool,
 }
 
 /// MCP Server handler exposing AutoCAD tools over stdio (or future remote transport).
@@ -615,7 +625,7 @@ impl AutoCadMcpServer {
 
     #[tool(
         name = "spatial_query",
-        description = "Execute R-tree spatial window intersection or K-nearest neighbor queries against live AutoCAD entities."
+        description = "Execute 2D XY R-tree broad-phase + narrow-phase exact geometry window intersection and/or K-nearest neighbor queries against live AutoCAD entities (Z is ignored for 2D XY indexing)."
     )]
     async fn spatial_query(
         &self,
@@ -627,6 +637,7 @@ impl AutoCadMcpServer {
                 args.window,
                 args.nearest_point,
                 args.nearest_k,
+                args.exact_geometry_only,
                 args.max_entities,
             )
             .await
@@ -651,14 +662,18 @@ impl AutoCadMcpServer {
 
     #[tool(
         name = "assign_persistent_ids",
-        description = "Assign or read durable KTS_DATA_ID UUIDs stored in AutoCAD ExtensionDictionary Xrecords (survives SAVEAS and WBLOCK)."
+        description = "Assign durable KTS_DATA_ID UUIDs in AutoCAD ExtensionDictionary Xrecords (surviving SAVEAS/WBLOCK) and detect/remint duplicate IDs created by COPY/COPYCLIP/ARRAY/INSERT."
     )]
     async fn assign_persistent_ids(
         &self,
         Parameters(args): Parameters<AssignPersistentIdsArgs>,
     ) -> Result<Json<AssignPersistentIdsResult>, ErrorData> {
         self.service
-            .assign_persistent_ids(args.handles)
+            .assign_persistent_ids(
+                args.handles,
+                args.remint_duplicates,
+                args.audit_all_model_space,
+            )
             .await
             .map(Json)
             .map_err(to_mcp_error)

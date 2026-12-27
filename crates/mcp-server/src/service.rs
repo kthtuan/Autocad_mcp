@@ -5,8 +5,9 @@
 use crate::transport::BridgeTransport;
 use geometry_core::{
     analyze_spatial_quality, compute_bounds, distance_2d, distance_3d, entity_area,
-    entity_intersections_2d, entity_length, extend_line_2d, join_connected_lines_to_polylines,
-    offset_line_2d, offset_polyline_2d, split_line_at_point, trim_line_2d, SpatialQualityReport,
+    entity_intersections_2d, entity_intersects_window_2d_exact, entity_length, extend_line_2d,
+    join_connected_lines_to_polylines, offset_line_2d, offset_polyline_2d,
+    point_to_entity_distance_2d_exact, split_line_at_point, trim_line_2d, SpatialQualityReport,
     DEFAULT_EPSILON,
 };
 use planner::{
@@ -69,17 +70,48 @@ pub struct MeasureGeometryResult {
     pub intersections: Vec<EntityIntersectionPair>,
 }
 
-/// Result of `spatial_query` (R-tree window or K-nearest lookup).
+/// Window query match distinguishing 2D AABB broad-phase from narrow-phase exact geometry intersection.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SpatialWindowMatch {
+    pub handle: String,
+    pub entity_type: project_schema::EntityKind,
+    pub layer: String,
+    pub bounds: BoundingBox3D,
+    /// Always true for R-tree candidates whose 2D XY bounding box intersected the query window.
+    pub bbox_intersects: bool,
+    /// Narrow-phase exact 2D XY geometric intersection (`None` for opaque entities like Hatch/Dimension).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exact_geometry_intersects: Option<bool>,
+}
+
+/// K-nearest match carrying both 2D AABB broad-phase distance and narrow-phase exact 2D Euclidean distance.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SpatialNearestMatch {
+    pub handle: String,
+    pub entity_type: project_schema::EntityKind,
+    pub layer: String,
+    pub bounds: BoundingBox3D,
+    pub bbox_distance: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exact_distance: Option<f64>,
+}
+
+/// Result of `spatial_query` (2D XY R-tree broad-phase + narrow-phase exact geometry verification).
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct SpatialQueryResult {
     pub drawing_token: String,
+    /// Explicitly documents index dimensionality ("2d_xy" — Z is ignored during R-tree indexing).
+    pub index_dimensions: String,
     pub indexed_entity_count: usize,
+    pub broad_phase_window_count: usize,
+    pub exact_window_match_count: usize,
     pub rtree_build_ms: f64,
     pub rtree_query_ms: f64,
+    pub narrow_phase_ms: f64,
     #[serde(default)]
-    pub window_matches: Vec<SpatialEntry>,
+    pub window_matches: Vec<SpatialWindowMatch>,
     #[serde(default)]
-    pub nearest_matches: Vec<NearestMatch>,
+    pub nearest_matches: Vec<SpatialNearestMatch>,
 }
 
 /// Result of `analyze_geometry_quality`.
@@ -213,8 +245,14 @@ impl AutoCadMcpService {
         if timings.bridge_total_ms <= 0.0 {
             timings.bridge_total_ms = resp.duration_ms as f64;
         }
+        // Strictly disjoint accounting:
+        // - bridge_total_ms covers bridge request read + dispatch wait + AutoCAD API + JSON serialize.
+        // - ipc_roundtrip_ms = max(0, client_wall_ms - bridge_total_ms) covers pure OS pipe I/O + scheduling.
+        // - rust_processing_ms covers Rust JSON decode + validation/post-processing.
+        // - total_tool_wall_ms = wall_ms + rust_decode_ms (non-overlapping total).
         timings.ipc_roundtrip_ms = (wall_ms - timings.bridge_total_ms).max(0.0);
         timings.rust_processing_ms += rust_decode_ms;
+        timings.total_tool_wall_ms = wall_ms + rust_decode_ms;
 
         Ok((parsed, timings))
     }
@@ -947,15 +985,20 @@ impl AutoCadMcpService {
         window: Option<BoundingBox3D>,
         nearest_point: Option<Point3D>,
         nearest_k: usize,
+        exact_geometry_only: bool,
         max_entities: usize,
     ) -> Result<SpatialQueryResult, StructuredError> {
         let (drawing_token, mut entities) = self
             .fetch_entities_for_analysis(layers, None, max_entities)
             .await?;
+        let mut by_handle: HashMap<String, &CadEntity> = HashMap::with_capacity(entities.len());
         for e in &mut entities {
             if e.bounds.is_none() {
                 e.bounds = compute_bounds(&e.geometry);
             }
+        }
+        for e in &entities {
+            by_handle.insert(e.handle.clone(), e);
         }
 
         let t_build = Instant::now();
@@ -963,7 +1006,7 @@ impl AutoCadMcpService {
         let rtree_build_ms = t_build.elapsed().as_secs_f64() * 1000.0;
 
         let t_query = Instant::now();
-        let window_matches = if let Some(w) = window {
+        let broad_window: Vec<SpatialEntry> = if let Some(w) = window {
             rtree
                 .query_window(w.min.x, w.min.y, w.max.x, w.max.y)
                 .into_iter()
@@ -972,18 +1015,78 @@ impl AutoCadMcpService {
         } else {
             vec![]
         };
-        let nearest_matches = if let Some(pt) = nearest_point {
-            rtree.query_nearest(pt.x, pt.y, nearest_k.clamp(1, 200))
+        let k_clamped = nearest_k.clamp(1, 200);
+        // Oversample broad-phase candidates (4x) so narrow-phase re-ranking finds exact K nearest
+        let broad_nearest: Vec<NearestMatch> = if let Some(pt) = nearest_point {
+            rtree.query_nearest(pt.x, pt.y, (k_clamped * 4).min(500))
         } else {
             vec![]
         };
         let rtree_query_ms = t_query.elapsed().as_secs_f64() * 1000.0;
 
+        let t_narrow = Instant::now();
+        let broad_phase_window_count = broad_window.len();
+        let mut window_matches = Vec::with_capacity(broad_window.len());
+        let mut exact_window_match_count = 0usize;
+        if let Some(w) = window {
+            for entry in broad_window {
+                let exact = by_handle
+                    .get(&entry.handle)
+                    .and_then(|e| entity_intersects_window_2d_exact(&e.geometry, &w));
+                if exact == Some(true) {
+                    exact_window_match_count += 1;
+                }
+                if exact_geometry_only && exact == Some(false) {
+                    continue;
+                }
+                window_matches.push(SpatialWindowMatch {
+                    handle: entry.handle,
+                    entity_type: entry.entity_type,
+                    layer: entry.layer,
+                    bounds: entry.bounds,
+                    bbox_intersects: true,
+                    exact_geometry_intersects: exact,
+                });
+            }
+        }
+
+        let mut nearest_matches: Vec<SpatialNearestMatch> = if let Some(pt) = nearest_point {
+            broad_nearest
+                .into_iter()
+                .map(|m| {
+                    let exact_d = by_handle
+                        .get(&m.handle)
+                        .and_then(|e| point_to_entity_distance_2d_exact(pt, &e.geometry));
+                    SpatialNearestMatch {
+                        handle: m.handle,
+                        entity_type: m.entity_type,
+                        layer: m.layer,
+                        bounds: m.bounds,
+                        bbox_distance: m.bbox_distance,
+                        exact_distance: exact_d,
+                    }
+                })
+                .collect()
+        } else {
+            vec![]
+        };
+        nearest_matches.sort_by(|a, b| {
+            let da = a.exact_distance.unwrap_or(a.bbox_distance);
+            let db = b.exact_distance.unwrap_or(b.bbox_distance);
+            da.total_cmp(&db)
+        });
+        nearest_matches.truncate(k_clamped);
+        let narrow_phase_ms = t_narrow.elapsed().as_secs_f64() * 1000.0;
+
         Ok(SpatialQueryResult {
             drawing_token,
+            index_dimensions: "2d_xy".into(),
             indexed_entity_count: rtree.len(),
+            broad_phase_window_count,
+            exact_window_match_count,
             rtree_build_ms,
             rtree_query_ms,
+            narrow_phase_ms,
             window_matches,
             nearest_matches,
         })
@@ -1265,6 +1368,8 @@ impl AutoCadMcpService {
     pub async fn assign_persistent_ids(
         &self,
         handles: Vec<String>,
+        remint_duplicates: bool,
+        audit_all_model_space: bool,
     ) -> Result<AssignPersistentIdsResult, StructuredError> {
         if self.policy.permission_mode == PermissionMode::ReadOnly {
             return Err(StructuredError::new(
@@ -1272,16 +1377,20 @@ impl AutoCadMcpService {
                 "Server is running in read_only mode.",
             ));
         }
-        if handles.is_empty() || handles.len() > 200 {
+        if !audit_all_model_space && (handles.is_empty() || handles.len() > 200) {
             return Err(StructuredError::new(
                 ErrorCode::InvalidParameters,
-                "assign_persistent_ids requires 1..=200 handles.",
+                "assign_persistent_ids requires 1..=200 handles (or audit_all_model_space=true).",
             ));
         }
         let (mut res, timings): (AssignPersistentIdsResult, StageTimings) = self
             .bridge_call_timed(
                 "assign_kts_ids",
-                serde_json::json!({ "handles": handles }),
+                serde_json::json!({
+                    "handles": handles,
+                    "remint_duplicates": remint_duplicates,
+                    "audit_all_model_space": audit_all_model_space
+                }),
                 Some(30_000),
             )
             .await?;

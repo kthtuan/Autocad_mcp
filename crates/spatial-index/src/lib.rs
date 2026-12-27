@@ -1,6 +1,10 @@
-//! High-performance 2D/3D R-tree spatial index (`rstar`) for CAD entities.
-//! Supports sub-millisecond window queries, K-nearest neighbor lookups, and
-//! broad-phase proximity/overlap candidate discovery for 100k+ entity drawings.
+//! High-performance **2D XY planar** R-tree spatial index (`rstar`) for CAD entities.
+//!
+//! **Scope & Dimensionality:** This index operates strictly on 2D XY axis-aligned
+//! bounding boxes (`[min_x, max_x] x [min_y, max_y]`). Z elevation is preserved in
+//! `SpatialEntry.bounds` for inspection, **not** used in R-tree envelope pruning or
+//! distance ranking. Use narrow-phase exact geometry checks in `geometry-core` to
+//! distinguish broad-phase AABB hits from exact geometric intersections.
 
 use project_schema::{BoundingBox3D, CadEntity, EntityKind};
 use rstar::{PointDistance, RTree, RTreeObject, AABB};

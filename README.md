@@ -1,7 +1,7 @@
 # MCP_AutoCAD — AI-Powered Architectural CAD Platform
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
-[![Milestone: v0.2.0](https://img.shields.io/badge/Milestone-v0.2.0-green.svg)](ROADMAP.md)
+[![Milestone: v0.2.1](https://img.shields.io/badge/Milestone-v0.2.1-green.svg)](ROADMAP.md)
 
 **MCP_AutoCAD** is an open-source plugin and Rust Core engine connecting **Autodesk AutoCAD** with AI assistants via the **Model Context Protocol (MCP)**. Built within the **KTS Data** ecosystem, it is designed as a foundation for architectural CAD understanding, safe transactional drafting, standards compliance, and future 2D-to-3D interoperability with **MCP_Sketchup**.
 
@@ -11,8 +11,8 @@
 
 - **Rust Core & MCP Server (`crates/`):**
   - `project-schema` — Shared IPC protocol contracts, CAD DTOs (`LINE`, `POLYLINE`, `CIRCLE`, `ARC`, `SPLINE`, `TEXT`, `HATCH`, `DIMENSION`), structured error codes, and KTS Data cross-app `KtsCadObject` schema.
-  - `spatial-index` — High-performance R-tree (`rstar`) spatial index for window queries, K-nearest lookups, and broad-phase proximity discovery.
-  - `geometry-core` — Deterministic 2D/3D CAD math (length, perimeter, area with bulge arcs, intersections, OCS/UCS transforms, `offset/trim/extend/split/join`, and R-tree topology/gap QA).
+  - `spatial-index` — High-performance **2D XY planar** R-tree (`rstar`) spatial index for broad-phase window queries, K-nearest lookups, and proximity discovery (Z is ignored by the index; exact 2D narrow-phase geometry verification runs in `geometry-core`).
+  - `geometry-core` — Deterministic 2D/3D CAD math (length, perimeter, area with bulge arcs, intersections, OCS/UCS transforms, `offset/trim/extend/split/join`, exact 2D narrow-phase window/distance checks, and R-tree topology/gap QA).
   - `validation` — Coordinate/parameter guardrails, batch limits, execution risk policies, `read_only` enforcement, locked-layer and Xref protection.
   - `planner` — Mandatory 8-stage workflow (`Inspect -> Analyze -> Recognize -> Plan -> Preview -> Execute -> Verify -> Report`), deterministic `PlanStore`, and post-execution verification.
   - `mcp-server` — Official `rmcp` stdio MCP server (`autocad-mcp-server.exe`) + Windows Named Pipe IPC client + `MockAutoCadBridge`.
@@ -57,10 +57,11 @@ Full parameter and error code reference: [docs/MCP_TOOLS.md](docs/MCP_TOOLS.md).
 
 - [ARCHITECTURE.md](ARCHITECTURE.md) — System architecture, IPC framing, threading, and rollback design
 - [docs/ADR-001-architecture.md](docs/ADR-001-architecture.md) — Technical decisions & environment audit
-- [docs/MCP_TOOLS.md](docs/MCP_TOOLS.md) — Complete API reference for all 17 v0.1 tools
+- [docs/MCP_TOOLS.md](docs/MCP_TOOLS.md) — Complete API reference for all 24 v0.2 MCP tools
 - [docs/INSTALL_AND_DEBUG.md](docs/INSTALL_AND_DEBUG.md) — Build, NETLOAD, MCP client config, and debugging guide
 - [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) — AutoCAD / .NET / Rust / MCP compatibility matrix
-- [docs/TEST_REPORT_v0.2.0.md](docs/TEST_REPORT_v0.2.0.md) — Live AutoCAD 2026 v0.2.0 verification report (24 tools, 18.2x indexed-cursor 100k speedup, R-tree QA & `KTS_DATA_ID`)
+- [docs/TEST_REPORT_v0.2.1.md](docs/TEST_REPORT_v0.2.1.md) — Sandboxed Live AutoCAD 2026 v0.2.1 Reliability & Verification report (37/37 live tests, all 24 tools, narrow-phase R-tree, KTS_DATA_ID remint, realistic architectural DWG benchmark, disjoint timings, raw logs)
+- [docs/TEST_REPORT_v0.2.0.md](docs/TEST_REPORT_v0.2.0.md) — Live AutoCAD 2026 v0.2.0 baseline report (18.2x indexed-cursor 100k speedup)
 - [docs/TEST_REPORT_v0.1.1.md](docs/TEST_REPORT_v0.1.1.md) — Live AutoCAD 2026 v0.1.1 stability report (28/28 passed)
 - [docs/TEST_REPORT_v0.1.md](docs/TEST_REPORT_v0.1.md) — Initial v0.1.0 build & simulated test report
 - [ROADMAP.md](ROADMAP.md) — Milestone plan from v0.1 through v1.0

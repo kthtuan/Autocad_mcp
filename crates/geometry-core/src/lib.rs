@@ -4,12 +4,14 @@
 
 pub mod analysis;
 pub mod metrics;
+pub mod narrow_phase;
 pub mod ops;
 pub mod topology;
 pub mod transform;
 
 pub use analysis::*;
 pub use metrics::*;
+pub use narrow_phase::*;
 pub use ops::*;
 pub use topology::*;
 pub use transform::*;
