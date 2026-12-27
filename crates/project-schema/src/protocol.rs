@@ -91,6 +91,16 @@ pub struct RemoteStatusResult {
     pub active_drawing_name: Option<String>,
     pub supported_methods: Vec<String>,
     pub simulated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_git_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_git_tree_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bridge_git_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bridge_git_tree_state: Option<String>,
 }
 
 /// Result of `list_open_drawings`.

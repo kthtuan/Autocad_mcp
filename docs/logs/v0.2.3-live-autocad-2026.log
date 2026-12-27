@@ -1,0 +1,18 @@
+﻿[21:53:37.831] =====================================================================
+[21:53:37.851] MCP_AutoCAD v0.2.3 Live Tilted-OCS, Accuracy Modes & Provenance Suite
+[21:53:37.854] Timestamp          : 2026-12-27T21:53:37.8523239+07:00
+[21:53:37.854] Repo HEAD Commit   : e680f3f50ac9c36a5aa102af1cc3034d4f8184321005c3801946c94843603bed
+[21:53:37.855] Repo Working Tree  : clean
+[21:53:37.855] Server --version   : autocad-mcp-server 0.2.3 (commit=e680f3f50ac9c36a5aa102af1cc3034d4f8184321005c3801946c94843603bed tree=clean)
+[21:53:37.856] AutoCAD Version    : R25.1.164.0.0
+[21:53:37.857] Server SHA-256     : 6EFE25A8FEA24D4918777143C0E9D1C0F8978D84286789820388E3BC50EB92B4
+[21:53:37.857] Bridge SHA-256     : 50409A28864FE8CBF336DEB26B9BB1120A4EADCD63DED08D6D0A8508B18C336D
+[21:53:37.858] =====================================================================
+[21:53:48.158] [PASS] 01_embedded_provenance_server_and_bridge_live :: commit_match=True, server_tree=clean, bridge_tree=clean
+[21:53:48.201] [PASS] 02_tilted_circle_rejects_flat_r1000_false_positive_live :: matches_above_ry800=0 (expected 0)
+[21:53:48.235] [PASS] 03_exact_only_vs_verified_vs_any_on_tilted_circle_live :: exact_only_win=1 (line only), verified_win=2 (incl tilted_circle approx, dist=200.0mm vs 200mm), any_unsupported=1
+[21:53:48.246] [PASS] 04_tilted_arc_excluded_by_exact_only_included_by_verified_live :: exact_only=0, verified=1 (accuracy=approximate)
+[21:53:48.262] [PASS] 05_flipped_minus_z_arc_exact_in_wcs_q2_live :: q2_exact_hits=1, q1_hits=0
+[21:53:48.279] [PASS] 06_legacy_exact_geometry_only_rejects_approximate_ellipse_live :: exact_geometry_only=true returned 1 exact line (0 ellipses), required_accuracy=verified returned ellipse (approximate)
+[21:53:48.280] 
+[21:53:48.280] === SUMMARY: 6 / 6 SANDBOXED LIVE v0.2.3 TESTS PASSED ===

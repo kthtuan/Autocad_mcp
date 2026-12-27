@@ -27,7 +27,9 @@ public static class ReadHandlers
             ["open_drawing_count"] = docs.Count,
             ["active_drawing_name"] = active is not null ? Path.GetFileName(active.Name) : null,
             ["supported_methods"] = DocumentRouter.SupportedMethods,
-            ["simulated"] = false
+            ["simulated"] = false,
+            ["bridge_git_commit"] = BuildProvenance.GitCommit,
+            ["bridge_git_tree_state"] = BuildProvenance.GitTreeState
         };
     }
 
@@ -1195,6 +1197,8 @@ public static class ReadHandlers
             }
             case Circle c:
             {
+                var norm = isId ? c.Normal : c.Normal.TransformBy(xf).GetNormal();
+                if (Math.Abs(norm.Z) < 0.999999) return null; // Tilted 3D circle: use AutoCAD GeometricExtents
                 var ctr = isId ? c.Center : c.Center.TransformBy(xf);
                 double r = c.Radius * UniformScaleApprox(xf);
                 return new BoundingBox3DDto
@@ -1205,6 +1209,8 @@ public static class ReadHandlers
             }
             case Arc a:
             {
+                var norm = isId ? a.Normal : a.Normal.TransformBy(xf).GetNormal();
+                if (norm.Z < 0.999999) return null; // Flipped/tilted 3D arc: use AutoCAD GeometricExtents
                 var ctr = isId ? a.Center : a.Center.TransformBy(xf);
                 double r = a.Radius * UniformScaleApprox(xf);
                 var pts = new List<Point3d>(9);

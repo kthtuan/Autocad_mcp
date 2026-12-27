@@ -3,9 +3,12 @@
 use geometry_core::ops::OffsetSide;
 use geometry_core::GeometryVerificationAccuracy;
 use mcp_server::mock_bridge::MockAutoCadBridge;
-use mcp_server::service::{AutoCadMcpService, DirectMutationOutcome, GeometryOperationRequest};
+use mcp_server::service::{
+    AutoCadMcpService, DirectMutationOutcome, GeometryOperationRequest, SpatialAccuracyMode,
+};
 use project_schema::{
-    BoundingBox3D, EntityModification, LineSpec, Point3D, PolylineSpec, PolylineVertex,
+    ArcSpec, BoundingBox3D, EntityModification, LineSpec, Point3D, PolylineSpec, PolylineVertex,
+    SplineSpec,
 };
 use std::sync::Arc;
 use validation::ValidationPolicy;
@@ -199,6 +202,7 @@ async fn v022_branch_and_bound_exact_nearest_beats_4x_aabb_trap() {
             Some(Point3D::xy(0.0, 1000.0)),
             1,
             true,
+            None,
             false,
             1000,
         )
@@ -223,4 +227,159 @@ async fn v022_branch_and_bound_exact_nearest_beats_4x_aabb_trap() {
         sq.nearest_matches[0].verification_accuracy,
         GeometryVerificationAccuracy::Exact
     );
+}
+
+#[tokio::test]
+async fn v023_exact_only_rejects_approximate_tilted_arc_and_spline_and_reports_provenance() {
+    let mock = Arc::new(MockAutoCadBridge::new());
+    let svc = AutoCadMcpService::new(mock, ValidationPolicy::default());
+
+    // 1. Verify embedded build provenance is populated in remote_status
+    let st = svc.remote_status().await.unwrap();
+    assert_eq!(st.server_version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
+    assert!(st
+        .server_git_commit
+        .as_deref()
+        .is_some_and(|s| !s.is_empty()));
+    assert!(st
+        .server_git_tree_state
+        .as_deref()
+        .is_some_and(|s| !s.is_empty()));
+
+    // 2. Create 1 Exact Line + 1 Tilted Arc (Approximate) + 1 Spline (Approximate) all crossing [0..200, 0..200]
+    let l_res = svc
+        .create_lines(
+            None,
+            vec![LineSpec {
+                start: Point3D::xy(0.0, 50.0),
+                end: Point3D::xy(200.0, 50.0),
+                layer: Some("ACC".into()),
+                color_index: None,
+            }],
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+    let line_h = match l_res {
+        DirectMutationOutcome::Executed { report } => report.created_handles[0].clone(),
+        _ => panic!("expected executed"),
+    };
+
+    let a_res = svc
+        .create_arcs(
+            None,
+            vec![ArcSpec {
+                center: Point3D::xy(150.0, 150.0),
+                radius: 100.0,
+                start_angle_rad: 0.0,
+                end_angle_rad: std::f64::consts::FRAC_PI_2,
+                normal: Some(Point3D::new(0.0, 0.6, 0.8)), // Tilted OCS -> Ax=(-1,0,0), Ay=(0,-0.8,0.6) -> spans [50..150, 70..150] (Approximate!)
+                layer: Some("ACC".into()),
+                color_index: None,
+            }],
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+    let tilted_arc_h = match a_res {
+        DirectMutationOutcome::Executed { report } => report.created_handles[0].clone(),
+        _ => panic!("expected executed"),
+    };
+
+    let s_res = svc
+        .create_splines(
+            None,
+            vec![SplineSpec {
+                fit_points: vec![
+                    Point3D::xy(10.0, 10.0),
+                    Point3D::xy(80.0, 60.0),
+                    Point3D::xy(150.0, 20.0),
+                ],
+                degree: 3,
+                closed: false,
+                layer: Some("ACC".into()),
+                color_index: None,
+            }],
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+    let spline_h = match s_res {
+        DirectMutationOutcome::Executed { report } => report.created_handles[0].clone(),
+        _ => panic!("expected executed"),
+    };
+
+    let win = BoundingBox3D {
+        min: Point3D::xy(0.0, 0.0),
+        max: Point3D::xy(200.0, 200.0),
+    };
+    let pt = Point3D::xy(70.0, 55.0);
+
+    // Mode 1: required_accuracy = ExactOnly -> MUST return ONLY the Exact line, NEVER the tilted Arc or Spline!
+    let sq_exact = svc
+        .spatial_query(
+            Some(vec!["ACC".into()]),
+            Some(win),
+            Some(pt),
+            5,
+            false,
+            Some(SpatialAccuracyMode::ExactOnly),
+            false,
+            1000,
+        )
+        .await
+        .unwrap();
+    assert_eq!(sq_exact.applied_accuracy_mode, SpatialAccuracyMode::ExactOnly);
+    assert_eq!(sq_exact.exact_window_match_count, 1);
+    assert_eq!(sq_exact.approximate_window_match_count, 2);
+    assert_eq!(sq_exact.window_matches.len(), 1);
+    assert_eq!(sq_exact.window_matches[0].handle, line_h);
+    assert_eq!(sq_exact.nearest_matches.len(), 1);
+    assert_eq!(sq_exact.nearest_matches[0].handle, line_h);
+
+    // Legacy exact_geometry_only=true (with required_accuracy=None) MUST behave identically to ExactOnly!
+    let sq_legacy = svc
+        .spatial_query(
+            Some(vec!["ACC".into()]),
+            Some(win),
+            Some(pt),
+            5,
+            true,
+            None,
+            false,
+            1000,
+        )
+        .await
+        .unwrap();
+    assert_eq!(sq_legacy.applied_accuracy_mode, SpatialAccuracyMode::ExactOnly);
+    assert_eq!(sq_legacy.window_matches.len(), 1);
+    assert_eq!(sq_legacy.nearest_matches.len(), 1);
+
+    // Mode 2: required_accuracy = Verified -> returns Exact + Approximate (all 3 handles, annotated accurately!)
+    let sq_verified = svc
+        .spatial_query(
+            Some(vec!["ACC".into()]),
+            Some(win),
+            Some(pt),
+            5,
+            false,
+            Some(SpatialAccuracyMode::Verified),
+            false,
+            1000,
+        )
+        .await
+        .unwrap();
+    assert_eq!(sq_verified.applied_accuracy_mode, SpatialAccuracyMode::Verified);
+    assert_eq!(sq_verified.window_matches.len(), 3);
+    assert!(sq_verified
+        .window_matches
+        .iter()
+        .any(|m| m.handle == tilted_arc_h && m.verification_accuracy == GeometryVerificationAccuracy::Approximate));
+    assert!(sq_verified
+        .window_matches
+        .iter()
+        .any(|m| m.handle == spline_h && m.verification_accuracy == GeometryVerificationAccuracy::Approximate));
 }

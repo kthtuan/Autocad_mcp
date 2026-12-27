@@ -1,4 +1,5 @@
 use crate::DEFAULT_EPSILON;
+use crate::transform::ocs_basis;
 use project_schema::{BoundingBox3D, EntityGeometry, Point3D, PolylineVertex};
 use std::f64::consts::{PI, TAU};
 
@@ -292,7 +293,49 @@ pub fn bulge_arc_2d(a: Point3D, b: Point3D, bulge: f64) -> Option<(Point3D, f64,
     }
 }
 
-/// Tessellate an AutoCAD 2D ellipse or elliptical arc into `steps + 1` points in WCS XY.
+/// Tessellate a 3D circular arc defined in OCS (`normal`) into WCS points using AutoCAD's Arbitrary Axis Algorithm.
+pub fn tessellate_arc_ocs(
+    center: Point3D,
+    radius: f64,
+    start_angle_rad: f64,
+    end_angle_rad: f64,
+    normal: Point3D,
+    steps: usize,
+) -> Vec<Point3D> {
+    let basis = ocs_basis(normal);
+    let mut sweep = end_angle_rad - start_angle_rad;
+    let tau = 2.0 * PI;
+    if sweep <= 1e-12 {
+        sweep = sweep.rem_euclid(tau);
+        if sweep <= 1e-12 {
+            sweep = tau;
+        }
+    }
+    let n = steps.max(16);
+    let mut pts = Vec::with_capacity(n + 1);
+    for i in 0..=n {
+        let ang = start_angle_rad + sweep * (i as f64 / n as f64);
+        let (s, c) = ang.sin_cos();
+        pts.push(Point3D::new(
+            center.x + radius * (c * basis.x_axis.x + s * basis.y_axis.x),
+            center.y + radius * (c * basis.x_axis.y + s * basis.y_axis.y),
+            center.z + radius * (c * basis.x_axis.z + s * basis.y_axis.z),
+        ));
+    }
+    pts
+}
+
+/// Tessellate a full 3D circle defined in OCS (`normal`) into WCS points using AutoCAD's Arbitrary Axis Algorithm.
+pub fn tessellate_circle_ocs(
+    center: Point3D,
+    radius: f64,
+    normal: Point3D,
+    steps: usize,
+) -> Vec<Point3D> {
+    tessellate_arc_ocs(center, radius, 0.0, 2.0 * PI, normal, steps)
+}
+
+/// Tessellate an AutoCAD 3D ellipse or elliptical arc into `steps + 1` points in WCS (honoring tilted 3D normals).
 pub fn tessellate_ellipse(
     center: Point3D,
     major_axis: Point3D,
@@ -302,10 +345,34 @@ pub fn tessellate_ellipse(
     normal: Point3D,
     steps: usize,
 ) -> Vec<Point3D> {
-    let sign = if normal.z < 0.0 { -1.0 } else { 1.0 };
-    let ratio = radius_ratio.abs();
-    let min_x = -major_axis.y * ratio * sign;
-    let min_y = major_axis.x * ratio * sign;
+    let maj_len = (major_axis.x * major_axis.x
+        + major_axis.y * major_axis.y
+        + major_axis.z * major_axis.z)
+        .sqrt();
+    let n_len = (normal.x * normal.x + normal.y * normal.y + normal.z * normal.z).sqrt();
+    let (min_x, min_y, min_z) = if maj_len > 1e-12 && n_len > 1e-12 {
+        let nx = normal.x / n_len;
+        let ny = normal.y / n_len;
+        let nz = normal.z / n_len;
+        // Minor axis direction = normal x major_axis (normalized), scaled by maj_len * |radius_ratio|
+        let cx = ny * major_axis.z - nz * major_axis.y;
+        let cy = nz * major_axis.x - nx * major_axis.z;
+        let cz = nx * major_axis.y - ny * major_axis.x;
+        let c_len = (cx * cx + cy * cy + cz * cz).sqrt();
+        let b = maj_len * radius_ratio.abs();
+        if c_len > 1e-12 {
+            (cx / c_len * b, cy / c_len * b, cz / c_len * b)
+        } else {
+            let sign = if nz < 0.0 { -1.0 } else { 1.0 };
+            (
+                -major_axis.y * radius_ratio.abs() * sign,
+                major_axis.x * radius_ratio.abs() * sign,
+                0.0,
+            )
+        }
+    } else {
+        (0.0, 0.0, 0.0)
+    };
     let tau = 2.0 * PI;
     let raw_diff = end_angle_rad - start_angle_rad;
     let sweep = if raw_diff.abs() < 1e-9 || (raw_diff.abs() - tau).abs() < 1e-6 {
@@ -325,7 +392,7 @@ pub fn tessellate_ellipse(
         pts.push(Point3D::new(
             center.x + major_axis.x * ct + min_x * st,
             center.y + major_axis.y * ct + min_y * st,
-            center.z,
+            center.z + major_axis.z * ct + min_z * st,
         ));
     }
     pts
@@ -362,18 +429,42 @@ pub fn compute_bounds(geometry: &EntityGeometry) -> Option<BoundingBox3D> {
             }
             BoundingBox3D::from_points(&pts)
         }
-        EntityGeometry::Circle { center, radius, .. } => Some(BoundingBox3D {
-            min: Point3D::new(center.x - radius, center.y - radius, center.z),
-            max: Point3D::new(center.x + radius, center.y + radius, center.z),
-        }),
+        EntityGeometry::Circle {
+            center,
+            radius,
+            normal,
+        } => {
+            let n_len = (normal.x * normal.x + normal.y * normal.y + normal.z * normal.z).sqrt();
+            if n_len > 1e-12 && (normal.z / n_len).abs() >= 1.0 - 1e-6 {
+                Some(BoundingBox3D {
+                    min: Point3D::new(center.x - radius, center.y - radius, center.z),
+                    max: Point3D::new(center.x + radius, center.y + radius, center.z),
+                })
+            } else {
+                let pts = tessellate_circle_ocs(*center, *radius, *normal, 64);
+                BoundingBox3D::from_points(&pts)
+            }
+        }
         EntityGeometry::Arc {
             center,
             radius,
             start_angle_rad,
             end_angle_rad,
-            ..
+            normal,
         } => {
-            let pts = tessellate_arc(*center, *radius, *start_angle_rad, *end_angle_rad, 32);
+            let n_len = (normal.x * normal.x + normal.y * normal.y + normal.z * normal.z).sqrt();
+            let pts = if n_len > 1e-12 && (normal.z / n_len) >= 1.0 - 1e-6 {
+                tessellate_arc(*center, *radius, *start_angle_rad, *end_angle_rad, 32)
+            } else {
+                tessellate_arc_ocs(
+                    *center,
+                    *radius,
+                    *start_angle_rad,
+                    *end_angle_rad,
+                    *normal,
+                    48,
+                )
+            };
             BoundingBox3D::from_points(&pts)
         }
         EntityGeometry::Spline {

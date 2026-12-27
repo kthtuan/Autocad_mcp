@@ -9,7 +9,9 @@
 //! - `Unsupported`: Opaque or composite CAD entities (`BlockReference`, `Table`, `Hatch`,
 //!   `Dimension`, `Generic`) where narrow-phase returns `None` instead of guessing.
 
-use crate::metrics::{bulge_arc_2d, distance_2d, tessellate_ellipse};
+use crate::metrics::{
+    bulge_arc_2d, distance_2d, tessellate_arc_ocs, tessellate_circle_ocs, tessellate_ellipse,
+};
 use project_schema::{BoundingBox3D, EntityGeometry, Point3D};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -265,6 +267,32 @@ pub fn point_to_arc_distance_2d(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OcsNormalKind {
+    PlusZ,
+    MinusZ,
+    Tilted,
+    Invalid,
+}
+
+fn classify_ocs_normal(normal: Point3D) -> OcsNormalKind {
+    if !normal.x.is_finite() || !normal.y.is_finite() || !normal.z.is_finite() {
+        return OcsNormalKind::Invalid;
+    }
+    let len = (normal.x * normal.x + normal.y * normal.y + normal.z * normal.z).sqrt();
+    if len <= 1e-12 {
+        return OcsNormalKind::Invalid;
+    }
+    let nz = normal.z / len;
+    if nz >= 1.0 - 1e-6 {
+        OcsNormalKind::PlusZ
+    } else if nz <= -1.0 + 1e-6 {
+        OcsNormalKind::MinusZ
+    } else {
+        OcsNormalKind::Tilted
+    }
+}
+
 /// Convert AutoCAD `AcDbSolid` bowtie vertex order `(0, 1, 2, 3)` into perimeter polygon order.
 fn solid_perimeter_vertices(vertices: &[Point3D]) -> Vec<Point3D> {
     match vertices.len() {
@@ -372,25 +400,84 @@ pub fn check_entity_window_intersection_2d(
                 accuracy: GeometryVerificationAccuracy::Exact,
             }
         }
-        EntityGeometry::Circle { center, radius, .. } => WindowIntersectionCheck {
-            intersects: Some(circle_intersects_box_2d(*center, *radius, win)),
-            accuracy: GeometryVerificationAccuracy::Exact,
+        EntityGeometry::Circle {
+            center,
+            radius,
+            normal,
+        } => match classify_ocs_normal(*normal) {
+            OcsNormalKind::PlusZ | OcsNormalKind::MinusZ => WindowIntersectionCheck {
+                intersects: Some(circle_intersects_box_2d(*center, *radius, win)),
+                accuracy: GeometryVerificationAccuracy::Exact,
+            },
+            OcsNormalKind::Tilted => {
+                // Tilted 3D Circle projects to a 2D ellipse (or line segment) in XY:
+                // NEVER report Exact; tessellate the true OCS->WCS projection as Approximate.
+                let pts = tessellate_circle_ocs(*center, *radius, *normal, 128);
+                let hit = pts
+                    .windows(2)
+                    .any(|w| segment_intersects_box_2d(w[0], w[1], win));
+                WindowIntersectionCheck {
+                    intersects: Some(hit),
+                    accuracy: GeometryVerificationAccuracy::Approximate,
+                }
+            }
+            OcsNormalKind::Invalid => WindowIntersectionCheck {
+                intersects: None,
+                accuracy: GeometryVerificationAccuracy::Unsupported,
+            },
         },
         EntityGeometry::Arc {
             center,
             radius,
             start_angle_rad,
             end_angle_rad,
-            ..
-        } => WindowIntersectionCheck {
-            intersects: Some(arc_intersects_box_2d(
-                *center,
-                *radius,
-                *start_angle_rad,
-                *end_angle_rad,
-                win,
-            )),
-            accuracy: GeometryVerificationAccuracy::Exact,
+            normal,
+        } => match classify_ocs_normal(*normal) {
+            OcsNormalKind::PlusZ => WindowIntersectionCheck {
+                intersects: Some(arc_intersects_box_2d(
+                    *center,
+                    *radius,
+                    *start_angle_rad,
+                    *end_angle_rad,
+                    win,
+                )),
+                accuracy: GeometryVerificationAccuracy::Exact,
+            },
+            OcsNormalKind::MinusZ => {
+                // AutoCAD Arbitrary Axis for normal=(0,0,-1) has Ax=(-1,0,0), Ay=(0,1,0),
+                // reflecting OCS angles t -> PI - t so CCW WCS arc is [PI - end, PI - start].
+                WindowIntersectionCheck {
+                    intersects: Some(arc_intersects_box_2d(
+                        *center,
+                        *radius,
+                        PI - *end_angle_rad,
+                        PI - *start_angle_rad,
+                        win,
+                    )),
+                    accuracy: GeometryVerificationAccuracy::Exact,
+                }
+            }
+            OcsNormalKind::Tilted => {
+                let pts = tessellate_arc_ocs(
+                    *center,
+                    *radius,
+                    *start_angle_rad,
+                    *end_angle_rad,
+                    *normal,
+                    128,
+                );
+                let hit = pts
+                    .windows(2)
+                    .any(|w| segment_intersects_box_2d(w[0], w[1], win));
+                WindowIntersectionCheck {
+                    intersects: Some(hit),
+                    accuracy: GeometryVerificationAccuracy::Approximate,
+                }
+            }
+            OcsNormalKind::Invalid => WindowIntersectionCheck {
+                intersects: None,
+                accuracy: GeometryVerificationAccuracy::Unsupported,
+            },
         },
         EntityGeometry::Leader { vertices, .. } => {
             let hit = if vertices.len() < 2 {
@@ -438,6 +525,18 @@ pub fn check_entity_window_intersection_2d(
             end_angle_rad,
             normal,
         } => {
+            if classify_ocs_normal(*normal) == OcsNormalKind::Invalid
+                || !major_axis.is_finite()
+                || (major_axis.x * major_axis.x
+                    + major_axis.y * major_axis.y
+                    + major_axis.z * major_axis.z)
+                    <= 1e-12
+            {
+                return WindowIntersectionCheck {
+                    intersects: None,
+                    accuracy: GeometryVerificationAccuracy::Unsupported,
+                };
+            }
             let pts = tessellate_ellipse(
                 *center,
                 *major_axis,
@@ -567,25 +666,80 @@ pub fn check_point_to_entity_distance_2d(
                 accuracy: GeometryVerificationAccuracy::Exact,
             }
         }
-        EntityGeometry::Circle { center, radius, .. } => PointDistanceCheck {
-            distance: Some((distance_2d(p, *center) - radius).abs()),
-            accuracy: GeometryVerificationAccuracy::Exact,
+        EntityGeometry::Circle {
+            center,
+            radius,
+            normal,
+        } => match classify_ocs_normal(*normal) {
+            OcsNormalKind::PlusZ | OcsNormalKind::MinusZ => PointDistanceCheck {
+                distance: Some((distance_2d(p, *center) - radius).abs()),
+                accuracy: GeometryVerificationAccuracy::Exact,
+            },
+            OcsNormalKind::Tilted => {
+                let pts = tessellate_circle_ocs(*center, *radius, *normal, 192);
+                let mut best = f64::INFINITY;
+                for w in pts.windows(2) {
+                    best = best.min(point_to_segment_distance_2d(p, w[0], w[1]));
+                }
+                PointDistanceCheck {
+                    distance: if best.is_finite() { Some(best) } else { None },
+                    accuracy: GeometryVerificationAccuracy::Approximate,
+                }
+            }
+            OcsNormalKind::Invalid => PointDistanceCheck {
+                distance: None,
+                accuracy: GeometryVerificationAccuracy::Unsupported,
+            },
         },
         EntityGeometry::Arc {
             center,
             radius,
             start_angle_rad,
             end_angle_rad,
-            ..
-        } => PointDistanceCheck {
-            distance: Some(point_to_arc_distance_2d(
-                p,
-                *center,
-                *radius,
-                *start_angle_rad,
-                *end_angle_rad,
-            )),
-            accuracy: GeometryVerificationAccuracy::Exact,
+            normal,
+        } => match classify_ocs_normal(*normal) {
+            OcsNormalKind::PlusZ => PointDistanceCheck {
+                distance: Some(point_to_arc_distance_2d(
+                    p,
+                    *center,
+                    *radius,
+                    *start_angle_rad,
+                    *end_angle_rad,
+                )),
+                accuracy: GeometryVerificationAccuracy::Exact,
+            },
+            OcsNormalKind::MinusZ => PointDistanceCheck {
+                distance: Some(point_to_arc_distance_2d(
+                    p,
+                    *center,
+                    *radius,
+                    PI - *end_angle_rad,
+                    PI - *start_angle_rad,
+                )),
+                accuracy: GeometryVerificationAccuracy::Exact,
+            },
+            OcsNormalKind::Tilted => {
+                let pts = tessellate_arc_ocs(
+                    *center,
+                    *radius,
+                    *start_angle_rad,
+                    *end_angle_rad,
+                    *normal,
+                    192,
+                );
+                let mut best = f64::INFINITY;
+                for w in pts.windows(2) {
+                    best = best.min(point_to_segment_distance_2d(p, w[0], w[1]));
+                }
+                PointDistanceCheck {
+                    distance: if best.is_finite() { Some(best) } else { None },
+                    accuracy: GeometryVerificationAccuracy::Approximate,
+                }
+            }
+            OcsNormalKind::Invalid => PointDistanceCheck {
+                distance: None,
+                accuracy: GeometryVerificationAccuracy::Unsupported,
+            },
         },
         EntityGeometry::Leader { vertices, .. } => {
             if vertices.is_empty() {
@@ -649,6 +803,18 @@ pub fn check_point_to_entity_distance_2d(
             end_angle_rad,
             normal,
         } => {
+            if classify_ocs_normal(*normal) == OcsNormalKind::Invalid
+                || !major_axis.is_finite()
+                || (major_axis.x * major_axis.x
+                    + major_axis.y * major_axis.y
+                    + major_axis.z * major_axis.z)
+                    <= 1e-12
+            {
+                return PointDistanceCheck {
+                    distance: None,
+                    accuracy: GeometryVerificationAccuracy::Unsupported,
+                };
+            }
             let pts = tessellate_ellipse(
                 *center,
                 *major_axis,
@@ -959,5 +1125,91 @@ mod tests {
         let b_dist = check_point_to_entity_distance_2d(Point3D::xy(0.0, 0.0), &blk);
         assert_eq!(b_dist.distance, None);
         assert_eq!(b_dist.accuracy, GeometryVerificationAccuracy::Unsupported);
+    }
+
+    #[test]
+    fn tilted_and_flipped_ocs_circle_and_arc_never_falsely_claim_exact() {
+        // Circle tilted with normal=(0, 0.6, 0.8):
+        // OCS basis: Ax=(1,0,0), Ay=(0,0.8,-0.6) -> XY projection is ellipse (rx=100, ry=80)!
+        let tilted_circle = EntityGeometry::Circle {
+            center: Point3D::xy(0.0, 0.0),
+            radius: 100.0,
+            normal: Point3D::new(0.0, 0.6, 0.8),
+        };
+        // Box at y=[85..95] lies inside flat circle(r=100) but OUTSIDE projected ellipse(ry=80)!
+        let outside_proj = BoundingBox3D {
+            min: Point3D::xy(-5.0, 85.0),
+            max: Point3D::xy(5.0, 95.0),
+        };
+        let chk_out = check_entity_window_intersection_2d(&tilted_circle, &outside_proj);
+        assert_eq!(chk_out.intersects, Some(false));
+        assert_eq!(chk_out.accuracy, GeometryVerificationAccuracy::Approximate);
+
+        // Distance from (0, 100) to projected top (0, 80) MUST be ~20.0 (NOT 0.0!) and Approximate!
+        let d_top = check_point_to_entity_distance_2d(Point3D::xy(0.0, 100.0), &tilted_circle);
+        assert_eq!(d_top.accuracy, GeometryVerificationAccuracy::Approximate);
+        assert!((d_top.distance.unwrap() - 20.0).abs() < 0.2);
+
+        // Tilted Arc (normal=(0, 0.6, 0.8)) MUST be Approximate, never Exact
+        let tilted_arc = EntityGeometry::Arc {
+            center: Point3D::xy(0.0, 0.0),
+            radius: 100.0,
+            start_angle_rad: 0.0,
+            end_angle_rad: FRAC_PI_2,
+            normal: Point3D::new(0.0, 0.6, 0.8),
+        };
+        assert_eq!(
+            check_entity_window_intersection_2d(&tilted_arc, &outside_proj).accuracy,
+            GeometryVerificationAccuracy::Approximate
+        );
+        assert_eq!(
+            check_point_to_entity_distance_2d(Point3D::xy(0.0, 100.0), &tilted_arc).accuracy,
+            GeometryVerificationAccuracy::Approximate
+        );
+
+        // Flipped -Z Arc (normal=(0,0,-1), OCS 0..PI/2): Arbitrary Axis reflects to WCS Q2 [-100..0, 0..100]
+        let flipped_arc = EntityGeometry::Arc {
+            center: Point3D::xy(0.0, 0.0),
+            radius: 100.0,
+            start_angle_rad: 0.0,
+            end_angle_rad: FRAC_PI_2,
+            normal: Point3D::new(0.0, 0.0, -1.0),
+        };
+        let q1_box = BoundingBox3D {
+            min: Point3D::xy(65.0, 65.0),
+            max: Point3D::xy(75.0, 75.0),
+        };
+        let q2_box = BoundingBox3D {
+            min: Point3D::xy(-75.0, 65.0),
+            max: Point3D::xy(-65.0, 75.0),
+        };
+        assert_eq!(
+            check_entity_window_intersection_2d(&flipped_arc, &q1_box),
+            WindowIntersectionCheck {
+                intersects: Some(false),
+                accuracy: GeometryVerificationAccuracy::Exact
+            }
+        );
+        assert_eq!(
+            check_entity_window_intersection_2d(&flipped_arc, &q2_box),
+            WindowIntersectionCheck {
+                intersects: Some(true),
+                accuracy: GeometryVerificationAccuracy::Exact
+            }
+        );
+
+        // Invalid/zero normal MUST return Unsupported
+        let bad_circle = EntityGeometry::Circle {
+            center: Point3D::xy(0.0, 0.0),
+            radius: 100.0,
+            normal: Point3D::new(0.0, 0.0, 0.0),
+        };
+        assert_eq!(
+            check_entity_window_intersection_2d(&bad_circle, &q1_box),
+            WindowIntersectionCheck {
+                intersects: None,
+                accuracy: GeometryVerificationAccuracy::Unsupported
+            }
+        );
     }
 }

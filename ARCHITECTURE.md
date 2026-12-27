@@ -1,4 +1,4 @@
-# MCP_AutoCAD — System Architecture (v0.2.2)
+# MCP_AutoCAD — System Architecture (v0.2.3)
 
 ## 1. Architectural Philosophy: Rust-First, Not Rust-Only
 
@@ -112,12 +112,12 @@ To support future `MCP_Sketchup` 2D-to-3D interoperability without breaking chan
 
 ---
 
-## 6. Workspace Crates (v0.2.2 Active)
+## 6. Workspace Crates (v0.2.3 Active)
 
 Following the principle of **no empty placeholder modules**:
-- `crates/project-schema` — Protocol envelopes, strictly disjoint `StageTimings`, CAD entity DTOs (`LINE`, `POLYLINE`, `CIRCLE`, `ARC`, `SPLINE`, `ELLIPSE`, `TEXT`/`MTEXT`, `LEADER`/`MLEADER`, `SOLID`, `TABLE`, `HATCH`, `DIMENSION`, `BLOCK_REFERENCE` with `parent_block_handle`/`parent_block_name`/`block_depth`), KTS cross-app schema, error codes.
-- `crates/spatial-index` — **2D XY planar** R-tree (`rstar 0.12`) spatial index (STR bulk-load, broad-phase 2D AABB window intersection & K-nearest lookup). Z elevation is explicitly excluded from spatial indexing; this crate does **not** perform exact 3D spatial queries.
-- `crates/geometry-core` — 2D/3D primitives, OCS Arbitrary Axis & UCS transforms, metrics (length, area, perimeter, bbox), exact 2D narrow-phase verification (`entity_intersects_window_2d_exact`, `point_to_entity_distance_2d_exact`), `offset` (with `inward`/`outward`/`left`/`right` side) / `trim/extend/split/join`, R-tree `LINE`+`POLYLINE` gap/overlap/near-parallel misalignment/loop topology QA, spatial drawing cluster & outlier detection (`detect_drawing_clusters`), and VNI-Windows / TCVN3 → Unicode text normalizer (`vn_text`).
+- `crates/project-schema` — Protocol envelopes (including embedded server/bridge Git commit & working-tree provenance in `RemoteStatusResult`), strictly disjoint `StageTimings`, CAD entity DTOs (`LINE`, `POLYLINE`, `CIRCLE`, `ARC`, `SPLINE`, `ELLIPSE`, `TEXT`/`MTEXT`, `LEADER`/`MLEADER`, `SOLID`, `TABLE`, `HATCH`, `DIMENSION`, `BLOCK_REFERENCE` with `source_entity_handle`, `block_instance_path`, `block_name_path`, `parent_block_handle`/`parent_block_name`/`block_depth`), KTS cross-app schema, error codes.
+- `crates/spatial-index` — **2D XY planar** R-tree (`rstar 0.12`) spatial index (STR bulk-load, broad-phase 2D AABB window intersection, and lazy lower-bound `iter_nearest` for exact branch-and-bound K-nearest). Z elevation is explicitly excluded from spatial indexing; this crate does **not** perform exact 3D spatial queries.
+- `crates/geometry-core` — 2D/3D primitives, OCS Arbitrary Axis & UCS transforms, metrics (length, area, perimeter, bbox), 3-tier narrow-phase verification (`exact` | `approximate` | `unsupported` with tilted 3D `Circle`/`Arc` & `Ellipse` OCS projection and `-Z` Arbitrary Axis reflection), `offset` (with `inward`/`outward`/`left`/`right` side) / `trim/extend/split/join`, R-tree `LINE`+`POLYLINE` gap/overlap/near-parallel misalignment/loop topology QA, spatial drawing cluster & outlier detection (`detect_drawing_clusters`), and VNI-Windows / TCVN3 → Unicode text normalizer (`vn_text`).
 - `crates/validation` — Input guardrails (supporting VN2000/UTM millimeter coordinates up to `1.5e10` mm with `1e6` large-coordinate warnings), batch caps, high-risk execution policies, permission modes, locked-layer/Xref enforcement.
 - `crates/planner` — 8-stage workflow engine, `PlanStore`, preview builder, execution journal & verification comparator.
 - `crates/mcp-server` — `autocad-mcp-server` binary (`rmcp` stdio), Named Pipe client, revision-coherent entity snapshot cache keyed by `(drawing_token, expand_blocks, max_block_depth)`, `MockBridge`, 28 MCP tools.

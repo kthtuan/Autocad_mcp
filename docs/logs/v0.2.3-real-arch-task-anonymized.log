@@ -1,0 +1,43 @@
+================================================================================
+MCP_AutoCAD v0.2.3 — Anonymized Real Architectural Task Log (NO --mock, NO Skill_autocad)
+================================================================================
+Source Commit SHA  : e680f3f50ac9c36a5aa102af1cc3034d4f8184321005c3801946c94843603bed
+Build Tree State   : server=clean | bridge=clean
+AutoCAD Version    : R25.1.164.0.0 (API 25.1.0.0)
+Server SHA-256     : 6EFE25A8FEA24D4918777143C0E9D1C0F8978D84286789820388E3BC50EB92B4
+Bridge SHA-256     : 50409A28864FE8CBF336DEB26B9BB1120A4EADCD63DED08D6D0A8508B18C336D
+Subject Drawing    : RealDWG_A_CommercialTower (copy; original untouched)
+================================================================================
+
+[PHASE 1: INTAKE, STANDARDS AUDIT, ZONE DISCOVERY & EXECUTION]
+A01 remote_status   (24.1ms)  : bridge=0.2.3, commit=e680f3f50ac9, server_tree=clean, bridge_tree=clean
+A02 drawing_info    (51.1ms)  : units=millimeters, ucs=wcs, ms_ents=448, undo=True
+A03 layers/blocks   (23.7/64.7ms): layers=93 (locked=1), blocks=689 (dynamic=20, xrefs=0), layouts=12 (viewports=21)
+B01 baseline_read   (1199.4ms): captured 448 top-level ModelSpace entities
+B02 zone_blocks     (2024.7/1331.1ms): target zone expanded=16041 WCS primitives; neighboring core room labels verified
+B03 spatial_acc     (633.0/5.4ms): required_accuracy=exact_only -> 31 (0 approx, 0 unsup); any -> 50 (exact=31, approx=2, unsup=17)
+B04 qa_before       (555.2ms) : dups=22, overlaps=82, misalignments=15
+C01 rollback_probe  (780.5+949.1ms): PASS — closed reverted to False, label reverted, temp line erased, ms_count=448 restored
+D01 inward_offset   (1.5ms)   : 1-call side='inward' 220mm -> clear interior = 8860.01 x 11550.00 mm
+D02 execute_plan    (736.2ms) : verified=True, deleted=1 duplicate, modified=2 (closed + room label), created=5 (lining, 2 piers, door leaf, 90-deg arc)
+D03 assign_kts_ids  (177.5ms) : assigned 6 durable KTS_DATA_IDs
+E01 out_of_scope    : untouched_verified=444/444, unexpected_changed=0, unexpected_deleted=0
+E02 qa_after        : dups=21 (was 22; target duplicate eliminated), overlaps=79 (was 82), misalignments=13 (was 15)
+F01 save_drawing    (198.8ms) : saved copy=2375560 bytes, original_sha256_unchanged=True, before_copy_sha256_unchanged=True
+
+[PHASE 2: FRESH AUTOCAD 2026 RE-OPEN OF SAVED COPY + DIMENSIONAL VERIFICATION]
+G01 reopen_verify   : ms_count=452 (expected 452), duplicate_still_deleted=True, boundary_closed=True, label_persisted=True, kts_ids_persisted=6/6
+  DIM [Clear interior width (target - 2x220mm)] : target=8860.000 mm | actual=8860.005 mm | delta=0.0051 mm
+  DIM [Clear interior depth (target - 2x220mm)] : target=11550.000 mm | actual=11550.000 mm | delta=0.0000 mm
+  DIM [Clear interior net area]                 : target=102.3330 m2 | actual=102.3331 m2 | delta=0.000059 m2
+  DIM [Left partition pier width]               : target=1200.000 mm | actual=1200.000 mm | delta=0.0000 mm
+  DIM [Right partition pier width]              : target=6760.000 mm | actual=6760.005 mm | delta=0.0051 mm
+  DIM [Partition wall thickness (L / R)]        : target=200.000 mm | actual=200.000 / 200.000 mm | delta=0.0000 mm
+  DIM [Door clear opening width]                : target=900.000 mm | actual=900.000 mm | delta=0.0000 mm
+  DIM [Door leaf length]                        : target=900.000 mm | actual=900.000 mm | delta=0.0000 mm
+  DIM [Door 90-deg swing arc length]            : target=1413.717 mm | actual=1413.717 mm | delta=0.0000 mm
+  DIM [South storage clear depth]               : target=2800.000 mm | actual=2800.000 mm | delta=0.0000 mm
+  DIM [North main hall clear depth]             : target=8550.000 mm | actual=8550.000 mm | delta=0.0000 mm
+  DIM [Neighbor right room area (unchanged)]    : target=109.8000 m2 | actual=109.8000 m2 | delta=0.000001 m2
+
+=== REAL ARCHITECTURAL TASK VERIFICATION: PASS (0 OUT-OF-SCOPE CHANGES, MAX DELTA = 0.0051 mm) ===

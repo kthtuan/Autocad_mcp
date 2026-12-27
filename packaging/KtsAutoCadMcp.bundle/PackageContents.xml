@@ -4,7 +4,7 @@
   AutodeskProduct="AutoCAD"
   ProductType="Application"
   Name="MCP_AutoCAD Bridge (KTS Data)"
-  AppVersion="0.2.2"
+  AppVersion="0.2.3"
   Description="AI-Powered AutoCAD MCP Bridge (.NET 8) for AutoCAD 2025/2026"
   Author="kthtuan (KTS Data)"
   ProductCode="{8D6C9A21-4B15-4E63-9F7A-2E8C4A910110}"
@@ -23,7 +23,7 @@
       SeriesMax="R25.1" />
     <ComponentEntry
       AppName="AutoCadMcpBridge"
-      Version="0.2.2"
+      Version="0.2.3"
       ModuleName="./Contents/AutoCadMcpBridge.dll"
       AppDescription="KTS Data AutoCAD MCP Named Pipe Bridge (.NET 8)"
       LoadOnAutoCADStartup="True">

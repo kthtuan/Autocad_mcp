@@ -127,6 +127,7 @@ async fn v020_arcs_splines_measure_spatial_quality_ops_and_kts_ids() {
             Some(Point3D::xy(1500.0, 0.0)),
             2,
             true,
+            None,
             false,
             1000,
         )

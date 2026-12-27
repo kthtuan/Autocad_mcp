@@ -3,7 +3,7 @@
 use crate::service::{
     AnalyzeGeometryQualityResult, AutoCadMcpService, DetectDrawingClustersResult,
     DirectMutationOutcome, GeometryOperationRequest, GeometryOperationResult,
-    MeasureGeometryResult, SpatialQueryResult,
+    MeasureGeometryResult, SpatialAccuracyMode, SpatialQueryResult,
 };
 use planner::{ExecutionReport, OperationPlan};
 use project_schema::{
@@ -237,9 +237,12 @@ pub struct SpatialQueryArgs {
     pub nearest_point: Option<Point3D>,
     #[serde(default = "default_nearest_k")]
     pub nearest_k: usize,
-    /// When true (default false), filters out AABB-only false positives where narrow-phase exact geometry intersection is false.
+    /// Legacy boolean shorthand: when true (and `required_accuracy` is omitted), maps to `required_accuracy: "exact_only"` (strictly analytical exact matches; excludes approximate and unsupported entities).
     #[serde(default)]
     pub exact_geometry_only: bool,
+    /// Explicit accuracy filter: `"any"` (all broad-phase annotated), `"verified"` (exact + approximate hits; excludes misses & unsupported), or `"exact_only"` (strictly analytical exact matches; NEVER returns approximate or unsupported).
+    #[serde(default)]
+    pub required_accuracy: Option<SpatialAccuracyMode>,
     /// When true, recursively expands BlockReferences into WCS primitives before spatial indexing.
     #[serde(default)]
     pub expand_blocks: bool,
@@ -703,6 +706,7 @@ impl AutoCadMcpServer {
                 args.nearest_point,
                 args.nearest_k,
                 args.exact_geometry_only,
+                args.required_accuracy,
                 args.expand_blocks,
                 args.max_entities,
             )

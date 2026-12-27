@@ -3,6 +3,18 @@
 All notable changes to `MCP_AutoCAD` will be documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [0.2.3] - 2026-12-27
+
+### Added & Fixed (Tilted OCS Exact Scope, Accuracy Modes & Build Provenance)
+- **Tilted 3D `Circle`/`Arc` & `Ellipse` OCS Narrow-Phase (`crates/geometry-core/src/narrow_phase.rs`, `metrics.rs`):**
+  - Classified OCS normals into `+Z` (`Exact`), `-Z` (`Exact`, with AutoCAD Arbitrary Axis angle reflection `[π - end, π - start]` for `Arc`), `Tilted` (`Approximate`, tessellated through `ocs_basis(normal)` into 2D XY — NEVER falsely claiming `Exact`), and `Invalid`/zero (`Unsupported`).
+  - Upgraded `tessellate_ellipse` to use the true 3D `normal × major_axis` cross product and updated C# `TryComputeFastBounds` to fall back to native `GeometricExtents` for tilted/flipped `Circle` and `Arc`.
+- **Explicit `required_accuracy` Modes (`any` | `verified` | `exact_only`) in `spatial_query`:**
+  - Added `SpatialAccuracyMode` (`required_accuracy`) and `applied_accuracy_mode` in `SpatialQueryResult`.
+  - Both `required_accuracy: "exact_only"` and legacy `exact_geometry_only: true` strictly exclude ALL `approximate` (including `Ellipse`, `Spline`, tilted `Circle`/`Arc`) and `unsupported` entities for both window and branch-and-bound K-nearest queries.
+- **Embedded Build Provenance (Commit SHA & Working-Tree State):**
+  - Added `crates/mcp-server/build.rs` and MSBuild `GenerateBuildProvenance` in `AutoCadMcpBridge.csproj` to stamp exact `git rev-parse HEAD` and working-tree state (`clean` / `dirty`) into both `autocad-mcp-server.exe` (`--version` + `remote_status`) and `AutoCadMcpBridge.dll` (`remote_status`).
+
 ## [0.2.2] - 2026-12-27
 
 ### Added (Real-DWG Hardening — Prerequisite for v0.3 Architectural Intelligence)

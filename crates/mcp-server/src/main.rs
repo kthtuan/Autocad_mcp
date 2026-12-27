@@ -43,7 +43,12 @@ async fn main() -> Result<()> {
                 i += 1;
             }
             "--version" | "-V" => {
-                eprintln!("autocad-mcp-server {}", env!("CARGO_PKG_VERSION"));
+                eprintln!(
+                    "autocad-mcp-server {} (commit={} tree={})",
+                    env!("CARGO_PKG_VERSION"),
+                    env!("MCP_BUILD_GIT_COMMIT"),
+                    env!("MCP_BUILD_GIT_TREE_STATE"),
+                );
                 return Ok(());
             }
             "--help" | "-h" => {
