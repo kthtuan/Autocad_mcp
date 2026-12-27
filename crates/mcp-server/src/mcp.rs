@@ -1,11 +1,15 @@
 //! Official MCP Server (`rmcp`) tool router exposing all 17 v0.1 AutoCAD tools.
 
-use crate::service::{AutoCadMcpService, DirectMutationOutcome};
+use crate::service::{
+    AnalyzeGeometryQualityResult, AutoCadMcpService, DirectMutationOutcome,
+    GeometryOperationRequest, GeometryOperationResult, MeasureGeometryResult, SpatialQueryResult,
+};
 use planner::{ExecutionReport, OperationPlan};
 use project_schema::{
-    BlocksResult, CadOperation, CircleSpec, DrawingInfo, EntityModification, EntityQueryFilter,
-    InspectEntitiesResult, LayersResult, LineSpec, OpenDrawingsResult, PolylineSpec,
-    QueryEntitiesResult, RemoteStatusResult, RollbackResult, SelectionResult, StructuredError,
+    ArcSpec, AssignPersistentIdsResult, BlocksResult, BoundingBox3D, CadOperation, CircleSpec,
+    DrawingInfo, EntityModification, EntityQueryFilter, InspectEntitiesResult, LayersResult,
+    LineSpec, OpenDrawingsResult, Point3D, PolylineSpec, QueryEntitiesResult, RemoteStatusResult,
+    RollbackResult, SelectionResult, SplineSpec, StructuredError,
 };
 use rmcp::{
     handler::server::{
@@ -148,6 +152,112 @@ pub struct RollbackOperationsArgs {
     /// Set true to override ROLLBACK_CONFLICT if affected entities were modified after execution.
     #[serde(default)]
     pub force: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct CreateArcsArgs {
+    #[serde(default)]
+    pub drawing_token: Option<String>,
+    /// 1..=500 ARC definitions (angles in radians, CCW).
+    pub arcs: Vec<ArcSpec>,
+    #[serde(default)]
+    pub dry_run: bool,
+    #[serde(default)]
+    pub confirm_high_risk: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct CreateSplinesArgs {
+    #[serde(default)]
+    pub drawing_token: Option<String>,
+    /// 1..=500 SPLINE definitions by fit points.
+    pub splines: Vec<SplineSpec>,
+    #[serde(default)]
+    pub dry_run: bool,
+    #[serde(default)]
+    pub confirm_high_risk: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct MeasureGeometryArgs {
+    /// Optional handles to measure lengths, areas, and pairwise intersections.
+    #[serde(default)]
+    pub handles: Vec<String>,
+    #[serde(default)]
+    pub point_a: Option<Point3D>,
+    #[serde(default)]
+    pub point_b: Option<Point3D>,
+    #[serde(default)]
+    pub compute_intersections: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct AnalyzeGeometryQualityArgs {
+    #[serde(default)]
+    pub layers: Option<Vec<String>>,
+    #[serde(default)]
+    pub window: Option<BoundingBox3D>,
+    /// Endpoint snap tolerance (default 0.01 drawing units).
+    #[serde(default = "default_snap_tol")]
+    pub snap_tolerance: f64,
+    /// Maximum distance to flag near-miss open gaps (default 50.0 drawing units).
+    #[serde(default = "default_max_gap")]
+    pub max_gap_distance: f64,
+    #[serde(default = "default_max_entities")]
+    pub max_entities: usize,
+}
+
+fn default_snap_tol() -> f64 {
+    0.01
+}
+fn default_max_gap() -> f64 {
+    50.0
+}
+fn default_max_entities() -> usize {
+    20_000
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SpatialQueryArgs {
+    #[serde(default)]
+    pub layers: Option<Vec<String>>,
+    /// Optional 2D XY bounding window for R-tree broad-phase + narrow-phase exact intersection query.
+    #[serde(default)]
+    pub window: Option<BoundingBox3D>,
+    /// Optional 2D XY query point for exact K-nearest entity lookup.
+    #[serde(default)]
+    pub nearest_point: Option<Point3D>,
+    #[serde(default = "default_nearest_k")]
+    pub nearest_k: usize,
+    /// When true (default false), filters out AABB-only false positives where narrow-phase exact geometry intersection is false.
+    #[serde(default)]
+    pub exact_geometry_only: bool,
+    #[serde(default = "default_max_entities")]
+    pub max_entities: usize,
+}
+
+fn default_nearest_k() -> usize {
+    10
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ComputeGeometryOpArgs {
+    /// Deterministic CAD geometry calculation (offset, trim, extend, split, join).
+    #[serde(flatten)]
+    pub request: GeometryOperationRequest,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct AssignPersistentIdsArgs {
+    /// 1..=200 hexadecimal DWG handles to assign durable KTS_DATA_ID UUIDs (ExtensionDictionary Xrecord). May be empty if audit_all_model_space=true.
+    #[serde(default)]
+    pub handles: Vec<String>,
+    /// When true (default), detects duplicate KTS_DATA_ID values created by COPY/COPYCLIP/ARRAY/INSERT, preserves the oldest handle, and remints fresh UUIDs on clones with KTS_PARENT_ID lineage.
+    #[serde(default = "default_true")]
+    pub remint_duplicates: bool,
+    /// When true, audits all ModelSpace entities for duplicate KTS_DATA_ID values across the drawing.
+    #[serde(default)]
+    pub audit_all_model_space: bool,
 }
 
 /// MCP Server handler exposing AutoCAD tools over stdio (or future remote transport).
@@ -427,6 +537,143 @@ impl AutoCadMcpServer {
     ) -> Result<Json<RollbackResult>, ErrorData> {
         self.service
             .rollback_operations(args.execution_id, args.drawing_token, args.force)
+            .await
+            .map(Json)
+            .map_err(to_mcp_error)
+    }
+
+    #[tool(
+        name = "create_arcs",
+        description = "Create 1..=500 ARC entities via the validated transactional pipeline (supports dry_run and rollback)."
+    )]
+    async fn create_arcs(
+        &self,
+        Parameters(args): Parameters<CreateArcsArgs>,
+    ) -> Result<Json<DirectMutationOutcome>, ErrorData> {
+        self.service
+            .create_arcs(
+                args.drawing_token,
+                args.arcs,
+                args.dry_run,
+                args.confirm_high_risk,
+            )
+            .await
+            .map(Json)
+            .map_err(to_mcp_error)
+    }
+
+    #[tool(
+        name = "create_splines",
+        description = "Create 1..=500 SPLINE entities from fit points via the validated transactional pipeline."
+    )]
+    async fn create_splines(
+        &self,
+        Parameters(args): Parameters<CreateSplinesArgs>,
+    ) -> Result<Json<DirectMutationOutcome>, ErrorData> {
+        self.service
+            .create_splines(
+                args.drawing_token,
+                args.splines,
+                args.dry_run,
+                args.confirm_high_risk,
+            )
+            .await
+            .map(Json)
+            .map_err(to_mcp_error)
+    }
+
+    #[tool(
+        name = "measure_geometry",
+        description = "Measure 2D/3D point distances, entity lengths/perimeters/areas (LINE, POLYLINE, CIRCLE, ARC, SPLINE, HATCH), and pairwise intersections."
+    )]
+    async fn measure_geometry(
+        &self,
+        Parameters(args): Parameters<MeasureGeometryArgs>,
+    ) -> Result<Json<MeasureGeometryResult>, ErrorData> {
+        self.service
+            .measure_geometry(
+                args.handles,
+                args.point_a,
+                args.point_b,
+                args.compute_intersections,
+            )
+            .await
+            .map(Json)
+            .map_err(to_mcp_error)
+    }
+
+    #[tool(
+        name = "analyze_geometry_quality",
+        description = "Run R-tree spatial topology and geometry QA audit: duplicates, partial collinear overlaps, open endpoint gaps, non-zero Z, large coordinates, and closed-loop topology."
+    )]
+    async fn analyze_geometry_quality(
+        &self,
+        Parameters(args): Parameters<AnalyzeGeometryQualityArgs>,
+    ) -> Result<Json<AnalyzeGeometryQualityResult>, ErrorData> {
+        self.service
+            .analyze_geometry_quality(
+                args.layers,
+                args.window,
+                args.snap_tolerance,
+                args.max_gap_distance,
+                args.max_entities,
+            )
+            .await
+            .map(Json)
+            .map_err(to_mcp_error)
+    }
+
+    #[tool(
+        name = "spatial_query",
+        description = "Execute 2D XY R-tree broad-phase + narrow-phase exact geometry window intersection and/or K-nearest neighbor queries against live AutoCAD entities (Z is ignored for 2D XY indexing)."
+    )]
+    async fn spatial_query(
+        &self,
+        Parameters(args): Parameters<SpatialQueryArgs>,
+    ) -> Result<Json<SpatialQueryResult>, ErrorData> {
+        self.service
+            .spatial_query(
+                args.layers,
+                args.window,
+                args.nearest_point,
+                args.nearest_k,
+                args.exact_geometry_only,
+                args.max_entities,
+            )
+            .await
+            .map(Json)
+            .map_err(to_mcp_error)
+    }
+
+    #[tool(
+        name = "compute_geometry_operation",
+        description = "Pure deterministic Rust CAD calculation (offset, trim, extend, split, join) on live handles, returning ready-to-plan geometry specs without mutating AutoCAD."
+    )]
+    async fn compute_geometry_operation(
+        &self,
+        Parameters(args): Parameters<ComputeGeometryOpArgs>,
+    ) -> Result<Json<GeometryOperationResult>, ErrorData> {
+        self.service
+            .compute_geometry_operation(args.request)
+            .await
+            .map(Json)
+            .map_err(to_mcp_error)
+    }
+
+    #[tool(
+        name = "assign_persistent_ids",
+        description = "Assign durable KTS_DATA_ID UUIDs in AutoCAD ExtensionDictionary Xrecords (surviving SAVEAS/WBLOCK) and detect/remint duplicate IDs created by COPY/COPYCLIP/ARRAY/INSERT."
+    )]
+    async fn assign_persistent_ids(
+        &self,
+        Parameters(args): Parameters<AssignPersistentIdsArgs>,
+    ) -> Result<Json<AssignPersistentIdsResult>, ErrorData> {
+        self.service
+            .assign_persistent_ids(
+                args.handles,
+                args.remint_duplicates,
+                args.audit_all_model_space,
+            )
             .await
             .map(Json)
             .map_err(to_mcp_error)

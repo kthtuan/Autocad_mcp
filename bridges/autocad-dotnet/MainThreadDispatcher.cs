@@ -130,10 +130,13 @@ public sealed class MainThreadDispatcher : IDisposable
             tcs.TrySetCanceled(execCtx.CancellationToken);
         });
 
+        var swWait = System.Diagnostics.Stopwatch.StartNew();
         try
         {
             _marshalControl.BeginInvoke((Action)(() =>
             {
+                swWait.Stop();
+                execCtx.Timings.BridgeDispatchWaitMs = swWait.Elapsed.TotalMilliseconds;
                 if (_disposed || !execCtx.TryClaimForExecution())
                 {
                     // Guaranteed no-op: never touches AutoCAD Database after timeout/cancellation!

@@ -6,12 +6,12 @@ use crate::transport::BridgeTransport;
 use async_trait::async_trait;
 use geometry_core::{compute_bounds, rotate_point_z, scale_point};
 use project_schema::{
-    BlockInfo, BlocksResult, BridgeRequest, BridgeResponse, CadEntity,
-    CadOperation, CadUnit, CoordinateSystem, DrawingInfo, DrawingSpace, EntityGeometry, EntityKind,
-    EntityQueryFilter, ErrorCode, ExecuteBatchParams, ExecuteBatchResult, InspectEntitiesResult,
-    LayerInfo, LayersResult, OpenDrawingsResult, PermissionMode, Point3D, QueryEntitiesResult,
-    RemoteStatusResult, RollbackParams, RollbackResult, SelectionResult, StructuredError,
-    BRIDGE_PROTOCOL_VERSION,
+    AssignPersistentIdsResult, AssignedPersistentId, BlockInfo, BlocksResult, BridgeRequest,
+    BridgeResponse, CadEntity, CadOperation, CadUnit, CoordinateSystem, DrawingInfo, DrawingSpace,
+    EntityGeometry, EntityKind, EntityQueryFilter, ErrorCode, ExecuteBatchParams,
+    ExecuteBatchResult, InspectEntitiesResult, LayerInfo, LayersResult, OpenDrawingsResult,
+    PermissionMode, Point3D, QueryEntitiesResult, RemoteStatusResult, RollbackParams,
+    RollbackResult, SelectionResult, StructuredError, BRIDGE_PROTOCOL_VERSION,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::sync::RwLock;
@@ -218,6 +218,7 @@ impl MockAutoCadBridge {
         let locked_ent = CadEntity {
             handle: "900".into(),
             persistent_id: Some("dwg:dwg-1:900".into()),
+            kts_object_id: None,
             entity_type: EntityKind::Line,
             layer: "A-LOCKED".into(),
             color_index: Some(8),
@@ -239,6 +240,7 @@ impl MockAutoCadBridge {
         let xref_ent = CadEntity {
             handle: "901".into(),
             persistent_id: Some("dwg:dwg-1:901".into()),
+            kts_object_id: None,
             entity_type: EntityKind::Line,
             layer: "XREF_SITE|C-PROP".into(),
             color_index: Some(3),
@@ -384,7 +386,24 @@ impl MockAutoCadBridge {
             EntityGeometry::BlockReference { insertion, .. } => {
                 *insertion = transform_pt(*insertion);
             }
-            EntityGeometry::Generic { .. } => {}
+            EntityGeometry::Spline {
+                control_points,
+                fit_points,
+                ..
+            } => {
+                for p in control_points.iter_mut() {
+                    *p = transform_pt(*p);
+                }
+                for p in fit_points.iter_mut() {
+                    *p = transform_pt(*p);
+                }
+            }
+            EntityGeometry::Text { position, .. } => {
+                *position = transform_pt(*position);
+            }
+            EntityGeometry::Hatch { .. }
+            | EntityGeometry::Dimension { .. }
+            | EntityGeometry::Generic { .. } => {}
         }
         ent.bounds = compute_bounds(&ent.geometry);
         Ok(())
@@ -620,6 +639,7 @@ impl BridgeTransport for MockAutoCadBridge {
                                         "dwg:{}:{}",
                                         tx_drawing.info.drawing_id, handle
                                     )),
+                                    kts_object_id: None,
                                     entity_type: EntityKind::Line,
                                     layer,
                                     color_index: l.color_index,
@@ -651,6 +671,7 @@ impl BridgeTransport for MockAutoCadBridge {
                                         "dwg:{}:{}",
                                         tx_drawing.info.drawing_id, handle
                                     )),
+                                    kts_object_id: None,
                                     entity_type: EntityKind::Polyline,
                                     layer,
                                     color_index: p.color_index,
@@ -682,9 +703,77 @@ impl BridgeTransport for MockAutoCadBridge {
                                         "dwg:{}:{}",
                                         tx_drawing.info.drawing_id, handle
                                     )),
+                                    kts_object_id: None,
                                     entity_type: EntityKind::Circle,
                                     layer,
                                     color_index: c.color_index,
+                                    linetype: Some("ByLayer".into()),
+                                    lineweight: Some(-1),
+                                    space: DrawingSpace::ModelSpace,
+                                    is_from_xref: false,
+                                    is_on_locked_layer: false,
+                                    bounds: compute_bounds(&geom),
+                                    geometry: geom,
+                                    metadata: BTreeMap::new(),
+                                };
+                                tx_drawing.entities.insert(handle.clone(), ent);
+                                created_handles.push(handle);
+                            }
+                        }
+                        CadOperation::CreateArcs { arcs } => {
+                            for a in arcs {
+                                let layer = tx_drawing.ensure_layer(a.layer.as_deref().unwrap_or("0"))?;
+                                let handle = tx_drawing.alloc_handle();
+                                let geom = EntityGeometry::Arc {
+                                    center: a.center,
+                                    radius: a.radius,
+                                    start_angle_rad: a.start_angle_rad,
+                                    end_angle_rad: a.end_angle_rad,
+                                    normal: a.normal.unwrap_or(Point3D::new(0.0, 0.0, 1.0)),
+                                };
+                                let ent = CadEntity {
+                                    handle: handle.clone(),
+                                    persistent_id: Some(format!(
+                                        "dwg:{}:{}",
+                                        tx_drawing.info.drawing_id, handle
+                                    )),
+                                    kts_object_id: None,
+                                    entity_type: EntityKind::Arc,
+                                    layer,
+                                    color_index: a.color_index,
+                                    linetype: Some("ByLayer".into()),
+                                    lineweight: Some(-1),
+                                    space: DrawingSpace::ModelSpace,
+                                    is_from_xref: false,
+                                    is_on_locked_layer: false,
+                                    bounds: compute_bounds(&geom),
+                                    geometry: geom,
+                                    metadata: BTreeMap::new(),
+                                };
+                                tx_drawing.entities.insert(handle.clone(), ent);
+                                created_handles.push(handle);
+                            }
+                        }
+                        CadOperation::CreateSplines { splines } => {
+                            for s in splines {
+                                let layer = tx_drawing.ensure_layer(s.layer.as_deref().unwrap_or("0"))?;
+                                let handle = tx_drawing.alloc_handle();
+                                let geom = EntityGeometry::Spline {
+                                    degree: s.degree,
+                                    closed: s.closed,
+                                    control_points: s.fit_points.clone(),
+                                    fit_points: s.fit_points.clone(),
+                                };
+                                let ent = CadEntity {
+                                    handle: handle.clone(),
+                                    persistent_id: Some(format!(
+                                        "dwg:{}:{}",
+                                        tx_drawing.info.drawing_id, handle
+                                    )),
+                                    kts_object_id: None,
+                                    entity_type: EntityKind::Spline,
+                                    layer,
+                                    color_index: s.color_index,
                                     linetype: Some("ByLayer".into()),
                                     lineweight: Some(-1),
                                     space: DrawingSpace::ModelSpace,
@@ -922,6 +1011,72 @@ impl BridgeTransport for MockAutoCadBridge {
                     conflicts_overridden: conflicts,
                     drawing_token_after: d.info.drawing_token.clone(),
                     verified: true,
+                    timings: None,
+                };
+                Ok(serde_json::to_value(out).unwrap())
+            }
+            "assign_kts_ids" => {
+                let handles: Vec<String> = serde_json::from_value(
+                    request
+                        .params
+                        .get("handles")
+                        .cloned()
+                        .unwrap_or_else(|| serde_json::json!([])),
+                )
+                .map_err(|e| {
+                    StructuredError::new(
+                        ErrorCode::InvalidParameters,
+                        format!("Invalid handles parameter: {e}"),
+                    )
+                })?;
+                let d = Self::active_drawing_mut(&mut st)?;
+                let mut assignments = Vec::new();
+                for h in handles {
+                    let key = h.to_uppercase();
+                    let ent = d.entities.get_mut(&key).ok_or_else(|| {
+                        StructuredError::new(
+                            ErrorCode::HandleNotFound,
+                            format!("Handle '{h}' not found."),
+                        )
+                        .with_handle(h.clone())
+                    })?;
+                    if ent.is_from_xref {
+                        return Err(StructuredError::new(
+                            ErrorCode::XrefReadOnly,
+                            format!("Handle '{h}' belongs to an Xref."),
+                        )
+                        .with_handle(h.clone()));
+                    }
+                    if ent.is_on_locked_layer {
+                        return Err(StructuredError::new(
+                            ErrorCode::LayerLocked,
+                            format!("Handle '{h}' is on locked layer '{}'.", ent.layer),
+                        )
+                        .with_handle(h.clone()));
+                    }
+                    let (kts_id, newly_assigned) = if let Some(existing) = &ent.kts_object_id {
+                        (existing.clone(), false)
+                    } else {
+                        let fresh = uuid::Uuid::new_v4().to_string();
+                        ent.kts_object_id = Some(fresh.clone());
+                        ent.persistent_id = Some(format!("kts:{fresh}"));
+                        (fresh, true)
+                    };
+                    assignments.push(AssignedPersistentId {
+                        handle: ent.handle.clone(),
+                        kts_object_id: kts_id.clone(),
+                        persistent_id: format!("kts:{kts_id}"),
+                        newly_assigned,
+                        reminted_from_duplicate: false,
+                        parent_kts_id: None,
+                    });
+                }
+                d.bump_revision();
+                let out = AssignPersistentIdsResult {
+                    drawing_token_after: d.info.drawing_token.clone(),
+                    assignments,
+                    duplicate_groups_found: vec![],
+                    reminted_count: 0,
                     timings: None,
                 };
                 Ok(serde_json::to_value(out).unwrap())

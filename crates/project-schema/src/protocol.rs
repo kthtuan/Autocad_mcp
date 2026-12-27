@@ -31,9 +31,17 @@ impl BridgeRequest {
     }
 }
 
-/// Per-stage timing breakdown for end-to-end performance profiling.
+/// Strictly disjoint, non-overlapping per-stage timing breakdown (in milliseconds).
+///
+/// Accounting invariant:
+/// `total_tool_wall_ms ≈ bridge_total_ms + ipc_transport_ms + rust_processing_ms`,
+/// where `bridge_total_ms ≈ bridge_request_read_ms + bridge_dispatch_wait_ms + autocad_read_ms + autocad_execute_ms + bridge_serialize_ms`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct StageTimings {
+    #[serde(default)]
+    pub bridge_request_read_ms: f64,
+    #[serde(default)]
+    pub bridge_dispatch_wait_ms: f64,
     #[serde(default)]
     pub autocad_read_ms: f64,
     #[serde(default)]
@@ -42,10 +50,14 @@ pub struct StageTimings {
     pub bridge_serialize_ms: f64,
     #[serde(default)]
     pub bridge_total_ms: f64,
+    /// Disjoint wire + OS pipe scheduling time (`client_wall_ms - bridge_total_ms`, excluding bridge serialization).
     #[serde(default)]
     pub ipc_roundtrip_ms: f64,
     #[serde(default)]
     pub rust_processing_ms: f64,
+    /// Full server-side end-to-end wall clock for this tool invocation.
+    #[serde(default)]
+    pub total_tool_wall_ms: f64,
 }
 
 /// Inbound IPC response from C# AutoCAD Bridge to Rust MCP Server.
@@ -184,5 +196,39 @@ pub struct RollbackResult {
     pub drawing_token_after: String,
     pub verified: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timings: Option<StageTimings>,
+}
+
+/// Assignment record for `assign_persistent_ids` (`KTS_DATA_ID` Xrecord in ExtensionDictionary).
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct AssignedPersistentId {
+    pub handle: String,
+    pub kts_object_id: String,
+    pub persistent_id: String,
+    pub newly_assigned: bool,
+    #[serde(default)]
+    pub reminted_from_duplicate: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_kts_id: Option<String>,
+}
+
+/// Detected duplicate KTS_DATA_ID group (e.g., created by COPY, COPYCLIP, ARRAY, or INSERT+EXPLODE).
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct DuplicateKtsIdGroup {
+    pub kts_object_id: String,
+    pub preserved_handle: String,
+    pub duplicate_handles: Vec<String>,
+}
+
+/// Result of `assign_persistent_ids`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct AssignPersistentIdsResult {
+    pub drawing_token_after: String,
+    pub assignments: Vec<AssignedPersistentId>,
+    #[serde(default)]
+    pub duplicate_groups_found: Vec<DuplicateKtsIdGroup>,
+    #[serde(default)]
+    pub reminted_count: usize,
+    #[serde(default)]
     pub timings: Option<StageTimings>,
 }

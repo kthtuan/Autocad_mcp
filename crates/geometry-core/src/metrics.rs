@@ -1,6 +1,6 @@
 use crate::DEFAULT_EPSILON;
 use project_schema::{BoundingBox3D, EntityGeometry, Point3D, PolylineVertex};
-use std::f64::consts::PI;
+use std::f64::consts::{PI, TAU};
 
 /// 3D Euclidean distance between two points.
 pub fn distance_3d(a: Point3D, b: Point3D) -> f64 {
@@ -15,6 +15,82 @@ pub fn distance_2d(a: Point3D, b: Point3D) -> f64 {
     let dx = b.x - a.x;
     let dy = b.y - a.y;
     (dx * dx + dy * dy).sqrt()
+}
+
+/// Positive CCW sweep angle in `(0, TAU]` for an AutoCAD arc.
+pub fn arc_sweep_angle(start_angle_rad: f64, end_angle_rad: f64) -> f64 {
+    let mut delta = (end_angle_rad - start_angle_rad).rem_euclid(TAU);
+    if delta <= DEFAULT_EPSILON {
+        delta = TAU;
+    }
+    delta
+}
+
+/// Arc length.
+pub fn arc_length(radius: f64, start_angle_rad: f64, end_angle_rad: f64) -> f64 {
+    radius * arc_sweep_angle(start_angle_rad, end_angle_rad)
+}
+
+/// Start and end points of an XY arc in WCS.
+pub fn arc_endpoints(
+    center: Point3D,
+    radius: f64,
+    start_angle_rad: f64,
+    end_angle_rad: f64,
+) -> (Point3D, Point3D) {
+    let s = Point3D::new(
+        center.x + radius * start_angle_rad.cos(),
+        center.y + radius * start_angle_rad.sin(),
+        center.z,
+    );
+    let e = Point3D::new(
+        center.x + radius * end_angle_rad.cos(),
+        center.y + radius * end_angle_rad.sin(),
+        center.z,
+    );
+    (s, e)
+}
+
+/// Tessellate an XY arc into `segments` polyline points.
+pub fn tessellate_arc(
+    center: Point3D,
+    radius: f64,
+    start_angle_rad: f64,
+    end_angle_rad: f64,
+    segments: usize,
+) -> Vec<Point3D> {
+    let segs = segments.max(4);
+    let sweep = arc_sweep_angle(start_angle_rad, end_angle_rad);
+    (0..=segs)
+        .map(|i| {
+            let a = start_angle_rad + sweep * (i as f64 / segs as f64);
+            Point3D::new(center.x + radius * a.cos(), center.y + radius * a.sin(), center.z)
+        })
+        .collect()
+}
+
+/// Approximate spline arc length from fit points (preferred) or control polygon.
+pub fn spline_approximate_length(
+    control_points: &[Point3D],
+    fit_points: &[Point3D],
+    closed: bool,
+) -> f64 {
+    let pts = if fit_points.len() >= 2 {
+        fit_points
+    } else {
+        control_points
+    };
+    if pts.len() < 2 {
+        return 0.0;
+    }
+    let mut sum = 0.0;
+    for pair in pts.windows(2) {
+        sum += distance_3d(pair[0], pair[1]);
+    }
+    if closed {
+        sum += distance_3d(*pts.last().unwrap(), *pts.first().unwrap());
+    }
+    sum
 }
 
 /// Length of a polyline segment from `a` to `b`, accounting for AutoCAD `bulge = tan(theta/4)`.
@@ -98,6 +174,39 @@ pub fn circle_area(radius: f64) -> f64 {
     PI * radius * radius
 }
 
+/// Compute primary length/perimeter of a geometry primitive if applicable.
+pub fn entity_length(geometry: &EntityGeometry) -> Option<f64> {
+    match geometry {
+        EntityGeometry::Line { start, end } => Some(distance_3d(*start, *end)),
+        EntityGeometry::Polyline { vertices, closed, .. } => Some(polyline_length(vertices, *closed)),
+        EntityGeometry::Circle { radius, .. } => Some(circle_circumference(*radius)),
+        EntityGeometry::Arc {
+            radius,
+            start_angle_rad,
+            end_angle_rad,
+            ..
+        } => Some(arc_length(*radius, *start_angle_rad, *end_angle_rad)),
+        EntityGeometry::Spline {
+            control_points,
+            fit_points,
+            closed,
+            ..
+        } => Some(spline_approximate_length(control_points, fit_points, *closed)),
+        EntityGeometry::Dimension { measurement, .. } => *measurement,
+        _ => None,
+    }
+}
+
+/// Compute enclosed area of a geometry primitive if applicable.
+pub fn entity_area(geometry: &EntityGeometry) -> Option<f64> {
+    match geometry {
+        EntityGeometry::Polyline { vertices, closed, .. } => polyline_area(vertices, *closed),
+        EntityGeometry::Circle { radius, .. } => Some(circle_area(*radius)),
+        EntityGeometry::Hatch { area, .. } => *area,
+        _ => None,
+    }
+}
+
 /// 2D line-segment intersection between `(a1, a2)` and `(b1, b2)`.
 /// Returns `Some(Point3D)` (at `z = a1.z`) if the closed segments intersect at a single point.
 pub fn segment_intersection_2d(
@@ -113,7 +222,7 @@ pub fn segment_intersection_2d(
     let s_y = b2.y - b1.y;
     let denom = r_x * s_y - r_y * s_x;
     if denom.abs() <= eps {
-        return None; // Parallel or collinear
+        return None;
     }
     let qp_x = b1.x - a1.x;
     let qp_y = b1.y - a1.y;
@@ -141,16 +250,43 @@ pub fn compute_bounds(geometry: &EntityGeometry) -> Option<BoundingBox3D> {
                 .collect();
             BoundingBox3D::from_points(&pts)
         }
-        EntityGeometry::Circle { center, radius, .. }
-        | EntityGeometry::Arc { center, radius, .. } => Some(BoundingBox3D {
+        EntityGeometry::Circle { center, radius, .. } => Some(BoundingBox3D {
             min: Point3D::new(center.x - radius, center.y - radius, center.z),
             max: Point3D::new(center.x + radius, center.y + radius, center.z),
+        }),
+        EntityGeometry::Arc {
+            center,
+            radius,
+            start_angle_rad,
+            end_angle_rad,
+            ..
+        } => {
+            let pts = tessellate_arc(*center, *radius, *start_angle_rad, *end_angle_rad, 32);
+            BoundingBox3D::from_points(&pts)
+        }
+        EntityGeometry::Spline {
+            control_points,
+            fit_points,
+            ..
+        } => {
+            let pts = if !fit_points.is_empty() {
+                fit_points
+            } else {
+                control_points
+            };
+            BoundingBox3D::from_points(pts)
+        }
+        EntityGeometry::Text { position, .. } => Some(BoundingBox3D {
+            min: *position,
+            max: *position,
         }),
         EntityGeometry::BlockReference { insertion, .. } => Some(BoundingBox3D {
             min: *insertion,
             max: *insertion,
         }),
-        EntityGeometry::Generic { .. } => None,
+        EntityGeometry::Hatch { .. }
+        | EntityGeometry::Dimension { .. }
+        | EntityGeometry::Generic { .. } => None,
     }
 }
 
@@ -161,37 +297,19 @@ mod tests {
     #[test]
     fn rectangle_polyline_area_and_perimeter() {
         let verts = vec![
-            PolylineVertex {
-                x: 0.0,
-                y: 0.0,
-                bulge: 0.0,
-                start_width: None,
-                end_width: None,
-            },
-            PolylineVertex {
-                x: 4000.0,
-                y: 0.0,
-                bulge: 0.0,
-                start_width: None,
-                end_width: None,
-            },
-            PolylineVertex {
-                x: 4000.0,
-                y: 3000.0,
-                bulge: 0.0,
-                start_width: None,
-                end_width: None,
-            },
-            PolylineVertex {
-                x: 0.0,
-                y: 3000.0,
-                bulge: 0.0,
-                start_width: None,
-                end_width: None,
-            },
+            PolylineVertex { x: 0.0, y: 0.0, bulge: 0.0, start_width: None, end_width: None },
+            PolylineVertex { x: 4000.0, y: 0.0, bulge: 0.0, start_width: None, end_width: None },
+            PolylineVertex { x: 4000.0, y: 3000.0, bulge: 0.0, start_width: None, end_width: None },
+            PolylineVertex { x: 0.0, y: 3000.0, bulge: 0.0, start_width: None, end_width: None },
         ];
         assert!((polyline_length(&verts, true) - 14000.0).abs() < 1e-6);
         assert!((polyline_area(&verts, true).unwrap() - 12_000_000.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn arc_length_quarter_circle() {
+        let len = arc_length(100.0, 0.0, PI / 2.0);
+        assert!((len - 50.0 * PI).abs() < 1e-9);
     }
 
     #[test]

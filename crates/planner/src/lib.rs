@@ -46,6 +46,10 @@ pub struct PlanPreview {
     pub lines_to_create: usize,
     pub polylines_to_create: usize,
     pub circles_to_create: usize,
+    #[serde(default)]
+    pub arcs_to_create: usize,
+    #[serde(default)]
+    pub splines_to_create: usize,
     pub entities_to_modify: usize,
     pub entities_to_delete: usize,
     pub target_layers: Vec<String>,
@@ -142,6 +146,8 @@ pub fn build_preview(operations: &[CadOperation]) -> PlanPreview {
     let mut lines_to_create = 0usize;
     let mut polylines_to_create = 0usize;
     let mut circles_to_create = 0usize;
+    let mut arcs_to_create = 0usize;
+    let mut splines_to_create = 0usize;
     let mut entities_to_modify = 0usize;
     let mut entities_to_delete = 0usize;
     let mut layer_set = HashSet::new();
@@ -172,6 +178,22 @@ pub fn build_preview(operations: &[CadOperation]) -> PlanPreview {
                     }
                 }
             }
+            CadOperation::CreateArcs { arcs } => {
+                arcs_to_create += arcs.len();
+                for a in arcs {
+                    if let Some(layer) = &a.layer {
+                        layer_set.insert(layer.clone());
+                    }
+                }
+            }
+            CadOperation::CreateSplines { splines } => {
+                splines_to_create += splines.len();
+                for s in splines {
+                    if let Some(layer) = &s.layer {
+                        layer_set.insert(layer.clone());
+                    }
+                }
+            }
             CadOperation::ModifyEntities { modifications } => {
                 entities_to_modify += modifications.len();
                 for m in modifications {
@@ -192,10 +214,12 @@ pub fn build_preview(operations: &[CadOperation]) -> PlanPreview {
     let destructive = entities_to_delete > 0;
 
     let summary = format!(
-        "Create {} line(s), {} polyline(s), {} circle(s); modify {} entity(ies); delete {} entity(ies).",
+        "Create {} line(s), {} polyline(s), {} circle(s), {} arc(s), {} spline(s); modify {} entity(ies); delete {} entity(ies).",
         lines_to_create,
         polylines_to_create,
         circles_to_create,
+        arcs_to_create,
+        splines_to_create,
         entities_to_modify,
         entities_to_delete
     );
@@ -204,6 +228,8 @@ pub fn build_preview(operations: &[CadOperation]) -> PlanPreview {
         lines_to_create,
         polylines_to_create,
         circles_to_create,
+        arcs_to_create,
+        splines_to_create,
         entities_to_modify,
         entities_to_delete,
         target_layers,

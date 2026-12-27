@@ -256,6 +256,130 @@
         {
           "type": "object",
           "properties": {
+            "closed": {
+              "type": "boolean",
+              "default": false
+            },
+            "control_points": {
+              "type": "array",
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/Point3D"
+              }
+            },
+            "degree": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "fit_points": {
+              "type": "array",
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/Point3D"
+              }
+            },
+            "kind": {
+              "type": "string",
+              "const": "spline"
+            }
+          },
+          "required": [
+            "kind",
+            "degree"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "content": {
+              "type": "string"
+            },
+            "height": {
+              "type": "number",
+              "format": "double"
+            },
+            "kind": {
+              "type": "string",
+              "const": "text"
+            },
+            "position": {
+              "$ref": "#/$defs/Point3D"
+            },
+            "rotation_rad": {
+              "type": "number",
+              "format": "double",
+              "default": 0.0
+            }
+          },
+          "required": [
+            "kind",
+            "content",
+            "position",
+            "height"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "area": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "format": "double"
+            },
+            "kind": {
+              "type": "string",
+              "const": "hatch"
+            },
+            "loop_count": {
+              "type": "integer",
+              "format": "uint",
+              "default": 0,
+              "minimum": 0
+            },
+            "pattern_name": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "pattern_name"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "dim_type": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "const": "dimension"
+            },
+            "measurement": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "format": "double"
+            },
+            "text_override": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "dim_type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
             "block_name": {
               "type": "string"
             },

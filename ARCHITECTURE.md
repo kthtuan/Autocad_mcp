@@ -1,4 +1,4 @@
-# MCP_AutoCAD — System Architecture (v0.1.0)
+# MCP_AutoCAD — System Architecture (v0.2.1)
 
 ## 1. Architectural Philosophy: Rust-First, Not Rust-Only
 
@@ -112,14 +112,21 @@ To support future `MCP_Sketchup` 2D-to-3D interoperability without breaking chan
 
 ---
 
-## 6. Workspace Crates (v0.1.0 Active Only)
+## 6. Workspace Crates (v0.2.1 Active)
 
 Following the principle of **no empty placeholder modules**:
-- `crates/project-schema` — Protocol envelopes, CAD entity DTOs, KTS cross-app schema, error codes.
-- `crates/geometry-core` — 2D/3D primitives, transforms (WCS/UCS), metrics (length, area, perimeter, bbox), duplicate/open-gap detection, large-coordinate analysis.
-- `crates/validation` — Input guardrails, coordinate & batch bounds, permission modes, locked-layer/Xref enforcement, operation validation.
+- `crates/project-schema` — Protocol envelopes, strictly disjoint `StageTimings`, CAD entity DTOs (`LINE`, `POLYLINE`, `CIRCLE`, `ARC`, `SPLINE`, `TEXT`/`MTEXT`, `HATCH`, `DIMENSION`), KTS cross-app schema, error codes.
+- `crates/spatial-index` — **2D XY planar** R-tree (`rstar 0.12`) spatial index (STR bulk-load, broad-phase 2D AABB window intersection & K-nearest lookup). Z elevation is explicitly excluded from spatial indexing; this crate does **not** perform exact 3D spatial queries.
+- `crates/geometry-core` — 2D/3D primitives, OCS Arbitrary Axis & UCS transforms, metrics (length, area, perimeter, bbox), exact 2D narrow-phase verification (`entity_intersects_window_2d_exact`, `point_to_entity_distance_2d_exact`), `offset/trim/extend/split/join`, R-tree gap/overlap/loop topology QA.
+- `crates/validation` — Input guardrails (supporting VN2000/UTM millimeter coordinates up to `1.5e10` mm with `1e6` large-coordinate warnings), batch caps, high-risk execution policies, permission modes, locked-layer/Xref enforcement.
 - `crates/planner` — 8-stage workflow engine, `PlanStore`, preview builder, execution journal & verification comparator.
-- `crates/mcp-server` — `autocad-mcp-server` binary (`rmcp` stdio), Named Pipe client, `MockBridge`, 17 MCP tools.
-- `bridges/autocad-dotnet` — AutoCAD 2025/2026 `.NET 8` plugin DLL.
+- `crates/mcp-server` — `autocad-mcp-server` binary (`rmcp` stdio), Named Pipe client, `MockBridge`, 24 MCP tools.
+- `bridges/autocad-dotnet` — AutoCAD 2025/2026 `.NET 8` plugin DLL with revision-coherent `ObjectId[]` indexed cursor pagination, disjoint per-stage timing telemetry, `KTS_DATA_ID` `Xrecord` storage + deterministic duplicate-remint policy (`KTS_PARENT_ID` lineage).
 
-Planned crates (`spatial-index`, `recognition`, `block-intelligence`, `drawing-diff`, `cad-standards`, `bridges/sketchup-ruby`) will be added in milestones v0.2–v0.7 per `ROADMAP.md`.
+### Disjoint Timing Accounting (`StageTimings`)
+Every bridge-backed tool call reports strictly non-overlapping timing buckets so IPC, serialization, and processing are never double-counted:
+- `bridge_total_ms ≈ bridge_request_read_ms + bridge_dispatch_wait_ms + autocad_read_ms + autocad_execute_ms + bridge_serialize_ms`
+- `ipc_roundtrip_ms = max(0, client_ipc_wall_ms - bridge_total_ms)` (pure OS pipe wire + thread wake-up overhead)
+- `total_tool_wall_ms ≈ bridge_total_ms + ipc_roundtrip_ms + rust_processing_ms`
+
+Planned crates (`recognition`, `block-intelligence`, `drawing-diff`, `cad-standards`, `bridges/sketchup-ruby`) will be added in milestones v0.3–v0.7 per `ROADMAP.md`.

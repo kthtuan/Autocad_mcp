@@ -191,6 +191,36 @@ pub enum EntityGeometry {
         #[serde(default = "default_z_axis")]
         normal: Point3D,
     },
+    Spline {
+        degree: u32,
+        #[serde(default)]
+        closed: bool,
+        #[serde(default)]
+        control_points: Vec<Point3D>,
+        #[serde(default)]
+        fit_points: Vec<Point3D>,
+    },
+    Text {
+        content: String,
+        position: Point3D,
+        height: f64,
+        #[serde(default)]
+        rotation_rad: f64,
+    },
+    Hatch {
+        pattern_name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        area: Option<f64>,
+        #[serde(default)]
+        loop_count: usize,
+    },
+    Dimension {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        measurement: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text_override: Option<String>,
+        dim_type: String,
+    },
     BlockReference {
         block_name: String,
         insertion: Point3D,
@@ -212,9 +242,12 @@ fn default_z_axis() -> Point3D {
 pub struct CadEntity {
     /// Hexadecimal DWG handle (persistent within a drawing).
     pub handle: String,
-    /// Cross-application persistent identifier (`dwg:<drawing_id>:<handle>`).
+    /// Cross-application persistent identifier (`kts:<uuid>` if assigned in Xrecord, else `dwg:<fp_guid>:<handle>`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub persistent_id: Option<String>,
+    /// Explicit KTS Data UUID stored in AutoCAD ExtensionDictionary (`KTS_DATA_ID` Xrecord), surviving SAVEAS/WBLOCK.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kts_object_id: Option<String>,
     pub entity_type: EntityKind,
     pub layer: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -344,6 +377,40 @@ pub struct CircleSpec {
     pub color_index: Option<i32>,
 }
 
+/// Specification for creating an ARC entity (angles in radians, CCW in XY plane).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ArcSpec {
+    pub center: Point3D,
+    pub radius: f64,
+    pub start_angle_rad: f64,
+    pub end_angle_rad: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub normal: Option<Point3D>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_index: Option<i32>,
+}
+
+/// Specification for creating a SPLINE entity from fit points (AutoCAD cubic spline).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SplineSpec {
+    /// Ordered 3D fit points (>= 2 points).
+    pub fit_points: Vec<Point3D>,
+    #[serde(default = "default_spline_degree")]
+    pub degree: u32,
+    #[serde(default)]
+    pub closed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_index: Option<i32>,
+}
+
+fn default_spline_degree() -> u32 {
+    3
+}
+
 /// Specification for modifying an existing entity by handle.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct EntityModification {
@@ -372,6 +439,8 @@ pub enum CadOperation {
     CreateLines { lines: Vec<LineSpec> },
     CreatePolylines { polylines: Vec<PolylineSpec> },
     CreateCircles { circles: Vec<CircleSpec> },
+    CreateArcs { arcs: Vec<ArcSpec> },
+    CreateSplines { splines: Vec<SplineSpec> },
     ModifyEntities { modifications: Vec<EntityModification> },
     DeleteEntities { handles: Vec<String> },
 }

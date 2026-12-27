@@ -3,6 +3,36 @@
 All notable changes to `MCP_AutoCAD` will be documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [0.2.1] - 2026-12-27
+
+### Added (Reliability & Verification)
+- **Exact 2D Narrow-Phase Geometry Verification (`crates/geometry-core/src/narrow_phase.rs`):** Added Liang-Barsky segment-box intersection, circle-box perimeter intersection, polyline/arc/spline exact window checks, and exact 2D point-to-entity distance. `spatial_query` now explicitly distinguishes `broad_phase_window_count` vs `exact_window_match_count`, `bbox_intersects` vs `exact_geometry_intersects`, `bbox_distance` vs `exact_distance`, and supports `exact_geometry_only: true`.
+- **Explicit 2D XY Planar Spatial-Index Scope:** Documented and surfaced `index_dimensions: "2d_xy"` across `spatial-index`, `spatial_query`, `ARCHITECTURE.md`, `README.md`, and `docs/MCP_TOOLS.md` (no unsupported 3D spatial query claims).
+- **Duplicate `KTS_DATA_ID` Audit & Deterministic Remint Policy:** `assign_persistent_ids` now supports `audit_all_model_space` and `remint_duplicates` (default `true`), detecting clones from `COPY`, `COPYCLIP`/`PASTECLIP`, `ARRAY`, `WBLOCK`, and `INSERT`+`EXPLODE`, preserving the oldest entity's UUID (lowest DWG handle), reminting fresh UUIDs on newer clones, and recording `KTS_PARENT_ID` lineage in `ExtensionDictionary`.
+- **Strictly Disjoint `StageTimings`:** Refactored C# `PipeServer` & Rust `mcp-server` telemetry (`bridge_request_read_ms`, `bridge_dispatch_wait_ms`, `autocad_read_ms`, `autocad_execute_ms`, `bridge_serialize_ms`, `bridge_total_ms`, `ipc_roundtrip_ms`, `rust_processing_ms`, `total_tool_wall_ms`) to eliminate serialization/IPC overlap.
+- **VN2000/UTM Millimeter Coordinate Support:** Raised `ValidationPolicy.max_abs_coordinate` to `1.5e10` mm (preserving `large_coordinate_warning` at `1e6` mm) so real Vietnamese VN2000/UTM drawings (`580,000,000, 1,195,000,000` mm) draft and benchmark cleanly.
+- **Sandboxed Live AutoCAD 2026 Reliability Suite (`scripts/test-live-v021-reliability.ps1`):** 37/37 live tests on isolated temp DWG sandboxes with guaranteed `try/finally` cleanup, raw logs (`docs/logs/v0.2.1-live-autocad-2026.log`), and provenance report (`docs/TEST_REPORT_v0.2.1.md`).
+
+### Fixed
+- **Strict Rollback Verification (`scripts/test-live-v020-full.ps1`):** Replaced vacuous `$true` assertion in `10_v020_rollback_cleanup` with full post-rollback handle re-inspection and layer count verification.
+- **Rotation, OCS, UCS & Units Precision Tests (`crates/geometry-core/tests/v021_precision_tests.rs`):** Added unit + live tests for non-origin pivot rotation, tilted OCS normal, rotated UCS (30°), and `mm` vs `m` units.
+
+## [0.2.0] - 2026-12-27
+
+### Added
+- **New Crate `crates/spatial-index`:** Pure-Rust R-tree spatial index (`rstar`) with STR bulk-loading, 2D window queries, K-nearest neighbor lookups, and proximity pair broad-phase (verified on 100,000 entities).
+- **Expanded `crates/geometry-core`:**
+  - AutoCAD Arbitrary Axis Algorithm (OCS <-> WCS transforms).
+  - `ARC` and `SPLINE` length, tessellation, and bounding-box calculations.
+  - Deterministic 2D CAD operations: `offset` (line & closed/open polyline), `trim`, `extend`, `split`, `join`, line-circle and circle-circle intersections.
+  - R-tree spatial topology & QA engine: open endpoint gaps, partial collinear overlaps, connected components, dangling endpoints, and independent closed-loop counts.
+- **7 New v0.2 MCP Tools (24 Total):** `create_arcs`, `create_splines`, `measure_geometry`, `analyze_geometry_quality`, `spatial_query`, `compute_geometry_operation`, `assign_persistent_ids`.
+- **Upgraded C# AutoCAD .NET 8 Bridge (`v0.2.0`):**
+  - Full read extraction for `ARC`, `SPLINE`, `TEXT`/`MTEXT`, `HATCH`, `DIMENSION`, plus transactional creation/rollback for `ARC` and `SPLINE`.
+  - **Revision-coherent `ObjectId[]` indexed cursor cache** (`idx:<n>`), accelerating 100,000-entity live AutoCAD paginated reads by **18.2x** (`3,747.6 ms` -> `206.3 ms`).
+  - Durable `KTS_DATA_ID` `Xrecord` storage in AutoCAD `ExtensionDictionary` via `assign_persistent_ids`.
+- **Live Verification Report:** `docs/TEST_REPORT_v0.2.0.md` and `scripts/test-live-v020-full.ps1` (14/14 live AutoCAD 2026 tests + live locked-layer verification + 100k benchmark).
+
 ## [0.1.1] - 2026-12-27
 
 ### Fixed (Live AutoCAD 2026 Integration)

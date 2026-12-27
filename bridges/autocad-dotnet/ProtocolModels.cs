@@ -7,7 +7,7 @@ public static class ProtocolJson
 {
     public const uint ProtocolVersion = 1;
     public const int MaxFrameBytes = 32 * 1024 * 1024;
-    public const string BridgeVersion = "0.1.1";
+    public const string BridgeVersion = "0.2.0";
 
     public static readonly JsonSerializerOptions Options = new()
     {
@@ -38,6 +38,12 @@ public sealed class BridgeRequest
 
 public sealed class StageTimingsDto
 {
+    [JsonPropertyName("bridge_request_read_ms")]
+    public double BridgeRequestReadMs { get; set; }
+
+    [JsonPropertyName("bridge_dispatch_wait_ms")]
+    public double BridgeDispatchWaitMs { get; set; }
+
     [JsonPropertyName("autocad_read_ms")]
     public double AutocadReadMs { get; set; }
 
@@ -55,6 +61,9 @@ public sealed class StageTimingsDto
 
     [JsonPropertyName("rust_processing_ms")]
     public double RustProcessingMs { get; set; }
+
+    [JsonPropertyName("total_tool_wall_ms")]
+    public double TotalToolWallMs { get; set; }
 }
 
 public sealed class BridgeResponse
@@ -177,6 +186,9 @@ public sealed class CadEntityDto
 
     [JsonPropertyName("persistent_id")]
     public string? PersistentId { get; set; }
+
+    [JsonPropertyName("kts_object_id")]
+    public string? KtsObjectId { get; set; }
 
     [JsonPropertyName("entity_type")]
     public object EntityType { get; set; } = "line";
@@ -411,4 +423,52 @@ public sealed class RollbackResultDto
 
     [JsonPropertyName("verified")]
     public bool Verified { get; set; }
+}
+
+public sealed class AssignedPersistentIdDto
+{
+    [JsonPropertyName("handle")]
+    public string Handle { get; set; } = string.Empty;
+
+    [JsonPropertyName("kts_object_id")]
+    public string KtsObjectId { get; set; } = string.Empty;
+
+    [JsonPropertyName("persistent_id")]
+    public string PersistentId { get; set; } = string.Empty;
+
+    [JsonPropertyName("newly_assigned")]
+    public bool NewlyAssigned { get; set; }
+
+    [JsonPropertyName("reminted_from_duplicate")]
+    public bool RemintedFromDuplicate { get; set; }
+
+    [JsonPropertyName("parent_kts_id")]
+    public string? ParentKtsId { get; set; }
+}
+
+public sealed class DuplicateKtsIdGroupDto
+{
+    [JsonPropertyName("kts_object_id")]
+    public string KtsObjectId { get; set; } = string.Empty;
+
+    [JsonPropertyName("preserved_handle")]
+    public string PreservedHandle { get; set; } = string.Empty;
+
+    [JsonPropertyName("duplicate_handles")]
+    public List<string> DuplicateHandles { get; set; } = new();
+}
+
+public sealed class AssignPersistentIdsResultDto
+{
+    [JsonPropertyName("drawing_token_after")]
+    public string DrawingTokenAfter { get; set; } = string.Empty;
+
+    [JsonPropertyName("assignments")]
+    public List<AssignedPersistentIdDto> Assignments { get; set; } = new();
+
+    [JsonPropertyName("duplicate_groups_found")]
+    public List<DuplicateKtsIdGroupDto> DuplicateGroupsFound { get; set; } = new();
+
+    [JsonPropertyName("reminted_count")]
+    public int RemintedCount { get; set; }
 }

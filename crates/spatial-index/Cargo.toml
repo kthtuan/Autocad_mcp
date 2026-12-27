@@ -1,0 +1,12 @@
+[package]
+name = "spatial-index"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+project-schema = { path = "../project-schema" }
+rstar.workspace = true
+schemars.workspace = true
+serde.workspace = true
