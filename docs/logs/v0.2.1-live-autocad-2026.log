@@ -1,0 +1,57 @@
+﻿[17:38:31.567] =====================================================================
+[17:38:31.577] MCP_AutoCAD v0.2.1 Live Reliability & Verification Suite (NO --mock)
+[17:38:31.579] Timestamp        : 2026-12-27T17:38:31.5786443+07:00
+[17:38:31.580] Git Commit SHA   : 4c59eaffcc9b04a2e2d29ca18ddf3b8272ee7ab800b110721d421964476e7b81
+[17:38:31.581] AutoCAD Version  : R25.1.164.0.0
+[17:38:31.581] Server SHA-256   : 566D7F9104B1437FFEDA61CFB2F1405D795D7C9CC86498C9DC7526FF3A0E726F
+[17:38:31.582] Bridge SHA-256   : 255457AEADB27C6EC546D25FB87A0473B5669E27EF89BF6950E378853643C88D
+[17:38:31.583] =====================================================================
+[17:38:31.607] Sandbox directory: %USERPROFILE%\AppData\Local\Temp\mcp_v021_sandbox_829fdd63
+[17:38:31.654] Launching isolated AutoCAD sandbox (pipe=\\.\pipe\kts-autocad-mcp-v021-p1-829fdd63)...
+[17:38:43.219] Isolated AutoCAD PID 117916 ready: bridge v0.2.0, acad=25.1.0.0, open=2
+[17:38:43.496] [PASS] 01_mcp_24_tools_registered :: server=mcp-autocad v0.2.0, tools=24
+[17:38:43.588] [PASS] 02_remote_status_live :: bridge=0.2.0, acad=25.1.0.0, mode=read_write, open=2
+[17:38:43.703] [PASS] 03_drawing_info_mm_and_undo :: name=sandbox_main.dwg, units=millimeters, undo_recording=True, entities=8, token=80970a5ddaf8:dad804d16b68:7114
+[17:38:43.724] [PASS] 04_list_open_drawings_mdi :: open_count=2 [sandbox_main.dwg, tab2_mdi.dwg]
+[17:38:43.762] [PASS] 05_get_selection_pickfirst :: selected_count=1, handle=261, layer=MCP_LOCKED
+[17:38:43.802] [PASS] 06_list_layers_locked_detected :: layers=3, MCP_LOCKED.is_locked=True
+[17:38:44.153] [PASS] 07_list_blocks_nested_attr_xref :: blocks=8, BLK_OUTER.nested=BLK_INNER, BLK_DOOR_TAG.attrs=DOOR_NO, xref=xref_site
+[17:38:44.235] [PASS] 08_realistic_fixture_entities_read :: kinds=[line,block_reference,polyline,hatch,dimension], xref_handle=265, hatch=278, dim=279, vn2000_x=580000000.0
+[17:38:44.251] [PASS] 09_disjoint_timing_counters :: total_wall=58.55ms | bridge_total=57.99ms (req_read=0.11, wait=4.17, acad_read=48.29, ser=3.91) | ipc=0.47ms | rust=0.09ms
+[17:38:44.302] [PASS] 10_xref_read_only_live :: delete=VALIDATION_BLOCKED:XREF_READ_ONLY, modify=VALIDATION_BLOCKED:XREF_READ_ONLY, assign_id=XREF_READ_ONLY
+[17:38:44.319] [PASS] 11_locked_layer_guard_live :: delete=VALIDATION_BLOCKED:LAYER_LOCKED, modify=VALIDATION_BLOCKED:LAYER_LOCKED, assign_id=LAYER_LOCKED
+[17:38:44.326] [PASS] 12_mdi_tab_switch_token_mismatch_live :: other_tab=tab2_mdi.dwg, other_token=80970a5ddaf8:c327a6a142c7:1, error=DRAWING_TOKEN_MISMATCH
+[17:38:44.423] [PASS] 13_create_lines_live :: handle=2F3
+[17:38:44.565] [PASS] 14_modify_entities_rotation_non_origin_pivot_live :: rotated_end=(1000.0000, 2000.0) expected=(1000,2000)
+[17:38:44.658] [PASS] 15_rollback_conflict_and_strict_verify_live :: conflict=ROLLBACK_CONFLICT, restored_end=(2000.0,1000.0), post_erase_remaining=0
+[17:38:44.692] [PASS] 16_create_polylines_live :: handle=2F4
+[17:38:44.736] [PASS] 17_create_circles_live :: handle=2F5
+[17:38:44.874] [PASS] 18_create_arcs_tilted_ocs_live :: handle=2F6, ocs_normal=(0.0,0.6,0.8)
+[17:38:44.901] [PASS] 19_create_splines_live :: handle=2F7
+[17:38:44.935] [PASS] 20_spatial_query_narrow_phase_2d_xy_live :: dims=2d_xy, broad=1, exact=0, exact_only_returned=0, bbox_dist=0.0, exact_dist=707.1068, narrow_ms=0.004
+[17:38:44.981] [PASS] 21_measure_geometry_live :: pt_dist=500.0, total_len=9370.80, total_area=2196349.54, intersections=4
+[17:38:44.986] [PASS] 22_analyze_geometry_quality_live :: gaps=2, overlaps=1, analysis_ms=0.06
+[17:38:45.002] [PASS] 23_compute_geometry_operation_all_5_live :: offset=True, trim=True, extend=True, split=True, join=True
+[17:38:45.012] [PASS] 24_assign_persistent_ids_live :: kts_id=c5e934b5-462e-4cda-8307-5c6c354fed71
+[17:38:45.063] [PASS] 25_plan_validate_execute_delete_rollback_live :: stages=8, restored_deleted=2
+[17:38:45.099] [PASS] 26_delete_entities_high_risk_policy_live :: blocked=HIGH_RISK_CONFIRMATION_REQUIRED, deleted=6
+[17:38:45.113] [PASS] 27_transaction_atomicity_live :: error=HANDLE_NOT_FOUND, before=18, after=18
+[17:38:46.199] [PASS] 28_timeout_cancellation_no_late_commit_live :: error=CANCELLED, before=18, after_1s=18
+[17:38:46.346] [PASS] 29_strict_rollback_all_handles_verified :: inspected_remaining=0, missing=10/10, layer_remaining=0
+[17:38:47.629] NOTE: WM_CHAR '_U' to background AutoCAD HWND did not invoke command line (focus-gated in Windows); cleaning up via rollback and recording exact observation.
+[17:38:47.658] [PASS] 30_native_undo_recording_live :: undo_recording_enabled=True, wm_char_u_reverted=False
+[17:38:48.048] [PASS] 31_realistic_arch_dwg_bench_1000 :: entities=1008 | pages=1 | query_wall_ms=180.3 | tool_wall_ms=25.9 = bridge_total(10.9) [req=0.1, wait=2, acad_read=1.9, ser=6.9] + ipc(12) + rust(3)
+[17:38:50.335] [PASS] 31_realistic_arch_dwg_bench_10000 :: entities=10008 | pages=8 | query_wall_ms=941.6 | tool_wall_ms=112.8 = bridge_total(34.3) [req=0.9, wait=1.5, acad_read=17.3, ser=14.4] + ipc(60.1) + rust(18.4)
+[17:38:50.676] [PASS] 32_realistic_bench_cleanup_verified :: remaining=0
+[17:38:50.689] Stopping isolated sandbox AutoCAD PID 117916...
+[17:38:50.939] Launching isolated AutoCAD sandbox (pipe=\\.\pipe\kts-autocad-mcp-v021-p2-829fdd63)...
+[17:38:58.784] Isolated AutoCAD PID 84980 ready: bridge v0.2.0, acad=25.1.0.0, open=1
+[17:38:58.809] Phase 2 AutoCAD clone trace: phase2: start | phase2: seed created | phase2: COPY done | phase2: ARRAY done | phase2: WBLOCK ok | phase2: INSERT ok | phase2: EXPLODE ok | phase2: COPYCLIP+PASTECLIP ok | phase2: UCS 30 deg set | phase2: setup complete
+[17:38:58.870] [PASS] 33_units_meters_and_ucs_30deg_live :: units=meters, ucs.x_axis=(0.8660, 0.5000) expected=(0.866, 0.5)
+[17:38:59.063] [PASS] 34_kts_id_duplicates_detected_from_cad_clones_live :: total_clones_in_layer=5, entities_sharing_seed_uuid=5 [handles=25B,25E,261,26F,27A]
+[17:38:59.101] [PASS] 35_kts_id_remint_policy_and_lineage_live :: dup_groups=1, preserved=25B, reminted=4, unique_ids_after=5, lineage_parent_ok=True
+[17:38:59.104] [PASS] 36_kts_id_remint_idempotent_live :: dup_groups_second_pass=0, reminted=0
+[17:38:59.112] Stopping isolated sandbox AutoCAD PID 84980...
+[17:38:59.367] 
+[17:38:59.371] === SUMMARY: 37 / 37 SANDBOXED LIVE AUTOCAD 2026 v0.2.1 TESTS PASSED ===
+[17:38:59.997] Cleaned up temp sandbox: %USERPROFILE%\AppData\Local\Temp\mcp_v021_sandbox_829fdd63 (exists=False)

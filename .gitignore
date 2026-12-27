@@ -12,6 +12,7 @@ Directory.Build.props.user
 
 # Logs & runtime
 *.log
+!docs/logs/*.log
 .mcp-autocad/
 /dist
 
