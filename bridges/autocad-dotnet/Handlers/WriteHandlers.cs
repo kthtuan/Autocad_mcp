@@ -388,9 +388,12 @@ public static class WriteHandlers
                 }
                 break;
             case DBText dbt:
+                var dbtAnchor = (dbt.HorizontalMode != TextHorizontalMode.TextLeft || dbt.VerticalMode != TextVerticalMode.TextBase)
+                    ? dbt.AlignmentPoint
+                    : dbt.Position;
                 sb.Append("|txt=").Append(dbt.TextString)
                   .Append("|h=").Append(dbt.Height.ToString("R", ci))
-                  .Append("|p=").Append(dbt.Position.X.ToString("R", ci)).Append(',').Append(dbt.Position.Y.ToString("R", ci));
+                  .Append("|p=").Append(dbtAnchor.X.ToString("R", ci)).Append(',').Append(dbtAnchor.Y.ToString("R", ci));
                 break;
             case MText mt:
                 sb.Append("|mtxt=").Append(mt.Contents)
@@ -1392,7 +1395,14 @@ public static class WriteHandlers
             if (item.TryGetProperty("text_content", out var txtProp) && txtProp.ValueKind == JsonValueKind.String)
             {
                 var newText = txtProp.GetString() ?? string.Empty;
-                if (ent is DBText dbt) dbt.TextString = newText;
+                if (ent is DBText dbt)
+                {
+                    dbt.TextString = newText;
+                    if (dbt.HorizontalMode != TextHorizontalMode.TextLeft || dbt.VerticalMode != TextVerticalMode.TextBase)
+                    {
+                        try { dbt.AdjustAlignment(db); } catch { }
+                    }
+                }
                 else if (ent is MText mtxt) mtxt.Contents = newText;
             }
 
@@ -1613,6 +1623,10 @@ public static class WriteHandlers
                 break;
             case DBText dbt when snap.TextContent is not null:
                 dbt.TextString = snap.TextContent;
+                if (dbt.HorizontalMode != TextHorizontalMode.TextLeft || dbt.VerticalMode != TextVerticalMode.TextBase)
+                {
+                    try { dbt.AdjustAlignment(dbt.Database); } catch { }
+                }
                 break;
             case MText mtxt when snap.TextContent is not null:
                 mtxt.Contents = snap.TextContent;
