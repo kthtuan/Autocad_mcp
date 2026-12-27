@@ -3,8 +3,10 @@
 
 use geometry_core::{distance_3d, DEFAULT_EPSILON};
 use project_schema::{
-    ArcSpec, CadEntity, CadOperation, CircleSpec, EntityModification, ErrorCode, LayerInfo,
-    LineSpec, PermissionMode, Point3D, PolylineSpec, SplineSpec, StructuredError,
+    ArcSpec, BlockInsertSpec, CadEntity, CadOperation, CircleSpec, DimensionSpec,
+    EntityModification, ErrorCode, HatchSpec, LayerInfo, LayerMutationAction, LayerMutationSpec,
+    LineSpec, MTextSpec, PermissionMode, Point3D, PolylineSpec, SplineSpec, StructuredError,
+    TextSpec,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -122,6 +124,55 @@ pub fn assess_operation_risk(
                     if let Some(layer) = &s.layer {
                         layers.insert(layer.to_lowercase());
                     }
+                }
+            }
+            CadOperation::CreateTexts { texts } => {
+                total_affected += texts.len();
+                for t in texts {
+                    if let Some(layer) = &t.layer {
+                        layers.insert(layer.to_lowercase());
+                    }
+                }
+            }
+            CadOperation::CreateMTexts { mtexts } => {
+                total_affected += mtexts.len();
+                for t in mtexts {
+                    if let Some(layer) = &t.layer {
+                        layers.insert(layer.to_lowercase());
+                    }
+                }
+            }
+            CadOperation::CreateHatches { hatches } => {
+                total_affected += hatches.len();
+                for h in hatches {
+                    if let Some(layer) = &h.layer {
+                        layers.insert(layer.to_lowercase());
+                    }
+                }
+            }
+            CadOperation::CreateDimensions { dimensions } => {
+                total_affected += dimensions.len();
+                for d in dimensions {
+                    if let Some(layer) = &d.layer {
+                        layers.insert(layer.to_lowercase());
+                    }
+                }
+            }
+            CadOperation::InsertBlocks { blocks } => {
+                total_affected += blocks.len();
+                for b in blocks {
+                    if let Some(layer) = &b.layer {
+                        layers.insert(layer.to_lowercase());
+                    }
+                }
+            }
+            CadOperation::ManageLayers { layers: lspecs } => {
+                total_affected += lspecs.len();
+                for l in lspecs {
+                    if l.action == LayerMutationAction::Modify {
+                        modify_count += 1;
+                    }
+                    layers.insert(l.name.to_lowercase());
                 }
             }
             CadOperation::ModifyEntities { modifications } => {
@@ -692,6 +743,334 @@ fn validate_spline(
     validate_color_index(spline.color_index, op_idx, diags);
 }
 
+fn validate_text(
+    t: &TextSpec,
+    op_idx: usize,
+    policy: &ValidationPolicy,
+    ctx: Option<&LiveValidationContext>,
+    diags: &mut Vec<ValidationDiagnostic>,
+) {
+    validate_point(t.position, "text.position", op_idx, policy, diags);
+    if t.content.is_empty() {
+        diags.push(ValidationDiagnostic {
+            severity: DiagnosticSeverity::Error,
+            code: ErrorCode::InvalidParameters,
+            operation_index: op_idx,
+            message: "text.content must not be empty.".to_string(),
+            handle: None,
+            layer: t.layer.clone(),
+        });
+    }
+    if !t.height.is_finite() || t.height <= 1e-4 {
+        diags.push(ValidationDiagnostic {
+            severity: DiagnosticSeverity::Error,
+            code: ErrorCode::InvalidGeometry,
+            operation_index: op_idx,
+            message: format!("text.height ({}) must be finite and > 0.0001.", t.height),
+            handle: None,
+            layer: t.layer.clone(),
+        });
+    }
+    if !t.rotation_rad.is_finite() {
+        diags.push(ValidationDiagnostic {
+            severity: DiagnosticSeverity::Error,
+            code: ErrorCode::InvalidParameters,
+            operation_index: op_idx,
+            message: "text.rotation_rad must be finite.".to_string(),
+            handle: None,
+            layer: t.layer.clone(),
+        });
+    }
+    validate_layer_name(t.layer.as_deref(), op_idx, ctx, diags);
+    validate_color_index(t.color_index, op_idx, diags);
+}
+
+fn validate_mtext(
+    t: &MTextSpec,
+    op_idx: usize,
+    policy: &ValidationPolicy,
+    ctx: Option<&LiveValidationContext>,
+    diags: &mut Vec<ValidationDiagnostic>,
+) {
+    validate_point(t.position, "mtext.position", op_idx, policy, diags);
+    if t.content.is_empty() {
+        diags.push(ValidationDiagnostic {
+            severity: DiagnosticSeverity::Error,
+            code: ErrorCode::InvalidParameters,
+            operation_index: op_idx,
+            message: "mtext.content must not be empty.".to_string(),
+            handle: None,
+            layer: t.layer.clone(),
+        });
+    }
+    if !t.height.is_finite() || t.height <= 1e-4 {
+        diags.push(ValidationDiagnostic {
+            severity: DiagnosticSeverity::Error,
+            code: ErrorCode::InvalidGeometry,
+            operation_index: op_idx,
+            message: format!("mtext.height ({}) must be finite and > 0.0001.", t.height),
+            handle: None,
+            layer: t.layer.clone(),
+        });
+    }
+    if let Some(w) = t.width {
+        if !w.is_finite() || w < 0.0 {
+            diags.push(ValidationDiagnostic {
+                severity: DiagnosticSeverity::Error,
+                code: ErrorCode::InvalidGeometry,
+                operation_index: op_idx,
+                message: format!("mtext.width ({w}) must be finite and >= 0."),
+                handle: None,
+                layer: t.layer.clone(),
+            });
+        }
+    }
+    if !t.rotation_rad.is_finite() {
+        diags.push(ValidationDiagnostic {
+            severity: DiagnosticSeverity::Error,
+            code: ErrorCode::InvalidParameters,
+            operation_index: op_idx,
+            message: "mtext.rotation_rad must be finite.".to_string(),
+            handle: None,
+            layer: t.layer.clone(),
+        });
+    }
+    validate_layer_name(t.layer.as_deref(), op_idx, ctx, diags);
+    validate_color_index(t.color_index, op_idx, diags);
+}
+
+fn validate_hatch(
+    h: &HatchSpec,
+    op_idx: usize,
+    ctx: Option<&LiveValidationContext>,
+    diags: &mut Vec<ValidationDiagnostic>,
+) {
+    if h.pattern_name.trim().is_empty() {
+        diags.push(ValidationDiagnostic {
+            severity: DiagnosticSeverity::Error,
+            code: ErrorCode::InvalidParameters,
+            operation_index: op_idx,
+            message: "hatch.pattern_name must not be empty.".to_string(),
+            handle: None,
+            layer: h.layer.clone(),
+        });
+    }
+    if !h.scale.is_finite() || h.scale <= 1e-6 {
+        diags.push(ValidationDiagnostic {
+            severity: DiagnosticSeverity::Error,
+            code: ErrorCode::InvalidGeometry,
+            operation_index: op_idx,
+            message: format!("hatch.scale ({}) must be finite and > 0.", h.scale),
+            handle: None,
+            layer: h.layer.clone(),
+        });
+    }
+    if !h.angle_rad.is_finite() {
+        diags.push(ValidationDiagnostic {
+            severity: DiagnosticSeverity::Error,
+            code: ErrorCode::InvalidParameters,
+            operation_index: op_idx,
+            message: "hatch.angle_rad must be finite.".to_string(),
+            handle: None,
+            layer: h.layer.clone(),
+        });
+    }
+    if h.outer_boundary_handles.is_empty() {
+        diags.push(ValidationDiagnostic {
+            severity: DiagnosticSeverity::Error,
+            code: ErrorCode::InvalidParameters,
+            operation_index: op_idx,
+            message: "hatch.outer_boundary_handles requires at least 1 boundary handle.".to_string(),
+            handle: None,
+            layer: h.layer.clone(),
+        });
+    }
+    for bh in &h.outer_boundary_handles {
+        if validate_handle_format(bh, op_idx, diags) {
+            if let Some(live) = ctx {
+                if !live.target_entities.contains_key(&bh.to_uppercase()) {
+                    diags.push(ValidationDiagnostic {
+                        severity: DiagnosticSeverity::Error,
+                        code: ErrorCode::HandleNotFound,
+                        operation_index: op_idx,
+                        message: format!("Hatch outer boundary handle '{bh}' was not found."),
+                        handle: Some(bh.clone()),
+                        layer: h.layer.clone(),
+                    });
+                }
+            }
+        }
+    }
+    for loop_handles in &h.island_boundary_handles {
+        for bh in loop_handles {
+            if validate_handle_format(bh, op_idx, diags) {
+                if let Some(live) = ctx {
+                    if !live.target_entities.contains_key(&bh.to_uppercase()) {
+                        diags.push(ValidationDiagnostic {
+                            severity: DiagnosticSeverity::Error,
+                            code: ErrorCode::HandleNotFound,
+                            operation_index: op_idx,
+                            message: format!("Hatch island boundary handle '{bh}' was not found."),
+                            handle: Some(bh.clone()),
+                            layer: h.layer.clone(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    validate_layer_name(h.layer.as_deref(), op_idx, ctx, diags);
+    validate_color_index(h.color_index, op_idx, diags);
+}
+
+fn validate_dimension(
+    d: &DimensionSpec,
+    op_idx: usize,
+    policy: &ValidationPolicy,
+    ctx: Option<&LiveValidationContext>,
+    diags: &mut Vec<ValidationDiagnostic>,
+) {
+    validate_point(d.point1, "dimension.point1", op_idx, policy, diags);
+    validate_point(d.point2, "dimension.point2", op_idx, policy, diags);
+    validate_point(d.dim_line_point, "dimension.dim_line_point", op_idx, policy, diags);
+    if !d.rotation_rad.is_finite() {
+        diags.push(ValidationDiagnostic {
+            severity: DiagnosticSeverity::Error,
+            code: ErrorCode::InvalidParameters,
+            operation_index: op_idx,
+            message: "dimension.rotation_rad must be finite.".to_string(),
+            handle: None,
+            layer: d.layer.clone(),
+        });
+    }
+    if d.point1.is_finite() && d.point2.is_finite() && distance_3d(d.point1, d.point2) < policy.min_line_length {
+        diags.push(ValidationDiagnostic {
+            severity: DiagnosticSeverity::Error,
+            code: ErrorCode::InvalidGeometry,
+            operation_index: op_idx,
+            message: "dimension point1 and point2 must be distinct.".to_string(),
+            handle: None,
+            layer: d.layer.clone(),
+        });
+    }
+    validate_layer_name(d.layer.as_deref(), op_idx, ctx, diags);
+    validate_color_index(d.color_index, op_idx, diags);
+}
+
+fn validate_block_insert(
+    b: &BlockInsertSpec,
+    op_idx: usize,
+    policy: &ValidationPolicy,
+    ctx: Option<&LiveValidationContext>,
+    diags: &mut Vec<ValidationDiagnostic>,
+) {
+    if b.block_name.trim().is_empty() {
+        diags.push(ValidationDiagnostic {
+            severity: DiagnosticSeverity::Error,
+            code: ErrorCode::InvalidParameters,
+            operation_index: op_idx,
+            message: "block.block_name must not be empty.".to_string(),
+            handle: None,
+            layer: b.layer.clone(),
+        });
+    }
+    validate_point(b.insertion, "block.insertion", op_idx, policy, diags);
+    if let Some(sc) = b.scale {
+        validate_point(sc, "block.scale", op_idx, policy, diags);
+        if sc.x.abs() <= 1e-6 || sc.y.abs() <= 1e-6 || sc.z.abs() <= 1e-6 {
+            diags.push(ValidationDiagnostic {
+                severity: DiagnosticSeverity::Error,
+                code: ErrorCode::InvalidGeometry,
+                operation_index: op_idx,
+                message: "block.scale components must be non-zero.".to_string(),
+                handle: None,
+                layer: b.layer.clone(),
+            });
+        }
+    }
+    if !b.rotation_rad.is_finite() {
+        diags.push(ValidationDiagnostic {
+            severity: DiagnosticSeverity::Error,
+            code: ErrorCode::InvalidParameters,
+            operation_index: op_idx,
+            message: "block.rotation_rad must be finite.".to_string(),
+            handle: None,
+            layer: b.layer.clone(),
+        });
+    }
+    validate_layer_name(b.layer.as_deref(), op_idx, ctx, diags);
+    validate_color_index(b.color_index, op_idx, diags);
+}
+
+fn validate_layer_mutation(
+    l: &LayerMutationSpec,
+    op_idx: usize,
+    ctx: Option<&LiveValidationContext>,
+    diags: &mut Vec<ValidationDiagnostic>,
+) {
+    let trimmed = l.name.trim();
+    let invalid_chars = ['<', '>', '/', '\\', '"', ':', ';', '?', '*', '|', '=', '`'];
+    if trimmed.is_empty()
+        || trimmed.len() > 255
+        || trimmed.chars().any(|c| c.is_control() || invalid_chars.contains(&c))
+    {
+        diags.push(ValidationDiagnostic {
+            severity: DiagnosticSeverity::Error,
+            code: if trimmed.contains('|') {
+                ErrorCode::XrefReadOnly
+            } else {
+                ErrorCode::InvalidParameters
+            },
+            operation_index: op_idx,
+            message: format!("Invalid or Xref-dependent layer name '{}'.", l.name),
+            handle: None,
+            layer: Some(l.name.clone()),
+        });
+        return;
+    }
+    validate_color_index(l.color_index, op_idx, diags);
+    if let Some(live) = ctx {
+        let existing = live.layers.get(&trimmed.to_lowercase());
+        match l.action {
+            LayerMutationAction::Create => {
+                if let Some(ex) = existing {
+                    diags.push(ValidationDiagnostic {
+                        severity: DiagnosticSeverity::Warning,
+                        code: ErrorCode::InvalidParameters,
+                        operation_index: op_idx,
+                        message: format!("Layer '{}' already exists; create will update requested properties.", ex.name),
+                        handle: None,
+                        layer: Some(ex.name.clone()),
+                    });
+                }
+            }
+            LayerMutationAction::Modify => {
+                if let Some(ex) = existing {
+                    if ex.is_xref_dependent {
+                        diags.push(ValidationDiagnostic {
+                            severity: DiagnosticSeverity::Error,
+                            code: ErrorCode::XrefReadOnly,
+                            operation_index: op_idx,
+                            message: format!("Layer '{}' is Xref-dependent and cannot be modified.", ex.name),
+                            handle: None,
+                            layer: Some(ex.name.clone()),
+                        });
+                    }
+                } else {
+                    diags.push(ValidationDiagnostic {
+                        severity: DiagnosticSeverity::Error,
+                        code: ErrorCode::InvalidParameters,
+                        operation_index: op_idx,
+                        message: format!("Layer '{}' does not exist (use action='create' to create it).", l.name),
+                        handle: None,
+                        layer: Some(l.name.clone()),
+                    });
+                }
+            }
+        }
+    }
+}
+
 fn validate_modification(
     m: &EntityModification,
     op_idx: usize,
@@ -713,7 +1092,9 @@ fn validate_modification(
         || m.scale_factor.is_some()
         || m.radius.is_some()
         || m.closed.is_some()
-        || m.text_content.is_some();
+        || m.text_content.is_some()
+        || m.move_vertices.as_ref().is_some_and(|v| !v.is_empty())
+        || m.set_vertices.is_some();
     if !has_any_change {
         diags.push(ValidationDiagnostic {
             severity: DiagnosticSeverity::Error,
@@ -723,6 +1104,87 @@ fn validate_modification(
             handle: Some(m.handle.clone()),
             layer: None,
         });
+    }
+    if m.move_vertices.is_some() && m.set_vertices.is_some() {
+        diags.push(ValidationDiagnostic {
+            severity: DiagnosticSeverity::Error,
+            code: ErrorCode::InvalidParameters,
+            operation_index: op_idx,
+            message: format!(
+                "Modification for handle '{}' cannot specify both move_vertices and set_vertices.",
+                m.handle
+            ),
+            handle: Some(m.handle.clone()),
+            layer: None,
+        });
+    }
+    if let Some(moves) = &m.move_vertices {
+        if moves.is_empty() {
+            diags.push(ValidationDiagnostic {
+                severity: DiagnosticSeverity::Error,
+                code: ErrorCode::InvalidParameters,
+                operation_index: op_idx,
+                message: "move_vertices must not be empty when provided.".to_string(),
+                handle: Some(m.handle.clone()),
+                layer: None,
+            });
+        }
+        for (i, mv) in moves.iter().enumerate() {
+            validate_point(
+                Point3D::xy(mv.x, mv.y),
+                &format!("modify.move_vertices[{i}]"),
+                op_idx,
+                policy,
+                diags,
+            );
+            if let Some(b) = mv.bulge {
+                if !b.is_finite() {
+                    diags.push(ValidationDiagnostic {
+                        severity: DiagnosticSeverity::Error,
+                        code: ErrorCode::InvalidGeometry,
+                        operation_index: op_idx,
+                        message: format!("modify.move_vertices[{i}].bulge must be finite."),
+                        handle: Some(m.handle.clone()),
+                        layer: None,
+                    });
+                }
+            }
+        }
+    }
+    if let Some(verts) = &m.set_vertices {
+        if verts.len() < 2 || verts.len() > policy.max_polyline_vertices {
+            diags.push(ValidationDiagnostic {
+                severity: DiagnosticSeverity::Error,
+                code: ErrorCode::InvalidGeometry,
+                operation_index: op_idx,
+                message: format!(
+                    "modify.set_vertices requires 2..={} vertices (got {}).",
+                    policy.max_polyline_vertices,
+                    verts.len()
+                ),
+                handle: Some(m.handle.clone()),
+                layer: None,
+            });
+        }
+        for (i, v) in verts.iter().enumerate() {
+            validate_point(
+                Point3D::xy(v.x, v.y),
+                &format!("modify.set_vertices[{i}]"),
+                op_idx,
+                policy,
+                diags,
+            );
+            if !v.bulge.is_finite() {
+                diags.push(ValidationDiagnostic {
+                    severity: DiagnosticSeverity::Error,
+                    code: ErrorCode::InvalidGeometry,
+                    operation_index: op_idx,
+                    message: format!("modify.set_vertices[{i}].bulge must be finite."),
+                    handle: Some(m.handle.clone()),
+                    layer: None,
+                });
+            }
+        }
     }
     if let Some(delta) = m.translate {
         validate_point(delta, "modify.translate", op_idx, policy, diags);
@@ -911,6 +1373,119 @@ pub fn validate_operations(
                 }
                 for spline in splines {
                     validate_spline(spline, op_idx, policy, ctx, &mut diags);
+                }
+            }
+            CadOperation::CreateTexts { texts } => {
+                if texts.is_empty() || texts.len() > policy.max_entities_per_operation {
+                    diags.push(ValidationDiagnostic {
+                        severity: DiagnosticSeverity::Error,
+                        code: ErrorCode::InvalidParameters,
+                        operation_index: op_idx,
+                        message: format!(
+                            "create_texts requires 1..={} items (got {}).",
+                            policy.max_entities_per_operation,
+                            texts.len()
+                        ),
+                        handle: None,
+                        layer: None,
+                    });
+                }
+                for t in texts {
+                    validate_text(t, op_idx, policy, ctx, &mut diags);
+                }
+            }
+            CadOperation::CreateMTexts { mtexts } => {
+                if mtexts.is_empty() || mtexts.len() > policy.max_entities_per_operation {
+                    diags.push(ValidationDiagnostic {
+                        severity: DiagnosticSeverity::Error,
+                        code: ErrorCode::InvalidParameters,
+                        operation_index: op_idx,
+                        message: format!(
+                            "create_mtexts requires 1..={} items (got {}).",
+                            policy.max_entities_per_operation,
+                            mtexts.len()
+                        ),
+                        handle: None,
+                        layer: None,
+                    });
+                }
+                for t in mtexts {
+                    validate_mtext(t, op_idx, policy, ctx, &mut diags);
+                }
+            }
+            CadOperation::CreateHatches { hatches } => {
+                if hatches.is_empty() || hatches.len() > policy.max_entities_per_operation {
+                    diags.push(ValidationDiagnostic {
+                        severity: DiagnosticSeverity::Error,
+                        code: ErrorCode::InvalidParameters,
+                        operation_index: op_idx,
+                        message: format!(
+                            "create_hatches requires 1..={} items (got {}).",
+                            policy.max_entities_per_operation,
+                            hatches.len()
+                        ),
+                        handle: None,
+                        layer: None,
+                    });
+                }
+                for h in hatches {
+                    validate_hatch(h, op_idx, ctx, &mut diags);
+                }
+            }
+            CadOperation::CreateDimensions { dimensions } => {
+                if dimensions.is_empty() || dimensions.len() > policy.max_entities_per_operation {
+                    diags.push(ValidationDiagnostic {
+                        severity: DiagnosticSeverity::Error,
+                        code: ErrorCode::InvalidParameters,
+                        operation_index: op_idx,
+                        message: format!(
+                            "create_dimensions requires 1..={} items (got {}).",
+                            policy.max_entities_per_operation,
+                            dimensions.len()
+                        ),
+                        handle: None,
+                        layer: None,
+                    });
+                }
+                for d in dimensions {
+                    validate_dimension(d, op_idx, policy, ctx, &mut diags);
+                }
+            }
+            CadOperation::InsertBlocks { blocks } => {
+                if blocks.is_empty() || blocks.len() > policy.max_entities_per_operation {
+                    diags.push(ValidationDiagnostic {
+                        severity: DiagnosticSeverity::Error,
+                        code: ErrorCode::InvalidParameters,
+                        operation_index: op_idx,
+                        message: format!(
+                            "insert_blocks requires 1..={} items (got {}).",
+                            policy.max_entities_per_operation,
+                            blocks.len()
+                        ),
+                        handle: None,
+                        layer: None,
+                    });
+                }
+                for b in blocks {
+                    validate_block_insert(b, op_idx, policy, ctx, &mut diags);
+                }
+            }
+            CadOperation::ManageLayers { layers } => {
+                if layers.is_empty() || layers.len() > 50 {
+                    diags.push(ValidationDiagnostic {
+                        severity: DiagnosticSeverity::Error,
+                        code: ErrorCode::InvalidParameters,
+                        operation_index: op_idx,
+                        message: format!(
+                            "manage_layers requires 1..=50 layer mutations (got {}).",
+                            layers.len()
+                        ),
+                        handle: None,
+                        layer: None,
+                    });
+                }
+                for l in layers {
+                    validate_layer_mutation(l, op_idx, ctx, &mut diags);
                 }
             }
             CadOperation::ModifyEntities { modifications } => {

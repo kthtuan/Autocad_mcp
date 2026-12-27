@@ -398,7 +398,68 @@ pub fn tessellate_ellipse(
     pts
 }
 
-/// Compute tight (or exact analytical for circles/full ellipses) 3D bounding box for a CAD geometry primitive.
+/// Exact analytical 3D bounding box for any parametric conic arc
+/// `P(t) = center + u * cos(t) + v * sin(t)` over `t in [start_angle_rad, start_angle_rad + sweep]`.
+///
+/// Works identically for WCS/OCS circles, circular arcs (planar or tilted in 3D),
+/// full ellipses, elliptical arcs, and affine-transformed conics with zero sampling error.
+pub fn analytical_conic_arc_bounds(
+    center: Point3D,
+    u: Point3D,
+    v: Point3D,
+    start_angle_rad: f64,
+    sweep_rad: f64,
+) -> Option<BoundingBox3D> {
+    if !center.is_finite()
+        || !u.is_finite()
+        || !v.is_finite()
+        || !start_angle_rad.is_finite()
+        || !sweep_rad.is_finite()
+    {
+        return None;
+    }
+    if sweep_rad >= TAU - 1e-9 {
+        let hx = u.x.hypot(v.x);
+        let hy = u.y.hypot(v.y);
+        let hz = u.z.hypot(v.z);
+        return Some(BoundingBox3D {
+            min: Point3D::new(center.x - hx, center.y - hy, center.z - hz),
+            max: Point3D::new(center.x + hx, center.y + hy, center.z + hz),
+        });
+    }
+
+    let eval = |t: f64| {
+        let (st, ct) = t.sin_cos();
+        Point3D::new(
+            center.x + u.x * ct + v.x * st,
+            center.y + u.y * ct + v.y * st,
+            center.z + u.z * ct + v.z * st,
+        )
+    };
+
+    let mut pts = Vec::with_capacity(8);
+    pts.push(eval(start_angle_rad));
+    pts.push(eval(start_angle_rad + sweep_rad));
+
+    let s0 = start_angle_rad.rem_euclid(TAU);
+    for (ui, vi) in [(u.x, v.x), (u.y, v.y), (u.z, v.z)] {
+        if ui * ui + vi * vi <= 1e-24 {
+            continue;
+        }
+        let t_crit = vi.atan2(ui);
+        for cand in [t_crit, t_crit + PI] {
+            let rel = (cand.rem_euclid(TAU) - s0).rem_euclid(TAU);
+            if rel <= sweep_rad + 1e-9 {
+                pts.push(eval(cand));
+            }
+        }
+    }
+
+    BoundingBox3D::from_points(&pts)
+}
+
+/// Compute exact analytical 3D bounding box for CAD geometry primitives
+/// (using exact critical-angle extrema for circles, arcs, bulge polylines, and ellipses).
 pub fn compute_bounds(geometry: &EntityGeometry) -> Option<BoundingBox3D> {
     match geometry {
         EntityGeometry::Line { start, end } => BoundingBox3D::from_points(&[*start, *end]),
@@ -423,7 +484,17 @@ pub fn compute_bounds(geometry: &EntityGeometry) -> Option<BoundingBox3D> {
                     let pa = Point3D::new(va.x, va.y, *elevation);
                     let pb = Point3D::new(vb.x, vb.y, *elevation);
                     if let Some((ctr, r, sa, ea)) = bulge_arc_2d(pa, pb, va.bulge) {
-                        pts.extend(tessellate_arc(ctr, r, sa, ea, 24));
+                        let sweep = arc_sweep_angle(sa, ea);
+                        if let Some(bb) = analytical_conic_arc_bounds(
+                            ctr,
+                            Point3D::new(r, 0.0, 0.0),
+                            Point3D::new(0.0, r, 0.0),
+                            sa,
+                            sweep,
+                        ) {
+                            pts.push(bb.min);
+                            pts.push(bb.max);
+                        }
                     }
                 }
             }
@@ -434,16 +505,18 @@ pub fn compute_bounds(geometry: &EntityGeometry) -> Option<BoundingBox3D> {
             radius,
             normal,
         } => {
-            let n_len = (normal.x * normal.x + normal.y * normal.y + normal.z * normal.z).sqrt();
-            if n_len > 1e-12 && (normal.z / n_len).abs() >= 1.0 - 1e-6 {
-                Some(BoundingBox3D {
-                    min: Point3D::new(center.x - radius, center.y - radius, center.z),
-                    max: Point3D::new(center.x + radius, center.y + radius, center.z),
-                })
-            } else {
-                let pts = tessellate_circle_ocs(*center, *radius, *normal, 64);
-                BoundingBox3D::from_points(&pts)
-            }
+            let basis = ocs_basis(*normal);
+            let u = Point3D::new(
+                basis.x_axis.x * *radius,
+                basis.x_axis.y * *radius,
+                basis.x_axis.z * *radius,
+            );
+            let v = Point3D::new(
+                basis.y_axis.x * *radius,
+                basis.y_axis.y * *radius,
+                basis.y_axis.z * *radius,
+            );
+            analytical_conic_arc_bounds(*center, u, v, 0.0, TAU)
         }
         EntityGeometry::Arc {
             center,
@@ -452,20 +525,19 @@ pub fn compute_bounds(geometry: &EntityGeometry) -> Option<BoundingBox3D> {
             end_angle_rad,
             normal,
         } => {
-            let n_len = (normal.x * normal.x + normal.y * normal.y + normal.z * normal.z).sqrt();
-            let pts = if n_len > 1e-12 && (normal.z / n_len) >= 1.0 - 1e-6 {
-                tessellate_arc(*center, *radius, *start_angle_rad, *end_angle_rad, 32)
-            } else {
-                tessellate_arc_ocs(
-                    *center,
-                    *radius,
-                    *start_angle_rad,
-                    *end_angle_rad,
-                    *normal,
-                    48,
-                )
-            };
-            BoundingBox3D::from_points(&pts)
+            let basis = ocs_basis(*normal);
+            let u = Point3D::new(
+                basis.x_axis.x * *radius,
+                basis.x_axis.y * *radius,
+                basis.x_axis.z * *radius,
+            );
+            let v = Point3D::new(
+                basis.y_axis.x * *radius,
+                basis.y_axis.y * *radius,
+                basis.y_axis.z * *radius,
+            );
+            let sweep = arc_sweep_angle(*start_angle_rad, *end_angle_rad);
+            analytical_conic_arc_bounds(*center, u, v, *start_angle_rad, sweep)
         }
         EntityGeometry::Spline {
             control_points,
@@ -493,32 +565,41 @@ pub fn compute_bounds(geometry: &EntityGeometry) -> Option<BoundingBox3D> {
             end_angle_rad,
             normal,
         } => {
-            let tau = 2.0 * PI;
-            let raw_diff = (end_angle_rad - start_angle_rad).abs();
-            let is_full = raw_diff < 1e-9 || (raw_diff - tau).abs() < 1e-6;
-            if is_full {
-                let sign = if normal.z < 0.0 { -1.0 } else { 1.0 };
-                let ratio = radius_ratio.abs();
-                let min_x = -major_axis.y * ratio * sign;
-                let min_y = major_axis.x * ratio * sign;
-                let hx = major_axis.x.hypot(min_x);
-                let hy = major_axis.y.hypot(min_y);
-                Some(BoundingBox3D {
-                    min: Point3D::new(center.x - hx, center.y - hy, center.z),
-                    max: Point3D::new(center.x + hx, center.y + hy, center.z),
-                })
+            let maj_len = (major_axis.x * major_axis.x
+                + major_axis.y * major_axis.y
+                + major_axis.z * major_axis.z)
+                .sqrt();
+            let n_len = (normal.x * normal.x + normal.y * normal.y + normal.z * normal.z).sqrt();
+            let minor = if maj_len > 1e-12 && n_len > 1e-12 {
+                let nx = normal.x / n_len;
+                let ny = normal.y / n_len;
+                let nz = normal.z / n_len;
+                let cx = ny * major_axis.z - nz * major_axis.y;
+                let cy = nz * major_axis.x - nx * major_axis.z;
+                let cz = nx * major_axis.y - ny * major_axis.x;
+                let c_len = (cx * cx + cy * cy + cz * cz).sqrt();
+                let b = maj_len * radius_ratio.abs();
+                if c_len > 1e-12 {
+                    Point3D::new(cx / c_len * b, cy / c_len * b, cz / c_len * b)
+                } else {
+                    let sign = if nz < 0.0 { -1.0 } else { 1.0 };
+                    Point3D::new(
+                        -major_axis.y * radius_ratio.abs() * sign,
+                        major_axis.x * radius_ratio.abs() * sign,
+                        0.0,
+                    )
+                }
             } else {
-                let pts = tessellate_ellipse(
-                    *center,
-                    *major_axis,
-                    *radius_ratio,
-                    *start_angle_rad,
-                    *end_angle_rad,
-                    *normal,
-                    64,
-                );
-                BoundingBox3D::from_points(&pts)
-            }
+                Point3D::ORIGIN
+            };
+            let raw_diff = end_angle_rad - start_angle_rad;
+            let sweep = if raw_diff.abs() < 1e-9 || (raw_diff.abs() - TAU).abs() < 1e-6 {
+                TAU
+            } else {
+                let s = raw_diff.rem_euclid(TAU);
+                if s < 1e-6 { TAU } else { s }
+            };
+            analytical_conic_arc_bounds(*center, *major_axis, minor, *start_angle_rad, sweep)
         }
         EntityGeometry::Leader { vertices, .. } | EntityGeometry::Solid { vertices } => {
             BoundingBox3D::from_points(vertices)
@@ -584,5 +665,27 @@ mod tests {
     fn circle_metrics_match_pi() {
         assert!((circle_area(10.0) - 100.0 * PI).abs() < 1e-9);
         assert!((circle_circumference(10.0) - 20.0 * PI).abs() < 1e-9);
+    }
+
+    #[test]
+    fn analytical_arc_bounds_hit_exact_cardinal_peak_10_to_150_deg() {
+        // Regression test from PR #4 review: Arc r=1000 mm, 10..150 deg MUST reach Y=1000.0 exactly
+        // (9-point sampling previously missed Y=1000 by ~8.6 mm!).
+        let arc = EntityGeometry::Arc {
+            center: Point3D::ORIGIN,
+            radius: 1000.0,
+            start_angle_rad: 10.0_f64.to_radians(),
+            end_angle_rad: 150.0_f64.to_radians(),
+            normal: Point3D::new(0.0, 0.0, 1.0),
+        };
+        let bb = compute_bounds(&arc).expect("arc bounds");
+        assert!(
+            (bb.max.y - 1000.0).abs() < 1e-9,
+            "expected exact peak Y=1000.0, got {}",
+            bb.max.y
+        );
+        assert!((bb.max.x - 1000.0 * 10.0_f64.to_radians().cos()).abs() < 1e-9);
+        assert!((bb.min.x - 1000.0 * 150.0_f64.to_radians().cos()).abs() < 1e-9);
+        assert!((bb.min.y - 1000.0 * 10.0_f64.to_radians().sin()).abs() < 1e-9);
     }
 }

@@ -7,11 +7,12 @@ use crate::service::{
 };
 use planner::{ExecutionReport, OperationPlan};
 use project_schema::{
-    ArcSpec, AssignPersistentIdsResult, BlocksResult, BoundingBox3D, CadOperation, CircleSpec,
-    DrawingInfo, EntityModification, EntityQueryFilter, InspectBlockDefinitionResult,
-    InspectEntitiesResult, LayersResult, LineSpec, ListLayoutsResult, OpenDrawingsResult, Point3D,
-    PolylineSpec, QueryEntitiesResult, RemoteStatusResult, RollbackResult, SaveDrawingResult,
-    SelectionResult, SplineSpec, StructuredError,
+    ArcSpec, AssignPersistentIdsResult, BlockInsertSpec, BlocksResult, BoundingBox3D, CadOperation,
+    CaptureViewResult, CircleSpec, DimensionSpec, DrawingInfo, EntityModification,
+    EntityQueryFilter, HatchSpec, InspectBlockDefinitionResult, InspectEntitiesResult,
+    LayerMutationSpec, LayersResult, LineSpec, ListLayoutsResult, MTextSpec, OpenDrawingsResult,
+    Point3D, PolylineSpec, QueryEntitiesResult, RemoteStatusResult, RollbackResult,
+    SaveDrawingResult, SelectionResult, SplineSpec, StructuredError, TextSpec,
 };
 use rmcp::{
     handler::server::{
@@ -307,6 +308,103 @@ pub struct SaveDrawingArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct CreateTextsArgs {
+    #[serde(default)]
+    pub drawing_token: Option<String>,
+    /// 1..=500 single-line DBText specs (reusing existing drawing TextStyles).
+    pub texts: Vec<TextSpec>,
+    #[serde(default)]
+    pub dry_run: bool,
+    #[serde(default)]
+    pub confirm_high_risk: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct CreateMTextsArgs {
+    #[serde(default)]
+    pub drawing_token: Option<String>,
+    /// 1..=500 multi-line MText specs (reusing existing drawing TextStyles).
+    pub mtexts: Vec<MTextSpec>,
+    #[serde(default)]
+    pub dry_run: bool,
+    #[serde(default)]
+    pub confirm_high_risk: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct CreateHatchesArgs {
+    #[serde(default)]
+    pub drawing_token: Option<String>,
+    /// 1..=500 Hatch specs with pattern, scale, angle, outer/island boundary handles, and associative flag.
+    pub hatches: Vec<HatchSpec>,
+    #[serde(default)]
+    pub dry_run: bool,
+    #[serde(default)]
+    pub confirm_high_risk: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct CreateDimensionsArgs {
+    #[serde(default)]
+    pub drawing_token: Option<String>,
+    /// 1..=500 linear or aligned Dimension specs reusing existing drawing DimStyle.
+    pub dimensions: Vec<DimensionSpec>,
+    #[serde(default)]
+    pub dry_run: bool,
+    #[serde(default)]
+    pub confirm_high_risk: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct InsertBlocksArgs {
+    #[serde(default)]
+    pub drawing_token: Option<String>,
+    /// 1..=500 BlockReference insertion specs referencing existing block definitions.
+    pub blocks: Vec<BlockInsertSpec>,
+    #[serde(default)]
+    pub dry_run: bool,
+    #[serde(default)]
+    pub confirm_high_risk: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ManageLayersArgs {
+    #[serde(default)]
+    pub drawing_token: Option<String>,
+    /// 1..=50 scoped layer create/modify operations (Xref layers are forbidden; rollback-capable).
+    pub layers: Vec<LayerMutationSpec>,
+    #[serde(default)]
+    pub dry_run: bool,
+    #[serde(default)]
+    pub confirm_high_risk: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct CaptureViewArgs {
+    /// Target `.png` path where AutoCAD will write the captured view image.
+    pub output_path: String,
+    /// Optional 2D WCS bounding window to capture; omit to capture current extents.
+    #[serde(default)]
+    pub window: Option<BoundingBox3D>,
+    /// Optional layout name (defaults to active layout, e.g. `"Model"`).
+    #[serde(default)]
+    pub layout_name: Option<String>,
+    /// Target image width in pixels (default 1600).
+    #[serde(default = "default_capture_width")]
+    pub width_px: u32,
+    /// Target image height in pixels (default 1200).
+    #[serde(default = "default_capture_height")]
+    pub height_px: u32,
+}
+
+fn default_capture_width() -> u32 {
+    1600
+}
+fn default_capture_height() -> u32 {
+    1200
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct ComputeGeometryOpArgs {
     /// Deterministic CAD geometry calculation (offset, trim, extend, split, join).
     #[serde(flatten)]
@@ -510,7 +608,7 @@ impl AutoCadMcpServer {
 
     #[tool(
         name = "modify_entities",
-        description = "Modify existing entities by DWG handle (layer, color, translate, rotate_z, scale, circle radius). Refuses locked layers and Xrefs."
+        description = "Modify existing entities by DWG handle (layer, color, translate, rotate_z, scale, circle radius, closed flag, text_content, and in-place Polyline move_vertices/set_vertices preserving Handle, XDATA, and KTS_DATA_ID). Refuses locked layers and Xrefs."
     )]
     async fn modify_entities(
         &self,
@@ -810,6 +908,147 @@ impl AutoCadMcpServer {
     ) -> Result<Json<SaveDrawingResult>, ErrorData> {
         self.service
             .save_drawing(args.save_as_path, args.confirm_overwrite_source)
+            .await
+            .map(Json)
+            .map_err(to_mcp_error)
+    }
+
+    #[tool(
+        name = "create_texts",
+        description = "Create 1..=500 single-line DBText entities with style, height, rotation, alignment, and layer via the validated transactional pipeline (supports dry_run and rollback)."
+    )]
+    async fn create_texts(
+        &self,
+        Parameters(args): Parameters<CreateTextsArgs>,
+    ) -> Result<Json<DirectMutationOutcome>, ErrorData> {
+        self.service
+            .create_texts(
+                args.drawing_token,
+                args.texts,
+                args.dry_run,
+                args.confirm_high_risk,
+            )
+            .await
+            .map(Json)
+            .map_err(to_mcp_error)
+    }
+
+    #[tool(
+        name = "create_mtexts",
+        description = "Create 1..=500 multi-line MText entities with style, height, width, rotation, attachment, and layer via the validated transactional pipeline."
+    )]
+    async fn create_mtexts(
+        &self,
+        Parameters(args): Parameters<CreateMTextsArgs>,
+    ) -> Result<Json<DirectMutationOutcome>, ErrorData> {
+        self.service
+            .create_mtexts(
+                args.drawing_token,
+                args.mtexts,
+                args.dry_run,
+                args.confirm_high_risk,
+            )
+            .await
+            .map(Json)
+            .map_err(to_mcp_error)
+    }
+
+    #[tool(
+        name = "create_hatches",
+        description = "Create 1..=500 Hatch entities with pattern, scale, angle, outer/island boundary handles, and associative flag via the validated transactional pipeline."
+    )]
+    async fn create_hatches(
+        &self,
+        Parameters(args): Parameters<CreateHatchesArgs>,
+    ) -> Result<Json<DirectMutationOutcome>, ErrorData> {
+        self.service
+            .create_hatches(
+                args.drawing_token,
+                args.hatches,
+                args.dry_run,
+                args.confirm_high_risk,
+            )
+            .await
+            .map(Json)
+            .map_err(to_mcp_error)
+    }
+
+    #[tool(
+        name = "create_dimensions",
+        description = "Create 1..=500 linear or aligned Dimension entities reusing existing drawing DimStyles and deriving measurements from WCS geometry."
+    )]
+    async fn create_dimensions(
+        &self,
+        Parameters(args): Parameters<CreateDimensionsArgs>,
+    ) -> Result<Json<DirectMutationOutcome>, ErrorData> {
+        self.service
+            .create_dimensions(
+                args.drawing_token,
+                args.dimensions,
+                args.dry_run,
+                args.confirm_high_risk,
+            )
+            .await
+            .map(Json)
+            .map_err(to_mcp_error)
+    }
+
+    #[tool(
+        name = "insert_blocks",
+        description = "Insert 1..=500 BlockReference instances from existing block definitions with insertion point, scale, rotation, attributes, and layer."
+    )]
+    async fn insert_blocks(
+        &self,
+        Parameters(args): Parameters<InsertBlocksArgs>,
+    ) -> Result<Json<DirectMutationOutcome>, ErrorData> {
+        self.service
+            .insert_blocks(
+                args.drawing_token,
+                args.blocks,
+                args.dry_run,
+                args.confirm_high_risk,
+            )
+            .await
+            .map(Json)
+            .map_err(to_mcp_error)
+    }
+
+    #[tool(
+        name = "manage_layers",
+        description = "Create or modify specific non-Xref AutoCAD layers (color, linetype, lineweight, on/off, frozen, locked, plottable) inside a rollback-capable transaction."
+    )]
+    async fn manage_layers(
+        &self,
+        Parameters(args): Parameters<ManageLayersArgs>,
+    ) -> Result<Json<DirectMutationOutcome>, ErrorData> {
+        self.service
+            .manage_layers(
+                args.drawing_token,
+                args.layers,
+                args.dry_run,
+                args.confirm_high_risk,
+            )
+            .await
+            .map(Json)
+            .map_err(to_mcp_error)
+    }
+
+    #[tool(
+        name = "capture_view",
+        description = "Export a direct PNG visual verification capture of a WCS window or drawing extents via native AutoCAD .NET plotting (read-only, zero command-line execution)."
+    )]
+    async fn capture_view(
+        &self,
+        Parameters(args): Parameters<CaptureViewArgs>,
+    ) -> Result<Json<CaptureViewResult>, ErrorData> {
+        self.service
+            .capture_view(
+                args.output_path,
+                args.window,
+                args.layout_name,
+                args.width_px,
+                args.height_px,
+            )
             .await
             .map(Json)
             .map_err(to_mcp_error)
