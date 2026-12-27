@@ -1,0 +1,20 @@
+# Rust
+/target
+Cargo.lock
+
+# .NET / C#
+**/bin/
+**/obj/
+**/*.user
+**/*.suo
+Directory.Build.props.user
+.vs/
+
+# Logs & runtime
+*.log
+.mcp-autocad/
+
+# OS & editors
+.DS_Store
+Thumbs.db
+*.tmp

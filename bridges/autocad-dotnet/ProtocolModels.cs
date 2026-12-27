@@ -1,0 +1,375 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
+
+namespace KtsData.AutoCadMcp.Bridge;
+
+public static class ProtocolJson
+{
+    public const uint ProtocolVersion = 1;
+    public const int MaxFrameBytes = 32 * 1024 * 1024;
+    public const string BridgeVersion = "0.1.0";
+
+    public static readonly JsonSerializerOptions Options = new()
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower,
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+        WriteIndented = false,
+        NumberHandling = JsonNumberHandling.Strict
+    };
+}
+
+public sealed class BridgeRequest
+{
+    [JsonPropertyName("protocol_version")]
+    public uint ProtocolVersion { get; set; }
+
+    [JsonPropertyName("request_id")]
+    public string RequestId { get; set; } = string.Empty;
+
+    [JsonPropertyName("method")]
+    public string Method { get; set; } = string.Empty;
+
+    [JsonPropertyName("timeout_ms")]
+    public ulong TimeoutMs { get; set; } = 15000;
+
+    [JsonPropertyName("params")]
+    public JsonElement Params { get; set; }
+}
+
+public sealed class BridgeResponse
+{
+    [JsonPropertyName("protocol_version")]
+    public uint ProtocolVersion { get; set; } = ProtocolJson.ProtocolVersion;
+
+    [JsonPropertyName("request_id")]
+    public string RequestId { get; set; } = string.Empty;
+
+    [JsonPropertyName("ok")]
+    public bool Ok { get; set; }
+
+    [JsonPropertyName("result")]
+    public object? Result { get; set; }
+
+    [JsonPropertyName("error")]
+    public StructuredError? Error { get; set; }
+
+    [JsonPropertyName("duration_ms")]
+    public ulong DurationMs { get; set; }
+}
+
+public sealed class StructuredError
+{
+    [JsonPropertyName("code")]
+    public string Code { get; set; } = "INTERNAL_ERROR";
+
+    [JsonPropertyName("message")]
+    public string Message { get; set; } = string.Empty;
+
+    [JsonPropertyName("handle")]
+    public string? Handle { get; set; }
+
+    [JsonPropertyName("layer")]
+    public string? Layer { get; set; }
+
+    [JsonPropertyName("details")]
+    public object? Details { get; set; }
+
+    public static StructuredError Create(string code, string message, string? handle = null, string? layer = null) =>
+        new() { Code = code, Message = message, Handle = handle, Layer = layer };
+}
+
+public sealed class BridgeException : Exception
+{
+    public StructuredError Structured { get; }
+
+    public BridgeException(string code, string message, string? handle = null, string? layer = null)
+        : base(message)
+    {
+        Structured = StructuredError.Create(code, message, handle, layer);
+    }
+}
+
+public sealed class Point3DDto
+{
+    [JsonPropertyName("x")]
+    public double X { get; set; }
+
+    [JsonPropertyName("y")]
+    public double Y { get; set; }
+
+    [JsonPropertyName("z")]
+    public double Z { get; set; }
+}
+
+public sealed class PolylineVertexDto
+{
+    [JsonPropertyName("x")]
+    public double X { get; set; }
+
+    [JsonPropertyName("y")]
+    public double Y { get; set; }
+
+    [JsonPropertyName("bulge")]
+    public double Bulge { get; set; }
+
+    [JsonPropertyName("start_width")]
+    public double? StartWidth { get; set; }
+
+    [JsonPropertyName("end_width")]
+    public double? EndWidth { get; set; }
+}
+
+public sealed class BoundingBox3DDto
+{
+    [JsonPropertyName("min")]
+    public Point3DDto Min { get; set; } = new();
+
+    [JsonPropertyName("max")]
+    public Point3DDto Max { get; set; } = new();
+}
+
+public sealed class CoordinateSystemDto
+{
+    [JsonPropertyName("kind")]
+    public string Kind { get; set; } = "wcs";
+
+    [JsonPropertyName("origin")]
+    public Point3DDto Origin { get; set; } = new();
+
+    [JsonPropertyName("x_axis")]
+    public Point3DDto XAxis { get; set; } = new() { X = 1 };
+
+    [JsonPropertyName("y_axis")]
+    public Point3DDto YAxis { get; set; } = new() { Y = 1 };
+
+    [JsonPropertyName("z_axis")]
+    public Point3DDto ZAxis { get; set; } = new() { Z = 1 };
+}
+
+public sealed class CadEntityDto
+{
+    [JsonPropertyName("handle")]
+    public string Handle { get; set; } = string.Empty;
+
+    [JsonPropertyName("persistent_id")]
+    public string? PersistentId { get; set; }
+
+    [JsonPropertyName("entity_type")]
+    public object EntityType { get; set; } = "line";
+
+    [JsonPropertyName("layer")]
+    public string Layer { get; set; } = "0";
+
+    [JsonPropertyName("color_index")]
+    public int? ColorIndex { get; set; }
+
+    [JsonPropertyName("linetype")]
+    public string? Linetype { get; set; }
+
+    [JsonPropertyName("lineweight")]
+    public int? Lineweight { get; set; }
+
+    [JsonPropertyName("space")]
+    public string Space { get; set; } = "model_space";
+
+    [JsonPropertyName("is_from_xref")]
+    public bool IsFromXref { get; set; }
+
+    [JsonPropertyName("is_on_locked_layer")]
+    public bool IsOnLockedLayer { get; set; }
+
+    [JsonPropertyName("bounds")]
+    public BoundingBox3DDto? Bounds { get; set; }
+
+    [JsonPropertyName("geometry")]
+    public Dictionary<string, object?> Geometry { get; set; } = new();
+
+    [JsonPropertyName("metadata")]
+    public Dictionary<string, object?> Metadata { get; set; } = new();
+}
+
+public sealed class LayerInfoDto
+{
+    [JsonPropertyName("name")]
+    public string Name { get; set; } = string.Empty;
+
+    [JsonPropertyName("color_index")]
+    public int ColorIndex { get; set; }
+
+    [JsonPropertyName("linetype")]
+    public string Linetype { get; set; } = "Continuous";
+
+    [JsonPropertyName("lineweight")]
+    public int Lineweight { get; set; }
+
+    [JsonPropertyName("is_off")]
+    public bool IsOff { get; set; }
+
+    [JsonPropertyName("is_frozen")]
+    public bool IsFrozen { get; set; }
+
+    [JsonPropertyName("is_locked")]
+    public bool IsLocked { get; set; }
+
+    [JsonPropertyName("is_plottable")]
+    public bool IsPlottable { get; set; }
+
+    [JsonPropertyName("is_xref_dependent")]
+    public bool IsXrefDependent { get; set; }
+
+    [JsonPropertyName("entity_count")]
+    public ulong EntityCount { get; set; }
+}
+
+public sealed class BlockInfoDto
+{
+    [JsonPropertyName("name")]
+    public string Name { get; set; } = string.Empty;
+
+    [JsonPropertyName("handle")]
+    public string Handle { get; set; } = string.Empty;
+
+    [JsonPropertyName("is_anonymous")]
+    public bool IsAnonymous { get; set; }
+
+    [JsonPropertyName("is_layout")]
+    public bool IsLayout { get; set; }
+
+    [JsonPropertyName("is_from_xref")]
+    public bool IsFromXref { get; set; }
+
+    [JsonPropertyName("is_dynamic")]
+    public bool IsDynamic { get; set; }
+
+    [JsonPropertyName("entity_count")]
+    public ulong EntityCount { get; set; }
+
+    [JsonPropertyName("reference_count")]
+    public ulong ReferenceCount { get; set; }
+
+    [JsonPropertyName("attribute_tags")]
+    public List<string> AttributeTags { get; set; } = new();
+
+    [JsonPropertyName("nested_block_names")]
+    public List<string> NestedBlockNames { get; set; } = new();
+}
+
+public sealed class DrawingInfoDto
+{
+    [JsonPropertyName("drawing_id")]
+    public string DrawingId { get; set; } = string.Empty;
+
+    [JsonPropertyName("drawing_token")]
+    public string DrawingToken { get; set; } = string.Empty;
+
+    [JsonPropertyName("name")]
+    public string Name { get; set; } = string.Empty;
+
+    [JsonPropertyName("path")]
+    public string? Path { get; set; }
+
+    [JsonPropertyName("is_active")]
+    public bool IsActive { get; set; }
+
+    [JsonPropertyName("is_read_only")]
+    public bool IsReadOnly { get; set; }
+
+    [JsonPropertyName("is_modified")]
+    public bool IsModified { get; set; }
+
+    [JsonPropertyName("units")]
+    public string Units { get; set; } = "millimeters";
+
+    [JsonPropertyName("active_space")]
+    public string ActiveSpace { get; set; } = "model_space";
+
+    [JsonPropertyName("model_space_entity_count")]
+    public ulong ModelSpaceEntityCount { get; set; }
+
+    [JsonPropertyName("layer_count")]
+    public ulong LayerCount { get; set; }
+
+    [JsonPropertyName("block_count")]
+    public ulong BlockCount { get; set; }
+
+    [JsonPropertyName("extents")]
+    public BoundingBox3DDto? Extents { get; set; }
+
+    [JsonPropertyName("ucs")]
+    public CoordinateSystemDto Ucs { get; set; } = new();
+
+    [JsonPropertyName("revision")]
+    public ulong Revision { get; set; }
+}
+
+public sealed class ExecuteBatchParamsDto
+{
+    [JsonPropertyName("execution_id")]
+    public string ExecutionId { get; set; } = string.Empty;
+
+    [JsonPropertyName("drawing_token")]
+    public string DrawingToken { get; set; } = string.Empty;
+
+    [JsonPropertyName("operations")]
+    public List<JsonElement> Operations { get; set; } = new();
+}
+
+public sealed class ExecuteBatchResultDto
+{
+    [JsonPropertyName("execution_id")]
+    public string ExecutionId { get; set; } = string.Empty;
+
+    [JsonPropertyName("drawing_token_before")]
+    public string DrawingTokenBefore { get; set; } = string.Empty;
+
+    [JsonPropertyName("drawing_token_after")]
+    public string DrawingTokenAfter { get; set; } = string.Empty;
+
+    [JsonPropertyName("created_handles")]
+    public List<string> CreatedHandles { get; set; } = new();
+
+    [JsonPropertyName("modified_handles")]
+    public List<string> ModifiedHandles { get; set; } = new();
+
+    [JsonPropertyName("deleted_handles")]
+    public List<string> DeletedHandles { get; set; } = new();
+
+    [JsonPropertyName("transaction_committed")]
+    public bool TransactionCommitted { get; set; }
+
+    [JsonPropertyName("rollback_available")]
+    public bool RollbackAvailable { get; set; }
+}
+
+public sealed class RollbackParamsDto
+{
+    [JsonPropertyName("execution_id")]
+    public string ExecutionId { get; set; } = string.Empty;
+
+    [JsonPropertyName("drawing_token")]
+    public string? DrawingToken { get; set; }
+}
+
+public sealed class RollbackResultDto
+{
+    [JsonPropertyName("execution_id")]
+    public string ExecutionId { get; set; } = string.Empty;
+
+    [JsonPropertyName("rolled_back")]
+    public bool RolledBack { get; set; }
+
+    [JsonPropertyName("erased_created_handles")]
+    public List<string> ErasedCreatedHandles { get; set; } = new();
+
+    [JsonPropertyName("restored_modified_handles")]
+    public List<string> RestoredModifiedHandles { get; set; } = new();
+
+    [JsonPropertyName("restored_deleted_handles")]
+    public List<string> RestoredDeletedHandles { get; set; } = new();
+
+    [JsonPropertyName("drawing_token_after")]
+    public string DrawingTokenAfter { get; set; } = string.Empty;
+
+    [JsonPropertyName("verified")]
+    public bool Verified { get; set; }
+}

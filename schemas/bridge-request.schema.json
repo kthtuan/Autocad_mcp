@@ -1,0 +1,32 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "BridgeRequest",
+  "description": "Outbound IPC request from Rust MCP Server to C# AutoCAD Bridge.",
+  "type": "object",
+  "properties": {
+    "method": {
+      "type": "string"
+    },
+    "params": true,
+    "protocol_version": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "request_id": {
+      "type": "string"
+    },
+    "timeout_ms": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    }
+  },
+  "required": [
+    "protocol_version",
+    "request_id",
+    "method",
+    "timeout_ms",
+    "params"
+  ]
+}

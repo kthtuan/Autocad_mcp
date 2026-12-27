@@ -1,0 +1,31 @@
+{
+  "description": "Draft a 4000x3000 mm schematic room perimeter and center reference circle",
+  "operations": [
+    {
+      "op": "create_polylines",
+      "polylines": [
+        {
+          "vertices": [
+            { "x": 0.0, "y": 0.0, "bulge": 0.0 },
+            { "x": 4000.0, "y": 0.0, "bulge": 0.0 },
+            { "x": 4000.0, "y": 3000.0, "bulge": 0.0 },
+            { "x": 0.0, "y": 3000.0, "bulge": 0.0 }
+          ],
+          "closed": true,
+          "elevation": 0.0,
+          "layer": "A-WALL"
+        }
+      ]
+    },
+    {
+      "op": "create_circles",
+      "circles": [
+        {
+          "center": { "x": 2000.0, "y": 1500.0, "z": 0.0 },
+          "radius": 300.0,
+          "layer": "A-ANNO"
+        }
+      ]
+    }
+  ]
+}

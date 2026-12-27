@@ -1,0 +1,98 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "BridgeResponse",
+  "description": "Inbound IPC response from C# AutoCAD Bridge to Rust MCP Server.",
+  "type": "object",
+  "properties": {
+    "duration_ms": {
+      "type": "integer",
+      "format": "uint64",
+      "default": 0,
+      "minimum": 0
+    },
+    "error": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/StructuredError"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "ok": {
+      "type": "boolean"
+    },
+    "protocol_version": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "request_id": {
+      "type": "string"
+    },
+    "result": true
+  },
+  "required": [
+    "protocol_version",
+    "request_id",
+    "ok"
+  ],
+  "$defs": {
+    "ErrorCode": {
+      "description": "Machine-readable error codes shared between Rust Core and the C# AutoCAD Bridge.",
+      "type": "string",
+      "enum": [
+        "BRIDGE_OFFLINE",
+        "PROTOCOL_MISMATCH",
+        "NO_ACTIVE_DRAWING",
+        "DRAWING_NOT_FOUND",
+        "DRAWING_TOKEN_MISMATCH",
+        "LAYER_LOCKED",
+        "LAYER_FROZEN",
+        "XREF_READ_ONLY",
+        "HANDLE_NOT_FOUND",
+        "INVALID_GEOMETRY",
+        "INVALID_PARAMETERS",
+        "PERMISSION_DENIED",
+        "PLAN_NOT_FOUND",
+        "PLAN_ALREADY_EXECUTED",
+        "EXECUTION_NOT_FOUND",
+        "TIMEOUT",
+        "TRANSACTION_FAILED",
+        "VERIFICATION_FAILED",
+        "ROLLBACK_FAILED",
+        "INTERNAL_ERROR"
+      ]
+    },
+    "StructuredError": {
+      "description": "Structured error payload returned across IPC and MCP tool responses.",
+      "type": "object",
+      "properties": {
+        "code": {
+          "$ref": "#/$defs/ErrorCode"
+        },
+        "details": true,
+        "handle": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "layer": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "message": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "code",
+        "message"
+      ]
+    }
+  }
+}

@@ -1,0 +1,16 @@
+[package]
+name = "planner"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+chrono.workspace = true
+geometry-core = { path = "../geometry-core" }
+project-schema = { path = "../project-schema" }
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+validation = { path = "../validation" }

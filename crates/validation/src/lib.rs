@@ -1,0 +1,806 @@
+//! Safety guardrails, CAD parameter validation, locked-layer/Xref enforcement,
+//! and batch policy checks for `MCP_AutoCAD`.
+
+use geometry_core::{distance_3d, DEFAULT_EPSILON};
+use project_schema::{
+    CadEntity, CadOperation, CircleSpec, EntityModification, ErrorCode, LayerInfo, LineSpec,
+    PermissionMode, Point3D, PolylineSpec, StructuredError,
+};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+
+/// Configurable safety limits enforced before any AutoCAD mutation.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ValidationPolicy {
+    pub max_operations_per_plan: usize,
+    pub max_entities_per_operation: usize,
+    pub max_abs_coordinate: f64,
+    pub large_coordinate_warning: f64,
+    pub min_line_length: f64,
+    pub min_circle_radius: f64,
+    pub max_polyline_vertices: usize,
+    pub permission_mode: PermissionMode,
+}
+
+impl Default for ValidationPolicy {
+    fn default() -> Self {
+        Self {
+            max_operations_per_plan: 64,
+            max_entities_per_operation: 500,
+            max_abs_coordinate: 1e9,
+            large_coordinate_warning: 1e6,
+            min_line_length: 1e-4,
+            min_circle_radius: 1e-4,
+            max_polyline_vertices: 2048,
+            permission_mode: PermissionMode::ReadWrite,
+        }
+    }
+}
+
+/// Severity of a validation finding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DiagnosticSeverity {
+    Error,
+    Warning,
+}
+
+/// Individual validation diagnostic tied to an operation index or entity handle.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ValidationDiagnostic {
+    pub severity: DiagnosticSeverity,
+    pub code: ErrorCode,
+    pub operation_index: usize,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer: Option<String>,
+}
+
+/// Aggregated validation report returned by `validate_operations` and `plan_operations`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ValidationReport {
+    pub valid: bool,
+    pub error_count: usize,
+    pub warning_count: usize,
+    pub diagnostics: Vec<ValidationDiagnostic>,
+}
+
+impl ValidationReport {
+    pub fn from_diagnostics(diagnostics: Vec<ValidationDiagnostic>) -> Self {
+        let error_count = diagnostics
+            .iter()
+            .filter(|d| d.severity == DiagnosticSeverity::Error)
+            .count();
+        let warning_count = diagnostics
+            .iter()
+            .filter(|d| d.severity == DiagnosticSeverity::Warning)
+            .count();
+        Self {
+            valid: error_count == 0,
+            error_count,
+            warning_count,
+            diagnostics,
+        }
+    }
+
+    pub fn first_error(&self) -> Option<StructuredError> {
+        self.diagnostics
+            .iter()
+            .find(|d| d.severity == DiagnosticSeverity::Error)
+            .map(|d| {
+                let mut err = StructuredError::new(d.code, d.message.clone());
+                if let Some(h) = &d.handle {
+                    err = err.with_handle(h.clone());
+                }
+                if let Some(l) = &d.layer {
+                    err = err.with_layer(l.clone());
+                }
+                err
+            })
+    }
+}
+
+/// Live drawing context used to verify layer locks, frozen layers, and Xref safety.
+#[derive(Debug, Clone, Default)]
+pub struct LiveValidationContext {
+    pub layers: HashMap<String, LayerInfo>,
+    pub target_entities: HashMap<String, CadEntity>,
+}
+
+fn validate_point(
+    pt: Point3D,
+    label: &str,
+    op_idx: usize,
+    policy: &ValidationPolicy,
+    diags: &mut Vec<ValidationDiagnostic>,
+) {
+    if !pt.is_finite() {
+        diags.push(ValidationDiagnostic {
+            severity: DiagnosticSeverity::Error,
+            code: ErrorCode::InvalidGeometry,
+            operation_index: op_idx,
+            message: format!("{label} contains non-finite coordinate (NaN/Infinity)."),
+            handle: None,
+            layer: None,
+        });
+        return;
+    }
+    let max_c = pt.x.abs().max(pt.y.abs()).max(pt.z.abs());
+    if max_c > policy.max_abs_coordinate {
+        diags.push(ValidationDiagnostic {
+            severity: DiagnosticSeverity::Error,
+            code: ErrorCode::InvalidGeometry,
+            operation_index: op_idx,
+            message: format!(
+                "{label} magnitude ({max_c:.3}) exceeds hard coordinate limit ({:.0}).",
+                policy.max_abs_coordinate
+            ),
+            handle: None,
+            layer: None,
+        });
+    } else if max_c > policy.large_coordinate_warning {
+        diags.push(ValidationDiagnostic {
+            severity: DiagnosticSeverity::Warning,
+            code: ErrorCode::InvalidGeometry,
+            operation_index: op_idx,
+            message: format!(
+                "{label} uses large coordinates ({max_c:.3}); verify WCS/UCS precision."
+            ),
+            handle: None,
+            layer: None,
+        });
+    }
+}
+
+fn validate_color_index(
+    color: Option<i32>,
+    op_idx: usize,
+    diags: &mut Vec<ValidationDiagnostic>,
+) {
+    if let Some(aci) = color {
+        if !(0..=256).contains(&aci) {
+            diags.push(ValidationDiagnostic {
+                severity: DiagnosticSeverity::Error,
+                code: ErrorCode::InvalidParameters,
+                operation_index: op_idx,
+                message: format!("ACI color_index {aci} must be between 0 (ByBlock) and 256 (ByLayer)."),
+                handle: None,
+                layer: None,
+            });
+        }
+    }
+}
+
+fn validate_layer_name(
+    layer: Option<&str>,
+    op_idx: usize,
+    ctx: Option<&LiveValidationContext>,
+    diags: &mut Vec<ValidationDiagnostic>,
+) {
+    let Some(name) = layer else {
+        return;
+    };
+    let trimmed = name.trim();
+    let invalid_chars = ['<', '>', '/', '\\', '"', ':', ';', '?', '*', '|', '=', '`'];
+    if trimmed.is_empty()
+        || trimmed.len() > 255
+        || trimmed.chars().any(|c| c.is_control() || invalid_chars.contains(&c))
+    {
+        diags.push(ValidationDiagnostic {
+            severity: DiagnosticSeverity::Error,
+            code: ErrorCode::InvalidParameters,
+            operation_index: op_idx,
+            message: format!("Invalid AutoCAD layer name '{name}'."),
+            handle: None,
+            layer: Some(name.to_string()),
+        });
+        return;
+    }
+
+    if let Some(live) = ctx {
+        if let Some(info) = live.layers.get(&trimmed.to_lowercase()) {
+            if info.is_locked {
+                diags.push(ValidationDiagnostic {
+                    severity: DiagnosticSeverity::Error,
+                    code: ErrorCode::LayerLocked,
+                    operation_index: op_idx,
+                    message: format!("Target layer '{}' is locked and cannot be modified.", info.name),
+                    handle: None,
+                    layer: Some(info.name.clone()),
+                });
+            }
+            if info.is_frozen {
+                diags.push(ValidationDiagnostic {
+                    severity: DiagnosticSeverity::Warning,
+                    code: ErrorCode::LayerFrozen,
+                    operation_index: op_idx,
+                    message: format!("Target layer '{}' is currently frozen.", info.name),
+                    handle: None,
+                    layer: Some(info.name.clone()),
+                });
+            }
+            if info.is_xref_dependent {
+                diags.push(ValidationDiagnostic {
+                    severity: DiagnosticSeverity::Error,
+                    code: ErrorCode::XrefReadOnly,
+                    operation_index: op_idx,
+                    message: format!("Target layer '{}' belongs to an Xref and is read-only.", info.name),
+                    handle: None,
+                    layer: Some(info.name.clone()),
+                });
+            }
+        }
+    }
+}
+
+fn validate_handle_format(handle: &str, op_idx: usize, diags: &mut Vec<ValidationDiagnostic>) -> bool {
+    let valid = !handle.is_empty()
+        && handle.len() <= 16
+        && handle.chars().all(|c| c.is_ascii_hexdigit());
+    if !valid {
+        diags.push(ValidationDiagnostic {
+            severity: DiagnosticSeverity::Error,
+            code: ErrorCode::InvalidParameters,
+            operation_index: op_idx,
+            message: format!("Invalid DWG hexadecimal handle '{handle}'."),
+            handle: Some(handle.to_string()),
+            layer: None,
+        });
+    }
+    valid
+}
+
+fn check_live_entity_mutable(
+    handle: &str,
+    op_idx: usize,
+    ctx: Option<&LiveValidationContext>,
+    diags: &mut Vec<ValidationDiagnostic>,
+) {
+    let Some(live) = ctx else {
+        return;
+    };
+    let key = handle.to_uppercase();
+    match live.target_entities.get(&key) {
+        None => {
+            diags.push(ValidationDiagnostic {
+                severity: DiagnosticSeverity::Error,
+                code: ErrorCode::HandleNotFound,
+                operation_index: op_idx,
+                message: format!("Entity handle '{handle}' was not found in the active drawing."),
+                handle: Some(handle.to_string()),
+                layer: None,
+            });
+        }
+        Some(entity) => {
+            if entity.is_from_xref {
+                diags.push(ValidationDiagnostic {
+                    severity: DiagnosticSeverity::Error,
+                    code: ErrorCode::XrefReadOnly,
+                    operation_index: op_idx,
+                    message: format!(
+                        "Entity '{handle}' belongs to an external reference (Xref) and cannot be modified."
+                    ),
+                    handle: Some(handle.to_string()),
+                    layer: Some(entity.layer.clone()),
+                });
+            }
+            let layer_locked = entity.is_on_locked_layer
+                || live
+                    .layers
+                    .get(&entity.layer.to_lowercase())
+                    .is_some_and(|l| l.is_locked);
+            if layer_locked {
+                diags.push(ValidationDiagnostic {
+                    severity: DiagnosticSeverity::Error,
+                    code: ErrorCode::LayerLocked,
+                    operation_index: op_idx,
+                    message: format!(
+                        "Entity '{handle}' is on locked layer '{}' and cannot be modified or deleted.",
+                        entity.layer
+                    ),
+                    handle: Some(handle.to_string()),
+                    layer: Some(entity.layer.clone()),
+                });
+            }
+        }
+    }
+}
+
+fn validate_line(
+    line: &LineSpec,
+    op_idx: usize,
+    policy: &ValidationPolicy,
+    ctx: Option<&LiveValidationContext>,
+    diags: &mut Vec<ValidationDiagnostic>,
+) {
+    validate_point(line.start, "line.start", op_idx, policy, diags);
+    validate_point(line.end, "line.end", op_idx, policy, diags);
+    validate_layer_name(line.layer.as_deref(), op_idx, ctx, diags);
+    validate_color_index(line.color_index, op_idx, diags);
+    if line.start.is_finite() && line.end.is_finite() {
+        let len = distance_3d(line.start, line.end);
+        if len < policy.min_line_length {
+            diags.push(ValidationDiagnostic {
+                severity: DiagnosticSeverity::Error,
+                code: ErrorCode::InvalidGeometry,
+                operation_index: op_idx,
+                message: format!(
+                    "Line length ({len:.6}) is below minimum threshold ({}).",
+                    policy.min_line_length
+                ),
+                handle: None,
+                layer: line.layer.clone(),
+            });
+        }
+    }
+}
+
+fn validate_polyline(
+    poly: &PolylineSpec,
+    op_idx: usize,
+    policy: &ValidationPolicy,
+    ctx: Option<&LiveValidationContext>,
+    diags: &mut Vec<ValidationDiagnostic>,
+) {
+    if poly.vertices.len() < 2 {
+        diags.push(ValidationDiagnostic {
+            severity: DiagnosticSeverity::Error,
+            code: ErrorCode::InvalidGeometry,
+            operation_index: op_idx,
+            message: "Polyline requires at least 2 vertices.".to_string(),
+            handle: None,
+            layer: poly.layer.clone(),
+        });
+        return;
+    }
+    if poly.closed && poly.vertices.len() < 3 {
+        diags.push(ValidationDiagnostic {
+            severity: DiagnosticSeverity::Error,
+            code: ErrorCode::InvalidGeometry,
+            operation_index: op_idx,
+            message: "Closed polyline requires at least 3 vertices.".to_string(),
+            handle: None,
+            layer: poly.layer.clone(),
+        });
+    }
+    if poly.vertices.len() > policy.max_polyline_vertices {
+        diags.push(ValidationDiagnostic {
+            severity: DiagnosticSeverity::Error,
+            code: ErrorCode::InvalidParameters,
+            operation_index: op_idx,
+            message: format!(
+                "Polyline vertex count ({}) exceeds limit ({}).",
+                poly.vertices.len(),
+                policy.max_polyline_vertices
+            ),
+            handle: None,
+            layer: poly.layer.clone(),
+        });
+    }
+    if !poly.elevation.is_finite() {
+        diags.push(ValidationDiagnostic {
+            severity: DiagnosticSeverity::Error,
+            code: ErrorCode::InvalidGeometry,
+            operation_index: op_idx,
+            message: "Polyline elevation must be finite.".to_string(),
+            handle: None,
+            layer: poly.layer.clone(),
+        });
+    }
+    for (idx, v) in poly.vertices.iter().enumerate() {
+        validate_point(
+            Point3D::new(v.x, v.y, poly.elevation),
+            &format!("polyline.vertices[{idx}]"),
+            op_idx,
+            policy,
+            diags,
+        );
+        if !v.bulge.is_finite() {
+            diags.push(ValidationDiagnostic {
+                severity: DiagnosticSeverity::Error,
+                code: ErrorCode::InvalidGeometry,
+                operation_index: op_idx,
+                message: format!("polyline.vertices[{idx}].bulge must be finite."),
+                handle: None,
+                layer: poly.layer.clone(),
+            });
+        }
+    }
+    validate_layer_name(poly.layer.as_deref(), op_idx, ctx, diags);
+    validate_color_index(poly.color_index, op_idx, diags);
+}
+
+fn validate_circle(
+    circle: &CircleSpec,
+    op_idx: usize,
+    policy: &ValidationPolicy,
+    ctx: Option<&LiveValidationContext>,
+    diags: &mut Vec<ValidationDiagnostic>,
+) {
+    validate_point(circle.center, "circle.center", op_idx, policy, diags);
+    if !circle.radius.is_finite() || circle.radius < policy.min_circle_radius {
+        diags.push(ValidationDiagnostic {
+            severity: DiagnosticSeverity::Error,
+            code: ErrorCode::InvalidGeometry,
+            operation_index: op_idx,
+            message: format!(
+                "Circle radius ({}) must be finite and >= {}.",
+                circle.radius, policy.min_circle_radius
+            ),
+            handle: None,
+            layer: circle.layer.clone(),
+        });
+    }
+    validate_layer_name(circle.layer.as_deref(), op_idx, ctx, diags);
+    validate_color_index(circle.color_index, op_idx, diags);
+}
+
+fn validate_modification(
+    m: &EntityModification,
+    op_idx: usize,
+    policy: &ValidationPolicy,
+    ctx: Option<&LiveValidationContext>,
+    diags: &mut Vec<ValidationDiagnostic>,
+) {
+    if !validate_handle_format(&m.handle, op_idx, diags) {
+        return;
+    }
+    check_live_entity_mutable(&m.handle, op_idx, ctx, diags);
+    validate_layer_name(m.layer.as_deref(), op_idx, ctx, diags);
+    validate_color_index(m.color_index, op_idx, diags);
+
+    let has_any_change = m.layer.is_some()
+        || m.color_index.is_some()
+        || m.translate.is_some()
+        || m.rotate_z_deg.is_some()
+        || m.scale_factor.is_some()
+        || m.radius.is_some();
+    if !has_any_change {
+        diags.push(ValidationDiagnostic {
+            severity: DiagnosticSeverity::Error,
+            code: ErrorCode::InvalidParameters,
+            operation_index: op_idx,
+            message: format!("Modification for handle '{}' specifies no changes.", m.handle),
+            handle: Some(m.handle.clone()),
+            layer: None,
+        });
+    }
+    if let Some(delta) = m.translate {
+        validate_point(delta, "modify.translate", op_idx, policy, diags);
+    }
+    if let Some(pivot) = m.pivot {
+        validate_point(pivot, "modify.pivot", op_idx, policy, diags);
+    }
+    if let Some(rot) = m.rotate_z_deg {
+        if !rot.is_finite() || !(-360.0..=360.0).contains(&rot) {
+            diags.push(ValidationDiagnostic {
+                severity: DiagnosticSeverity::Error,
+                code: ErrorCode::InvalidParameters,
+                operation_index: op_idx,
+                message: "rotate_z_deg must be finite and within [-360, 360].".to_string(),
+                handle: Some(m.handle.clone()),
+                layer: None,
+            });
+        }
+    }
+    if let Some(scale) = m.scale_factor {
+        if !scale.is_finite() || scale <= DEFAULT_EPSILON || scale > 1e5 {
+            diags.push(ValidationDiagnostic {
+                severity: DiagnosticSeverity::Error,
+                code: ErrorCode::InvalidParameters,
+                operation_index: op_idx,
+                message: "scale_factor must be finite, > 0, and <= 100000.".to_string(),
+                handle: Some(m.handle.clone()),
+                layer: None,
+            });
+        }
+    }
+    if let Some(radius) = m.radius {
+        if !radius.is_finite() || radius < policy.min_circle_radius {
+            diags.push(ValidationDiagnostic {
+                severity: DiagnosticSeverity::Error,
+                code: ErrorCode::InvalidGeometry,
+                operation_index: op_idx,
+                message: format!("Modified radius ({radius}) must be finite and positive."),
+                handle: Some(m.handle.clone()),
+                layer: None,
+            });
+        }
+    }
+}
+
+/// Validate a batch of typed CAD operations against policy and optional live AutoCAD state.
+pub fn validate_operations(
+    operations: &[CadOperation],
+    policy: &ValidationPolicy,
+    ctx: Option<&LiveValidationContext>,
+) -> ValidationReport {
+    let mut diags = Vec::new();
+
+    if policy.permission_mode == PermissionMode::ReadOnly {
+        diags.push(ValidationDiagnostic {
+            severity: DiagnosticSeverity::Error,
+            code: ErrorCode::PermissionDenied,
+            operation_index: 0,
+            message: "Server is running in read_only permission mode; mutations are disabled."
+                .to_string(),
+            handle: None,
+            layer: None,
+        });
+        return ValidationReport::from_diagnostics(diags);
+    }
+
+    if operations.is_empty() {
+        diags.push(ValidationDiagnostic {
+            severity: DiagnosticSeverity::Error,
+            code: ErrorCode::InvalidParameters,
+            operation_index: 0,
+            message: "Operation list must not be empty.".to_string(),
+            handle: None,
+            layer: None,
+        });
+        return ValidationReport::from_diagnostics(diags);
+    }
+
+    if operations.len() > policy.max_operations_per_plan {
+        diags.push(ValidationDiagnostic {
+            severity: DiagnosticSeverity::Error,
+            code: ErrorCode::InvalidParameters,
+            operation_index: 0,
+            message: format!(
+                "Operation count ({}) exceeds limit ({}).",
+                operations.len(),
+                policy.max_operations_per_plan
+            ),
+            handle: None,
+            layer: None,
+        });
+    }
+
+    for (op_idx, op) in operations.iter().enumerate() {
+        match op {
+            CadOperation::CreateLines { lines } => {
+                if lines.is_empty() || lines.len() > policy.max_entities_per_operation {
+                    diags.push(ValidationDiagnostic {
+                        severity: DiagnosticSeverity::Error,
+                        code: ErrorCode::InvalidParameters,
+                        operation_index: op_idx,
+                        message: format!(
+                            "create_lines requires 1..={} items (got {}).",
+                            policy.max_entities_per_operation,
+                            lines.len()
+                        ),
+                        handle: None,
+                        layer: None,
+                    });
+                }
+                for line in lines {
+                    validate_line(line, op_idx, policy, ctx, &mut diags);
+                }
+            }
+            CadOperation::CreatePolylines { polylines } => {
+                if polylines.is_empty() || polylines.len() > policy.max_entities_per_operation {
+                    diags.push(ValidationDiagnostic {
+                        severity: DiagnosticSeverity::Error,
+                        code: ErrorCode::InvalidParameters,
+                        operation_index: op_idx,
+                        message: format!(
+                            "create_polylines requires 1..={} items (got {}).",
+                            policy.max_entities_per_operation,
+                            polylines.len()
+                        ),
+                        handle: None,
+                        layer: None,
+                    });
+                }
+                for poly in polylines {
+                    validate_polyline(poly, op_idx, policy, ctx, &mut diags);
+                }
+            }
+            CadOperation::CreateCircles { circles } => {
+                if circles.is_empty() || circles.len() > policy.max_entities_per_operation {
+                    diags.push(ValidationDiagnostic {
+                        severity: DiagnosticSeverity::Error,
+                        code: ErrorCode::InvalidParameters,
+                        operation_index: op_idx,
+                        message: format!(
+                            "create_circles requires 1..={} items (got {}).",
+                            policy.max_entities_per_operation,
+                            circles.len()
+                        ),
+                        handle: None,
+                        layer: None,
+                    });
+                }
+                for circle in circles {
+                    validate_circle(circle, op_idx, policy, ctx, &mut diags);
+                }
+            }
+            CadOperation::ModifyEntities { modifications } => {
+                if modifications.is_empty()
+                    || modifications.len() > policy.max_entities_per_operation
+                {
+                    diags.push(ValidationDiagnostic {
+                        severity: DiagnosticSeverity::Error,
+                        code: ErrorCode::InvalidParameters,
+                        operation_index: op_idx,
+                        message: format!(
+                            "modify_entities requires 1..={} items (got {}).",
+                            policy.max_entities_per_operation,
+                            modifications.len()
+                        ),
+                        handle: None,
+                        layer: None,
+                    });
+                }
+                for m in modifications {
+                    validate_modification(m, op_idx, policy, ctx, &mut diags);
+                }
+            }
+            CadOperation::DeleteEntities { handles } => {
+                if handles.is_empty() || handles.len() > policy.max_entities_per_operation {
+                    diags.push(ValidationDiagnostic {
+                        severity: DiagnosticSeverity::Error,
+                        code: ErrorCode::InvalidParameters,
+                        operation_index: op_idx,
+                        message: format!(
+                            "delete_entities requires 1..={} handles (got {}).",
+                            policy.max_entities_per_operation,
+                            handles.len()
+                        ),
+                        handle: None,
+                        layer: None,
+                    });
+                }
+                let mut seen = HashSet::new();
+                for h in handles {
+                    if !validate_handle_format(h, op_idx, &mut diags) {
+                        continue;
+                    }
+                    let upper = h.to_uppercase();
+                    if !seen.insert(upper) {
+                        diags.push(ValidationDiagnostic {
+                            severity: DiagnosticSeverity::Warning,
+                            code: ErrorCode::InvalidParameters,
+                            operation_index: op_idx,
+                            message: format!("Duplicate handle '{h}' in delete_entities batch."),
+                            handle: Some(h.clone()),
+                            layer: None,
+                        });
+                    }
+                    check_live_entity_mutable(h, op_idx, ctx, &mut diags);
+                }
+            }
+        }
+    }
+
+    ValidationReport::from_diagnostics(diags)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use project_schema::{DrawingSpace, EntityGeometry, EntityKind};
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn rejects_zero_length_and_nan_lines() {
+        let ops = vec![CadOperation::CreateLines {
+            lines: vec![
+                LineSpec {
+                    start: Point3D::ORIGIN,
+                    end: Point3D::ORIGIN,
+                    layer: None,
+                    color_index: None,
+                },
+                LineSpec {
+                    start: Point3D::new(f64::NAN, 0.0, 0.0),
+                    end: Point3D::xy(100.0, 0.0),
+                    layer: None,
+                    color_index: None,
+                },
+            ],
+        }];
+        let report = validate_operations(&ops, &ValidationPolicy::default(), None);
+        assert!(!report.valid);
+        assert!(report.error_count >= 2);
+    }
+
+    #[test]
+    fn rejects_locked_layer_and_xref_mutations() {
+        let mut ctx = LiveValidationContext::default();
+        ctx.layers.insert(
+            "a-wall-locked".into(),
+            LayerInfo {
+                name: "A-WALL-LOCKED".into(),
+                color_index: 7,
+                linetype: "Continuous".into(),
+                lineweight: -3,
+                is_off: false,
+                is_frozen: false,
+                is_locked: true,
+                is_plottable: true,
+                is_xref_dependent: false,
+                entity_count: 1,
+            },
+        );
+        ctx.target_entities.insert(
+            "AB12".into(),
+            CadEntity {
+                handle: "AB12".into(),
+                persistent_id: None,
+                entity_type: EntityKind::Line,
+                layer: "A-WALL-LOCKED".into(),
+                color_index: None,
+                linetype: None,
+                lineweight: None,
+                space: DrawingSpace::ModelSpace,
+                is_from_xref: false,
+                is_on_locked_layer: true,
+                bounds: None,
+                geometry: EntityGeometry::Line {
+                    start: Point3D::ORIGIN,
+                    end: Point3D::xy(100.0, 0.0),
+                },
+                metadata: BTreeMap::new(),
+            },
+        );
+        ctx.target_entities.insert(
+            "EF99".into(),
+            CadEntity {
+                handle: "EF99".into(),
+                persistent_id: None,
+                entity_type: EntityKind::Line,
+                layer: "XREF|A-GRID".into(),
+                color_index: None,
+                linetype: None,
+                lineweight: None,
+                space: DrawingSpace::ModelSpace,
+                is_from_xref: true,
+                is_on_locked_layer: false,
+                bounds: None,
+                geometry: EntityGeometry::Line {
+                    start: Point3D::ORIGIN,
+                    end: Point3D::xy(100.0, 0.0),
+                },
+                metadata: BTreeMap::new(),
+            },
+        );
+
+        let ops = vec![CadOperation::DeleteEntities {
+            handles: vec!["AB12".into(), "EF99".into()],
+        }];
+        let report = validate_operations(&ops, &ValidationPolicy::default(), Some(&ctx));
+        assert!(!report.valid);
+        assert!(report
+            .diagnostics
+            .iter()
+            .any(|d| d.code == ErrorCode::LayerLocked));
+        assert!(report
+            .diagnostics
+            .iter()
+            .any(|d| d.code == ErrorCode::XrefReadOnly));
+    }
+
+    #[test]
+    fn rejects_mutations_in_read_only_mode() {
+        let policy = ValidationPolicy {
+            permission_mode: PermissionMode::ReadOnly,
+            ..Default::default()
+        };
+        let ops = vec![CadOperation::CreateCircles {
+            circles: vec![CircleSpec {
+                center: Point3D::ORIGIN,
+                radius: 50.0,
+                layer: None,
+                color_index: None,
+            }],
+        }];
+        let report = validate_operations(&ops, &policy, None);
+        assert!(!report.valid);
+        assert_eq!(report.diagnostics[0].code, ErrorCode::PermissionDenied);
+    }
+}

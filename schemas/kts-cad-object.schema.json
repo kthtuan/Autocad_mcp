@@ -1,0 +1,428 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "KtsCadObject",
+  "description": "Canonical KTS Data interoperable CAD/architectural object.",
+  "type": "object",
+  "properties": {
+    "bounds_mm": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/BoundingBox3D"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "coordinate_system": {
+      "$ref": "#/$defs/CoordinateSystem"
+    },
+    "dimensions": {
+      "$ref": "#/$defs/KtsDimensionsMm"
+    },
+    "geometry": {
+      "$ref": "#/$defs/EntityGeometry"
+    },
+    "layer_tag": {
+      "description": "AutoCAD layer name (maps to SketchUp Tag).",
+      "type": "string"
+    },
+    "level": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "material": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "metadata": {
+      "type": "object",
+      "additionalProperties": true
+    },
+    "object_type": {
+      "$ref": "#/$defs/KtsObjectType"
+    },
+    "persistent_id": {
+      "description": "Persistent Object ID (`dwg:<drawing_id>:<handle>` or UUID).",
+      "type": "string"
+    },
+    "revision": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "units": {
+      "$ref": "#/$defs/CadUnit"
+    }
+  },
+  "required": [
+    "persistent_id",
+    "object_type",
+    "geometry",
+    "units",
+    "coordinate_system",
+    "dimensions",
+    "layer_tag",
+    "revision"
+  ],
+  "$defs": {
+    "BoundingBox3D": {
+      "description": "Axis-aligned 3D bounding box.",
+      "type": "object",
+      "properties": {
+        "max": {
+          "$ref": "#/$defs/Point3D"
+        },
+        "min": {
+          "$ref": "#/$defs/Point3D"
+        }
+      },
+      "required": [
+        "min",
+        "max"
+      ]
+    },
+    "CadUnit": {
+      "description": "Drawing length units corresponding to AutoCAD INSUNITS.",
+      "type": "string",
+      "enum": [
+        "unitless",
+        "inches",
+        "feet",
+        "millimeters",
+        "centimeters",
+        "meters"
+      ]
+    },
+    "CoordinateSystem": {
+      "description": "Coordinate system descriptor (WCS or active UCS basis).",
+      "type": "object",
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/CoordinateSystemKind"
+        },
+        "origin": {
+          "$ref": "#/$defs/Point3D"
+        },
+        "x_axis": {
+          "$ref": "#/$defs/Point3D"
+        },
+        "y_axis": {
+          "$ref": "#/$defs/Point3D"
+        },
+        "z_axis": {
+          "$ref": "#/$defs/Point3D"
+        }
+      },
+      "required": [
+        "kind",
+        "origin",
+        "x_axis",
+        "y_axis",
+        "z_axis"
+      ]
+    },
+    "CoordinateSystemKind": {
+      "type": "string",
+      "enum": [
+        "wcs",
+        "ucs",
+        "ocs"
+      ]
+    },
+    "EntityGeometry": {
+      "description": "Typed geometric payload of a CAD entity.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "end": {
+              "$ref": "#/$defs/Point3D"
+            },
+            "kind": {
+              "type": "string",
+              "const": "line"
+            },
+            "start": {
+              "$ref": "#/$defs/Point3D"
+            }
+          },
+          "required": [
+            "kind",
+            "start",
+            "end"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "closed": {
+              "type": "boolean"
+            },
+            "elevation": {
+              "type": "number",
+              "format": "double",
+              "default": 0.0
+            },
+            "kind": {
+              "type": "string",
+              "const": "polyline"
+            },
+            "vertices": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/PolylineVertex"
+              }
+            }
+          },
+          "required": [
+            "kind",
+            "vertices",
+            "closed"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "center": {
+              "$ref": "#/$defs/Point3D"
+            },
+            "kind": {
+              "type": "string",
+              "const": "circle"
+            },
+            "normal": {
+              "$ref": "#/$defs/Point3D",
+              "default": {
+                "x": 0.0,
+                "y": 0.0,
+                "z": 1.0
+              }
+            },
+            "radius": {
+              "type": "number",
+              "format": "double"
+            }
+          },
+          "required": [
+            "kind",
+            "center",
+            "radius"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "center": {
+              "$ref": "#/$defs/Point3D"
+            },
+            "end_angle_rad": {
+              "type": "number",
+              "format": "double"
+            },
+            "kind": {
+              "type": "string",
+              "const": "arc"
+            },
+            "normal": {
+              "$ref": "#/$defs/Point3D",
+              "default": {
+                "x": 0.0,
+                "y": 0.0,
+                "z": 1.0
+              }
+            },
+            "radius": {
+              "type": "number",
+              "format": "double"
+            },
+            "start_angle_rad": {
+              "type": "number",
+              "format": "double"
+            }
+          },
+          "required": [
+            "kind",
+            "center",
+            "radius",
+            "start_angle_rad",
+            "end_angle_rad"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "block_name": {
+              "type": "string"
+            },
+            "insertion": {
+              "$ref": "#/$defs/Point3D"
+            },
+            "kind": {
+              "type": "string",
+              "const": "block_reference"
+            },
+            "rotation_rad": {
+              "type": "number",
+              "format": "double"
+            },
+            "scale": {
+              "$ref": "#/$defs/Point3D"
+            }
+          },
+          "required": [
+            "kind",
+            "block_name",
+            "insertion",
+            "scale",
+            "rotation_rad"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "generic"
+            },
+            "summary": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        }
+      ]
+    },
+    "KtsDimensionsMm": {
+      "description": "Dimensional summary in millimeters for SketchUp/BIM compatibility.",
+      "type": "object",
+      "properties": {
+        "area_mm2": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "height_mm": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "length_mm": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "radius_mm": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "width_mm": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        }
+      }
+    },
+    "KtsObjectType": {
+      "description": "Normalized object type shared across KTS Data CAD/BIM/3D tools.",
+      "type": "string",
+      "enum": [
+        "line",
+        "polyline",
+        "circle",
+        "arc",
+        "block_instance",
+        "wall",
+        "column",
+        "door",
+        "window",
+        "room",
+        "grid_axis",
+        "stair",
+        "furniture",
+        "site_boundary",
+        "generic"
+      ]
+    },
+    "Point3D": {
+      "description": "3D point in CAD coordinate space (default: WCS).",
+      "type": "object",
+      "properties": {
+        "x": {
+          "type": "number",
+          "format": "double"
+        },
+        "y": {
+          "type": "number",
+          "format": "double"
+        },
+        "z": {
+          "type": "number",
+          "format": "double",
+          "default": 0.0
+        }
+      },
+      "required": [
+        "x",
+        "y"
+      ]
+    },
+    "PolylineVertex": {
+      "description": "2D vertex for LWPolyline with optional bulge (tan(theta/4)) and segment widths.",
+      "type": "object",
+      "properties": {
+        "bulge": {
+          "type": "number",
+          "format": "double",
+          "default": 0.0
+        },
+        "end_width": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "start_width": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "x": {
+          "type": "number",
+          "format": "double"
+        },
+        "y": {
+          "type": "number",
+          "format": "double"
+        }
+      },
+      "required": [
+        "x",
+        "y"
+      ]
+    }
+  }
+}

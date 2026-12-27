@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "autocad-mcp": {
+      "command": "<PATH_TO_REPO>/target/release/autocad-mcp-server.exe",
+      "args": [],
+      "env": {
+        "RUST_LOG": "info",
+        "AUTOCAD_MCP_MODE": "read_write"
+      }
+    }
+  }
+}

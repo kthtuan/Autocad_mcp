@@ -1,0 +1,152 @@
+//! IPC request/response envelopes and bridge method payloads.
+
+use crate::cad::{
+    BlockInfo, CadEntity, CadOperation, DrawingInfo, EntityQueryFilter, LayerInfo, PermissionMode,
+};
+use crate::error::StructuredError;
+use crate::BRIDGE_PROTOCOL_VERSION;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+/// Outbound IPC request from Rust MCP Server to C# AutoCAD Bridge.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct BridgeRequest {
+    pub protocol_version: u32,
+    pub request_id: String,
+    pub method: String,
+    pub timeout_ms: u64,
+    pub params: serde_json::Value,
+}
+
+impl BridgeRequest {
+    pub fn new(method: impl Into<String>, params: serde_json::Value, timeout_ms: u64) -> Self {
+        Self {
+            protocol_version: BRIDGE_PROTOCOL_VERSION,
+            request_id: Uuid::new_v4().to_string(),
+            method: method.into(),
+            timeout_ms,
+            params,
+        }
+    }
+}
+
+/// Inbound IPC response from C# AutoCAD Bridge to Rust MCP Server.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct BridgeResponse {
+    pub protocol_version: u32,
+    pub request_id: String,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<StructuredError>,
+    #[serde(default)]
+    pub duration_ms: u64,
+}
+
+/// Result of `remote_status`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct RemoteStatusResult {
+    pub connected: bool,
+    pub bridge_version: String,
+    pub protocol_version: u32,
+    pub autocad_version: String,
+    pub autocad_product: String,
+    pub pipe_name: String,
+    pub permission_mode: PermissionMode,
+    pub open_drawing_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_drawing_name: Option<String>,
+    pub supported_methods: Vec<String>,
+    pub simulated: bool,
+}
+
+/// Result of `list_open_drawings`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct OpenDrawingsResult {
+    pub drawings: Vec<DrawingInfo>,
+}
+
+/// Result of `get_selection`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SelectionResult {
+    pub drawing_token: String,
+    pub count: usize,
+    pub entities: Vec<CadEntity>,
+}
+
+/// Result of `inspect_entities`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct InspectEntitiesResult {
+    pub drawing_token: String,
+    pub entities: Vec<CadEntity>,
+    #[serde(default)]
+    pub missing_handles: Vec<String>,
+}
+
+/// Result of `query_entities`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct QueryEntitiesResult {
+    pub drawing_token: String,
+    pub total_matched: usize,
+    pub returned_count: usize,
+    pub offset: usize,
+    pub filter: EntityQueryFilter,
+    pub entities: Vec<CadEntity>,
+}
+
+/// Result of `list_layers`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct LayersResult {
+    pub drawing_token: String,
+    pub layers: Vec<LayerInfo>,
+}
+
+/// Result of `list_blocks`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct BlocksResult {
+    pub drawing_token: String,
+    pub blocks: Vec<BlockInfo>,
+}
+
+/// Payload sent to the C# Bridge to execute a batch of validated operations atomically.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ExecuteBatchParams {
+    pub execution_id: String,
+    pub drawing_token: String,
+    pub operations: Vec<CadOperation>,
+}
+
+/// Raw result returned by the C# Bridge after committing a transaction.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ExecuteBatchResult {
+    pub execution_id: String,
+    pub drawing_token_before: String,
+    pub drawing_token_after: String,
+    pub created_handles: Vec<String>,
+    pub modified_handles: Vec<String>,
+    pub deleted_handles: Vec<String>,
+    pub transaction_committed: bool,
+    pub rollback_available: bool,
+}
+
+/// Payload sent to the C# Bridge to rollback a previously committed execution.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct RollbackParams {
+    pub execution_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drawing_token: Option<String>,
+}
+
+/// Result of `rollback_operations`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct RollbackResult {
+    pub execution_id: String,
+    pub rolled_back: bool,
+    pub erased_created_handles: Vec<String>,
+    pub restored_modified_handles: Vec<String>,
+    pub restored_deleted_handles: Vec<String>,
+    pub drawing_token_after: String,
+    pub verified: bool,
+}

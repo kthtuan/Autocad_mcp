@@ -1,0 +1,58 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <UseWindowsForms>true</UseWindowsForms>
+    <PlatformTarget>x64</PlatformTarget>
+    <Platforms>x64</Platforms>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <LangVersion>12.0</LangVersion>
+    <AssemblyName>AutoCadMcpBridge</AssemblyName>
+    <RootNamespace>KtsData.AutoCadMcp.Bridge</RootNamespace>
+    <Version>0.1.0</Version>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+    <AppendRuntimeIdentifier>false</AppendRuntimeIdentifier>
+    <CopyLocalLockFileAssemblies>true</CopyLocalLockFileAssemblies>
+    <!-- GitHub repo uses SHA-256 Git objectformat which .NET 8 MSBuild Git task does not parse -->
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+    <EnableSourceControlManagerQueries>false</EnableSourceControlManagerQueries>
+  </PropertyGroup>
+
+  <!--
+    Zero hardcoded machine paths:
+    1) Explicit -p:AutoCadDir="..." or %AUTOCAD_DIR%
+    2) Registry auto-discovery for AutoCAD 2026 (R25.1) and AutoCAD 2025 (R25.0)
+  -->
+  <PropertyGroup>
+    <AutoCadDir Condition="'$(AutoCadDir)' == '' and '$(AUTOCAD_DIR)' != ''">$(AUTOCAD_DIR)</AutoCadDir>
+    <AutoCadDir Condition="'$(AutoCadDir)' == ''">$([MSBuild]::GetRegistryValueFromView('HKEY_LOCAL_MACHINE\SOFTWARE\Autodesk\AutoCAD\R25.1\ACAD-9101:409', 'AcadLocation', '', RegistryView.Registry64))</AutoCadDir>
+    <AutoCadDir Condition="'$(AutoCadDir)' == ''">$([MSBuild]::GetRegistryValueFromView('HKEY_LOCAL_MACHINE\SOFTWARE\Autodesk\AutoCAD\R25.0\ACAD-8101:409', 'AcadLocation', '', RegistryView.Registry64))</AutoCadDir>
+  </PropertyGroup>
+
+  <Target Name="CheckAutoCadDir" BeforeTargets="ResolveAssemblyReferences">
+    <Error
+      Condition="'$(AutoCadDir)' == '' or !Exists('$(AutoCadDir)\accoremgd.dll')"
+      Text="AutoCAD 2025/2026 .NET 8 assemblies were not found. Set environment variable AUTOCAD_DIR or pass -p:AutoCadDir=&quot;&lt;AutoCAD Install Folder&gt;&quot;." />
+  </Target>
+
+  <ItemGroup>
+    <Reference Include="accoremgd">
+      <HintPath>$(AutoCadDir)\accoremgd.dll</HintPath>
+      <Private>False</Private>
+      <SpecificVersion>False</SpecificVersion>
+    </Reference>
+    <Reference Include="acdbmgd">
+      <HintPath>$(AutoCadDir)\acdbmgd.dll</HintPath>
+      <Private>False</Private>
+      <SpecificVersion>False</SpecificVersion>
+    </Reference>
+    <Reference Include="acmgd">
+      <HintPath>$(AutoCadDir)\acmgd.dll</HintPath>
+      <Private>False</Private>
+      <SpecificVersion>False</SpecificVersion>
+    </Reference>
+  </ItemGroup>
+
+</Project>

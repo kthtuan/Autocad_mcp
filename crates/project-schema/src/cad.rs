@@ -1,0 +1,392 @@
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// 3D point in CAD coordinate space (default: WCS).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Point3D {
+    pub x: f64,
+    pub y: f64,
+    #[serde(default)]
+    pub z: f64,
+}
+
+impl Point3D {
+    pub const ORIGIN: Self = Self {
+        x: 0.0,
+        y: 0.0,
+        z: 0.0,
+    };
+
+    pub fn new(x: f64, y: f64, z: f64) -> Self {
+        Self { x, y, z }
+    }
+
+    pub fn xy(x: f64, y: f64) -> Self {
+        Self { x, y, z: 0.0 }
+    }
+
+    pub fn is_finite(&self) -> bool {
+        self.x.is_finite() && self.y.is_finite() && self.z.is_finite()
+    }
+}
+
+/// 2D vertex for LWPolyline with optional bulge (tan(theta/4)) and segment widths.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct PolylineVertex {
+    pub x: f64,
+    pub y: f64,
+    #[serde(default)]
+    pub bulge: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_width: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_width: Option<f64>,
+}
+
+/// Axis-aligned 3D bounding box.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct BoundingBox3D {
+    pub min: Point3D,
+    pub max: Point3D,
+}
+
+impl BoundingBox3D {
+    pub fn from_points(points: &[Point3D]) -> Option<Self> {
+        let first = *points.first()?;
+        let mut min = first;
+        let mut max = first;
+        for p in &points[1..] {
+            min.x = min.x.min(p.x);
+            min.y = min.y.min(p.y);
+            min.z = min.z.min(p.z);
+            max.x = max.x.max(p.x);
+            max.y = max.y.max(p.y);
+            max.z = max.z.max(p.z);
+        }
+        Some(Self { min, max })
+    }
+
+    pub fn size(&self) -> Point3D {
+        Point3D::new(
+            self.max.x - self.min.x,
+            self.max.y - self.min.y,
+            self.max.z - self.min.z,
+        )
+    }
+
+    pub fn intersects_2d(&self, other: &Self) -> bool {
+        self.min.x <= other.max.x
+            && self.max.x >= other.min.x
+            && self.min.y <= other.max.y
+            && self.max.y >= other.min.y
+    }
+}
+
+/// Drawing length units corresponding to AutoCAD INSUNITS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CadUnit {
+    Unitless,
+    Inches,
+    Feet,
+    Millimeters,
+    Centimeters,
+    Meters,
+}
+
+impl CadUnit {
+    /// Conversion factor to millimeters (standard KTS Data exchange unit).
+    pub fn to_mm_factor(self) -> f64 {
+        match self {
+            Self::Unitless | Self::Millimeters => 1.0,
+            Self::Centimeters => 10.0,
+            Self::Meters => 1000.0,
+            Self::Inches => 25.4,
+            Self::Feet => 304.8,
+        }
+    }
+}
+
+/// Coordinate system descriptor (WCS or active UCS basis).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct CoordinateSystem {
+    pub kind: CoordinateSystemKind,
+    pub origin: Point3D,
+    pub x_axis: Point3D,
+    pub y_axis: Point3D,
+    pub z_axis: Point3D,
+}
+
+impl Default for CoordinateSystem {
+    fn default() -> Self {
+        Self {
+            kind: CoordinateSystemKind::Wcs,
+            origin: Point3D::ORIGIN,
+            x_axis: Point3D::new(1.0, 0.0, 0.0),
+            y_axis: Point3D::new(0.0, 1.0, 0.0),
+            z_axis: Point3D::new(0.0, 0.0, 1.0),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CoordinateSystemKind {
+    Wcs,
+    Ucs,
+    Ocs,
+}
+
+/// Permission mode enforced by the MCP server / bridge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionMode {
+    ReadOnly,
+    ReadWrite,
+}
+
+/// AutoCAD entity primitive category.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum EntityKind {
+    Line,
+    Polyline,
+    Circle,
+    Arc,
+    Spline,
+    BlockReference,
+    Text,
+    MText,
+    Dimension,
+    Hatch,
+    Other(String),
+}
+
+/// Typed geometric payload of a CAD entity.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum EntityGeometry {
+    Line {
+        start: Point3D,
+        end: Point3D,
+    },
+    Polyline {
+        vertices: Vec<PolylineVertex>,
+        closed: bool,
+        #[serde(default)]
+        elevation: f64,
+    },
+    Circle {
+        center: Point3D,
+        radius: f64,
+        #[serde(default = "default_z_axis")]
+        normal: Point3D,
+    },
+    Arc {
+        center: Point3D,
+        radius: f64,
+        start_angle_rad: f64,
+        end_angle_rad: f64,
+        #[serde(default = "default_z_axis")]
+        normal: Point3D,
+    },
+    BlockReference {
+        block_name: String,
+        insertion: Point3D,
+        scale: Point3D,
+        rotation_rad: f64,
+    },
+    Generic {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
+    },
+}
+
+fn default_z_axis() -> Point3D {
+    Point3D::new(0.0, 0.0, 1.0)
+}
+
+/// Rich representation of a single AutoCAD entity.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct CadEntity {
+    /// Hexadecimal DWG handle (persistent within a drawing).
+    pub handle: String,
+    /// Cross-application persistent identifier (`dwg:<drawing_id>:<handle>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persistent_id: Option<String>,
+    pub entity_type: EntityKind,
+    pub layer: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_index: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linetype: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lineweight: Option<i32>,
+    #[serde(default)]
+    pub space: DrawingSpace,
+    #[serde(default)]
+    pub is_from_xref: bool,
+    #[serde(default)]
+    pub is_on_locked_layer: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bounds: Option<BoundingBox3D>,
+    pub geometry: EntityGeometry,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub metadata: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DrawingSpace {
+    #[default]
+    ModelSpace,
+    PaperSpace,
+}
+
+/// Layer table entry summary.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct LayerInfo {
+    pub name: String,
+    pub color_index: i32,
+    pub linetype: String,
+    pub lineweight: i32,
+    pub is_off: bool,
+    pub is_frozen: bool,
+    pub is_locked: bool,
+    pub is_plottable: bool,
+    #[serde(default)]
+    pub is_xref_dependent: bool,
+    #[serde(default)]
+    pub entity_count: u64,
+}
+
+/// Block definition summary.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct BlockInfo {
+    pub name: String,
+    pub handle: String,
+    pub is_anonymous: bool,
+    pub is_layout: bool,
+    pub is_from_xref: bool,
+    pub is_dynamic: bool,
+    pub entity_count: u64,
+    pub reference_count: u64,
+    #[serde(default)]
+    pub attribute_tags: Vec<String>,
+    #[serde(default)]
+    pub nested_block_names: Vec<String>,
+}
+
+/// Open drawing metadata.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct DrawingInfo {
+    pub drawing_id: String,
+    /// Safety token bound to session + drawing + revision; required for edits.
+    pub drawing_token: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    pub is_active: bool,
+    pub is_read_only: bool,
+    pub is_modified: bool,
+    pub units: CadUnit,
+    pub active_space: DrawingSpace,
+    pub model_space_entity_count: u64,
+    pub layer_count: u64,
+    pub block_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extents: Option<BoundingBox3D>,
+    #[serde(default)]
+    pub ucs: CoordinateSystem,
+    pub revision: u64,
+}
+
+/// Specification for creating a LINE entity.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct LineSpec {
+    pub start: Point3D,
+    pub end: Point3D,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_index: Option<i32>,
+}
+
+/// Specification for creating an LWPOLYLINE entity.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct PolylineSpec {
+    pub vertices: Vec<PolylineVertex>,
+    #[serde(default)]
+    pub closed: bool,
+    #[serde(default)]
+    pub elevation: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_index: Option<i32>,
+}
+
+/// Specification for creating a CIRCLE entity.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct CircleSpec {
+    pub center: Point3D,
+    pub radius: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_index: Option<i32>,
+}
+
+/// Specification for modifying an existing entity by handle.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct EntityModification {
+    pub handle: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_index: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub translate: Option<Point3D>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotate_z_deg: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pivot: Option<Point3D>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale_factor: Option<f64>,
+    /// Optional radius override for Circle entities.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub radius: Option<f64>,
+}
+
+/// Typed, whitelisted CAD mutation operation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum CadOperation {
+    CreateLines { lines: Vec<LineSpec> },
+    CreatePolylines { polylines: Vec<PolylineSpec> },
+    CreateCircles { circles: Vec<CircleSpec> },
+    ModifyEntities { modifications: Vec<EntityModification> },
+    DeleteEntities { handles: Vec<String> },
+}
+
+/// Filter criteria for `query_entities`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct EntityQueryFilter {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entity_types: Option<Vec<EntityKind>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layers: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<BoundingBox3D>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space: Option<DrawingSpace>,
+    #[serde(default = "default_query_limit")]
+    pub limit: usize,
+    #[serde(default)]
+    pub offset: usize,
+}
+
+fn default_query_limit() -> usize {
+    200
+}
