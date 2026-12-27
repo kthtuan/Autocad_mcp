@@ -3,8 +3,8 @@
 
 use geometry_core::{distance_3d, DEFAULT_EPSILON};
 use project_schema::{
-    CadEntity, CadOperation, CircleSpec, EntityModification, ErrorCode, LayerInfo, LineSpec,
-    PermissionMode, Point3D, PolylineSpec, StructuredError,
+    ArcSpec, CadEntity, CadOperation, CircleSpec, EntityModification, ErrorCode, LayerInfo,
+    LineSpec, PermissionMode, Point3D, PolylineSpec, SplineSpec, StructuredError,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -104,6 +104,22 @@ pub fn assess_operation_risk(
                 total_affected += circles.len();
                 for c in circles {
                     if let Some(layer) = &c.layer {
+                        layers.insert(layer.to_lowercase());
+                    }
+                }
+            }
+            CadOperation::CreateArcs { arcs } => {
+                total_affected += arcs.len();
+                for a in arcs {
+                    if let Some(layer) = &a.layer {
+                        layers.insert(layer.to_lowercase());
+                    }
+                }
+            }
+            CadOperation::CreateSplines { splines } => {
+                total_affected += splines.len();
+                for s in splines {
+                    if let Some(layer) = &s.layer {
                         layers.insert(layer.to_lowercase());
                     }
                 }
@@ -589,6 +605,93 @@ fn validate_circle(
     validate_color_index(circle.color_index, op_idx, diags);
 }
 
+fn validate_arc(
+    arc: &ArcSpec,
+    op_idx: usize,
+    policy: &ValidationPolicy,
+    ctx: Option<&LiveValidationContext>,
+    diags: &mut Vec<ValidationDiagnostic>,
+) {
+    validate_point(arc.center, "arc.center", op_idx, policy, diags);
+    if !arc.radius.is_finite() || arc.radius < policy.min_circle_radius {
+        diags.push(ValidationDiagnostic {
+            severity: DiagnosticSeverity::Error,
+            code: ErrorCode::InvalidGeometry,
+            operation_index: op_idx,
+            message: format!(
+                "Arc radius ({}) must be finite and >= {}.",
+                arc.radius, policy.min_circle_radius
+            ),
+            handle: None,
+            layer: arc.layer.clone(),
+        });
+    }
+    if !arc.start_angle_rad.is_finite() || !arc.end_angle_rad.is_finite() {
+        diags.push(ValidationDiagnostic {
+            severity: DiagnosticSeverity::Error,
+            code: ErrorCode::InvalidGeometry,
+            operation_index: op_idx,
+            message: "Arc start_angle_rad and end_angle_rad must be finite.".to_string(),
+            handle: None,
+            layer: arc.layer.clone(),
+        });
+    }
+    if let Some(n) = arc.normal {
+        validate_point(n, "arc.normal", op_idx, policy, diags);
+    }
+    validate_layer_name(arc.layer.as_deref(), op_idx, ctx, diags);
+    validate_color_index(arc.color_index, op_idx, diags);
+}
+
+fn validate_spline(
+    spline: &SplineSpec,
+    op_idx: usize,
+    policy: &ValidationPolicy,
+    ctx: Option<&LiveValidationContext>,
+    diags: &mut Vec<ValidationDiagnostic>,
+) {
+    if spline.fit_points.len() < 2 {
+        diags.push(ValidationDiagnostic {
+            severity: DiagnosticSeverity::Error,
+            code: ErrorCode::InvalidGeometry,
+            operation_index: op_idx,
+            message: "Spline requires at least 2 fit_points.".to_string(),
+            handle: None,
+            layer: spline.layer.clone(),
+        });
+        return;
+    }
+    if spline.fit_points.len() > policy.max_polyline_vertices {
+        diags.push(ValidationDiagnostic {
+            severity: DiagnosticSeverity::Error,
+            code: ErrorCode::InvalidParameters,
+            operation_index: op_idx,
+            message: format!(
+                "Spline fit_points count ({}) exceeds limit ({}).",
+                spline.fit_points.len(),
+                policy.max_polyline_vertices
+            ),
+            handle: None,
+            layer: spline.layer.clone(),
+        });
+    }
+    if !(1..=11).contains(&spline.degree) {
+        diags.push(ValidationDiagnostic {
+            severity: DiagnosticSeverity::Error,
+            code: ErrorCode::InvalidParameters,
+            operation_index: op_idx,
+            message: format!("Spline degree ({}) must be between 1 and 11.", spline.degree),
+            handle: None,
+            layer: spline.layer.clone(),
+        });
+    }
+    for (idx, pt) in spline.fit_points.iter().enumerate() {
+        validate_point(*pt, &format!("spline.fit_points[{idx}]"), op_idx, policy, diags);
+    }
+    validate_layer_name(spline.layer.as_deref(), op_idx, ctx, diags);
+    validate_color_index(spline.color_index, op_idx, diags);
+}
+
 fn validate_modification(
     m: &EntityModification,
     op_idx: usize,
@@ -770,6 +873,44 @@ pub fn validate_operations(
                     validate_circle(circle, op_idx, policy, ctx, &mut diags);
                 }
             }
+            CadOperation::CreateArcs { arcs } => {
+                if arcs.is_empty() || arcs.len() > policy.max_entities_per_operation {
+                    diags.push(ValidationDiagnostic {
+                        severity: DiagnosticSeverity::Error,
+                        code: ErrorCode::InvalidParameters,
+                        operation_index: op_idx,
+                        message: format!(
+                            "create_arcs requires 1..={} items (got {}).",
+                            policy.max_entities_per_operation,
+                            arcs.len()
+                        ),
+                        handle: None,
+                        layer: None,
+                    });
+                }
+                for arc in arcs {
+                    validate_arc(arc, op_idx, policy, ctx, &mut diags);
+                }
+            }
+            CadOperation::CreateSplines { splines } => {
+                if splines.is_empty() || splines.len() > policy.max_entities_per_operation {
+                    diags.push(ValidationDiagnostic {
+                        severity: DiagnosticSeverity::Error,
+                        code: ErrorCode::InvalidParameters,
+                        operation_index: op_idx,
+                        message: format!(
+                            "create_splines requires 1..={} items (got {}).",
+                            policy.max_entities_per_operation,
+                            splines.len()
+                        ),
+                        handle: None,
+                        layer: None,
+                    });
+                }
+                for spline in splines {
+                    validate_spline(spline, op_idx, policy, ctx, &mut diags);
+                }
+            }
             CadOperation::ModifyEntities { modifications } => {
                 if modifications.is_empty()
                     || modifications.len() > policy.max_entities_per_operation
@@ -883,6 +1024,7 @@ mod tests {
             CadEntity {
                 handle: "AB12".into(),
                 persistent_id: None,
+                kts_object_id: None,
                 entity_type: EntityKind::Line,
                 layer: "A-WALL-LOCKED".into(),
                 color_index: None,
@@ -904,6 +1046,7 @@ mod tests {
             CadEntity {
                 handle: "EF99".into(),
                 persistent_id: None,
+                kts_object_id: None,
                 entity_type: EntityKind::Line,
                 layer: "XREF|A-GRID".into(),
                 color_index: None,

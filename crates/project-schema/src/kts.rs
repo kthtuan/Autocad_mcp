@@ -114,6 +114,28 @@ impl KtsCadObject {
                     ..Default::default()
                 },
             ),
+            EntityGeometry::Spline { .. } => (KtsObjectType::Polyline, KtsDimensionsMm::default()),
+            EntityGeometry::Hatch { area, .. } => (
+                KtsObjectType::Generic,
+                KtsDimensionsMm {
+                    area_mm2: area.map(|a| a * factor * factor),
+                    ..Default::default()
+                },
+            ),
+            EntityGeometry::Text { height, .. } => (
+                KtsObjectType::Generic,
+                KtsDimensionsMm {
+                    height_mm: Some(height * factor),
+                    ..Default::default()
+                },
+            ),
+            EntityGeometry::Dimension { measurement, .. } => (
+                KtsObjectType::Generic,
+                KtsDimensionsMm {
+                    length_mm: measurement.map(|m| m * factor),
+                    ..Default::default()
+                },
+            ),
             EntityGeometry::BlockReference { .. } => {
                 (KtsObjectType::BlockInstance, KtsDimensionsMm::default())
             }

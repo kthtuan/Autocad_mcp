@@ -1,7 +1,7 @@
 # MCP_AutoCAD — AI-Powered Architectural CAD Platform
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
-[![Milestone: v0.1.1](https://img.shields.io/badge/Milestone-v0.1.1-green.svg)](ROADMAP.md)
+[![Milestone: v0.2.0](https://img.shields.io/badge/Milestone-v0.2.0-green.svg)](ROADMAP.md)
 
 **MCP_AutoCAD** is an open-source plugin and Rust Core engine connecting **Autodesk AutoCAD** with AI assistants via the **Model Context Protocol (MCP)**. Built within the **KTS Data** ecosystem, it is designed as a foundation for architectural CAD understanding, safe transactional drafting, standards compliance, and future 2D-to-3D interoperability with **MCP_Sketchup**.
 
@@ -10,9 +10,10 @@
 ## Architecture Overview (Rust-First, Not Rust-Only)
 
 - **Rust Core & MCP Server (`crates/`):**
-  - `project-schema` — Shared IPC protocol contracts, CAD DTOs, structured error codes, and KTS Data cross-app `KtsCadObject` schema.
-  - `geometry-core` — Deterministic 2D/3D CAD math (length, perimeter, area with bulge arcs, segment intersections, WCS/UCS transforms, and O(N) geometry audit).
-  - `validation` — Coordinate/parameter guardrails, batch limits, `read_only` enforcement, locked-layer and Xref protection.
+  - `project-schema` — Shared IPC protocol contracts, CAD DTOs (`LINE`, `POLYLINE`, `CIRCLE`, `ARC`, `SPLINE`, `TEXT`, `HATCH`, `DIMENSION`), structured error codes, and KTS Data cross-app `KtsCadObject` schema.
+  - `spatial-index` — High-performance R-tree (`rstar`) spatial index for window queries, K-nearest lookups, and broad-phase proximity discovery.
+  - `geometry-core` — Deterministic 2D/3D CAD math (length, perimeter, area with bulge arcs, intersections, OCS/UCS transforms, `offset/trim/extend/split/join`, and R-tree topology/gap QA).
+  - `validation` — Coordinate/parameter guardrails, batch limits, execution risk policies, `read_only` enforcement, locked-layer and Xref protection.
   - `planner` — Mandatory 8-stage workflow (`Inspect -> Analyze -> Recognize -> Plan -> Preview -> Execute -> Verify -> Report`), deterministic `PlanStore`, and post-execution verification.
   - `mcp-server` — Official `rmcp` stdio MCP server (`autocad-mcp-server.exe`) + Windows Named Pipe IPC client + `MockAutoCadBridge`.
 - **C# AutoCAD .NET 8 Bridge (`bridges/autocad-dotnet/`):**
@@ -25,13 +26,14 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) and [docs/ADR-001-architecture.md](docs/A
 
 ---
 
-## v0.1.0 MCP Tools (17)
+## v0.2.0 MCP Tools (24)
 
 | Group | Tools |
 |---|---|
 | **Inspection & Query (8)** | `remote_status`, `drawing_info`, `list_open_drawings`, `get_selection`, `inspect_entities`, `query_entities`, `list_layers`, `list_blocks` |
 | **Workflow & Safety (4)** | `plan_operations`, `validate_operations`, `execute_operations`, `rollback_operations` |
-| **Typed Drafting (5)** | `create_lines`, `create_polylines`, `create_circles`, `modify_entities`, `delete_entities` |
+| **Typed Drafting (7)** | `create_lines`, `create_polylines`, `create_circles`, `create_arcs`, `create_splines`, `modify_entities`, `delete_entities` |
+| **Geometry, Spatial & Identity (5)** | `measure_geometry`, `analyze_geometry_quality`, `spatial_query`, `compute_geometry_operation`, `assign_persistent_ids` |
 
 Full parameter and error code reference: [docs/MCP_TOOLS.md](docs/MCP_TOOLS.md).
 
@@ -58,7 +60,8 @@ Full parameter and error code reference: [docs/MCP_TOOLS.md](docs/MCP_TOOLS.md).
 - [docs/MCP_TOOLS.md](docs/MCP_TOOLS.md) — Complete API reference for all 17 v0.1 tools
 - [docs/INSTALL_AND_DEBUG.md](docs/INSTALL_AND_DEBUG.md) — Build, NETLOAD, MCP client config, and debugging guide
 - [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) — AutoCAD / .NET / Rust / MCP compatibility matrix
-- [docs/TEST_REPORT_v0.1.1.md](docs/TEST_REPORT_v0.1.1.md) — Live AutoCAD 2026 verification report (28/28 passed), 1k/10k/100k DWG benchmarks, and identity audit
+- [docs/TEST_REPORT_v0.2.0.md](docs/TEST_REPORT_v0.2.0.md) — Live AutoCAD 2026 v0.2.0 verification report (24 tools, 18.2x indexed-cursor 100k speedup, R-tree QA & `KTS_DATA_ID`)
+- [docs/TEST_REPORT_v0.1.1.md](docs/TEST_REPORT_v0.1.1.md) — Live AutoCAD 2026 v0.1.1 stability report (28/28 passed)
 - [docs/TEST_REPORT_v0.1.md](docs/TEST_REPORT_v0.1.md) — Initial v0.1.0 build & simulated test report
 - [ROADMAP.md](ROADMAP.md) — Milestone plan from v0.1 through v1.0
 - [SECURITY.md](SECURITY.md) — Security model & policy

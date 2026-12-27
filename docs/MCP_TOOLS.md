@@ -96,8 +96,38 @@ Every direct mutation tool internally runs the full `Inspect -> Validate -> Plan
 - Supports: `layer`, `color_index`, `translate`, `rotate_z_deg`, `pivot`, `scale_factor`, `radius` (for circles). Refuses locked layers and Xrefs.
 
 ### 17. `delete_entities`
-- **Parameters:** `drawing_token?`, `handles: string[]` (1..=500), `dry_run?: boolean`
+- **Parameters:** `drawing_token?`, `handles: string[]` (1..=500), `dry_run?: boolean`, `confirm_high_risk?: boolean`
 - Refuses locked layers and Xrefs; deleted entities are recoverable via `rollback_operations` or AutoCAD `UNDO`.
+
+---
+
+## D. v0.2.0 Geometry Engine & Spatial Analysis Tools (7)
+
+### 18. `create_arcs`
+- **Parameters:** `drawing_token?`, `arcs: ArcSpec[]` (1..=500, angles in radians CCW), `dry_run?: boolean`, `confirm_high_risk?: boolean`
+
+### 19. `create_splines`
+- **Parameters:** `drawing_token?`, `splines: SplineSpec[]` (1..=500, `fit_points`, `degree 1..=11`, `closed`), `dry_run?: boolean`, `confirm_high_risk?: boolean`
+
+### 20. `measure_geometry`
+- Measure 2D/3D point-to-point distance, entity lengths/perimeters/areas (`LINE`, `POLYLINE`, `CIRCLE`, `ARC`, `SPLINE`, `HATCH`, `DIMENSION`), and pairwise 2D intersections across specified `handles`.
+- **Parameters:** `handles?: string[]`, `point_a?: Point3D`, `point_b?: Point3D`, `compute_intersections?: boolean`
+
+### 21. `analyze_geometry_quality`
+- Run R-tree spatial topology and CAD quality audit on the active drawing (or layer/window subset): duplicate lines, partial collinear overlaps, near-miss open endpoint gaps, non-zero Z elevations, large coordinates, micro-segments, and closed-loop topology counts.
+- **Parameters:** `layers?: string[]`, `window?: BoundingBox3D`, `snap_tolerance?: number` (default `0.01`), `max_gap_distance?: number` (default `50.0`), `max_entities?: number` (default `20000`)
+
+### 22. `spatial_query`
+- Execute R-tree (`spatial-index`) bounding-window intersection and/or K-nearest neighbor queries against live AutoCAD entities.
+- **Parameters:** `layers?: string[]`, `window?: BoundingBox3D`, `nearest_point?: Point3D`, `nearest_k?: number` (default `10`), `max_entities?: number` (default `20000`)
+
+### 23. `compute_geometry_operation`
+- Pure deterministic Rust CAD geometry calculation (`offset`, `trim`, `extend`, `split`, `join`) on live AutoCAD handles. Does not mutate the drawing; returns ready-to-plan `resulting_lines` / `resulting_polylines` specs.
+- **Parameters:** discriminated by `kind` (`offset` | `trim` | `extend` | `split` | `join`).
+
+### 24. `assign_persistent_ids`
+- Write or read durable `KTS_DATA_ID` UUIDs stored inside each entity's AutoCAD `ExtensionDictionary` (`Xrecord`), surviving `SAVEAS` and `WBLOCK`. Refuses locked layers and Xrefs.
+- **Parameters:** `handles: string[]` (1..=200)
 
 ---
 

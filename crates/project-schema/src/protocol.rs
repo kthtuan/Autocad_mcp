@@ -186,3 +186,21 @@ pub struct RollbackResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timings: Option<StageTimings>,
 }
+
+/// Assignment record for `assign_persistent_ids` (`KTS_DATA_ID` Xrecord in ExtensionDictionary).
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct AssignedPersistentId {
+    pub handle: String,
+    pub kts_object_id: String,
+    pub persistent_id: String,
+    pub newly_assigned: bool,
+}
+
+/// Result of `assign_persistent_ids`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct AssignPersistentIdsResult {
+    pub drawing_token_after: String,
+    pub assignments: Vec<AssignedPersistentId>,
+    #[serde(default)]
+    pub timings: Option<StageTimings>,
+}

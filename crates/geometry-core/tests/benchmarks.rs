@@ -18,6 +18,7 @@ fn generate_synthetic_drawing(count: usize) -> Vec<CadEntity> {
         entities.push(CadEntity {
             handle: format!("{:X}", 0x10000 + i),
             persistent_id: None,
+            kts_object_id: None,
             entity_type: EntityKind::Line,
             layer: if i % 2 == 0 { "A-WALL".into() } else { "A-GRID".into() },
             color_index: Some(7),

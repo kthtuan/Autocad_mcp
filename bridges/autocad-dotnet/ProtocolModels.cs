@@ -7,7 +7,7 @@ public static class ProtocolJson
 {
     public const uint ProtocolVersion = 1;
     public const int MaxFrameBytes = 32 * 1024 * 1024;
-    public const string BridgeVersion = "0.1.1";
+    public const string BridgeVersion = "0.2.0";
 
     public static readonly JsonSerializerOptions Options = new()
     {
@@ -177,6 +177,9 @@ public sealed class CadEntityDto
 
     [JsonPropertyName("persistent_id")]
     public string? PersistentId { get; set; }
+
+    [JsonPropertyName("kts_object_id")]
+    public string? KtsObjectId { get; set; }
 
     [JsonPropertyName("entity_type")]
     public object EntityType { get; set; } = "line";
@@ -411,4 +414,28 @@ public sealed class RollbackResultDto
 
     [JsonPropertyName("verified")]
     public bool Verified { get; set; }
+}
+
+public sealed class AssignedPersistentIdDto
+{
+    [JsonPropertyName("handle")]
+    public string Handle { get; set; } = string.Empty;
+
+    [JsonPropertyName("kts_object_id")]
+    public string KtsObjectId { get; set; } = string.Empty;
+
+    [JsonPropertyName("persistent_id")]
+    public string PersistentId { get; set; } = string.Empty;
+
+    [JsonPropertyName("newly_assigned")]
+    public bool NewlyAssigned { get; set; }
+}
+
+public sealed class AssignPersistentIdsResultDto
+{
+    [JsonPropertyName("drawing_token_after")]
+    public string DrawingTokenAfter { get; set; } = string.Empty;
+
+    [JsonPropertyName("assignments")]
+    public List<AssignedPersistentIdDto> Assignments { get; set; } = new();
 }

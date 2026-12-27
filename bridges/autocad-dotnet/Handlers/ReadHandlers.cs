@@ -72,7 +72,7 @@ public static class ReadHandlers
             {
                 if (tr.GetObject(id, OpenMode.ForRead, false) is Entity ent)
                 {
-                    entities.Add(SerializeEntity(ent, db, drawingId, lockedLayers));
+                    entities.Add(SerializeEntity(ent, db, tr, drawingId, lockedLayers));
                 }
             }
             tr.Commit();
@@ -133,7 +133,7 @@ public static class ReadHandlers
 
             if (tr.GetObject(objId, OpenMode.ForRead, false) is Entity ent && !ent.IsErased)
             {
-                entities.Add(SerializeEntity(ent, db, drawingId, lockedLayers));
+                entities.Add(SerializeEntity(ent, db, tr, drawingId, lockedLayers));
             }
             else
             {
@@ -220,54 +220,81 @@ public static class ReadHandlers
         int totalMatched = 0;
         int estimatedBytes = 1024;
         bool truncatedForFrameBudget = false;
-        int scanned = 0;
+        bool isPaper = string.Equals(spaceFilter, "paper_space", StringComparison.OrdinalIgnoreCase);
+
+        // Build deterministic cache key for O(1) page 2..N cursor pagination within the same DB revision
+        string queryKey = BuildQueryCacheKey(isPaper, typeFilter, layerFilter, window);
 
         using var tr = db.TransactionManager.StartTransaction();
         var lockedLayers = CollectLockedLayerNames(db, tr);
-        var bt = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
-        var spaceName = string.Equals(spaceFilter, "paper_space", StringComparison.OrdinalIgnoreCase)
-            ? BlockTableRecord.PaperSpace
-            : BlockTableRecord.ModelSpace;
-        var btr = (BlockTableRecord)tr.GetObject(bt[spaceName], OpenMode.ForRead);
+        var revState = router.GetRevisionState(db);
+        ulong curRev = revState.Revision;
 
-        foreach (ObjectId id in btr)
+        ObjectId[] matchedIds;
+        if (revState.LastQueryRevision == curRev &&
+            string.Equals(revState.LastQueryKey, queryKey, StringComparison.Ordinal) &&
+            revState.LastQueryMatchedIds is not null)
         {
-            if ((++scanned & 0x3FF) == 0)
+            // O(1) cache hit for subsequent pages of the same revision!
+            matchedIds = revState.LastQueryMatchedIds;
+        }
+        else
+        {
+            var spaceIds = GetOrBuildSpaceIds(revState, db, tr, isPaper, curRev);
+            bool hasFilters = typeFilter is not null || layerFilter is not null || window is not null;
+            if (!hasFilters)
             {
-                ctx.ThrowIfCancelledOrExpired();
+                matchedIds = spaceIds;
             }
+            else
+            {
+                var filtered = new List<ObjectId>(Math.Min(spaceIds.Length, 4096));
+                for (int i = 0; i < spaceIds.Length; i++)
+                {
+                    if ((i & 0x3FF) == 0) ctx.ThrowIfCancelledOrExpired();
+                    var id = spaceIds[i];
+                    if (id.IsErased) continue;
+                    if (tr.GetObject(id, OpenMode.ForRead, false) is not Entity ent) continue;
+
+                    if (layerFilter is not null && !layerFilter.Contains(ent.Layer))
+                        continue;
+
+                    if (typeFilter is not null && !typeFilter.Contains(ClassifyEntityKindKey(ent)))
+                        continue;
+
+                    if (window is not null)
+                    {
+                        var bounds = TryGetBounds(ent);
+                        if (bounds is null || !Intersects2D(bounds, window))
+                            continue;
+                    }
+                    filtered.Add(id);
+                }
+                matchedIds = filtered.ToArray();
+            }
+
+            revState.LastQueryRevision = curRev;
+            revState.LastQueryKey = queryKey;
+            revState.LastQueryMatchedIds = matchedIds;
+        }
+
+        totalMatched = matchedIds.Length;
+        for (int i = offset; i < matchedIds.Length && matched.Count < limit; i++)
+        {
+            if (((i - offset) & 0x1FF) == 0) ctx.ThrowIfCancelledOrExpired();
+            var id = matchedIds[i];
             if (id.IsErased) continue;
             if (tr.GetObject(id, OpenMode.ForRead, false) is not Entity ent) continue;
 
-            if (layerFilter is not null && !layerFilter.Contains(ent.Layer))
-                continue;
-
-            var kindKey = ClassifyEntityKindKey(ent);
-            if (typeFilter is not null && !typeFilter.Contains(kindKey))
-                continue;
-
-            BoundingBox3DDto? bounds = window is not null ? TryGetBounds(ent) : null;
-            if (window is not null)
+            var dto = SerializeEntity(ent, db, tr, drawingId, lockedLayers, null);
+            int est = EstimateEntityJsonBytes(dto);
+            if (matched.Count > 0 && estimatedBytes + est > maxResponseBytes)
             {
-                if (bounds is null || !Intersects2D(bounds, window))
-                    continue;
+                truncatedForFrameBudget = true;
+                break;
             }
-
-            totalMatched++;
-            if (totalMatched > offset && matched.Count < limit && !truncatedForFrameBudget)
-            {
-                var dto = SerializeEntity(ent, db, drawingId, lockedLayers, bounds);
-                int est = EstimateEntityJsonBytes(dto);
-                if (matched.Count > 0 && estimatedBytes + est > maxResponseBytes)
-                {
-                    truncatedForFrameBudget = true;
-                }
-                else
-                {
-                    matched.Add(dto);
-                    estimatedBytes += est;
-                }
-            }
+            matched.Add(dto);
+            estimatedBytes += est;
         }
 
         tr.Commit();
@@ -276,7 +303,7 @@ public static class ReadHandlers
 
         bool hasMore = offset + matched.Count < totalMatched;
         int? nextOffset = hasMore ? offset + matched.Count : null;
-        string? nextCursor = nextOffset.HasValue ? $"offset:{nextOffset.Value}" : null;
+        string? nextCursor = nextOffset.HasValue ? $"idx:{nextOffset.Value}" : null;
 
         return new Dictionary<string, object?>
         {
@@ -520,14 +547,89 @@ public static class ReadHandlers
         return set;
     }
 
+    internal const string KtsDataIdKey = "KTS_DATA_ID";
+
+    internal static string? TryReadKtsObjectId(Entity ent, Transaction tr)
+    {
+        if (ent.ExtensionDictionary.IsNull) return null;
+        try
+        {
+            if (tr.GetObject(ent.ExtensionDictionary, OpenMode.ForRead, false) is DBDictionary extDict &&
+                extDict.Contains(KtsDataIdKey))
+            {
+                var recId = extDict.GetAt(KtsDataIdKey);
+                if (tr.GetObject(recId, OpenMode.ForRead, false) is Xrecord xrec && xrec.Data is not null)
+                {
+                    foreach (TypedValue tv in xrec.Data)
+                    {
+                        if (tv.Value is string s && !string.IsNullOrWhiteSpace(s))
+                            return s;
+                    }
+                }
+            }
+        }
+        catch { /* ignore malformed extension dictionary */ }
+        return null;
+    }
+
+    private static ObjectId[] GetOrBuildSpaceIds(
+        RevisionState revState,
+        Database db,
+        Transaction tr,
+        bool isPaper,
+        ulong curRev)
+    {
+        if (!isPaper && revState.CachedModelSpaceRevision == curRev && revState.CachedModelSpaceIds is not null)
+            return revState.CachedModelSpaceIds;
+        if (isPaper && revState.CachedPaperSpaceRevision == curRev && revState.CachedPaperSpaceIds is not null)
+            return revState.CachedPaperSpaceIds;
+
+        var bt = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
+        var btr = (BlockTableRecord)tr.GetObject(
+            bt[isPaper ? BlockTableRecord.PaperSpace : BlockTableRecord.ModelSpace],
+            OpenMode.ForRead);
+
+        var list = new List<ObjectId>(1024);
+        foreach (ObjectId id in btr)
+        {
+            if (!id.IsErased) list.Add(id);
+        }
+        var arr = list.ToArray();
+        if (!isPaper)
+        {
+            revState.CachedModelSpaceRevision = curRev;
+            revState.CachedModelSpaceIds = arr;
+        }
+        else
+        {
+            revState.CachedPaperSpaceRevision = curRev;
+            revState.CachedPaperSpaceIds = arr;
+        }
+        return arr;
+    }
+
+    private static string BuildQueryCacheKey(
+        bool isPaper,
+        HashSet<string>? types,
+        HashSet<string>? layers,
+        BoundingBox3DDto? window)
+    {
+        var tPart = types is null ? "*" : string.Join(",", types.OrderBy(s => s, StringComparer.OrdinalIgnoreCase));
+        var lPart = layers is null ? "*" : string.Join(",", layers.OrderBy(s => s, StringComparer.OrdinalIgnoreCase));
+        var wPart = window is null ? "*" : $"{window.Min.X:R},{window.Min.Y:R},{window.Max.X:R},{window.Max.Y:R}";
+        return $"{(isPaper ? "P" : "M")}|{tPart}|{lPart}|{wPart}";
+    }
+
     internal static CadEntityDto SerializeEntity(
         Entity ent,
         Database hostDb,
+        Transaction tr,
         string drawingId,
         HashSet<string> lockedLayers,
         BoundingBox3DDto? precomputedBounds = null)
     {
         var handle = ent.Handle.ToString();
+        var ktsId = TryReadKtsObjectId(ent, tr);
         bool isXref = ent.Database != hostDb || ent.Layer.Contains('|');
         if (ent is BlockReference br && br.BlockTableRecord.IsValid)
         {
@@ -558,7 +660,8 @@ public static class ReadHandlers
         return new CadEntityDto
         {
             Handle = handle,
-            PersistentId = $"dwg:{hostDb.FingerprintGuid}:{handle}",
+            PersistentId = ktsId is not null ? $"kts:{ktsId}" : $"dwg:{hostDb.FingerprintGuid}:{handle}",
+            KtsObjectId = ktsId,
             EntityType = entityType,
             Layer = ent.Layer,
             ColorIndex = ent.ColorIndex,
@@ -635,6 +738,65 @@ public static class ReadHandlers
                     ["end_angle_rad"] = a.EndAngle,
                     ["normal"] = ToDto(a.Normal)
                 };
+            case Spline sp:
+            {
+                var ctrl = new List<Point3DDto>();
+                int nc = Math.Min(sp.NumControlPoints, 512);
+                for (int i = 0; i < nc; i++) ctrl.Add(ToDto(sp.GetControlPointAt(i)));
+                var fit = new List<Point3DDto>();
+                int nf = Math.Min(sp.NumFitPoints, 512);
+                for (int i = 0; i < nf; i++) fit.Add(ToDto(sp.GetFitPointAt(i)));
+                return new Dictionary<string, object?>
+                {
+                    ["kind"] = "spline",
+                    ["degree"] = sp.Degree,
+                    ["closed"] = sp.Closed,
+                    ["control_points"] = ctrl,
+                    ["fit_points"] = fit
+                };
+            }
+            case DBText txt:
+                return new Dictionary<string, object?>
+                {
+                    ["kind"] = "text",
+                    ["content"] = txt.TextString ?? string.Empty,
+                    ["position"] = ToDto(txt.Position),
+                    ["height"] = txt.Height,
+                    ["rotation_rad"] = txt.Rotation
+                };
+            case MText mtxt:
+                return new Dictionary<string, object?>
+                {
+                    ["kind"] = "text",
+                    ["content"] = mtxt.Text ?? string.Empty,
+                    ["position"] = ToDto(mtxt.Location),
+                    ["height"] = mtxt.TextHeight,
+                    ["rotation_rad"] = mtxt.Rotation
+                };
+            case Hatch hatch:
+            {
+                double? area = null;
+                try { area = hatch.Area; } catch { /* self-intersecting hatch */ }
+                return new Dictionary<string, object?>
+                {
+                    ["kind"] = "hatch",
+                    ["pattern_name"] = hatch.PatternName ?? string.Empty,
+                    ["area"] = area,
+                    ["loop_count"] = hatch.NumberOfLoops
+                };
+            }
+            case Dimension dim:
+            {
+                double? meas = null;
+                try { meas = dim.Measurement; } catch { }
+                return new Dictionary<string, object?>
+                {
+                    ["kind"] = "dimension",
+                    ["measurement"] = meas,
+                    ["text_override"] = string.IsNullOrEmpty(dim.DimensionText) ? null : dim.DimensionText,
+                    ["dim_type"] = dim.GetType().Name
+                };
+            }
             case BlockReference br:
                 return new Dictionary<string, object?>
                 {

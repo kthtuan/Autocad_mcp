@@ -1,6 +1,55 @@
-use project_schema::{CoordinateSystem, Point3D};
+use project_schema::{CoordinateSystem, CoordinateSystemKind, Point3D};
 
-/// Transform a point from a given UCS into WCS.
+fn normalize(v: Point3D) -> Point3D {
+    let len = (v.x * v.x + v.y * v.y + v.z * v.z).sqrt();
+    if len <= 1e-12 {
+        Point3D::new(0.0, 0.0, 1.0)
+    } else {
+        Point3D::new(v.x / len, v.y / len, v.z / len)
+    }
+}
+
+fn cross(a: Point3D, b: Point3D) -> Point3D {
+    Point3D::new(
+        a.y * b.z - a.z * b.y,
+        a.z * b.x - a.x * b.z,
+        a.x * b.y - a.y * b.x,
+    )
+}
+
+/// AutoCAD Arbitrary Axis Algorithm (exact DXF / ObjectARX OCS basis from extrusion normal `N`).
+pub fn ocs_basis(normal: Point3D) -> CoordinateSystem {
+    let az = normalize(normal);
+    const BOUND: f64 = 1.0 / 64.0;
+    let ref_axis = if az.x.abs() < BOUND && az.y.abs() < BOUND {
+        Point3D::new(0.0, 1.0, 0.0) // World Y
+    } else {
+        Point3D::new(0.0, 0.0, 1.0) // World Z
+    };
+    let ax = normalize(cross(ref_axis, az));
+    let ay = normalize(cross(az, ax));
+    CoordinateSystem {
+        kind: CoordinateSystemKind::Ocs,
+        origin: Point3D::ORIGIN,
+        x_axis: ax,
+        y_axis: ay,
+        z_axis: az,
+    }
+}
+
+/// Transform a point from OCS (defined by extrusion vector `normal`) to WCS.
+pub fn ocs_to_wcs(pt: Point3D, normal: Point3D) -> Point3D {
+    let ocs = ocs_basis(normal);
+    ucs_to_wcs(pt, &ocs)
+}
+
+/// Transform a point from WCS into OCS (defined by extrusion vector `normal`).
+pub fn wcs_to_ocs(pt: Point3D, normal: Point3D) -> Point3D {
+    let ocs = ocs_basis(normal);
+    wcs_to_ucs(pt, &ocs)
+}
+
+/// Transform a point from a given UCS/OCS into WCS.
 pub fn ucs_to_wcs(pt: Point3D, ucs: &CoordinateSystem) -> Point3D {
     Point3D::new(
         ucs.origin.x + pt.x * ucs.x_axis.x + pt.y * ucs.y_axis.x + pt.z * ucs.z_axis.x,
@@ -9,7 +58,7 @@ pub fn ucs_to_wcs(pt: Point3D, ucs: &CoordinateSystem) -> Point3D {
     )
 }
 
-/// Transform a point from WCS into an orthonormal UCS.
+/// Transform a point from WCS into an orthonormal UCS/OCS.
 pub fn wcs_to_ucs(pt: Point3D, ucs: &CoordinateSystem) -> Point3D {
     let dx = pt.x - ucs.origin.x;
     let dy = pt.y - ucs.origin.y;
@@ -46,7 +95,6 @@ pub fn scale_point(pt: Point3D, pivot: Point3D, factor: f64) -> Point3D {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use project_schema::CoordinateSystemKind;
 
     #[test]
     fn ucs_roundtrip_rotated_90_deg() {
@@ -67,5 +115,16 @@ mod tests {
         assert!((back.x - local.x).abs() < 1e-9);
         assert!((back.y - local.y).abs() < 1e-9);
         assert!((back.z - local.z).abs() < 1e-9);
+    }
+
+    #[test]
+    fn ocs_arbitrary_axis_roundtrip_tilted_normal() {
+        let normal = Point3D::new(1.0, 1.0, 1.0);
+        let p = Point3D::new(25.0, -40.0, 12.5);
+        let w = ocs_to_wcs(p, normal);
+        let back = wcs_to_ocs(w, normal);
+        assert!((back.x - p.x).abs() < 1e-9);
+        assert!((back.y - p.y).abs() < 1e-9);
+        assert!((back.z - p.z).abs() < 1e-9);
     }
 }

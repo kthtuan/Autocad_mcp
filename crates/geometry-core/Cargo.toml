@@ -9,3 +9,4 @@ repository.workspace = true
 project-schema = { path = "../project-schema" }
 schemars.workspace = true
 serde.workspace = true
+spatial-index = { path = "../spatial-index" }

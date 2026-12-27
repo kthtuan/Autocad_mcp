@@ -21,6 +21,15 @@ public sealed class RevisionState
     /// </summary>
     public Database? HookedDatabaseRef { get; set; }
 
+    // Revision-coherent ObjectId[] cache for O(1) cursor pagination on 100k+ entity drawings
+    public ulong CachedModelSpaceRevision { get; set; }
+    public ObjectId[]? CachedModelSpaceIds { get; set; }
+    public ulong CachedPaperSpaceRevision { get; set; }
+    public ObjectId[]? CachedPaperSpaceIds { get; set; }
+    public ulong LastQueryRevision { get; set; }
+    public string? LastQueryKey { get; set; }
+    public ObjectId[]? LastQueryMatchedIds { get; set; }
+
     public ulong Increment() => (ulong)Interlocked.Increment(ref _revision);
 }
 
@@ -88,7 +97,8 @@ public sealed class DocumentRouter : IDisposable
         "list_layers",
         "list_blocks",
         "execute_batch",
-        "rollback_execution"
+        "rollback_execution",
+        "assign_kts_ids"
     };
 
     public DocumentRouter(MainThreadDispatcher dispatcher)
@@ -251,6 +261,7 @@ public sealed class DocumentRouter : IDisposable
                 "list_blocks" => ReadHandlers.ListBlocks(this, ctx),
                 "execute_batch" => WriteHandlers.ExecuteBatch(this, request.Params, ctx),
                 "rollback_execution" => WriteHandlers.RollbackExecution(this, request.Params, ctx),
+                "assign_kts_ids" => WriteHandlers.AssignKtsIds(this, request.Params, ctx),
                 _ => throw new BridgeException(
                     "INVALID_PARAMETERS",
                     $"Unsupported bridge method '{request.Method}'. Arbitrary code/command execution is disabled.")

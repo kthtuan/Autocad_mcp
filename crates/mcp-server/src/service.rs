@@ -3,19 +3,27 @@
 //! Preview -> Execute -> Verify -> Report).
 
 use crate::transport::BridgeTransport;
+use geometry_core::{
+    analyze_spatial_quality, compute_bounds, distance_2d, distance_3d, entity_area,
+    entity_intersections_2d, entity_length, extend_line_2d, join_connected_lines_to_polylines,
+    offset_line_2d, offset_polyline_2d, split_line_at_point, trim_line_2d, SpatialQualityReport,
+    DEFAULT_EPSILON,
+};
 use planner::{
     collect_referenced_handles, verify_execution_state, ExecutionReport, OperationPlan, PlanStatus,
     PlanStore, WorkflowStage,
 };
 use project_schema::{
-    BlocksResult, BridgeRequest, CadOperation, CircleSpec, DrawingInfo, EntityModification,
-    EntityQueryFilter, ErrorCode, ExecuteBatchParams, ExecuteBatchResult, InspectEntitiesResult,
-    LayersResult, LineSpec, OpenDrawingsResult, PermissionMode, PolylineSpec, QueryEntitiesResult,
-    RemoteStatusResult, RollbackParams, RollbackResult, SelectionResult, StageTimings,
+    ArcSpec, AssignPersistentIdsResult, BlocksResult, BoundingBox3D, BridgeRequest, CadEntity,
+    CadOperation, CircleSpec, DrawingInfo, EntityGeometry, EntityModification, EntityQueryFilter,
+    ErrorCode, ExecuteBatchParams, ExecuteBatchResult, InspectEntitiesResult, LayersResult,
+    LineSpec, OpenDrawingsResult, PermissionMode, Point3D, PolylineSpec, QueryEntitiesResult,
+    RemoteStatusResult, RollbackParams, RollbackResult, SelectionResult, SplineSpec, StageTimings,
     StructuredError, BRIDGE_PROTOCOL_VERSION,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use spatial_index::{NearestMatch, SpatialEntry, SpatialIndex};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
@@ -24,6 +32,117 @@ use validation::{
     assess_operation_risk, validate_operations, LiveValidationContext, ValidationPolicy,
     ValidationReport,
 };
+
+/// Measurement output for a single CAD entity.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct EntityMeasurement {
+    pub handle: String,
+    pub layer: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub length: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub area: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bounds: Option<BoundingBox3D>,
+}
+
+/// Pairwise intersection points between two CAD entities.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct EntityIntersectionPair {
+    pub handle_a: String,
+    pub handle_b: String,
+    pub points: Vec<Point3D>,
+}
+
+/// Result of `measure_geometry`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct MeasureGeometryResult {
+    pub drawing_token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub point_distance_2d: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub point_distance_3d: Option<f64>,
+    pub measurements: Vec<EntityMeasurement>,
+    pub total_length: f64,
+    pub total_area: f64,
+    #[serde(default)]
+    pub intersections: Vec<EntityIntersectionPair>,
+}
+
+/// Result of `spatial_query` (R-tree window or K-nearest lookup).
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SpatialQueryResult {
+    pub drawing_token: String,
+    pub indexed_entity_count: usize,
+    pub rtree_build_ms: f64,
+    pub rtree_query_ms: f64,
+    #[serde(default)]
+    pub window_matches: Vec<SpatialEntry>,
+    #[serde(default)]
+    pub nearest_matches: Vec<NearestMatch>,
+}
+
+/// Result of `analyze_geometry_quality`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct AnalyzeGeometryQualityResult {
+    pub drawing_token: String,
+    pub analyzed_entity_count: usize,
+    pub analysis_ms: f64,
+    pub report: SpatialQualityReport,
+}
+
+/// Pure geometric operation specification for `compute_geometry_operation`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum GeometryOperationRequest {
+    Offset {
+        handle: String,
+        distance: f64,
+    },
+    Trim {
+        target_handle: String,
+        cutting_handles: Vec<String>,
+        keep_point: Point3D,
+    },
+    Extend {
+        target_handle: String,
+        boundary_handles: Vec<String>,
+        #[serde(default = "default_true_flag")]
+        extend_end: bool,
+    },
+    Split {
+        handle: String,
+        split_point: Point3D,
+        #[serde(default = "default_tol")]
+        tolerance: f64,
+    },
+    Join {
+        handles: Vec<String>,
+        #[serde(default = "default_tol")]
+        tolerance: f64,
+    },
+}
+
+fn default_true_flag() -> bool {
+    true
+}
+
+fn default_tol() -> f64 {
+    1e-2
+}
+
+/// Output of `compute_geometry_operation` (ready to pass to `plan_operations`).
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct GeometryOperationResult {
+    pub drawing_token: String,
+    pub operation: String,
+    pub succeeded: bool,
+    pub summary: String,
+    #[serde(default)]
+    pub resulting_lines: Vec<LineSpec>,
+    #[serde(default)]
+    pub resulting_polylines: Vec<PolylineSpec>,
+}
 
 /// Unified response for direct write convenience tools (`create_lines`,
 /// `create_polylines`, `create_circles`, `modify_entities`, `delete_entities`)
@@ -181,9 +300,12 @@ impl AutoCadMcpService {
         &self,
         mut filter: EntityQueryFilter,
     ) -> Result<QueryEntitiesResult, StructuredError> {
-        // Resolve cursor ("offset:<n>") into explicit offset if provided
+        // Resolve cursor ("offset:<n>" or "idx:<n>") into explicit offset if provided
         if let Some(cur) = &filter.cursor {
-            if let Some(rest) = cur.strip_prefix("offset:") {
+            if let Some(rest) = cur
+                .strip_prefix("offset:")
+                .or_else(|| cur.strip_prefix("idx:"))
+            {
                 if let Ok(parsed_offset) = rest.parse::<usize>() {
                     filter.offset = parsed_offset;
                 } else {
@@ -638,5 +760,532 @@ impl AutoCadMcpService {
             confirm_high_risk,
         )
         .await
+    }
+
+    // -------------------------------------------------------------------------
+    // 18..24 v0.2.0 Geometry Engine & Spatial Analysis Tools
+    // -------------------------------------------------------------------------
+
+    pub async fn create_arcs(
+        &self,
+        drawing_token: Option<String>,
+        arcs: Vec<ArcSpec>,
+        dry_run: bool,
+        confirm_high_risk: bool,
+    ) -> Result<DirectMutationOutcome, StructuredError> {
+        self.run_direct_mutation(
+            drawing_token,
+            "Direct create_arcs",
+            CadOperation::CreateArcs { arcs },
+            dry_run,
+            confirm_high_risk,
+        )
+        .await
+    }
+
+    pub async fn create_splines(
+        &self,
+        drawing_token: Option<String>,
+        splines: Vec<SplineSpec>,
+        dry_run: bool,
+        confirm_high_risk: bool,
+    ) -> Result<DirectMutationOutcome, StructuredError> {
+        self.run_direct_mutation(
+            drawing_token,
+            "Direct create_splines",
+            CadOperation::CreateSplines { splines },
+            dry_run,
+            confirm_high_risk,
+        )
+        .await
+    }
+
+    /// Fetch entities across pages up to `max_entities` for spatial/quality analysis.
+    async fn fetch_entities_for_analysis(
+        &self,
+        layers: Option<Vec<String>>,
+        window: Option<BoundingBox3D>,
+        max_entities: usize,
+    ) -> Result<(String, Vec<CadEntity>), StructuredError> {
+        let cap = max_entities.clamp(1, 100_000);
+        let mut all = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut drawing_token = String::new();
+
+        loop {
+            let remaining = cap.saturating_sub(all.len());
+            if remaining == 0 {
+                break;
+            }
+            let page = self
+                .query_entities(EntityQueryFilter {
+                    entity_types: None,
+                    layers: layers.clone(),
+                    window,
+                    space: None,
+                    limit: remaining.min(5000),
+                    offset: 0,
+                    cursor: cursor.clone(),
+                    max_response_bytes: Some(4 * 1024 * 1024),
+                })
+                .await?;
+            drawing_token = page.drawing_token;
+            all.extend(page.entities);
+            if !page.has_more || page.next_cursor.is_none() {
+                break;
+            }
+            cursor = page.next_cursor;
+        }
+        Ok((drawing_token, all))
+    }
+
+    pub async fn measure_geometry(
+        &self,
+        handles: Vec<String>,
+        point_a: Option<Point3D>,
+        point_b: Option<Point3D>,
+        compute_intersections: bool,
+    ) -> Result<MeasureGeometryResult, StructuredError> {
+        let drawing_token;
+        let mut measurements = Vec::new();
+        let mut total_length = 0.0;
+        let mut total_area = 0.0;
+        let mut entities = Vec::new();
+
+        if !handles.is_empty() {
+            let insp = self.inspect_entities(handles).await?;
+            drawing_token = insp.drawing_token;
+            entities = insp.entities;
+            for ent in &entities {
+                let len = entity_length(&ent.geometry);
+                let area = entity_area(&ent.geometry);
+                if let Some(l) = len {
+                    total_length += l;
+                }
+                if let Some(a) = area {
+                    total_area += a;
+                }
+                measurements.push(EntityMeasurement {
+                    handle: ent.handle.clone(),
+                    layer: ent.layer.clone(),
+                    length: len,
+                    area,
+                    bounds: ent.bounds.or_else(|| compute_bounds(&ent.geometry)),
+                });
+            }
+        } else {
+            let info = self.drawing_info().await?;
+            drawing_token = info.drawing_token;
+        }
+
+        let (point_distance_2d, point_distance_3d) = match (point_a, point_b) {
+            (Some(a), Some(b)) => (Some(distance_2d(a, b)), Some(distance_3d(a, b))),
+            _ => (None, None),
+        };
+
+        let mut intersections = Vec::new();
+        if compute_intersections && entities.len() >= 2 {
+            for i in 0..entities.len() {
+                for j in (i + 1)..entities.len() {
+                    let pts = entity_intersections_2d(
+                        &entities[i].geometry,
+                        &entities[j].geometry,
+                        DEFAULT_EPSILON,
+                    );
+                    if !pts.is_empty() {
+                        intersections.push(EntityIntersectionPair {
+                            handle_a: entities[i].handle.clone(),
+                            handle_b: entities[j].handle.clone(),
+                            points: pts,
+                        });
+                    }
+                }
+            }
+        }
+
+        Ok(MeasureGeometryResult {
+            drawing_token,
+            point_distance_2d,
+            point_distance_3d,
+            measurements,
+            total_length,
+            total_area,
+            intersections,
+        })
+    }
+
+    pub async fn analyze_geometry_quality(
+        &self,
+        layers: Option<Vec<String>>,
+        window: Option<BoundingBox3D>,
+        snap_tolerance: f64,
+        max_gap_distance: f64,
+        max_entities: usize,
+    ) -> Result<AnalyzeGeometryQualityResult, StructuredError> {
+        let (drawing_token, entities) = self
+            .fetch_entities_for_analysis(layers, window, max_entities)
+            .await?;
+        let t0 = Instant::now();
+        let report = analyze_spatial_quality(
+            &entities,
+            snap_tolerance.max(1e-6),
+            max_gap_distance.max(snap_tolerance),
+            self.policy.large_coordinate_warning,
+        );
+        let analysis_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        Ok(AnalyzeGeometryQualityResult {
+            drawing_token,
+            analyzed_entity_count: entities.len(),
+            analysis_ms,
+            report,
+        })
+    }
+
+    pub async fn spatial_query(
+        &self,
+        layers: Option<Vec<String>>,
+        window: Option<BoundingBox3D>,
+        nearest_point: Option<Point3D>,
+        nearest_k: usize,
+        max_entities: usize,
+    ) -> Result<SpatialQueryResult, StructuredError> {
+        let (drawing_token, mut entities) = self
+            .fetch_entities_for_analysis(layers, None, max_entities)
+            .await?;
+        for e in &mut entities {
+            if e.bounds.is_none() {
+                e.bounds = compute_bounds(&e.geometry);
+            }
+        }
+
+        let t_build = Instant::now();
+        let rtree = SpatialIndex::bulk_load(&entities);
+        let rtree_build_ms = t_build.elapsed().as_secs_f64() * 1000.0;
+
+        let t_query = Instant::now();
+        let window_matches = if let Some(w) = window {
+            rtree
+                .query_window(w.min.x, w.min.y, w.max.x, w.max.y)
+                .into_iter()
+                .cloned()
+                .collect()
+        } else {
+            vec![]
+        };
+        let nearest_matches = if let Some(pt) = nearest_point {
+            rtree.query_nearest(pt.x, pt.y, nearest_k.clamp(1, 200))
+        } else {
+            vec![]
+        };
+        let rtree_query_ms = t_query.elapsed().as_secs_f64() * 1000.0;
+
+        Ok(SpatialQueryResult {
+            drawing_token,
+            indexed_entity_count: rtree.len(),
+            rtree_build_ms,
+            rtree_query_ms,
+            window_matches,
+            nearest_matches,
+        })
+    }
+
+    pub async fn compute_geometry_operation(
+        &self,
+        req: GeometryOperationRequest,
+    ) -> Result<GeometryOperationResult, StructuredError> {
+        match req {
+            GeometryOperationRequest::Offset { handle, distance } => {
+                if !distance.is_finite() || distance.abs() <= DEFAULT_EPSILON {
+                    return Err(StructuredError::new(
+                        ErrorCode::InvalidParameters,
+                        "Offset distance must be finite and non-zero.",
+                    ));
+                }
+                let insp = self.inspect_entities(vec![handle.clone()]).await?;
+                let ent = insp.entities.first().ok_or_else(|| {
+                    StructuredError::new(
+                        ErrorCode::HandleNotFound,
+                        format!("Handle '{handle}' not found."),
+                    )
+                })?;
+                match &ent.geometry {
+                    EntityGeometry::Line { start, end } => {
+                        let (os, oe) = offset_line_2d(*start, *end, distance).ok_or_else(|| {
+                            StructuredError::new(
+                                ErrorCode::InvalidGeometry,
+                                "Cannot offset degenerate line.",
+                            )
+                        })?;
+                        Ok(GeometryOperationResult {
+                            drawing_token: insp.drawing_token,
+                            operation: "offset_line".into(),
+                            succeeded: true,
+                            summary: format!("Computed offset of line {handle} by {distance}."),
+                            resulting_lines: vec![LineSpec {
+                                start: os,
+                                end: oe,
+                                layer: Some(ent.layer.clone()),
+                                color_index: ent.color_index,
+                            }],
+                            resulting_polylines: vec![],
+                        })
+                    }
+                    EntityGeometry::Polyline {
+                        vertices,
+                        closed,
+                        elevation,
+                    } => {
+                        let new_verts =
+                            offset_polyline_2d(vertices, *closed, distance).ok_or_else(|| {
+                                StructuredError::new(
+                                    ErrorCode::InvalidGeometry,
+                                    "Cannot offset degenerate polyline.",
+                                )
+                            })?;
+                        Ok(GeometryOperationResult {
+                            drawing_token: insp.drawing_token,
+                            operation: "offset_polyline".into(),
+                            succeeded: true,
+                            summary: format!("Computed offset of polyline {handle} by {distance}."),
+                            resulting_lines: vec![],
+                            resulting_polylines: vec![PolylineSpec {
+                                vertices: new_verts,
+                                closed: *closed,
+                                elevation: *elevation,
+                                layer: Some(ent.layer.clone()),
+                                color_index: ent.color_index,
+                            }],
+                        })
+                    }
+                    _ => Err(StructuredError::new(
+                        ErrorCode::InvalidGeometry,
+                        "Offset currently supports LINE and POLYLINE entities.",
+                    )),
+                }
+            }
+            GeometryOperationRequest::Trim {
+                target_handle,
+                cutting_handles,
+                keep_point,
+            } => {
+                let mut all_h = vec![target_handle.clone()];
+                all_h.extend(cutting_handles);
+                let insp = self.inspect_entities(all_h).await?;
+                let target = insp
+                    .entities
+                    .iter()
+                    .find(|e| e.handle.eq_ignore_ascii_case(&target_handle))
+                    .ok_or_else(|| {
+                        StructuredError::new(
+                            ErrorCode::HandleNotFound,
+                            format!("Target handle '{target_handle}' not found."),
+                        )
+                    })?;
+                let EntityGeometry::Line { start, end } = target.geometry else {
+                    return Err(StructuredError::new(
+                        ErrorCode::InvalidGeometry,
+                        "Trim target must be a LINE entity.",
+                    ));
+                };
+                let mut cutters = Vec::new();
+                for e in &insp.entities {
+                    if e.handle.eq_ignore_ascii_case(&target_handle) {
+                        continue;
+                    }
+                    if let EntityGeometry::Line { start: s, end: en } = e.geometry {
+                        cutters.push((s, en));
+                    }
+                }
+                let trimmed = trim_line_2d(start, end, &cutters, keep_point);
+                Ok(match trimmed {
+                    Some((ns, ne)) => GeometryOperationResult {
+                        drawing_token: insp.drawing_token,
+                        operation: "trim_line".into(),
+                        succeeded: true,
+                        summary: format!("Trimmed line {target_handle} against {} cutting edge(s).", cutters.len()),
+                        resulting_lines: vec![LineSpec {
+                            start: ns,
+                            end: ne,
+                            layer: Some(target.layer.clone()),
+                            color_index: target.color_index,
+                        }],
+                        resulting_polylines: vec![],
+                    },
+                    None => GeometryOperationResult {
+                        drawing_token: insp.drawing_token,
+                        operation: "trim_line".into(),
+                        succeeded: false,
+                        summary: "No intersection found with cutting edges.".into(),
+                        resulting_lines: vec![],
+                        resulting_polylines: vec![],
+                    },
+                })
+            }
+            GeometryOperationRequest::Extend {
+                target_handle,
+                boundary_handles,
+                extend_end,
+            } => {
+                let mut all_h = vec![target_handle.clone()];
+                all_h.extend(boundary_handles);
+                let insp = self.inspect_entities(all_h).await?;
+                let target = insp
+                    .entities
+                    .iter()
+                    .find(|e| e.handle.eq_ignore_ascii_case(&target_handle))
+                    .ok_or_else(|| {
+                        StructuredError::new(
+                            ErrorCode::HandleNotFound,
+                            format!("Target handle '{target_handle}' not found."),
+                        )
+                    })?;
+                let EntityGeometry::Line { start, end } = target.geometry else {
+                    return Err(StructuredError::new(
+                        ErrorCode::InvalidGeometry,
+                        "Extend target must be a LINE entity.",
+                    ));
+                };
+                let mut bounds = Vec::new();
+                for e in &insp.entities {
+                    if e.handle.eq_ignore_ascii_case(&target_handle) {
+                        continue;
+                    }
+                    if let EntityGeometry::Line { start: s, end: en } = e.geometry {
+                        bounds.push((s, en));
+                    }
+                }
+                let extended = extend_line_2d(start, end, &bounds, extend_end);
+                Ok(match extended {
+                    Some((ns, ne)) => GeometryOperationResult {
+                        drawing_token: insp.drawing_token,
+                        operation: "extend_line".into(),
+                        succeeded: true,
+                        summary: format!("Extended line {target_handle} to nearest boundary edge."),
+                        resulting_lines: vec![LineSpec {
+                            start: ns,
+                            end: ne,
+                            layer: Some(target.layer.clone()),
+                            color_index: target.color_index,
+                        }],
+                        resulting_polylines: vec![],
+                    },
+                    None => GeometryOperationResult {
+                        drawing_token: insp.drawing_token,
+                        operation: "extend_line".into(),
+                        succeeded: false,
+                        summary: "No boundary edge intersected along extension ray.".into(),
+                        resulting_lines: vec![],
+                        resulting_polylines: vec![],
+                    },
+                })
+            }
+            GeometryOperationRequest::Split {
+                handle,
+                split_point,
+                tolerance,
+            } => {
+                let insp = self.inspect_entities(vec![handle.clone()]).await?;
+                let ent = insp.entities.first().ok_or_else(|| {
+                    StructuredError::new(
+                        ErrorCode::HandleNotFound,
+                        format!("Handle '{handle}' not found."),
+                    )
+                })?;
+                let EntityGeometry::Line { start, end } = ent.geometry else {
+                    return Err(StructuredError::new(
+                        ErrorCode::InvalidGeometry,
+                        "Split currently supports LINE entities.",
+                    ));
+                };
+                let split = split_line_at_point(start, end, split_point, tolerance.max(1e-4));
+                Ok(match split {
+                    Some(((a1, a2), (b1, b2))) => GeometryOperationResult {
+                        drawing_token: insp.drawing_token,
+                        operation: "split_line".into(),
+                        succeeded: true,
+                        summary: format!("Split line {handle} into 2 segments."),
+                        resulting_lines: vec![
+                            LineSpec {
+                                start: a1,
+                                end: a2,
+                                layer: Some(ent.layer.clone()),
+                                color_index: ent.color_index,
+                            },
+                            LineSpec {
+                                start: b1,
+                                end: b2,
+                                layer: Some(ent.layer.clone()),
+                                color_index: ent.color_index,
+                            },
+                        ],
+                        resulting_polylines: vec![],
+                    },
+                    None => GeometryOperationResult {
+                        drawing_token: insp.drawing_token,
+                        operation: "split_line".into(),
+                        succeeded: false,
+                        summary: "Split point does not lie strictly on line within tolerance.".into(),
+                        resulting_lines: vec![],
+                        resulting_polylines: vec![],
+                    },
+                })
+            }
+            GeometryOperationRequest::Join { handles, tolerance } => {
+                let insp = self.inspect_entities(handles).await?;
+                let lines: Vec<LineSpec> = insp
+                    .entities
+                    .iter()
+                    .filter_map(|e| match e.geometry {
+                        EntityGeometry::Line { start, end } => Some(LineSpec {
+                            start,
+                            end,
+                            layer: Some(e.layer.clone()),
+                            color_index: e.color_index,
+                        }),
+                        _ => None,
+                    })
+                    .collect();
+                let joined = join_connected_lines_to_polylines(&lines, tolerance.max(1e-4));
+                Ok(GeometryOperationResult {
+                    drawing_token: insp.drawing_token,
+                    operation: "join_lines".into(),
+                    succeeded: !joined.is_empty(),
+                    summary: format!(
+                        "Joined {} line(s) into {} polyline chain(s).",
+                        lines.len(),
+                        joined.len()
+                    ),
+                    resulting_lines: vec![],
+                    resulting_polylines: joined,
+                })
+            }
+        }
+    }
+
+    pub async fn assign_persistent_ids(
+        &self,
+        handles: Vec<String>,
+    ) -> Result<AssignPersistentIdsResult, StructuredError> {
+        if self.policy.permission_mode == PermissionMode::ReadOnly {
+            return Err(StructuredError::new(
+                ErrorCode::PermissionDenied,
+                "Server is running in read_only mode.",
+            ));
+        }
+        if handles.is_empty() || handles.len() > 200 {
+            return Err(StructuredError::new(
+                ErrorCode::InvalidParameters,
+                "assign_persistent_ids requires 1..=200 handles.",
+            ));
+        }
+        let (mut res, timings): (AssignPersistentIdsResult, StageTimings) = self
+            .bridge_call_timed(
+                "assign_kts_ids",
+                serde_json::json!({ "handles": handles }),
+                Some(30_000),
+            )
+            .await?;
+        res.timings = Some(timings);
+        Ok(res)
     }
 }

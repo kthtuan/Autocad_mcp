@@ -23,4 +23,12 @@ if (Test-Path $InstallBinDir) {
     Write-Host "[INFO] Install folder not found: $InstallBinDir"
 }
 
+# Remove cached AutoCAD DemandLoad application entries if present
+Get-ChildItem "HKCU:\Software\Autodesk\AutoCAD" -Recurse -Depth 3 -ErrorAction SilentlyContinue |
+    Where-Object { $_.PSChildName -eq "AutoCadMcpBridge" } |
+    ForEach-Object {
+        Remove-Item -Path $_.PSPath -Recurse -Force -ErrorAction SilentlyContinue
+        Write-Host "[OK] Removed AutoCAD registry cache: $($_.Name)" -ForegroundColor Green
+    }
+
 Write-Host "Note: Remove 'autocad-mcp' from your MCP client configs if you no longer use it."

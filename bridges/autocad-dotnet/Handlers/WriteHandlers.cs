@@ -77,6 +77,12 @@ public static class WriteHandlers
                     case "create_circles":
                         HandleCreateCircles(db, tr, ms, opElem, createdHandles, postFingerprints, ctx);
                         break;
+                    case "create_arcs":
+                        HandleCreateArcs(db, tr, ms, opElem, createdHandles, postFingerprints, ctx);
+                        break;
+                    case "create_splines":
+                        HandleCreateSplines(db, tr, ms, opElem, createdHandles, postFingerprints, ctx);
+                        break;
                     case "modify_entities":
                         HandleModifyEntities(db, tr, opElem, modifiedHandles, modifiedSnapshots, postFingerprints, ctx);
                         break;
@@ -283,6 +289,19 @@ public static class WriteHandlers
                   .Append(c.Center.Z.ToString("R", ci)).Append(":r=")
                   .Append(c.Radius.ToString("R", ci));
                 break;
+            case Arc a:
+                sb.Append('|')
+                  .Append(a.Center.X.ToString("R", ci)).Append(',')
+                  .Append(a.Center.Y.ToString("R", ci)).Append(":r=")
+                  .Append(a.Radius.ToString("R", ci)).Append(":a=")
+                  .Append(a.StartAngle.ToString("R", ci)).Append("..")
+                  .Append(a.EndAngle.ToString("R", ci));
+                break;
+            case Spline sp:
+                sb.Append("|deg=").Append(sp.Degree.ToString(ci))
+                  .Append("|nf=").Append(sp.NumFitPoints.ToString(ci))
+                  .Append("|nc=").Append(sp.NumControlPoints.ToString(ci));
+                break;
             case Polyline pl:
                 sb.Append("|n=").Append(pl.NumberOfVertices.ToString(ci))
                   .Append("|cl=").Append(pl.Closed ? "1" : "0")
@@ -408,6 +427,187 @@ public static class WriteHandlers
             createdHandles.Add(h);
             postFingerprints[h] = ComputeEntityFingerprint(circle);
         }
+    }
+
+    private static void HandleCreateArcs(
+        Database db,
+        Transaction tr,
+        BlockTableRecord ms,
+        JsonElement opElem,
+        List<string> createdHandles,
+        Dictionary<string, string> postFingerprints,
+        RequestExecutionContext ctx)
+    {
+        if (!opElem.TryGetProperty("arcs", out var arr) || arr.ValueKind != JsonValueKind.Array)
+            throw new BridgeException("INVALID_PARAMETERS", "create_arcs missing 'arcs' array.");
+
+        foreach (var item in arr.EnumerateArray())
+        {
+            ctx.ThrowIfCancelledOrExpired();
+            var center = ReadPoint(item, "center");
+            double radius = item.GetProperty("radius").GetDouble();
+            double startAngle = item.GetProperty("start_angle_rad").GetDouble();
+            double endAngle = item.GetProperty("end_angle_rad").GetDouble();
+            if (!double.IsFinite(radius) || radius <= 1e-6)
+                throw new BridgeException("INVALID_GEOMETRY", $"Invalid arc radius: {radius}.");
+
+            var normal = Vector3d.ZAxis;
+            if (item.TryGetProperty("normal", out var nElem) && nElem.ValueKind == JsonValueKind.Object)
+            {
+                var np = ReadPointValue(nElem);
+                var nv = new Vector3d(np.X, np.Y, np.Z);
+                if (nv.Length > 1e-9) normal = nv.GetNormal();
+            }
+
+            var layer = EnsureWritableLayer(db, tr, ReadOptionalString(item, "layer"));
+            var arc = new Arc(center, normal, radius, startAngle, endAngle);
+            if (layer is not null) arc.Layer = layer;
+            if (ReadOptionalInt(item, "color_index") is { } aci) arc.ColorIndex = aci;
+
+            ms.AppendEntity(arc);
+            tr.AddNewlyCreatedDBObject(arc, true);
+            var h = arc.Handle.ToString();
+            createdHandles.Add(h);
+            postFingerprints[h] = ComputeEntityFingerprint(arc);
+        }
+    }
+
+    private static void HandleCreateSplines(
+        Database db,
+        Transaction tr,
+        BlockTableRecord ms,
+        JsonElement opElem,
+        List<string> createdHandles,
+        Dictionary<string, string> postFingerprints,
+        RequestExecutionContext ctx)
+    {
+        if (!opElem.TryGetProperty("splines", out var arr) || arr.ValueKind != JsonValueKind.Array)
+            throw new BridgeException("INVALID_PARAMETERS", "create_splines missing 'splines' array.");
+
+        foreach (var item in arr.EnumerateArray())
+        {
+            ctx.ThrowIfCancelledOrExpired();
+            if (!item.TryGetProperty("fit_points", out var fpArr) || fpArr.ValueKind != JsonValueKind.Array)
+                throw new BridgeException("INVALID_PARAMETERS", "Spline missing 'fit_points' array.");
+
+            var pts = new Point3dCollection();
+            foreach (var p in fpArr.EnumerateArray())
+            {
+                pts.Add(ReadPointValue(p));
+            }
+            if (pts.Count < 2)
+                throw new BridgeException("INVALID_GEOMETRY", "Spline requires at least 2 fit points.");
+
+            int degree = item.TryGetProperty("degree", out var degProp) && degProp.TryGetInt32(out var dVal)
+                ? Math.Clamp(dVal, 1, 11) : 3;
+            bool closed = item.TryGetProperty("closed", out var clProp) && clProp.ValueKind == JsonValueKind.True;
+            if (closed && pts.Count >= 3 && !pts[0].IsEqualTo(pts[pts.Count - 1]))
+            {
+                pts.Add(pts[0]);
+            }
+
+            var layer = EnsureWritableLayer(db, tr, ReadOptionalString(item, "layer"));
+            var spline = new Spline(pts, degree, 0.0);
+            if (layer is not null) spline.Layer = layer;
+            if (ReadOptionalInt(item, "color_index") is { } aci) spline.ColorIndex = aci;
+
+            ms.AppendEntity(spline);
+            tr.AddNewlyCreatedDBObject(spline, true);
+            var h = spline.Handle.ToString();
+            createdHandles.Add(h);
+            postFingerprints[h] = ComputeEntityFingerprint(spline);
+        }
+    }
+
+    public static AssignPersistentIdsResultDto AssignKtsIds(
+        DocumentRouter router,
+        JsonElement paramsElem,
+        RequestExecutionContext ctx)
+    {
+        ctx.ThrowIfCancelledOrExpired();
+        var sw = Stopwatch.StartNew();
+
+        if (router.IsReadOnly)
+        {
+            throw new BridgeException("PERMISSION_DENIED", "AutoCAD Bridge is in read_only mode.");
+        }
+
+        var handles = new List<string>();
+        if (paramsElem.ValueKind == JsonValueKind.Object &&
+            paramsElem.TryGetProperty("handles", out var arr) &&
+            arr.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in arr.EnumerateArray())
+            {
+                if (item.ValueKind == JsonValueKind.String && item.GetString() is { } s)
+                    handles.Add(s.Trim());
+            }
+        }
+        if (handles.Count == 0 || handles.Count > 200)
+        {
+            throw new BridgeException("INVALID_PARAMETERS", "assign_kts_ids requires 1..=200 handles.");
+        }
+
+        var doc = router.RequireActiveDocument();
+        var db = doc.Database;
+        var assignments = new List<AssignedPersistentIdDto>();
+
+        using (doc.LockDocument())
+        using (var tr = db.TransactionManager.StartTransaction())
+        {
+            foreach (var raw in handles)
+            {
+                ctx.ThrowIfCancelledOrExpired();
+                var ent = ResolveMutableEntity(db, tr, raw);
+                var existing = ReadHandlers.TryReadKtsObjectId(ent, tr);
+                if (existing is not null)
+                {
+                    assignments.Add(new AssignedPersistentIdDto
+                    {
+                        Handle = ent.Handle.ToString(),
+                        KtsObjectId = existing,
+                        PersistentId = $"kts:{existing}",
+                        NewlyAssigned = false
+                    });
+                    continue;
+                }
+
+                if (ent.ExtensionDictionary.IsNull)
+                {
+                    ent.CreateExtensionDictionary();
+                }
+
+                var extDict = (DBDictionary)tr.GetObject(ent.ExtensionDictionary, OpenMode.ForWrite);
+                var ktsUuid = Guid.NewGuid().ToString("D");
+                var xrec = new Xrecord
+                {
+                    Data = new ResultBuffer(new TypedValue((int)DxfCode.Text, ktsUuid))
+                };
+                extDict.SetAt(ReadHandlers.KtsDataIdKey, xrec);
+                tr.AddNewlyCreatedDBObject(xrec, true);
+
+                assignments.Add(new AssignedPersistentIdDto
+                {
+                    Handle = ent.Handle.ToString(),
+                    KtsObjectId = ktsUuid,
+                    PersistentId = $"kts:{ktsUuid}",
+                    NewlyAssigned = true
+                });
+            }
+
+            ctx.ThrowIfCancelledOrExpired();
+            tr.Commit();
+        }
+
+        var tokenAfter = router.BumpDrawingRevision(db);
+        sw.Stop();
+        ctx.Timings.AutocadExecuteMs = sw.Elapsed.TotalMilliseconds;
+
+        return new AssignPersistentIdsResultDto
+        {
+            DrawingTokenAfter = tokenAfter,
+            Assignments = assignments
+        };
     }
 
     private static void HandleModifyEntities(

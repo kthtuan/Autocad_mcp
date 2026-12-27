@@ -136,6 +136,7 @@ mod tests {
         CadEntity {
             handle: handle.to_string(),
             persistent_id: None,
+            kts_object_id: None,
             entity_type: EntityKind::Line,
             layer: "0".to_string(),
             color_index: None,
