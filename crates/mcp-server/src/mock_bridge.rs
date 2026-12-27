@@ -9,9 +9,10 @@ use project_schema::{
     AssignPersistentIdsResult, AssignedPersistentId, BlockInfo, BlocksResult, BridgeRequest,
     BridgeResponse, CadEntity, CadOperation, CadUnit, CoordinateSystem, DrawingInfo, DrawingSpace,
     EntityGeometry, EntityKind, EntityQueryFilter, ErrorCode, ExecuteBatchParams,
-    ExecuteBatchResult, InspectEntitiesResult, LayerInfo, LayersResult, OpenDrawingsResult,
-    PermissionMode, Point3D, QueryEntitiesResult, RemoteStatusResult, RollbackParams,
-    RollbackResult, SelectionResult, StructuredError, BRIDGE_PROTOCOL_VERSION,
+    ExecuteBatchResult, InspectBlockDefinitionResult, InspectEntitiesResult, LayerInfo,
+    LayersResult, LayoutInfo, ListLayoutsResult, OpenDrawingsResult, PermissionMode, Point3D,
+    QueryEntitiesResult, RemoteStatusResult, RollbackParams, RollbackResult, SaveDrawingResult,
+    SelectionResult, StructuredError, BRIDGE_PROTOCOL_VERSION,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::sync::RwLock;
@@ -235,6 +236,9 @@ impl MockAutoCadBridge {
                 start: Point3D::ORIGIN,
                 end: Point3D::xy(5000.0, 0.0),
             },
+            parent_block_handle: None,
+            parent_block_name: None,
+            block_depth: None,
             metadata: BTreeMap::new(),
         };
         let xref_ent = CadEntity {
@@ -257,6 +261,9 @@ impl MockAutoCadBridge {
                 start: Point3D::xy(0.0, 1000.0),
                 end: Point3D::xy(5000.0, 1000.0),
             },
+            parent_block_handle: None,
+            parent_block_name: None,
+            block_depth: None,
             metadata: BTreeMap::new(),
         };
         d1.entities.insert("900".into(), locked_ent);
@@ -398,7 +405,37 @@ impl MockAutoCadBridge {
                     *p = transform_pt(*p);
                 }
             }
-            EntityGeometry::Text { position, .. } => {
+            EntityGeometry::Text {
+                position, content, ..
+            } => {
+                *position = transform_pt(*position);
+                if let Some(new_txt) = &m.text_content {
+                    *content = new_txt.clone();
+                }
+            }
+            EntityGeometry::Ellipse { center, .. } => {
+                *center = transform_pt(*center);
+            }
+            EntityGeometry::Leader { vertices, .. } | EntityGeometry::Solid { vertices } => {
+                for v in vertices.iter_mut() {
+                    *v = transform_pt(*v);
+                }
+            }
+            EntityGeometry::MLeader {
+                text_position,
+                leader_lines,
+                ..
+            } => {
+                if let Some(tp) = text_position {
+                    *tp = transform_pt(*tp);
+                }
+                for seg in leader_lines.iter_mut() {
+                    for p in seg.iter_mut() {
+                        *p = transform_pt(*p);
+                    }
+                }
+            }
+            EntityGeometry::Table { position, .. } => {
                 *position = transform_pt(*position);
             }
             EntityGeometry::Hatch { .. }
@@ -431,7 +468,7 @@ impl BridgeTransport for MockAutoCadBridge {
                     .map(|d| d.info.name.clone());
                 let out = RemoteStatusResult {
                     connected: true,
-                    bridge_version: "0.1.0-mock".into(),
+                    bridge_version: "0.2.2-mock".into(),
                     protocol_version: BRIDGE_PROTOCOL_VERSION,
                     autocad_version: "25.1-simulated".into(),
                     autocad_product: "AutoCAD Mock Simulator".into(),
@@ -448,8 +485,12 @@ impl BridgeTransport for MockAutoCadBridge {
                         "query_entities".into(),
                         "list_layers".into(),
                         "list_blocks".into(),
+                        "inspect_block_definition".into(),
+                        "list_layouts".into(),
                         "execute_batch".into(),
                         "rollback_execution".into(),
+                        "assign_persistent_ids".into(),
+                        "save_drawing".into(),
                     ],
                     simulated: true,
                 };
@@ -650,6 +691,9 @@ impl BridgeTransport for MockAutoCadBridge {
                                     is_on_locked_layer: false,
                                     bounds: compute_bounds(&geom),
                                     geometry: geom,
+                                    parent_block_handle: None,
+                                    parent_block_name: None,
+                                    block_depth: None,
                                     metadata: BTreeMap::new(),
                                 };
                                 tx_drawing.entities.insert(handle.clone(), ent);
@@ -682,6 +726,9 @@ impl BridgeTransport for MockAutoCadBridge {
                                     is_on_locked_layer: false,
                                     bounds: compute_bounds(&geom),
                                     geometry: geom,
+                                    parent_block_handle: None,
+                                    parent_block_name: None,
+                                    block_depth: None,
                                     metadata: BTreeMap::new(),
                                 };
                                 tx_drawing.entities.insert(handle.clone(), ent);
@@ -714,6 +761,9 @@ impl BridgeTransport for MockAutoCadBridge {
                                     is_on_locked_layer: false,
                                     bounds: compute_bounds(&geom),
                                     geometry: geom,
+                                    parent_block_handle: None,
+                                    parent_block_name: None,
+                                    block_depth: None,
                                     metadata: BTreeMap::new(),
                                 };
                                 tx_drawing.entities.insert(handle.clone(), ent);
@@ -748,6 +798,9 @@ impl BridgeTransport for MockAutoCadBridge {
                                     is_on_locked_layer: false,
                                     bounds: compute_bounds(&geom),
                                     geometry: geom,
+                                    parent_block_handle: None,
+                                    parent_block_name: None,
+                                    block_depth: None,
                                     metadata: BTreeMap::new(),
                                 };
                                 tx_drawing.entities.insert(handle.clone(), ent);
@@ -781,6 +834,9 @@ impl BridgeTransport for MockAutoCadBridge {
                                     is_on_locked_layer: false,
                                     bounds: compute_bounds(&geom),
                                     geometry: geom,
+                                    parent_block_handle: None,
+                                    parent_block_name: None,
+                                    block_depth: None,
                                     metadata: BTreeMap::new(),
                                 };
                                 tx_drawing.entities.insert(handle.clone(), ent);
@@ -1077,6 +1133,120 @@ impl BridgeTransport for MockAutoCadBridge {
                     assignments,
                     duplicate_groups_found: vec![],
                     reminted_count: 0,
+                    timings: None,
+                };
+                Ok(serde_json::to_value(out).unwrap())
+            }
+            "list_layouts" => {
+                let d = Self::active_drawing(&st)?;
+                let out = ListLayoutsResult {
+                    drawing_token: d.info.drawing_token.clone(),
+                    layouts: vec![
+                        LayoutInfo {
+                            name: "Model".into(),
+                            is_model_space: true,
+                            is_active: true,
+                            tab_order: 0,
+                            entity_count: d.entities.len() as u64,
+                            viewports: vec![],
+                        },
+                        LayoutInfo {
+                            name: "Layout1".into(),
+                            is_model_space: false,
+                            is_active: false,
+                            tab_order: 1,
+                            entity_count: 1,
+                            viewports: vec![],
+                        },
+                    ],
+                    timings: None,
+                };
+                Ok(serde_json::to_value(out).unwrap())
+            }
+            "inspect_block_definition" => {
+                let d = Self::active_drawing(&st)?;
+                let blk_name = request
+                    .params
+                    .get("block_name")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                let blk_ref = request
+                    .params
+                    .get("block_reference_handle")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                if let Some(name) = blk_name {
+                    if !d.blocks.iter().any(|b| b.name.eq_ignore_ascii_case(&name)) {
+                        return Err(StructuredError::new(
+                            ErrorCode::HandleNotFound,
+                            format!("Block definition '{name}' not found."),
+                        ));
+                    }
+                    let out = InspectBlockDefinitionResult {
+                        drawing_token: d.info.drawing_token.clone(),
+                        block_name: name,
+                        block_reference_handle: None,
+                        transformed_to_wcs: false,
+                        returned_count: 0,
+                        truncated: false,
+                        entities: vec![],
+                        timings: None,
+                    };
+                    Ok(serde_json::to_value(out).unwrap())
+                } else if let Some(h) = blk_ref {
+                    let ent = d.entities.get(&h.to_uppercase()).ok_or_else(|| {
+                        StructuredError::new(
+                            ErrorCode::HandleNotFound,
+                            format!("BlockReference handle '{h}' not found."),
+                        )
+                        .with_handle(h.clone())
+                    })?;
+                    let bname = match &ent.geometry {
+                        EntityGeometry::BlockReference { block_name, .. } => block_name.clone(),
+                        _ => {
+                            return Err(StructuredError::new(
+                                ErrorCode::InvalidParameters,
+                                format!("Handle '{h}' is not a BlockReference."),
+                            ))
+                        }
+                    };
+                    let out = InspectBlockDefinitionResult {
+                        drawing_token: d.info.drawing_token.clone(),
+                        block_name: bname,
+                        block_reference_handle: Some(h),
+                        transformed_to_wcs: true,
+                        returned_count: 0,
+                        truncated: false,
+                        entities: vec![],
+                        timings: None,
+                    };
+                    Ok(serde_json::to_value(out).unwrap())
+                } else {
+                    Err(StructuredError::new(
+                        ErrorCode::InvalidParameters,
+                        "Provide block_name or block_reference_handle.",
+                    ))
+                }
+            }
+            "save_drawing" => {
+                let d = Self::active_drawing(&st)?;
+                let save_as_path = request
+                    .params
+                    .get("save_as_path")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| {
+                        StructuredError::new(
+                            ErrorCode::InvalidParameters,
+                            "save_as_path is required.",
+                        )
+                    })?
+                    .to_string();
+                let out = SaveDrawingResult {
+                    saved_path: save_as_path,
+                    saved_as_copy: true,
+                    dwg_version: "AC1032".into(),
+                    size_bytes: 4096,
+                    drawing_token_after: d.info.drawing_token.clone(),
                     timings: None,
                 };
                 Ok(serde_json::to_value(out).unwrap())

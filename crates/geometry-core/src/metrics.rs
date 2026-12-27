@@ -192,6 +192,20 @@ pub fn entity_length(geometry: &EntityGeometry) -> Option<f64> {
             closed,
             ..
         } => Some(spline_approximate_length(control_points, fit_points, *closed)),
+        EntityGeometry::Ellipse {
+            major_axis,
+            radius_ratio,
+            ..
+        } => {
+            let a = (major_axis.x * major_axis.x + major_axis.y * major_axis.y).sqrt();
+            let b = a * radius_ratio.abs();
+            // Ramanujan ellipse perimeter approximation
+            let h = ((a - b).powi(2)) / ((a + b).powi(2).max(1e-12));
+            Some(PI * (a + b) * (1.0 + (3.0 * h) / (10.0 + (4.0 - 3.0 * h).sqrt())))
+        }
+        EntityGeometry::Leader { vertices, .. } if vertices.len() >= 2 => {
+            Some(vertices.windows(2).map(|w| distance_3d(w[0], w[1])).sum())
+        }
         EntityGeometry::Dimension { measurement, .. } => *measurement,
         _ => None,
     }
@@ -202,6 +216,14 @@ pub fn entity_area(geometry: &EntityGeometry) -> Option<f64> {
     match geometry {
         EntityGeometry::Polyline { vertices, closed, .. } => polyline_area(vertices, *closed),
         EntityGeometry::Circle { radius, .. } => Some(circle_area(*radius)),
+        EntityGeometry::Ellipse {
+            major_axis,
+            radius_ratio,
+            ..
+        } => {
+            let a = (major_axis.x * major_axis.x + major_axis.y * major_axis.y).sqrt();
+            Some(PI * a * (a * radius_ratio.abs()))
+        }
         EntityGeometry::Hatch { area, .. } => *area,
         _ => None,
     }
@@ -276,10 +298,35 @@ pub fn compute_bounds(geometry: &EntityGeometry) -> Option<BoundingBox3D> {
             };
             BoundingBox3D::from_points(pts)
         }
-        EntityGeometry::Text { position, .. } => Some(BoundingBox3D {
-            min: *position,
-            max: *position,
-        }),
+        EntityGeometry::Text { position, .. } | EntityGeometry::Table { position, .. } => {
+            Some(BoundingBox3D {
+                min: *position,
+                max: *position,
+            })
+        }
+        EntityGeometry::Ellipse {
+            center, major_axis, ..
+        } => {
+            let r = (major_axis.x * major_axis.x + major_axis.y * major_axis.y).sqrt();
+            Some(BoundingBox3D {
+                min: Point3D::new(center.x - r, center.y - r, center.z),
+                max: Point3D::new(center.x + r, center.y + r, center.z),
+            })
+        }
+        EntityGeometry::Leader { vertices, .. } | EntityGeometry::Solid { vertices } => {
+            BoundingBox3D::from_points(vertices)
+        }
+        EntityGeometry::MLeader {
+            text_position,
+            leader_lines,
+            ..
+        } => {
+            let mut pts: Vec<Point3D> = leader_lines.iter().flatten().copied().collect();
+            if let Some(tp) = text_position {
+                pts.push(*tp);
+            }
+            BoundingBox3D::from_points(&pts)
+        }
         EntityGeometry::BlockReference { insertion, .. } => Some(BoundingBox3D {
             min: *insertion,
             max: *insertion,

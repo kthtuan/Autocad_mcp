@@ -179,8 +179,49 @@ pub fn entity_intersects_window_2d_exact(
                 || (*closed && segment_intersects_box_2d(*pts.last().unwrap(), pts[0], win));
             Some(hit)
         }
-        EntityGeometry::Text { position, .. } => Some(pt_in_box(*position)),
-        EntityGeometry::BlockReference { insertion, .. } => Some(pt_in_box(*insertion)),
+        EntityGeometry::Text { position, .. } | EntityGeometry::Table { position, .. } => {
+            Some(pt_in_box(*position))
+        }
+        EntityGeometry::Ellipse {
+            center, major_axis, ..
+        } => {
+            let r = (major_axis.x * major_axis.x + major_axis.y * major_axis.y).sqrt();
+            Some(circle_intersects_box_2d(*center, r, win))
+        }
+        EntityGeometry::Leader { vertices, .. } => {
+            if vertices.len() < 2 {
+                return Some(vertices.first().is_some_and(|p| pt_in_box(*p)));
+            }
+            Some(vertices.windows(2).any(|w| segment_intersects_box_2d(w[0], w[1], win)))
+        }
+        EntityGeometry::MLeader {
+            text_position,
+            leader_lines,
+            ..
+        } => {
+            let hit_line = leader_lines
+                .iter()
+                .any(|seg| seg.windows(2).any(|w| segment_intersects_box_2d(w[0], w[1], win)));
+            let hit_txt = text_position.is_some_and(pt_in_box);
+            Some(hit_line || hit_txt)
+        }
+        EntityGeometry::Solid { vertices } => {
+            if vertices.len() < 2 {
+                return Some(vertices.first().is_some_and(|p| pt_in_box(*p)));
+            }
+            let hit = vertices.windows(2).any(|w| segment_intersects_box_2d(w[0], w[1], win))
+                || segment_intersects_box_2d(*vertices.last().unwrap(), vertices[0], win);
+            Some(hit)
+        }
+        // BlockReference geometry lives inside its nested BlockTableRecord: if insertion point is
+        // inside, it definitely intersects; otherwise return None (never false-negative exclude!)
+        EntityGeometry::BlockReference { insertion, .. } => {
+            if pt_in_box(*insertion) {
+                Some(true)
+            } else {
+                None
+            }
+        }
         EntityGeometry::Hatch { .. }
         | EntityGeometry::Dimension { .. }
         | EntityGeometry::Generic { .. } => None,
@@ -263,7 +304,52 @@ pub fn point_to_entity_distance_2d_exact(p: Point3D, geometry: &EntityGeometry) 
             }
             Some(best)
         }
-        EntityGeometry::Text { position, .. } => Some(distance_2d(p, *position)),
+        EntityGeometry::Text { position, .. } | EntityGeometry::Table { position, .. } => {
+            Some(distance_2d(p, *position))
+        }
+        EntityGeometry::Ellipse {
+            center, major_axis, ..
+        } => {
+            let r = (major_axis.x * major_axis.x + major_axis.y * major_axis.y).sqrt();
+            Some((distance_2d(p, *center) - r).abs())
+        }
+        EntityGeometry::Leader { vertices, .. } => {
+            if vertices.is_empty() {
+                return None;
+            }
+            if vertices.len() == 1 {
+                return Some(distance_2d(p, vertices[0]));
+            }
+            let mut best = f64::INFINITY;
+            for w in vertices.windows(2) {
+                best = best.min(point_to_segment_distance_2d(p, w[0], w[1]));
+            }
+            Some(best)
+        }
+        EntityGeometry::MLeader {
+            text_position,
+            leader_lines,
+            ..
+        } => {
+            let mut best = text_position.map(|tp| distance_2d(p, tp)).unwrap_or(f64::INFINITY);
+            for seg in leader_lines {
+                for w in seg.windows(2) {
+                    best = best.min(point_to_segment_distance_2d(p, w[0], w[1]));
+                }
+            }
+            if best.is_finite() { Some(best) } else { None }
+        }
+        EntityGeometry::Solid { vertices } => {
+            if vertices.len() < 2 {
+                return vertices.first().map(|pt| distance_2d(p, *pt));
+            }
+            let mut best = f64::INFINITY;
+            for w in vertices.windows(2) {
+                best = best.min(point_to_segment_distance_2d(p, w[0], w[1]));
+            }
+            best = best.min(point_to_segment_distance_2d(p, *vertices.last().unwrap(), vertices[0]));
+            Some(best)
+        }
         EntityGeometry::BlockReference { insertion, .. } => Some(distance_2d(p, *insertion)),
         EntityGeometry::Hatch { .. }
         | EntityGeometry::Dimension { .. }

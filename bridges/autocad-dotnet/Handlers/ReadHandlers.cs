@@ -166,10 +166,20 @@ public static class ReadHandlers
         BoundingBox3DDto? window = null;
         int limit = 200;
         int offset = 0;
+        bool expandBlocks = false;
+        int maxBlockDepth = 3;
         int maxResponseBytes = 8 * 1024 * 1024; // Soft budget safely below 32 MiB hard frame cap
 
         if (paramsElem.ValueKind == JsonValueKind.Object)
         {
+            if (paramsElem.TryGetProperty("expand_blocks", out var eb) && eb.ValueKind == JsonValueKind.True)
+            {
+                expandBlocks = true;
+            }
+            if (paramsElem.TryGetProperty("max_block_depth", out var mbd) && mbd.TryGetInt32(out var dVal))
+            {
+                maxBlockDepth = Math.Clamp(dVal, 1, 5);
+            }
             if (paramsElem.TryGetProperty("entity_types", out var tf) && tf.ValueKind == JsonValueKind.Array)
             {
                 typeFilter = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -221,6 +231,103 @@ public static class ReadHandlers
         int estimatedBytes = 1024;
         bool truncatedForFrameBudget = false;
         bool isPaper = string.Equals(spaceFilter, "paper_space", StringComparison.OrdinalIgnoreCase);
+
+        if (expandBlocks)
+        {
+            using var trExp = db.TransactionManager.StartTransaction();
+            var lockedLayersExp = CollectLockedLayerNames(db, trExp);
+            var revStateExp = router.GetRevisionState(db);
+            var spaceIdsExp = GetOrBuildSpaceIds(revStateExp, db, trExp, isPaper, revStateExp.Revision);
+
+            var allExpanded = new List<CadEntityDto>(Math.Min(spaceIdsExp.Length * 4, 4096));
+            const int MaxExpandedSafetyCap = 25_000;
+
+            for (int i = 0; i < spaceIdsExp.Length && allExpanded.Count < MaxExpandedSafetyCap; i++)
+            {
+                if ((i & 0xFF) == 0) ctx.ThrowIfCancelledOrExpired();
+                var id = spaceIdsExp[i];
+                if (id.IsErased) continue;
+                if (trExp.GetObject(id, OpenMode.ForRead, false) is not Entity ent) continue;
+
+                // Quick window cull at top-level before expanding large blocks
+                if (window is not null)
+                {
+                    var topBounds = TryGetBounds(ent);
+                    if (topBounds is not null && !Intersects2D(topBounds, window))
+                        continue;
+                }
+
+                if (ent is BlockReference br && ent is not Table)
+                {
+                    var rootHandle = br.Handle.ToString();
+                    ExpandBlockRecursive(
+                        br,
+                        Matrix3d.Identity,
+                        rootHandle,
+                        br.Name,
+                        1,
+                        maxBlockDepth,
+                        db,
+                        trExp,
+                        drawingId,
+                        lockedLayersExp,
+                        typeFilter,
+                        layerFilter,
+                        window,
+                        allExpanded,
+                        MaxExpandedSafetyCap,
+                        ctx);
+                }
+                else
+                {
+                    if (layerFilter is not null && !layerFilter.Contains(ent.Layer)) continue;
+                    if (typeFilter is not null && !typeFilter.Contains(ClassifyEntityKindKey(ent))) continue;
+                    var dto = SerializeEntity(ent, db, trExp, drawingId, lockedLayersExp, null);
+                    if (window is not null && (dto.Bounds is null || !Intersects2D(dto.Bounds, window))) continue;
+                    allExpanded.Add(dto);
+                }
+            }
+
+            trExp.Commit();
+            totalMatched = allExpanded.Count;
+            for (int i = offset; i < allExpanded.Count && matched.Count < limit; i++)
+            {
+                var dto = allExpanded[i];
+                int est = EstimateEntityJsonBytes(dto);
+                if (matched.Count > 0 && estimatedBytes + est > maxResponseBytes)
+                {
+                    truncatedForFrameBudget = true;
+                    break;
+                }
+                matched.Add(dto);
+                estimatedBytes += est;
+            }
+
+            sw.Stop();
+            ctx.Timings.AutocadReadMs = sw.Elapsed.TotalMilliseconds;
+            bool hasMoreExp = offset + matched.Count < totalMatched;
+            int? nextOffExp = hasMoreExp ? offset + matched.Count : null;
+            return new Dictionary<string, object?>
+            {
+                ["drawing_token"] = router.GetDrawingToken(db),
+                ["total_matched"] = totalMatched,
+                ["returned_count"] = matched.Count,
+                ["offset"] = offset,
+                ["has_more"] = hasMoreExp,
+                ["next_offset"] = nextOffExp,
+                ["next_cursor"] = nextOffExp.HasValue ? $"idx:{nextOffExp.Value}" : null,
+                ["truncated_for_frame_budget"] = truncatedForFrameBudget,
+                ["filter"] = new Dictionary<string, object?>
+                {
+                    ["limit"] = limit,
+                    ["offset"] = offset,
+                    ["max_response_bytes"] = maxResponseBytes,
+                    ["expand_blocks"] = true,
+                    ["max_block_depth"] = maxBlockDepth
+                },
+                ["entities"] = matched
+            };
+        }
 
         // Build deterministic cache key for O(1) page 2..N cursor pagination within the same DB revision
         string queryKey = BuildQueryCacheKey(isPaper, typeFilter, layerFilter, window);
@@ -459,6 +566,188 @@ public static class ReadHandlers
         };
     }
 
+    public static object InspectBlockDefinition(DocumentRouter router, JsonElement paramsElem, RequestExecutionContext ctx)
+    {
+        var sw = Stopwatch.StartNew();
+        var doc = router.RequireActiveDocument();
+        var db = doc.Database;
+        var drawingId = router.GetRevisionState(db).DrawingId;
+
+        string? blockName = null;
+        string? blockRefHandle = null;
+        int maxDepth = 3;
+        int maxEntities = 2000;
+
+        if (paramsElem.ValueKind == JsonValueKind.Object)
+        {
+            if (paramsElem.TryGetProperty("block_name", out var bn) && bn.ValueKind == JsonValueKind.String)
+                blockName = bn.GetString()?.Trim();
+            if (paramsElem.TryGetProperty("block_reference_handle", out var bh) && bh.ValueKind == JsonValueKind.String)
+                blockRefHandle = bh.GetString()?.Trim();
+            if (paramsElem.TryGetProperty("max_depth", out var md) && md.TryGetInt32(out var mdv))
+                maxDepth = Math.Clamp(mdv, 1, 5);
+            if (paramsElem.TryGetProperty("max_entities", out var me) && me.TryGetInt32(out var mev))
+                maxEntities = Math.Clamp(mev, 1, 10000);
+        }
+
+        if (string.IsNullOrWhiteSpace(blockName) && string.IsNullOrWhiteSpace(blockRefHandle))
+        {
+            throw new BridgeException("INVALID_PARAMETERS", "inspect_block_definition requires either 'block_name' or 'block_reference_handle'.");
+        }
+
+        var entities = new List<CadEntityDto>();
+        bool transformedToWcs = false;
+        string resolvedName = blockName ?? string.Empty;
+
+        using var tr = db.TransactionManager.StartTransaction();
+        var lockedLayers = CollectLockedLayerNames(db, tr);
+
+        if (!string.IsNullOrWhiteSpace(blockRefHandle))
+        {
+            if (!TryParseHandle(blockRefHandle, out var hVal) ||
+                !db.TryGetObjectId(hVal, out var objId) ||
+                objId.IsNull || objId.IsErased ||
+                tr.GetObject(objId, OpenMode.ForRead, false) is not BlockReference br ||
+                br is Table)
+            {
+                throw new BridgeException("HANDLE_NOT_FOUND", $"BlockReference handle '{blockRefHandle}' was not found.", handle: blockRefHandle);
+            }
+
+            resolvedName = br.Name;
+            transformedToWcs = true;
+            ExpandBlockRecursive(
+                br,
+                Matrix3d.Identity,
+                br.Handle.ToString(),
+                br.Name,
+                1,
+                maxDepth,
+                db,
+                tr,
+                drawingId,
+                lockedLayers,
+                null,
+                null,
+                null,
+                entities,
+                maxEntities,
+                ctx);
+        }
+        else
+        {
+            var bt = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
+            if (!bt.Has(resolvedName))
+            {
+                throw new BridgeException("HANDLE_NOT_FOUND", $"Block definition '{resolvedName}' was not found.");
+            }
+            var btr = (BlockTableRecord)tr.GetObject(bt[resolvedName], OpenMode.ForRead);
+            ExpandBlockTableRecord(
+                btr,
+                Matrix3d.Identity,
+                btr.Handle.ToString(),
+                btr.Name,
+                1,
+                maxDepth,
+                db,
+                tr,
+                drawingId,
+                lockedLayers,
+                null,
+                null,
+                null,
+                entities,
+                maxEntities,
+                ctx);
+        }
+
+        tr.Commit();
+        sw.Stop();
+        ctx.Timings.AutocadReadMs = sw.Elapsed.TotalMilliseconds;
+
+        return new Dictionary<string, object?>
+        {
+            ["drawing_token"] = router.GetDrawingToken(db),
+            ["block_name"] = resolvedName,
+            ["block_reference_handle"] = blockRefHandle,
+            ["transformed_to_wcs"] = transformedToWcs,
+            ["returned_count"] = entities.Count,
+            ["truncated"] = entities.Count >= maxEntities,
+            ["entities"] = entities
+        };
+    }
+
+    public static object ListLayouts(DocumentRouter router, RequestExecutionContext ctx)
+    {
+        var sw = Stopwatch.StartNew();
+        var doc = router.RequireActiveDocument();
+        var db = doc.Database;
+        var activeLayout = LayoutManager.Current.CurrentLayout;
+        var layouts = new List<LayoutInfoDto>();
+
+        using var tr = db.TransactionManager.StartTransaction();
+        var layoutDict = (DBDictionary)tr.GetObject(db.LayoutDictionaryId, OpenMode.ForRead);
+        foreach (DBDictionaryEntry entry in layoutDict)
+        {
+            if (tr.GetObject(entry.Value, OpenMode.ForRead, false) is not Layout layout) continue;
+            ulong entCount = 0;
+            var viewports = new List<ViewportInfoDto>();
+            if (!layout.BlockTableRecordId.IsNull)
+            {
+                var paperSpaceVpId = ObjectId.Null;
+                if (!layout.ModelType)
+                {
+                    var vpIds = layout.GetViewports();
+                    if (vpIds.Count > 0) paperSpaceVpId = vpIds[0];
+                }
+
+                var btr = (BlockTableRecord)tr.GetObject(layout.BlockTableRecordId, OpenMode.ForRead);
+                foreach (ObjectId eid in btr)
+                {
+                    if (eid.IsErased) continue;
+                    entCount++;
+                    if (!layout.ModelType
+                        && eid != paperSpaceVpId
+                        && tr.GetObject(eid, OpenMode.ForRead, false) is Viewport vp
+                        && vp.Number != 1)
+                    {
+                        viewports.Add(new ViewportInfoDto
+                        {
+                            Handle = vp.Handle.ToString(),
+                            Number = vp.Number,
+                            Center = ToDto(vp.CenterPoint),
+                            Width = vp.Width,
+                            Height = vp.Height,
+                            ViewCenter = new Point3DDto { X = vp.ViewCenter.X, Y = vp.ViewCenter.Y, Z = 0.0 },
+                            ViewHeight = vp.ViewHeight,
+                            CustomScale = vp.CustomScale,
+                            Locked = vp.Locked
+                        });
+                    }
+                }
+            }
+
+            layouts.Add(new LayoutInfoDto
+            {
+                Name = layout.LayoutName,
+                IsModelSpace = layout.ModelType,
+                IsActive = string.Equals(layout.LayoutName, activeLayout, StringComparison.OrdinalIgnoreCase),
+                TabOrder = layout.TabOrder,
+                EntityCount = entCount,
+                Viewports = viewports
+            });
+        }
+        tr.Commit();
+        layouts.Sort((a, b) => a.TabOrder.CompareTo(b.TabOrder));
+        sw.Stop();
+        ctx.Timings.AutocadReadMs = sw.Elapsed.TotalMilliseconds;
+
+        return new Dictionary<string, object?>
+        {
+            ["drawing_token"] = router.GetDrawingToken(db),
+            ["layouts"] = layouts
+        };
+    }
+
     internal static DrawingInfoDto BuildDrawingInfo(DocumentRouter router, Document doc, bool isActive)
     {
         var db = doc.Database;
@@ -647,15 +936,21 @@ public static class ReadHandlers
             Circle => "circle",
             Arc => "arc",
             Spline => "spline",
+            Table => "table",           // MUST precede BlockReference (Table inherits BlockReference!)
             BlockReference => "block_reference",
             DBText => "text",
             MText => "m_text",
             Dimension => "dimension",
             Hatch => "hatch",
+            Ellipse => "ellipse",
+            Leader => "leader",
+            MLeader => "m_leader",
+            Solid => "solid",
             _ => new Dictionary<string, string> { ["other"] = ent.GetType().Name }
         };
 
-        var geometry = BuildGeometryPayload(ent);
+        var geometry = BuildGeometryPayload(ent, tr, Matrix3d.Identity);
+        var bounds = precomputedBounds ?? TryComputeFastBounds(ent, Matrix3d.Identity) ?? TryGetBounds(ent);
 
         return new CadEntityDto
         {
@@ -670,9 +965,318 @@ public static class ReadHandlers
             Space = "model_space",
             IsFromXref = isXref,
             IsOnLockedLayer = lockedLayers.Contains(ent.Layer),
-            Bounds = precomputedBounds ?? TryGetBounds(ent),
+            Bounds = bounds,
             Geometry = geometry
         };
+    }
+
+    private static void ExpandBlockRecursive(
+        BlockReference br,
+        Matrix3d parentTransform,
+        string rootBlockHandle,
+        string rootBlockName,
+        int depth,
+        int maxDepth,
+        Database hostDb,
+        Transaction tr,
+        string drawingId,
+        HashSet<string> lockedLayers,
+        HashSet<string>? typeFilter,
+        HashSet<string>? layerFilter,
+        BoundingBox3DDto? window,
+        List<CadEntityDto> output,
+        int maxCap,
+        RequestExecutionContext ctx)
+    {
+        if (depth > maxDepth || output.Count >= maxCap) return;
+        if (!br.BlockTableRecord.IsValid || br.BlockTableRecord.IsErased) return;
+        if (tr.GetObject(br.BlockTableRecord, OpenMode.ForRead, false) is not BlockTableRecord btr) return;
+
+        var composed = parentTransform * br.BlockTransform;
+        ExpandBlockTableRecord(
+            btr,
+            composed,
+            rootBlockHandle,
+            br.Name,
+            depth,
+            maxDepth,
+            hostDb,
+            tr,
+            drawingId,
+            lockedLayers,
+            typeFilter,
+            layerFilter,
+            window,
+            output,
+            maxCap,
+            ctx,
+            br.Layer);
+    }
+
+    private static void ExpandBlockTableRecord(
+        BlockTableRecord btr,
+        Matrix3d xf,
+        string parentHandle,
+        string parentName,
+        int depth,
+        int maxDepth,
+        Database hostDb,
+        Transaction tr,
+        string drawingId,
+        HashSet<string> lockedLayers,
+        HashSet<string>? typeFilter,
+        HashSet<string>? layerFilter,
+        BoundingBox3DDto? window,
+        List<CadEntityDto> output,
+        int maxCap,
+        RequestExecutionContext ctx,
+        string? inheritLayer0 = null)
+    {
+        int i = 0;
+        foreach (ObjectId eid in btr)
+        {
+            if (output.Count >= maxCap) break;
+            if ((i++ & 0xFF) == 0) ctx.ThrowIfCancelledOrExpired();
+            if (eid.IsErased) continue;
+            if (tr.GetObject(eid, OpenMode.ForRead, false) is not Entity child || child.IsErased) continue;
+            if (!child.Visible) continue;
+            if (child is AttributeDefinition) continue; // Skip uninstantiated template ATTDEFs
+
+            if (child is BlockReference nestedBr && child is not Table)
+            {
+                if (depth < maxDepth)
+                {
+                    ExpandBlockRecursive(
+                        nestedBr,
+                        xf,
+                        parentHandle,
+                        nestedBr.Name,
+                        depth + 1,
+                        maxDepth,
+                        hostDb,
+                        tr,
+                        drawingId,
+                        lockedLayers,
+                        typeFilter,
+                        layerFilter,
+                        window,
+                        output,
+                        maxCap,
+                        ctx);
+                }
+                continue;
+            }
+
+            // Layer "0" inside a block inherits the inserting BlockReference's layer (standard AutoCAD ByBlock/0 rule)
+            var effectiveLayer = (string.Equals(child.Layer, "0", StringComparison.Ordinal) && !string.IsNullOrEmpty(inheritLayer0))
+                ? inheritLayer0!
+                : child.Layer;
+
+            if (layerFilter is not null && !layerFilter.Contains(effectiveLayer)) continue;
+            var kindKey = ClassifyEntityKindKey(child);
+            if (typeFilter is not null && !typeFilter.Contains(kindKey)) continue;
+
+            var geom = BuildGeometryPayload(child, tr, xf);
+            var bounds = TryComputeFastBounds(child, xf) ?? TransformBounds(TryGetBounds(child), xf);
+            if (window is not null && (bounds is null || !Intersects2D(bounds, window))) continue;
+
+            object entityType = child switch
+            {
+                Line => "line",
+                Polyline => "polyline",
+                Circle => "circle",
+                Arc => "arc",
+                Spline => "spline",
+                Table => "table",
+                DBText => "text",
+                MText => "m_text",
+                Dimension => "dimension",
+                Hatch => "hatch",
+                Ellipse => "ellipse",
+                Leader => "leader",
+                MLeader => "m_leader",
+                Solid => "solid",
+                _ => new Dictionary<string, string> { ["other"] = child.GetType().Name }
+            };
+
+            var childHandle = child.Handle.ToString();
+            output.Add(new CadEntityDto
+            {
+                Handle = $"{parentHandle}:{childHandle}",
+                PersistentId = $"dwg:{hostDb.FingerprintGuid}:{parentHandle}:{childHandle}",
+                EntityType = entityType,
+                Layer = effectiveLayer,
+                ColorIndex = child.ColorIndex,
+                Linetype = child.Linetype,
+                Lineweight = (int)child.LineWeight,
+                Space = "model_space",
+                IsFromXref = btr.IsFromExternalReference || effectiveLayer.Contains('|'),
+                IsOnLockedLayer = lockedLayers.Contains(effectiveLayer),
+                Bounds = bounds,
+                Geometry = geom,
+                ParentBlockHandle = parentHandle,
+                ParentBlockName = parentName,
+                BlockDepth = depth
+            });
+        }
+    }
+
+    private static BoundingBox3DDto? TransformBounds(BoundingBox3DDto? b, Matrix3d xf)
+    {
+        if (b is null) return null;
+        if (xf == Matrix3d.Identity) return b;
+        var corners = new[]
+        {
+            new Point3d(b.Min.X, b.Min.Y, b.Min.Z).TransformBy(xf),
+            new Point3d(b.Max.X, b.Min.Y, b.Min.Z).TransformBy(xf),
+            new Point3d(b.Max.X, b.Max.Y, b.Min.Z).TransformBy(xf),
+            new Point3d(b.Min.X, b.Max.Y, b.Min.Z).TransformBy(xf),
+            new Point3d(b.Min.X, b.Min.Y, b.Max.Z).TransformBy(xf),
+            new Point3d(b.Max.X, b.Max.Y, b.Max.Z).TransformBy(xf)
+        };
+        return BoundsFromPoints(corners);
+    }
+
+    private static BoundingBox3DDto? BoundsFromPoints(IEnumerable<Point3d> pts)
+    {
+        double minX = double.PositiveInfinity, minY = double.PositiveInfinity, minZ = double.PositiveInfinity;
+        double maxX = double.NegativeInfinity, maxY = double.NegativeInfinity, maxZ = double.NegativeInfinity;
+        bool any = false;
+        foreach (var p in pts)
+        {
+            if (!double.IsFinite(p.X) || !double.IsFinite(p.Y) || !double.IsFinite(p.Z)) continue;
+            any = true;
+            if (p.X < minX) minX = p.X; if (p.X > maxX) maxX = p.X;
+            if (p.Y < minY) minY = p.Y; if (p.Y > maxY) maxY = p.Y;
+            if (p.Z < minZ) minZ = p.Z; if (p.Z > maxZ) maxZ = p.Z;
+        }
+        return any
+            ? new BoundingBox3DDto
+            {
+                Min = new Point3DDto { X = minX, Y = minY, Z = minZ },
+                Max = new Point3DDto { X = maxX, Y = maxY, Z = maxZ }
+            }
+            : null;
+    }
+
+    private static BoundingBox3DDto? TryComputeFastBounds(Entity ent, Matrix3d xf)
+    {
+        bool isId = xf == Matrix3d.Identity;
+        switch (ent)
+        {
+            case Line l:
+            {
+                var p1 = isId ? l.StartPoint : l.StartPoint.TransformBy(xf);
+                var p2 = isId ? l.EndPoint : l.EndPoint.TransformBy(xf);
+                return BoundsFromPoints(new[] { p1, p2 });
+            }
+            case Circle c:
+            {
+                var ctr = isId ? c.Center : c.Center.TransformBy(xf);
+                double r = c.Radius * UniformScaleApprox(xf);
+                return new BoundingBox3DDto
+                {
+                    Min = new Point3DDto { X = ctr.X - r, Y = ctr.Y - r, Z = ctr.Z },
+                    Max = new Point3DDto { X = ctr.X + r, Y = ctr.Y + r, Z = ctr.Z }
+                };
+            }
+            case Arc a:
+            {
+                var ctr = isId ? a.Center : a.Center.TransformBy(xf);
+                double r = a.Radius * UniformScaleApprox(xf);
+                var pts = new List<Point3d>(9);
+                double sweep = a.EndAngle - a.StartAngle;
+                if (sweep <= 0) sweep += Math.PI * 2.0;
+                for (int k = 0; k <= 8; k++)
+                {
+                    double ang = a.StartAngle + sweep * (k / 8.0);
+                    var localPt = new Point3d(a.Center.X + a.Radius * Math.Cos(ang), a.Center.Y + a.Radius * Math.Sin(ang), a.Center.Z);
+                    pts.Add(isId ? localPt : localPt.TransformBy(xf));
+                }
+                return BoundsFromPoints(pts);
+            }
+            case Polyline pl when pl.NumberOfVertices > 0:
+            {
+                var pts = new List<Point3d>(pl.NumberOfVertices);
+                for (int i = 0; i < pl.NumberOfVertices; i++)
+                {
+                    var p = pl.GetPoint3dAt(i);
+                    pts.Add(isId ? p : p.TransformBy(xf));
+                }
+                return BoundsFromPoints(pts);
+            }
+            case Solid sol:
+            {
+                var pts = new List<Point3d>(4);
+                for (short i = 0; i < 4; i++)
+                {
+                    var p = sol.GetPointAt(i);
+                    pts.Add(isId ? p : p.TransformBy(xf));
+                }
+                return BoundsFromPoints(pts);
+            }
+            case Ellipse el:
+            {
+                var ctr = isId ? el.Center : el.Center.TransformBy(xf);
+                var maj = isId ? el.MajorAxis : el.MajorAxis.TransformBy(xf);
+                double r = maj.Length;
+                return new BoundingBox3DDto
+                {
+                    Min = new Point3DDto { X = ctr.X - r, Y = ctr.Y - r, Z = ctr.Z },
+                    Max = new Point3DDto { X = ctr.X + r, Y = ctr.Y + r, Z = ctr.Z }
+                };
+            }
+            case Leader ldr when ldr.NumVertices > 0:
+            {
+                var pts = new List<Point3d>(ldr.NumVertices);
+                for (int i = 0; i < ldr.NumVertices; i++)
+                {
+                    var p = ldr.VertexAt(i);
+                    pts.Add(isId ? p : p.TransformBy(xf));
+                }
+                return BoundsFromPoints(pts);
+            }
+            case DBText txt:
+            {
+                var p = isId ? txt.Position : txt.Position.TransformBy(xf);
+                double h = Math.Max(1.0, txt.Height * UniformScaleApprox(xf));
+                return new BoundingBox3DDto
+                {
+                    Min = new Point3DDto { X = p.X, Y = p.Y, Z = p.Z },
+                    Max = new Point3DDto { X = p.X + h * Math.Max(1, (txt.TextString ?? "").Length * 0.6), Y = p.Y + h, Z = p.Z }
+                };
+            }
+            case MText mt:
+            {
+                var p = isId ? mt.Location : mt.Location.TransformBy(xf);
+                double h = Math.Max(1.0, mt.TextHeight * UniformScaleApprox(xf));
+                double w = Math.Max(h, mt.ActualWidth * UniformScaleApprox(xf));
+                double ah = Math.Max(h, mt.ActualHeight * UniformScaleApprox(xf));
+                return new BoundingBox3DDto
+                {
+                    Min = new Point3DDto { X = p.X, Y = p.Y - ah, Z = p.Z },
+                    Max = new Point3DDto { X = p.X + w, Y = p.Y + h, Z = p.Z }
+                };
+            }
+            default:
+                return null;
+        }
+    }
+
+    private static double UniformScaleApprox(Matrix3d xf)
+    {
+        if (xf == Matrix3d.Identity) return 1.0;
+        var sx = Vector3d.XAxis.TransformBy(xf).Length;
+        var sy = Vector3d.YAxis.TransformBy(xf).Length;
+        return Math.Max(1e-9, Math.Max(sx, sy));
+    }
+
+    private static bool IsMirrored2D(Matrix3d xf)
+    {
+        if (xf == Matrix3d.Identity) return false;
+        var ex = Vector3d.XAxis.TransformBy(xf);
+        var ey = Vector3d.YAxis.TransformBy(xf);
+        return (ex.X * ey.Y - ex.Y * ey.X) < 0.0;
     }
 
     private static int EstimateEntityJsonBytes(CadEntityDto dto)
@@ -686,66 +1290,130 @@ public static class ReadHandlers
         return baseBytes;
     }
 
-    private static Dictionary<string, object?> BuildGeometryPayload(Entity ent)
+    private static Dictionary<string, object?> BuildGeometryPayload(Entity ent, Transaction tr, Matrix3d xf)
     {
+        bool isId = xf == Matrix3d.Identity;
         switch (ent)
         {
             case Line line:
                 return new Dictionary<string, object?>
                 {
                     ["kind"] = "line",
-                    ["start"] = ToDto(line.StartPoint),
-                    ["end"] = ToDto(line.EndPoint)
+                    ["start"] = ToDto(isId ? line.StartPoint : line.StartPoint.TransformBy(xf)),
+                    ["end"] = ToDto(isId ? line.EndPoint : line.EndPoint.TransformBy(xf))
                 };
             case Polyline pl:
             {
                 var verts = new List<PolylineVertexDto>(pl.NumberOfVertices);
+                double elev = pl.Elevation;
+                bool flipBulge = !isId && IsMirrored2D(xf);
                 for (int i = 0; i < pl.NumberOfVertices; i++)
                 {
-                    var pt = pl.GetPoint2dAt(i);
-                    verts.Add(new PolylineVertexDto
+                    if (isId)
                     {
-                        X = pt.X,
-                        Y = pt.Y,
-                        Bulge = pl.GetBulgeAt(i),
-                        StartWidth = pl.GetStartWidthAt(i),
-                        EndWidth = pl.GetEndWidthAt(i)
-                    });
+                        var pt = pl.GetPoint2dAt(i);
+                        verts.Add(new PolylineVertexDto
+                        {
+                            X = pt.X,
+                            Y = pt.Y,
+                            Bulge = pl.GetBulgeAt(i),
+                            StartWidth = pl.GetStartWidthAt(i),
+                            EndWidth = pl.GetEndWidthAt(i)
+                        });
+                    }
+                    else
+                    {
+                        var pt3 = pl.GetPoint3dAt(i).TransformBy(xf);
+                        if (i == 0) elev = pt3.Z;
+                        double b = pl.GetBulgeAt(i);
+                        verts.Add(new PolylineVertexDto
+                        {
+                            X = pt3.X,
+                            Y = pt3.Y,
+                            Bulge = flipBulge ? -b : b,
+                            StartWidth = pl.GetStartWidthAt(i),
+                            EndWidth = pl.GetEndWidthAt(i)
+                        });
+                    }
                 }
                 return new Dictionary<string, object?>
                 {
                     ["kind"] = "polyline",
                     ["vertices"] = verts,
                     ["closed"] = pl.Closed,
-                    ["elevation"] = pl.Elevation
+                    ["elevation"] = elev
                 };
             }
             case Circle c:
+            {
+                var ctr = isId ? c.Center : c.Center.TransformBy(xf);
+                double rad = c.Radius * UniformScaleApprox(xf);
+                var norm = isId ? c.Normal : c.Normal.TransformBy(xf).GetNormal();
                 return new Dictionary<string, object?>
                 {
                     ["kind"] = "circle",
-                    ["center"] = ToDto(c.Center),
-                    ["radius"] = c.Radius,
-                    ["normal"] = ToDto(c.Normal)
+                    ["center"] = ToDto(ctr),
+                    ["radius"] = rad,
+                    ["normal"] = ToDto(norm)
                 };
+            }
             case Arc a:
+            {
+                var ctr = isId ? a.Center : a.Center.TransformBy(xf);
+                double rad = a.Radius * UniformScaleApprox(xf);
+                double sa = a.StartAngle;
+                double ea = a.EndAngle;
+                if (!isId)
+                {
+                    var vS = new Vector3d(Math.Cos(sa), Math.Sin(sa), 0.0).TransformBy(xf);
+                    var vE = new Vector3d(Math.Cos(ea), Math.Sin(ea), 0.0).TransformBy(xf);
+                    sa = Math.Atan2(vS.Y, vS.X);
+                    ea = Math.Atan2(vE.Y, vE.X);
+                    if (IsMirrored2D(xf)) (sa, ea) = (ea, sa);
+                }
+                var norm = isId ? a.Normal : a.Normal.TransformBy(xf).GetNormal();
                 return new Dictionary<string, object?>
                 {
                     ["kind"] = "arc",
-                    ["center"] = ToDto(a.Center),
-                    ["radius"] = a.Radius,
-                    ["start_angle_rad"] = a.StartAngle,
-                    ["end_angle_rad"] = a.EndAngle,
-                    ["normal"] = ToDto(a.Normal)
+                    ["center"] = ToDto(ctr),
+                    ["radius"] = rad,
+                    ["start_angle_rad"] = sa,
+                    ["end_angle_rad"] = ea,
+                    ["normal"] = ToDto(norm)
                 };
+            }
+            case Ellipse el:
+            {
+                var ctr = isId ? el.Center : el.Center.TransformBy(xf);
+                var maj = isId ? el.MajorAxis : el.MajorAxis.TransformBy(xf);
+                var norm = isId ? el.Normal : el.Normal.TransformBy(xf).GetNormal();
+                return new Dictionary<string, object?>
+                {
+                    ["kind"] = "ellipse",
+                    ["center"] = ToDto(ctr),
+                    ["major_axis"] = ToDto(maj),
+                    ["radius_ratio"] = el.RadiusRatio,
+                    ["start_angle_rad"] = el.StartAngle,
+                    ["end_angle_rad"] = el.EndAngle,
+                    ["normal"] = ToDto(norm)
+                };
+            }
             case Spline sp:
             {
                 var ctrl = new List<Point3DDto>();
                 int nc = Math.Min(sp.NumControlPoints, 512);
-                for (int i = 0; i < nc; i++) ctrl.Add(ToDto(sp.GetControlPointAt(i)));
+                for (int i = 0; i < nc; i++)
+                {
+                    var p = sp.GetControlPointAt(i);
+                    ctrl.Add(ToDto(isId ? p : p.TransformBy(xf)));
+                }
                 var fit = new List<Point3DDto>();
                 int nf = Math.Min(sp.NumFitPoints, 512);
-                for (int i = 0; i < nf; i++) fit.Add(ToDto(sp.GetFitPointAt(i)));
+                for (int i = 0; i < nf; i++)
+                {
+                    var p = sp.GetFitPointAt(i);
+                    fit.Add(ToDto(isId ? p : p.TransformBy(xf)));
+                }
                 return new Dictionary<string, object?>
                 {
                     ["kind"] = "spline",
@@ -756,27 +1424,153 @@ public static class ReadHandlers
                 };
             }
             case DBText txt:
+            {
+                var pos = isId ? txt.Position : txt.Position.TransformBy(xf);
+                double rot = txt.Rotation;
+                if (!isId)
+                {
+                    var dir = new Vector3d(Math.Cos(rot), Math.Sin(rot), 0.0).TransformBy(xf);
+                    rot = Math.Atan2(dir.Y, dir.X);
+                }
                 return new Dictionary<string, object?>
                 {
                     ["kind"] = "text",
                     ["content"] = txt.TextString ?? string.Empty,
-                    ["position"] = ToDto(txt.Position),
-                    ["height"] = txt.Height,
-                    ["rotation_rad"] = txt.Rotation
+                    ["position"] = ToDto(pos),
+                    ["height"] = txt.Height * UniformScaleApprox(xf),
+                    ["rotation_rad"] = rot
                 };
+            }
             case MText mtxt:
+            {
+                var pos = isId ? mtxt.Location : mtxt.Location.TransformBy(xf);
+                double rot = mtxt.Rotation;
+                if (!isId)
+                {
+                    var dir = new Vector3d(Math.Cos(rot), Math.Sin(rot), 0.0).TransformBy(xf);
+                    rot = Math.Atan2(dir.Y, dir.X);
+                }
                 return new Dictionary<string, object?>
                 {
                     ["kind"] = "text",
                     ["content"] = mtxt.Text ?? string.Empty,
-                    ["position"] = ToDto(mtxt.Location),
-                    ["height"] = mtxt.TextHeight,
-                    ["rotation_rad"] = mtxt.Rotation
+                    ["position"] = ToDto(pos),
+                    ["height"] = mtxt.TextHeight * UniformScaleApprox(xf),
+                    ["rotation_rad"] = rot
                 };
+            }
+            case Leader ldr:
+            {
+                var verts = new List<Point3DDto>(ldr.NumVertices);
+                for (int i = 0; i < ldr.NumVertices; i++)
+                {
+                    var p = ldr.VertexAt(i);
+                    verts.Add(ToDto(isId ? p : p.TransformBy(xf)));
+                }
+                string? annoText = null;
+                try
+                {
+                    if (!ldr.Annotation.IsNull && !ldr.Annotation.IsErased)
+                    {
+                        var anno = tr.GetObject(ldr.Annotation, OpenMode.ForRead, false);
+                        if (anno is MText amt) annoText = amt.Text;
+                        else if (anno is DBText adt) annoText = adt.TextString;
+                    }
+                }
+                catch { }
+                return new Dictionary<string, object?>
+                {
+                    ["kind"] = "leader",
+                    ["vertices"] = verts,
+                    ["annotation_text"] = annoText
+                };
+            }
+            case MLeader mldr:
+            {
+                string text = string.Empty;
+                Point3DDto? textPos = null;
+                try
+                {
+                    if (mldr.ContentType == ContentType.MTextContent && mldr.MText is { } mt)
+                    {
+                        text = mt.Text ?? string.Empty;
+                        var p = isId ? mt.Location : mt.Location.TransformBy(xf);
+                        textPos = ToDto(p);
+                    }
+                }
+                catch { }
+                var lines = new List<List<Point3DDto>>();
+                try
+                {
+                    for (int li = 0; li < mldr.LeaderCount; li++)
+                    {
+                        var lLines = mldr.GetLeaderLineIndexes(li);
+                        foreach (int lli in lLines)
+                        {
+                            int vc = mldr.VerticesCount(lli);
+                            var seg = new List<Point3DDto>(vc);
+                            for (int vi = 0; vi < vc; vi++)
+                            {
+                                var p = mldr.GetVertex(lli, vi);
+                                seg.Add(ToDto(isId ? p : p.TransformBy(xf)));
+                            }
+                            if (seg.Count > 0) lines.Add(seg);
+                        }
+                    }
+                }
+                catch { }
+                return new Dictionary<string, object?>
+                {
+                    ["kind"] = "m_leader",
+                    ["text"] = text,
+                    ["text_position"] = textPos,
+                    ["leader_lines"] = lines
+                };
+            }
+            case Solid sol:
+            {
+                var verts = new List<Point3DDto>(4);
+                for (short i = 0; i < 4; i++)
+                {
+                    var p = sol.GetPointAt(i);
+                    verts.Add(ToDto(isId ? p : p.TransformBy(xf)));
+                }
+                return new Dictionary<string, object?>
+                {
+                    ["kind"] = "solid",
+                    ["vertices"] = verts
+                };
+            }
+            case Table tbl:
+            {
+                int rows = Math.Min(tbl.Rows.Count, 200);
+                int cols = Math.Min(tbl.Columns.Count, 30);
+                var cells = new List<List<string>>(rows);
+                for (int r = 0; r < rows; r++)
+                {
+                    var row = new List<string>(cols);
+                    for (int cIdx = 0; cIdx < cols; cIdx++)
+                    {
+                        string val = string.Empty;
+                        try { val = tbl.Cells[r, cIdx].TextString ?? string.Empty; } catch { }
+                        row.Add(val);
+                    }
+                    cells.Add(row);
+                }
+                var pos = isId ? tbl.Position : tbl.Position.TransformBy(xf);
+                return new Dictionary<string, object?>
+                {
+                    ["kind"] = "table",
+                    ["position"] = ToDto(pos),
+                    ["rows"] = tbl.Rows.Count,
+                    ["columns"] = tbl.Columns.Count,
+                    ["cells"] = cells
+                };
+            }
             case Hatch hatch:
             {
                 double? area = null;
-                try { area = hatch.Area; } catch { /* self-intersecting hatch */ }
+                try { area = hatch.Area * UniformScaleApprox(xf) * UniformScaleApprox(xf); } catch { /* self-intersecting hatch */ }
                 return new Dictionary<string, object?>
                 {
                     ["kind"] = "hatch",
@@ -802,7 +1596,7 @@ public static class ReadHandlers
                 {
                     ["kind"] = "block_reference",
                     ["block_name"] = br.Name,
-                    ["insertion"] = ToDto(br.Position),
+                    ["insertion"] = ToDto(isId ? br.Position : br.Position.TransformBy(xf)),
                     ["scale"] = new Point3DDto { X = br.ScaleFactors.X, Y = br.ScaleFactors.Y, Z = br.ScaleFactors.Z },
                     ["rotation_rad"] = br.Rotation
                 };
@@ -857,11 +1651,16 @@ public static class ReadHandlers
         Circle => "circle",
         Arc => "arc",
         Spline => "spline",
+        Table => "table",
         BlockReference => "block_reference",
         DBText => "text",
         MText => "m_text",
         Dimension => "dimension",
         Hatch => "hatch",
+        Ellipse => "ellipse",
+        Leader => "leader",
+        MLeader => "m_leader",
+        Solid => "solid",
         _ => ent.GetType().Name.ToLowerInvariant()
     };
 

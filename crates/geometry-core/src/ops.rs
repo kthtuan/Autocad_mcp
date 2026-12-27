@@ -162,6 +162,41 @@ pub fn offset_line_2d(start: Point3D, end: Point3D, distance: f64) -> Option<(Po
     ))
 }
 
+/// Explicit offset direction independent of CW/CCW polyline vertex winding order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum OffsetSide {
+    Inward,
+    Outward,
+    Left,
+    Right,
+}
+
+/// Offset a straight-segment 2D polyline using explicit `side` (`Inward`/`Outward` uses signed polygon area).
+pub fn offset_polyline_2d_with_side(
+    vertices: &[PolylineVertex],
+    closed: bool,
+    distance: f64,
+    side: Option<OffsetSide>,
+) -> Option<Vec<PolylineVertex>> {
+    let mag = distance.abs();
+    let signed_dist = match side {
+        None => distance,
+        Some(OffsetSide::Left) => mag,
+        Some(OffsetSide::Right) => -mag,
+        Some(OffsetSide::Inward) => {
+            let signed_area = crate::metrics::polyline_signed_area(vertices, closed).unwrap_or(1.0);
+            // Positive area = CCW -> left normal (+mag) points inward; negative = CW -> right normal (-mag) points inward
+            if signed_area >= 0.0 { mag } else { -mag }
+        }
+        Some(OffsetSide::Outward) => {
+            let signed_area = crate::metrics::polyline_signed_area(vertices, closed).unwrap_or(1.0);
+            if signed_area >= 0.0 { -mag } else { mag }
+        }
+    };
+    offset_polyline_2d(vertices, closed, signed_dist)
+}
+
 /// Offset a straight-segment 2D polyline using miter intersection joins (clamped at acute corners).
 pub fn offset_polyline_2d(
     vertices: &[PolylineVertex],

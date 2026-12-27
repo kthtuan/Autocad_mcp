@@ -51,8 +51,27 @@ pub fn audit_entities(
 
     let mut line_buckets: HashMap<((i64, i64, i64), (i64, i64, i64)), String> =
         HashMap::with_capacity(entities.len() / 2);
+    let mut seen_dup_pairs: std::collections::HashSet<(String, String)> =
+        std::collections::HashSet::new();
 
     for entity in entities {
+        let mut is_non_zero_z = false;
+        let mut local_max_coord = 0.0_f64;
+
+        // Check entity bounds for non-zero Z and large coordinates across ALL entity kinds (incl. BlockReference!)
+        if let Some(b) = entity.bounds {
+            if b.min.z.abs() > tolerance || b.max.z.abs() > tolerance {
+                is_non_zero_z = true;
+            }
+            local_max_coord = local_max_coord
+                .max(b.min.x.abs())
+                .max(b.min.y.abs())
+                .max(b.min.z.abs())
+                .max(b.max.x.abs())
+                .max(b.max.y.abs())
+                .max(b.max.z.abs());
+        }
+
         match &entity.geometry {
             EntityGeometry::Line { start, end } => {
                 let max_c = start
@@ -63,38 +82,49 @@ pub fn audit_entities(
                     .max(end.x.abs())
                     .max(end.y.abs())
                     .max(end.z.abs());
-                if max_c > report.max_abs_coordinate {
-                    report.max_abs_coordinate = max_c;
-                }
-                if max_c > large_coord_threshold {
-                    report.large_coordinate_handles.push(entity.handle.clone());
-                }
+                local_max_coord = local_max_coord.max(max_c);
                 if start.z.abs() > tolerance || end.z.abs() > tolerance {
-                    report.non_zero_z_handles.push(entity.handle.clone());
+                    is_non_zero_z = true;
                 }
                 if distance_3d(*start, *end) <= tolerance {
                     report.zero_length_handles.push(entity.handle.clone());
                 } else {
                     let key = canonical_segment_key(*start, *end, tolerance);
                     if let Some(first_handle) = line_buckets.get(&key) {
-                        report
-                            .duplicate_line_pairs
-                            .push((first_handle.clone(), entity.handle.clone()));
+                        if first_handle != &entity.handle {
+                            let pair = if first_handle < &entity.handle {
+                                (first_handle.clone(), entity.handle.clone())
+                            } else {
+                                (entity.handle.clone(), first_handle.clone())
+                            };
+                            if seen_dup_pairs.insert(pair.clone()) {
+                                report.duplicate_line_pairs.push(pair);
+                            }
+                        }
                     } else {
                         line_buckets.insert(key, entity.handle.clone());
                     }
                 }
             }
             EntityGeometry::Circle { center, radius, .. } => {
-                let max_c = center.x.abs().max(center.y.abs()).max(center.z.abs());
-                if max_c > report.max_abs_coordinate {
-                    report.max_abs_coordinate = max_c;
-                }
-                if max_c > large_coord_threshold {
-                    report.large_coordinate_handles.push(entity.handle.clone());
-                }
+                local_max_coord = local_max_coord
+                    .max(center.x.abs())
+                    .max(center.y.abs())
+                    .max(center.z.abs());
                 if center.z.abs() > tolerance {
-                    report.non_zero_z_handles.push(entity.handle.clone());
+                    is_non_zero_z = true;
+                }
+                if *radius <= tolerance {
+                    report.zero_length_handles.push(entity.handle.clone());
+                }
+            }
+            EntityGeometry::Arc { center, radius, .. } => {
+                local_max_coord = local_max_coord
+                    .max(center.x.abs())
+                    .max(center.y.abs())
+                    .max(center.z.abs());
+                if center.z.abs() > tolerance {
+                    is_non_zero_z = true;
                 }
                 if *radius <= tolerance {
                     report.zero_length_handles.push(entity.handle.clone());
@@ -102,24 +132,79 @@ pub fn audit_entities(
             }
             EntityGeometry::Polyline {
                 vertices,
+                closed,
                 elevation,
-                ..
             } => {
                 if elevation.abs() > tolerance {
-                    report.non_zero_z_handles.push(entity.handle.clone());
+                    is_non_zero_z = true;
                 }
-                let mut local_max = elevation.abs();
+                local_max_coord = local_max_coord.max(elevation.abs());
                 for v in vertices {
-                    local_max = local_max.max(v.x.abs()).max(v.y.abs());
+                    local_max_coord = local_max_coord.max(v.x.abs()).max(v.y.abs());
                 }
-                if local_max > report.max_abs_coordinate {
-                    report.max_abs_coordinate = local_max;
+                // Check straight polyline edges for exact duplicate segments across distinct handles
+                let seg_count = if *closed && vertices.len() >= 2 {
+                    vertices.len()
+                } else {
+                    vertices.len().saturating_sub(1)
+                };
+                for i in 0..seg_count {
+                    let va = &vertices[i];
+                    let vb = &vertices[(i + 1) % vertices.len()];
+                    if va.bulge.abs() > 1e-6 {
+                        continue;
+                    }
+                    let pa = Point3D::new(va.x, va.y, *elevation);
+                    let pb = Point3D::new(vb.x, vb.y, *elevation);
+                    if distance_3d(pa, pb) <= tolerance {
+                        continue;
+                    }
+                    let key = canonical_segment_key(pa, pb, tolerance);
+                    if let Some(first_handle) = line_buckets.get(&key) {
+                        if first_handle != &entity.handle {
+                            let pair = if first_handle < &entity.handle {
+                                (first_handle.clone(), entity.handle.clone())
+                            } else {
+                                (entity.handle.clone(), first_handle.clone())
+                            };
+                            if seen_dup_pairs.insert(pair.clone()) {
+                                report.duplicate_line_pairs.push(pair);
+                            }
+                        }
+                    } else {
+                        line_buckets.insert(key, entity.handle.clone());
+                    }
                 }
-                if local_max > large_coord_threshold {
-                    report.large_coordinate_handles.push(entity.handle.clone());
+            }
+            EntityGeometry::BlockReference { insertion, .. } => {
+                local_max_coord = local_max_coord
+                    .max(insertion.x.abs())
+                    .max(insertion.y.abs())
+                    .max(insertion.z.abs());
+                if insertion.z.abs() > tolerance {
+                    is_non_zero_z = true;
+                }
+            }
+            EntityGeometry::Text { position, .. } | EntityGeometry::Table { position, .. } => {
+                local_max_coord = local_max_coord
+                    .max(position.x.abs())
+                    .max(position.y.abs())
+                    .max(position.z.abs());
+                if position.z.abs() > tolerance {
+                    is_non_zero_z = true;
                 }
             }
             _ => {}
+        }
+
+        if local_max_coord > report.max_abs_coordinate {
+            report.max_abs_coordinate = local_max_coord;
+        }
+        if local_max_coord > large_coord_threshold {
+            report.large_coordinate_handles.push(entity.handle.clone());
+        }
+        if is_non_zero_z {
+            report.non_zero_z_handles.push(entity.handle.clone());
         }
     }
 
@@ -147,6 +232,9 @@ mod tests {
             is_on_locked_layer: false,
             bounds: None,
             geometry: EntityGeometry::Line { start: a, end: b },
+            parent_block_handle: None,
+            parent_block_name: None,
+            block_depth: None,
             metadata: BTreeMap::new(),
         }
     }

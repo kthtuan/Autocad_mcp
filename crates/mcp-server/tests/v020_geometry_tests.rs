@@ -110,7 +110,7 @@ async fn v020_arcs_splines_measure_spatial_quality_ops_and_kts_ids() {
 
     // 4. Analyze geometry quality (must detect 15 mm open gap between handles[0] and handles[2])
     let qa = svc
-        .analyze_geometry_quality(Some(vec!["V02".into()]), None, 0.01, 50.0, 1000)
+        .analyze_geometry_quality(Some(vec!["V02".into()]), None, 0.01, 50.0, true, false, 1000)
         .await
         .unwrap();
     assert_eq!(qa.report.open_gaps.len(), 1);
@@ -127,6 +127,7 @@ async fn v020_arcs_splines_measure_spatial_quality_ops_and_kts_ids() {
             Some(Point3D::xy(1500.0, 0.0)),
             2,
             true,
+            false,
             1000,
         )
         .await
@@ -142,6 +143,7 @@ async fn v020_arcs_splines_measure_spatial_quality_ops_and_kts_ids() {
         .compute_geometry_operation(GeometryOperationRequest::Offset {
             handle: handles[0].clone(),
             distance: 150.0,
+            side: None,
         })
         .await
         .unwrap();

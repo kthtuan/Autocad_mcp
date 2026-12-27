@@ -172,6 +172,9 @@ mod tests {
             is_on_locked_layer: false,
             bounds: Some(BoundingBox3D { min, max }),
             geometry: EntityGeometry::Line { start: min, end: max },
+            parent_block_handle: None,
+            parent_block_name: None,
+            block_depth: None,
             metadata: BTreeMap::new(),
         }
     }

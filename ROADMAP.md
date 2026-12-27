@@ -2,27 +2,28 @@
 
 This roadmap tracks the staged evolution of `MCP_AutoCAD` within the **KTS Data** ecosystem. Features are only promoted once the underlying foundation is verified and stable.
 
-## v0.1.0 — MCP Connection & Core Bridge (Current Milestone)
+## v0.1.0–v0.1.1 — MCP Connection & Core Bridge (Completed)
 - Rust Workspace (`project-schema`, `geometry-core`, `validation`, `planner`, `mcp-server`).
 - Official Rust MCP Server (`rmcp`, `stdio` transport) with 17 typed tools.
-- C# AutoCAD .NET 8 Bridge (`AutoCadMcpBridge.dll`) for AutoCAD 2025/2026.
+- C# AutoCAD .NET 8 Bridge (`AutoCadMcpBridge.dll`) for AutoCAD 2025/2026 + 1-click `.bundle` autoloader.
 - Bidirectional Windows Named Pipe IPC (current-user ACL, length-prefixed UTF-8 JSON).
 - Mandatory 8-stage workflow (`Inspect -> Analyze -> Recognize -> Plan -> Preview -> Execute -> Verify -> Report`).
 - Atomic AutoCAD transactions, `drawing_token` protection, locked-layer/Xref guards, and deterministic `rollback_operations`.
-- Automated unit, protocol, safety, and 1k/10k/100k geometry benchmark tests.
+- Live AutoCAD 2026 verification (28/28 passed) + 1k/10k/100k benchmarks.
 
-## v0.2.0 — Geometry Engine & Spatial Analysis
-- Dedicated `crates/spatial-index` (R-tree spatial indexing for sub-millisecond window/nearest queries on 100k+ entities).
-- Geometric operations: offset, trim, extend, join, split, intersection graphs, topology extraction.
-- Open-gap, micro-segment, and overlapping-geometry detection with repair proposals.
-- Extended entity support: `ARC`, `SPLINE`, `HATCH`, `TEXT`/`MTEXT`, `DIMENSION`, OCS/UCS transforms.
-- Optional `.NET Framework 4.8` multi-target bridge for AutoCAD 2021–2024 (after hardware verification).
+## v0.2.0–v0.2.2 — Geometry Engine, Spatial Analysis & Real-DWG Hardening (Current Milestone)
+- Dedicated `crates/spatial-index` (**2D XY planar** R-tree spatial index for sub-millisecond broad-phase window/nearest queries on 100k+ entities) + exact 2D narrow-phase verification (`geometry-core`).
+- Geometric operations: `offset` (with `inward`/`outward` side), `trim`, `extend`, `join`, `split`, intersection graphs, topology extraction.
+- `LINE` + `POLYLINE` duplicate/overlap/near-parallel misalignment/dangling-gap QA & `non_zero_z` across all entities including `BlockReference`.
+- Extended entity support: `ARC`, `SPLINE`, `ELLIPSE`, `HATCH`, `TEXT`/`MTEXT`, `LEADER`/`MLEADER`, `SOLID`, `TABLE`, `DIMENSION`, OCS/UCS transforms.
+- Recursive `BlockReference` WCS expansion (`inspect_block_definition`, `expand_blocks`), `list_layouts` (+ viewports), `detect_drawing_clusters`, safe `save_drawing`, VNI-Windows/TCVN3 → Unicode text decoding, and revision-coherent snapshot caching.
+- Durable `KTS_DATA_ID` `Xrecord` storage + duplicate clone remint policy (`KTS_PARENT_ID` lineage).
 
-## v0.3.0 — Architectural Recognition
-- Dedicated `crates/recognition` engine for schematic floor plans:
+## v0.3.0 — Architectural Recognition (Next)
+- Dedicated `crates/recognition` engine operating on both ModelSpace and expanded `BlockReference` geometry:
   - Parallel wall pair & centerline recognition.
-  - Structural columns, doors, windows, stairs, grid axes, site boundaries, and enclosed room polygons.
-- Explicit confidence scoring and mandatory confirmation requests when dimensions or architectural semantics are ambiguous.
+  - Structural columns, doors, windows, stairs, grid axes, site boundaries, and enclosed room polygons (matched with Unicode/VNI/TCVN3 room labels).
+- Explicit `source_handles` (plus `parent_block_handle`), `geometry`, `dimensions`, `confidence`, `rationale`, `uncertainties`, and mandatory Preview + user confirmation before any mutation.
 
 ## v0.4.0 — Intelligent Block Management
 - Dedicated `crates/block-intelligence` crate:

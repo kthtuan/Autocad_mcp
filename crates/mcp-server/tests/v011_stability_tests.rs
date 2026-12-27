@@ -40,6 +40,8 @@ async fn enforces_high_risk_policy_and_detects_rollback_conflicts() {
                     pivot: None,
                     scale_factor: None,
                     radius: None,
+                    closed: None,
+                    text_content: None,
                 }],
             }],
         )

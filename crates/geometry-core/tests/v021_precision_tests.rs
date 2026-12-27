@@ -83,6 +83,9 @@ fn unit_conversion_mm_vs_meters_in_kts_schema() {
             start: Point3D::xy(0.0, 0.0),
             end: Point3D::xy(4.5, 0.0),
         },
+        parent_block_handle: None,
+        parent_block_name: None,
+        block_depth: None,
         metadata: BTreeMap::new(),
     };
 
@@ -117,6 +120,9 @@ fn broad_phase_vs_narrow_phase_distinction_on_diagonal_rtree() {
             max: Point3D::xy(1000.0, 1000.0),
         }),
         geometry: diag_geom.clone(),
+        parent_block_handle: None,
+        parent_block_name: None,
+        block_depth: None,
         metadata: BTreeMap::new(),
     };
     let rtree = SpatialIndex::bulk_load(&[ent]);

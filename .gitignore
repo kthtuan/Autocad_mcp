@@ -15,6 +15,7 @@ Directory.Build.props.user
 !docs/logs/*.log
 .mcp-autocad/
 /dist
+local-acceptance/
 
 # OS & editors
 .DS_Store

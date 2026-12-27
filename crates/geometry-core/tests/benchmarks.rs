@@ -29,6 +29,9 @@ fn generate_synthetic_drawing(count: usize) -> Vec<CadEntity> {
             is_on_locked_layer: false,
             bounds: compute_bounds(&geom),
             geometry: geom,
+            parent_block_handle: None,
+            parent_block_name: None,
+            block_depth: None,
             metadata: BTreeMap::new(),
         });
     }

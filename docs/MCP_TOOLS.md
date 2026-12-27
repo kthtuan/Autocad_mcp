@@ -1,10 +1,10 @@
-# MCP_AutoCAD v0.2.1 — Tool API Reference
+# MCP_AutoCAD v0.2.2 — Tool API Reference
 
-All 24 tools are exposed by `autocad-mcp-server` over MCP `stdio` with strongly typed `schemars` JSON Schemas and structured error payloads (`ErrorCode`, `message`, optional `handle` and `layer`).
+All 28 tools are exposed by `autocad-mcp-server` over MCP `stdio` with strongly typed `schemars` JSON Schemas and structured error payloads (`ErrorCode`, `message`, optional `handle` and `layer`).
 
 ---
 
-## A. Read & Inspection Tools (8)
+## A. Read, Inspection, Block & Layout Tools (10)
 
 ### 1. `remote_status`
 Check bridge connectivity, AutoCAD version, bridge version, effective permission mode (`read_only` / `read_write`), open drawing count, active drawing name, and whether the bridge is live or simulated (`simulated: bool`).
@@ -29,14 +29,18 @@ Deep-inspect specific entities by hexadecimal DWG handle (geometry, layer, color
   - `handles`: `string[]` (1..=200 hexadecimal handles).
 
 ### 6. `query_entities`
-Query entities in Model Space or Paper Space with pagination and filtering.
+Query entities in Model Space or Paper Space with cursor pagination, filtering, and optional recursive `BlockReference` WCS expansion.
 - **Parameters:**
-  - `entity_types?`: `EntityKind[]` (`line`, `polyline`, `circle`, `arc`, `spline`, `block_reference`, `text`, `m_text`, `dimension`, `hatch`).
+  - `entity_types?`: `EntityKind[]` (`line`, `polyline`, `circle`, `arc`, `spline`, `ellipse`, `block_reference`, `text`, `m_text`, `leader`, `m_leader`, `solid`, `table`, `dimension`, `hatch`).
   - `layers?`: `string[]`
   - `window?`: `{ min: Point3D, max: Point3D }` (2D bounding-box intersection)
   - `space?`: `"model_space" | "paper_space"`
-  - `limit?`: `number` (default `200`, max `2000`)
+  - `expand_blocks?`: `boolean` (default `false` — when `true`, recursively expands `BlockReference` geometry transformed into WCS with `parent_block_handle`, `parent_block_name`, and `block_depth`)
+  - `max_block_depth?`: `number` (`1..=5`, default `3`, only used when `expand_blocks=true`)
+  - `limit?`: `number` (default `200`, max `5000`)
   - `offset?`: `number` (default `0`)
+  - `cursor?`: `string` (indexed cursor token `idx:<n>`)
+  - `max_response_bytes?`: `number` (soft frame budget, default 8 MiB)
 
 ### 7. `list_layers`
 List all layers in the active drawing with ACI color, linetype, lineweight, `is_off`, `is_frozen`, `is_locked`, `is_plottable`, `is_xref_dependent`, and `entity_count`.
@@ -46,9 +50,21 @@ List all layers in the active drawing with ACI color, linetype, lineweight, `is_
 List block definitions with handle, anonymous/layout/xref/dynamic flags, entity count, insertion reference count, `attribute_tags`, and `nested_block_names`.
 - **Parameters:** none.
 
+### 9. `inspect_block_definition`
+Inspect internal entities of a block definition (in local block coordinates via `block_name`) OR of a specific `BlockReference` instance transformed into WCS (via `block_reference_handle`), with recursive nested-block expansion and Vietnamese VNI-Windows/TCVN3 text decoding.
+- **Parameters:**
+  - `block_name?`: `string`
+  - `block_reference_handle?`: `string` (takes precedence; transforms nested geometry into WCS using `BlockTransform`)
+  - `max_depth?`: `number` (`1..=5`, default `3`)
+  - `max_entities?`: `number` (`1..=25000`, default `5000`)
+
+### 10. `list_layouts`
+Enumerate all Model Space and Paper Space layouts in tab order, including entity counts and every user `Viewport` (`handle`, `number`, `center`, `width`, `height`, `view_center`, `view_height`, `custom_scale`, `locked`).
+- **Parameters:** none.
+
 ---
 
-## B. Workflow, Validation, Execution & Rollback Tools (4)
+## B. Workflow, Validation, Execution, Rollback & Persistence Tools (5)
 
 ### 9. `plan_operations`
 Stages 4–5 (**Plan & Preview**): inspects live layers and referenced handles, validates all operations, and stores a deterministic `plan_id` bound to the live `drawing_token` without mutating the drawing.
@@ -71,10 +87,17 @@ Stages 6–8 (**Execute -> Verify -> Report**): re-validates live preconditions 
   - `plan_id`: `string`
 
 ### 12. `rollback_operations`
-Atomically reverses a previous `execution_id` (erases created handles, restores modified entities from pre-edit snapshots, un-erases deleted entities) and verifies post-rollback state.
+Atomically reverses a previous `execution_id` (erases created handles, restores modified entities from pre-edit snapshots including `closed` and `text_content`, un-erases deleted entities) and verifies post-rollback state.
 - **Parameters:**
   - `execution_id`: `string`
   - `drawing_token?`: `string`
+  - `force?`: `boolean` (default `false` — override `ROLLBACK_CONFLICT`)
+
+### 13. `save_drawing`
+Safely persist the active AutoCAD drawing to a new copy path (`save_as_path`) using `Database.SaveAs` without overwriting the source file. Refuses to overwrite the currently open DWG path or an existing file unless `confirm_overwrite_source: true` is explicitly passed.
+- **Parameters:**
+  - `save_as_path`: `string` (`.dwg` destination path)
+  - `confirm_overwrite_source?`: `boolean` (default `false`)
 
 ---
 
@@ -92,8 +115,8 @@ Every direct mutation tool internally runs the full `Inspect -> Validate -> Plan
 - **Parameters:** `drawing_token?`, `circles: CircleSpec[]` (1..=500), `dry_run?: boolean`
 
 ### 16. `modify_entities`
-- **Parameters:** `drawing_token?`, `modifications: EntityModification[]` (1..=500), `dry_run?: boolean`
-- Supports: `layer`, `color_index`, `translate`, `rotate_z_deg`, `pivot`, `scale_factor`, `radius` (for circles). Refuses locked layers and Xrefs.
+- **Parameters:** `drawing_token?`, `modifications: EntityModification[]` (1..=500), `dry_run?: boolean`, `confirm_high_risk?: boolean`
+- Supports: `layer`, `color_index`, `translate`, `rotate_z_deg`, `pivot`, `scale_factor`, `radius` (for circles), `closed` (open/close `Polyline`), and `text_content` (update `DBText`/`MText` string). Refuses locked layers and Xrefs.
 
 ### 17. `delete_entities`
 - **Parameters:** `drawing_token?`, `handles: string[]` (1..=500), `dry_run?: boolean`, `confirm_high_risk?: boolean`
@@ -101,7 +124,7 @@ Every direct mutation tool internally runs the full `Inspect -> Validate -> Plan
 
 ---
 
-## D. v0.2.0 Geometry Engine & Spatial Analysis Tools (7)
+## D. v0.2.0–v0.2.2 Geometry Engine, Spatial Analysis & Cluster Tools (8)
 
 ### 18. `create_arcs`
 - **Parameters:** `drawing_token?`, `arcs: ArcSpec[]` (1..=500, angles in radians CCW), `dry_run?: boolean`, `confirm_high_risk?: boolean`
@@ -114,20 +137,26 @@ Every direct mutation tool internally runs the full `Inspect -> Validate -> Plan
 - **Parameters:** `handles?: string[]`, `point_a?: Point3D`, `point_b?: Point3D`, `compute_intersections?: boolean`
 
 ### 21. `analyze_geometry_quality`
-- Run R-tree spatial topology and CAD quality audit on the active drawing (or layer/window subset): duplicate lines, partial collinear overlaps, near-miss open endpoint gaps, non-zero Z elevations, large coordinates, micro-segments, and closed-loop topology counts.
-- **Parameters:** `layers?: string[]`, `window?: BoundingBox3D`, `snap_tolerance?: number` (default `0.01`), `max_gap_distance?: number` (default `50.0`), `max_entities?: number` (default `20000`)
+- Run R-tree spatial topology and CAD quality audit across **both `LINE` and `POLYLINE` segments** (plus non-zero Z checks across all entity kinds including `BlockReference` and bounds): duplicate segments, partial collinear overlaps, **near-parallel slight misalignments** (`1–25 mm` constant or single-corner drifted wall/GFA edges across `>= 200 mm`), genuinely dangling open endpoint gaps (filtering closed corners, interior polyline vertices, door-arc endpoints, and optional cross-layer gaps), non-zero Z elevations, large coordinates, micro-segments, and closed-loop topology counts.
+- **Parameters:** `layers?: string[]`, `window?: BoundingBox3D`, `snap_tolerance?: number` (default `0.01`), `max_gap_distance?: number` (default `50.0`), `same_layer_gaps_only?: boolean` (default `true`), `expand_blocks?: boolean` (default `false`), `max_block_depth?: number` (default `3`), `max_entities?: number` (default `20000`)
 
 ### 22. `spatial_query`
-- Execute **2D XY planar** R-tree (`spatial-index`) broad-phase queries followed by **exact 2D narrow-phase geometry verification** (`geometry-core`) against live AutoCAD entities.
+- Execute **2D XY planar** R-tree (`spatial-index`) broad-phase queries followed by **exact 2D narrow-phase geometry verification** (`geometry-core`) against live AutoCAD entities (backed by the revision-coherent snapshot cache).
 - **2D Scope Note:** Indexing, window intersection, and nearest-neighbor distances operate strictly in the **2D XY plane** (`index_dimensions: "2d_xy"`). Z elevation is ignored and exact 3D spatial queries are **not** claimed.
-- **Parameters:** `layers?: string[]`, `window?: BoundingBox3D`, `nearest_point?: Point3D`, `nearest_k?: number` (default `10`), `exact_geometry_only?: boolean` (default `false` — when `true`, filters out broad-phase AABB false positives), `max_entities?: number` (default `20000`)
+- **Note on `BlockReference` Narrow-Phase:** When a `BlockReference` insertion point lies outside the query window while its AABB intersects the window, narrow-phase returns `exact_geometry_intersects: null` (indeterminate without block expansion) instead of a false-negative `false`. Pass `expand_blocks: true` to verify exact nested geometry.
+- **Parameters:** `layers?: string[]`, `window?: BoundingBox3D`, `nearest_point?: Point3D`, `nearest_k?: number` (default `10`), `exact_geometry_only?: boolean` (default `false`), `expand_blocks?: boolean` (default `false`), `max_block_depth?: number` (default `3`), `max_entities?: number` (default `20000`)
 - **Returns:** `index_dimensions: "2d_xy"`, `broad_phase_window_count`, `exact_window_match_count`, `rtree_build_ms`, `rtree_query_ms`, `narrow_phase_ms`, `window_matches[]` (`bbox_intersects`, `exact_geometry_intersects`), `nearest_matches[]` (`bbox_distance`, `exact_distance`).
 
-### 23. `compute_geometry_operation`
+### 23. `detect_drawing_clusters`
+- Segment multi-sheet / multi-floor Model Space drawings into spatially connected floor-plan clusters using R-tree proximity grouping while filtering out infinite `XLINE`s and isolating stray far-away outliers (`is_likely_outlier: true`), returning each cluster's bounding window, entity count, and decoded title labels.
+- **Parameters:** `cluster_gap_distance?: number` (default `3000.0`), `min_cluster_entities?: number` (default `10`), `max_entities?: number` (default `20000`)
+
+### 24. `compute_geometry_operation`
 - Pure deterministic Rust CAD geometry calculation (`offset`, `trim`, `extend`, `split`, `join`) on live AutoCAD handles. Does not mutate the drawing; returns ready-to-plan `resulting_lines` / `resulting_polylines` specs.
+- **`offset` `side` option:** Closed polylines support `side: "inward" | "outward" | "left" | "right"` so inward/outward wall offsets resolve deterministically in a single call regardless of CW/CCW vertex winding.
 - **Parameters:** discriminated by `kind` (`offset` | `trim` | `extend` | `split` | `join`).
 
-### 24. `assign_persistent_ids`
+### 25. `assign_persistent_ids`
 - Write, read, or audit durable `KTS_DATA_ID` UUIDs stored inside each entity's AutoCAD `ExtensionDictionary` (`Xrecord`), with deterministic duplicate detection and remint policy for clones produced by `COPY`, `COPYCLIP`/`PASTECLIP`, `ARRAY`, `WBLOCK`, and `INSERT`+`EXPLODE`.
 - **Remint Policy:** When `remint_duplicates: true` (default), scans ModelSpace for duplicate `KTS_DATA_ID` values, preserves the original UUID on the oldest entity (lowest numeric DWG handle), mints a fresh UUID on every newer clone, and stores the source UUID in a companion `KTS_PARENT_ID` `Xrecord` for lineage tracking. Refuses locked layers and Xrefs.
 - **Parameters:** `handles?: string[]` (1..=200 unless `audit_all_model_space: true`), `remint_duplicates?: boolean` (default `true`), `audit_all_model_space?: boolean` (default `false`)

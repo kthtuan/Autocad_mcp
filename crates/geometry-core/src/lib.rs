@@ -3,18 +3,22 @@
 //! split, intersections), and R-tree powered topology & gap analysis.
 
 pub mod analysis;
+pub mod clusters;
 pub mod metrics;
 pub mod narrow_phase;
 pub mod ops;
 pub mod topology;
 pub mod transform;
+pub mod vn_text;
 
 pub use analysis::*;
+pub use clusters::*;
 pub use metrics::*;
 pub use narrow_phase::*;
 pub use ops::*;
 pub use topology::*;
 pub use transform::*;
+pub use vn_text::*;
 
 /// Default geometric comparison tolerance (in drawing units, e.g. 1e-6 mm).
 pub const DEFAULT_EPSILON: f64 = 1e-6;
