@@ -31,7 +31,30 @@ Output plugin:
 
 ---
 
-## 3. Load & Run Plugin inside AutoCAD 2025/2026
+## 3. Recommended 1-Click Auto-Load Installation (No Manual `NETLOAD`)
+
+Run the bundled PowerShell installer after building (or pass `-BuildIfMissing` to build automatically):
+
+```powershell
+.\scripts\install-autocad-mcp.ps1
+# Or read-only safe mode:
+.\scripts\install-autocad-mcp.ps1 -ReadOnly
+```
+
+What this script installs:
+1. **Autodesk Autoloader Bundle** at `%APPDATA%\Autodesk\ApplicationPlugins\KtsAutoCadMcp.bundle\` (`PackageContents.xml` + `Contents\AutoCadMcpBridge.dll`) — AutoCAD 2025/2026 **automatically loads the bridge on every startup** (verified live on AutoCAD 2026 without manual `NETLOAD`).
+2. **Rust MCP Server binary** at `%LOCALAPPDATA%\KTS-Data\AutoCAD-MCP\autocad-mcp-server.exe`.
+3. **Automatic MCP Client Registration** (with `.bak` backups) for detected local clients:
+   - **Google Antigravity** (`~/.gemini/config/mcp_config.json`)
+   - **Claude Desktop** (`%APPDATA%\Claude\claude_desktop_config.json`)
+   - **Codex CLI** (`~/.codex/config.toml`)
+
+To uninstall cleanly:
+```powershell
+.\scripts\uninstall-autocad-mcp.ps1
+```
+
+### Manual `NETLOAD` (Development Only)
 
 1. Launch **AutoCAD 2026** and open a DWG file (or start a new drawing).
 2. Run command `NETLOAD` in AutoCAD.
@@ -39,10 +62,10 @@ Output plugin:
    - On first load, AutoCAD prompts to trust the unsigned development assembly — choose **Load Once** or **Always Load**.
    - By default, the bridge auto-starts on `\\.\pipe\kts-autocad-mcp-<your_username>` and prints:
      ```text
-     [MCP_AutoCAD v0.1.0] Bridge listening on \\.\pipe\kts-autocad-mcp-<user> (mode=read_write).
+     [MCP_AutoCAD v0.1.1] Bridge listening on \\.\pipe\kts-autocad-mcp-<user> (mode=read_write).
      ```
 4. Useful AutoCAD commands:
-   - `MCPSTATUS` — Show bridge running state, pipe name, permission mode, and active `drawing_token`.
+   - `MCPSTATUS` — Show bridge running state, pipe name, permission mode, active `drawing_token`, and any `LastError`.
    - `MCPSTOP` — Stop listening on the Named Pipe.
    - `MCPSTART` — Start listening again.
    - `MCPREADONLY` / `MCPREADWRITE` — Toggle write protection directly inside AutoCAD.
@@ -51,7 +74,19 @@ Output plugin:
 
 ---
 
-## 4. Configure MCP Clients
+## 4. Supported AI Clients & MCP Configuration
+
+`MCP_AutoCAD` is **LLM-provider agnostic** and exposes a standard local MCP `stdio` server:
+
+| AI Client | Support in v0.1.1 | Connection Method |
+|---|---|---|
+| **Google Antigravity** | **Supported (Auto-registered)** | `~/.gemini/config/mcp_config.json` (`stdio`) |
+| **Claude Desktop** | **Supported (Auto-registered)** | `%APPDATA%\Claude\claude_desktop_config.json` (`stdio`) |
+| **Claude Code CLI** | **Supported** | `claude mcp add --transport stdio --scope user autocad-mcp -- "<exe>"` |
+| **OpenAI Codex CLI (ChatGPT account)** | **Supported (Auto-registered)** | `~/.codex/config.toml` (`stdio`) |
+| **Cursor / VS Code Copilot / Windsurf / Cline** | **Supported** | Standard MCP `stdio` JSON config |
+| **Local LLMs (LM Studio / Ollama + MCP client)** | **Supported** | Any local MCP `stdio` host |
+| **ChatGPT Web / ChatGPT Desktop (chat UI)** | **Not native local stdio** | ChatGPT Web/App requires an authenticated remote HTTPS MCP server (planned for future milestone); use **Codex CLI** with your ChatGPT account for local `stdio` today. |
 
 Replace `<PATH_TO_REPO>` with your local path (use forward slashes in JSON).
 

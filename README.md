@@ -37,20 +37,17 @@ Full parameter and error code reference: [docs/MCP_TOOLS.md](docs/MCP_TOOLS.md).
 
 ---
 
-## Quick Start
+## Quick Start (1-Click Auto-Load Install)
 
-1. **Build Rust MCP Server:**
+1. **Build & Install Autodesk Autoloader `.bundle` + MCP Server + Client Configs:**
    ```powershell
-   cargo build --release --bin autocad-mcp-server
+   .\scripts\install-autocad-mcp.ps1 -BuildIfMissing
    ```
-2. **Build C# AutoCAD .NET 8 Plugin:**
-   ```powershell
-   dotnet build bridges/autocad-dotnet/AutoCadMcpBridge.csproj -c Release
-   ```
-3. **Load into AutoCAD 2025/2026:**
-   - Run `NETLOAD` inside AutoCAD and select `bridges/autocad-dotnet/bin/Release/AutoCadMcpBridge.dll`.
-   - Verify with `MCPSTATUS`.
-4. **Register MCP Server** in Antigravity, Claude Desktop, Claude Code, or Codex CLI using [examples/mcp_config.antigravity.json](examples/mcp_config.antigravity.json) and [docs/INSTALL_AND_DEBUG.md](docs/INSTALL_AND_DEBUG.md).
+   - Installs the official Autodesk Autoloader bundle (`%APPDATA%\Autodesk\ApplicationPlugins\KtsAutoCadMcp.bundle\`) so AutoCAD 2025/2026 **auto-loads the bridge on every startup** (no manual `NETLOAD`).
+   - Copies `autocad-mcp-server.exe` to `%LOCALAPPDATA%\KTS-Data\AutoCAD-MCP\`.
+   - Auto-registers `autocad-mcp` for **Google Antigravity**, **Claude Desktop**, and **Codex CLI** (with `.bak` backups).
+2. **Restart AutoCAD 2025/2026** and verify with `MCPSTATUS`.
+3. **Reload MCP servers** in your AI client (see [docs/INSTALL_AND_DEBUG.md](docs/INSTALL_AND_DEBUG.md) for Claude Code, Cursor, Local LLMs, and troubleshooting).
 
 ---
 

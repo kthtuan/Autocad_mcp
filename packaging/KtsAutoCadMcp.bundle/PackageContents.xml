@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ApplicationPackage
+  SchemaVersion="1.0"
+  AutodeskProduct="AutoCAD"
+  ProductType="Application"
+  Name="MCP_AutoCAD Bridge (KTS Data)"
+  AppVersion="0.1.1"
+  Description="AI-Powered AutoCAD MCP Bridge (.NET 8) for AutoCAD 2025/2026"
+  Author="kthtuan (KTS Data)"
+  ProductCode="{8D6C9A21-4B15-4E63-9F7A-2E8C4A910110}"
+  UpgradeCode="{3B2F7E10-7C84-49D2-A531-6D4E8F120110}"
+  HelpFile="https://github.com/kthtuan/Autocad_mcp">
+
+  <CompanyDetails
+    Name="KTS Data"
+    Url="https://github.com/kthtuan/Autocad_mcp" />
+
+  <Components Description="AutoCAD 2025-2026 (.NET 8.0) Bridge">
+    <RuntimeRequirements
+      OS="Win64"
+      Platform="AutoCAD*"
+      SeriesMin="R25.0"
+      SeriesMax="R25.1" />
+    <ComponentEntry
+      AppName="AutoCadMcpBridge"
+      Version="0.1.1"
+      ModuleName="./Contents/AutoCadMcpBridge.dll"
+      AppDescription="KTS Data AutoCAD MCP Named Pipe Bridge (.NET 8)"
+      LoadOnAutoCADStartup="True">
+      <Commands GroupName="KTS_AUTOCAD_MCP">
+        <Command Local="MCPSTART" Global="MCPSTART" />
+        <Command Local="MCPSTOP" Global="MCPSTOP" />
+        <Command Local="MCPSTATUS" Global="MCPSTATUS" />
+        <Command Local="MCPREADONLY" Global="MCPREADONLY" />
+        <Command Local="MCPREADWRITE" Global="MCPREADWRITE" />
+      </Commands>
+    </ComponentEntry>
+  </Components>
+</ApplicationPackage>
