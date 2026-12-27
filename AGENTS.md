@@ -18,3 +18,4 @@
    - Pending / untested scenarios.
 7. **Stderr logging only:** In `autocad-mcp-server`, all logs/diagnostics must write to `stderr` so MCP JSON-RPC framing on `stdout` is never corrupted.
 8. **Respect sibling repositories:** Never modify or publish `MCP_Sketchup` source files without explicit authorization.
+9. **Mandatory Pull Request workflow (no direct pushes to `main`):** Every code, documentation, or packaging update MUST be committed on a dedicated branch (`feat/...`, `fix/...`, `chore/...`, `docs/...`) and submitted as a GitHub Pull Request into `main` with clear summary and verification evidence. Never push directly to `main`.

@@ -1,0 +1,31 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+jobs:
+  rust-core:
+    name: Rust Core Build & Tests (Windows)
+    runs-on: windows-latest
+    steps:
+      # Repository uses Git SHA-256 objectformat; initialize explicitly with sha256
+      # because actions/checkout@v4 defaults to SHA-1 on `git init`.
+      - name: Checkout repository (SHA-256)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_REF: ${{ github.ref }}
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin "https://x-access-token:$($env:GH_TOKEN)@github.com/${{ github.repository }}.git"
+          git fetch --depth=1 origin $env:TARGET_REF
+          git checkout FETCH_HEAD
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Run Rust workspace tests
+        run: cargo test --workspace -- --nocapture
+      - name: Build release MCP server binary
+        run: cargo build --release --bin autocad-mcp-server
