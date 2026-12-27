@@ -7,7 +7,7 @@ All 28 tools are exposed by `autocad-mcp-server` over MCP `stdio` with strongly 
 ## A. Read, Inspection, Block & Layout Tools (10)
 
 ### 1. `remote_status`
-Check bridge connectivity, AutoCAD version, bridge version, effective permission mode (`read_only` / `read_write`), open drawing count, active drawing name, and whether the bridge is live or simulated (`simulated: bool`).
+Check bridge connectivity, AutoCAD version, bridge version, effective permission mode (`read_only` / `read_write`), open drawing count, active drawing name, embedded build provenance (`server_version`, `server_git_commit`, `server_git_tree_state`, `bridge_git_commit`, `bridge_git_tree_state`), and whether the bridge is live or simulated (`simulated: bool`).
 - **Parameters:** none.
 
 ### 2. `drawing_info`
@@ -144,12 +144,15 @@ Every direct mutation tool internally runs the full `Inspect -> Validate -> Plan
 - Execute **2D XY planar** R-tree (`spatial-index`) broad-phase queries followed by **narrow-phase 2D geometry verification** (`geometry-core`) and **provably exact branch-and-bound K-nearest** search against live AutoCAD entities (backed by the revision-coherent snapshot cache).
 - **2D Scope Note:** Indexing, window intersection, and nearest-neighbor distances operate strictly in the **2D XY plane** (`index_dimensions: "2d_xy"`). Z elevation is ignored and exact 3D spatial queries are **not** claimed.
 - **Explicit 3-Tier Accuracy (`verification_accuracy`):**
-  - `"exact"`: Analytical 2D math (`Line`, `Polyline` incl. bulge arcs, `Circle`, analytical `Arc`, `Leader`, filled `Solid`).
-  - `"approximate"`: High-resolution curve tessellation (`Ellipse` honoring `major_axis`/`radius_ratio`/`start..end`, `Spline`) or anchor checks (`Text`/`MText`, `MLeader`).
-  - `"unsupported"`: Opaque/composite shells (`BlockReference`, `Table`, `Hatch`, `Dimension`, `Generic`) returning `exact_geometry_intersects: null` / `exact_distance: null`. Pass `expand_blocks: true` to inspect nested block geometry directly.
-- **Strict `exact_geometry_only: true`:** Filters out BOTH confirmed misses (`false`) AND `unsupported` (`null`) entities for both window and nearest queries.
-- **Parameters:** `layers?: string[]`, `window?: BoundingBox3D`, `nearest_point?: Point3D`, `nearest_k?: number` (default `10`), `exact_geometry_only?: boolean` (default `false`), `expand_blocks?: boolean` (default `false`), `max_block_depth?: number` (default `3`), `max_entities?: number` (default `20000`)
-- **Returns:** `index_dimensions: "2d_xy"`, `broad_phase_window_count`, `exact_window_match_count`, `approximate_window_match_count`, `unsupported_window_match_count`, `rtree_build_ms`, `rtree_query_ms`, `narrow_phase_ms`, `window_matches[]` (`bbox_intersects`, `exact_geometry_intersects`, `verification_accuracy`), `nearest_matches[]` (`bbox_distance`, `exact_distance`, `verification_accuracy`).
+  - `"exact"`: Analytical 2D math (`Line`, `Polyline` incl. bulge arcs, flat `Circle`/`Arc` with `±Z` normal incl. Arbitrary Axis reflection for `-Z`, `Leader`, filled `Solid`).
+  - `"approximate"`: High-resolution curve tessellation (`Ellipse` honoring 3D `normal`/`major_axis`/`radius_ratio`/`start..end`, **tilted 3D `Circle`/`Arc`** whose OCS normal is not parallel to `±Z`, `Spline`) or anchor checks (`Text`/`MText`, `MLeader`).
+  - `"unsupported"`: Opaque/composite shells (`BlockReference`, `Table`, `Hatch`, `Dimension`, `Generic`) or degenerate/invalid normals returning `exact_geometry_intersects: null` / `exact_distance: null`. Pass `expand_blocks: true` to inspect nested block geometry directly.
+- **Explicit Accuracy Filter (`required_accuracy`):**
+  - `"any"` (default when `exact_geometry_only: false`): returns all broad-phase candidates annotated with `verification_accuracy`.
+  - `"verified"`: returns confirmed `"exact"` and `"approximate"` hits; excludes misses and `"unsupported"`.
+  - `"exact_only"` (also triggered by legacy `exact_geometry_only: true` when `required_accuracy` is omitted): **strictly** returns ONLY analytical `"exact"` matches — NEVER returns `"approximate"` or `"unsupported"` results for window or nearest queries.
+- **Parameters:** `layers?: string[]`, `window?: BoundingBox3D`, `nearest_point?: Point3D`, `nearest_k?: number` (default `10`), `exact_geometry_only?: boolean` (default `false`), `required_accuracy?: "any" | "verified" | "exact_only"`, `expand_blocks?: boolean` (default `false`), `max_block_depth?: number` (default `3`), `max_entities?: number` (default `20000`)
+- **Returns:** `index_dimensions: "2d_xy"`, `applied_accuracy_mode`, `broad_phase_window_count`, `exact_window_match_count`, `approximate_window_match_count`, `unsupported_window_match_count`, `rtree_build_ms`, `rtree_query_ms`, `narrow_phase_ms`, `window_matches[]` (`bbox_intersects`, `exact_geometry_intersects`, `verification_accuracy`), `nearest_matches[]` (`bbox_distance`, `exact_distance`, `verification_accuracy`).
 
 ### 23. `detect_drawing_clusters`
 - Segment multi-sheet / multi-floor Model Space drawings into spatially connected floor-plan clusters using R-tree proximity grouping while filtering out infinite `XLINE`s and isolating stray far-away outliers (`is_likely_outlier: true`), returning each cluster's bounding window, entity count, and decoded title labels.

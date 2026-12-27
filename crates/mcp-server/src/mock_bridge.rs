@@ -474,7 +474,7 @@ impl BridgeTransport for MockAutoCadBridge {
                     .map(|d| d.info.name.clone());
                 let out = RemoteStatusResult {
                     connected: true,
-                    bridge_version: "0.2.2-mock".into(),
+                    bridge_version: "0.2.3-mock".into(),
                     protocol_version: BRIDGE_PROTOCOL_VERSION,
                     autocad_version: "25.1-simulated".into(),
                     autocad_product: "AutoCAD Mock Simulator".into(),
@@ -499,6 +499,11 @@ impl BridgeTransport for MockAutoCadBridge {
                         "save_drawing".into(),
                     ],
                     simulated: true,
+                    server_version: None,
+                    server_git_commit: None,
+                    server_git_tree_state: None,
+                    bridge_git_commit: Some(env!("MCP_BUILD_GIT_COMMIT").into()),
+                    bridge_git_tree_state: Some(env!("MCP_BUILD_GIT_TREE_STATE").into()),
                 };
                 Ok(serde_json::to_value(out).unwrap())
             }

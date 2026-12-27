@@ -11,7 +11,7 @@
     <LangVersion>12.0</LangVersion>
     <AssemblyName>AutoCadMcpBridge</AssemblyName>
     <RootNamespace>KtsData.AutoCadMcp.Bridge</RootNamespace>
-    <Version>0.2.2</Version>
+    <Version>0.2.3</Version>
     <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
     <AppendRuntimeIdentifier>false</AppendRuntimeIdentifier>
     <CopyLocalLockFileAssemblies>true</CopyLocalLockFileAssemblies>
@@ -54,5 +54,37 @@
       <SpecificVersion>False</SpecificVersion>
     </Reference>
   </ItemGroup>
+
+  <Target Name="GenerateBuildProvenance" BeforeTargets="CoreCompile">
+    <Exec Command="git rev-parse HEAD" WorkingDirectory="$(MSBuildProjectDirectory)" ConsoleToMSBuild="true" IgnoreExitCode="true" StandardOutputImportance="Low">
+      <Output TaskParameter="ConsoleOutput" PropertyName="GitCommitRaw" />
+      <Output TaskParameter="ExitCode" PropertyName="GitCommitExit" />
+    </Exec>
+    <Exec Command="git status --porcelain" WorkingDirectory="$(MSBuildProjectDirectory)" ConsoleToMSBuild="true" IgnoreExitCode="true" StandardOutputImportance="Low">
+      <Output TaskParameter="ConsoleOutput" PropertyName="GitStatusRaw" />
+      <Output TaskParameter="ExitCode" PropertyName="GitStatusExit" />
+    </Exec>
+    <PropertyGroup>
+      <ResolvedGitCommit Condition="'$(GitCommitExit)' == '0' and '$(GitCommitRaw)' != ''">$(GitCommitRaw)</ResolvedGitCommit>
+      <ResolvedGitCommit Condition="'$(ResolvedGitCommit)' == ''">unknown</ResolvedGitCommit>
+      <ResolvedGitTreeState Condition="'$(GitStatusExit)' == '0' and '$(GitStatusRaw)' == ''">clean</ResolvedGitTreeState>
+      <ResolvedGitTreeState Condition="'$(GitStatusExit)' == '0' and '$(GitStatusRaw)' != ''">dirty</ResolvedGitTreeState>
+      <ResolvedGitTreeState Condition="'$(ResolvedGitTreeState)' == ''">unknown</ResolvedGitTreeState>
+      <ProvenanceFile>$(IntermediateOutputPath)BuildProvenance.g.cs</ProvenanceFile>
+    </PropertyGroup>
+    <ItemGroup>
+      <_ProvenanceLines Include="// &lt;auto-generated /&gt;" />
+      <_ProvenanceLines Include="namespace KtsData.AutoCadMcp.Bridge%3B" />
+      <_ProvenanceLines Include="public static class BuildProvenance" />
+      <_ProvenanceLines Include="{" />
+      <_ProvenanceLines Include="    public const string GitCommit = &quot;$(ResolvedGitCommit)&quot;%3B" />
+      <_ProvenanceLines Include="    public const string GitTreeState = &quot;$(ResolvedGitTreeState)&quot;%3B" />
+      <_ProvenanceLines Include="}" />
+    </ItemGroup>
+    <WriteLinesToFile File="$(ProvenanceFile)" Lines="@(_ProvenanceLines)" Overwrite="true" WriteOnlyWhenDifferent="true" />
+    <ItemGroup>
+      <Compile Include="$(ProvenanceFile)" />
+    </ItemGroup>
+  </Target>
 
 </Project>

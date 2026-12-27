@@ -1,7 +1,7 @@
 # MCP_AutoCAD — AI-Powered Architectural CAD Platform
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
-[![Milestone: v0.2.2](https://img.shields.io/badge/Milestone-v0.2.2-green.svg)](ROADMAP.md)
+[![Milestone: v0.2.3](https://img.shields.io/badge/Milestone-v0.2.3-green.svg)](ROADMAP.md)
 
 **MCP_AutoCAD** is an open-source plugin and Rust Core engine connecting **Autodesk AutoCAD** with AI assistants via the **Model Context Protocol (MCP)**. Built within the **KTS Data** ecosystem, it is designed as a foundation for architectural CAD understanding, safe transactional drafting, standards compliance, and future 2D-to-3D interoperability with **MCP_Sketchup**.
 

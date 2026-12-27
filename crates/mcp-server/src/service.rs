@@ -72,6 +72,19 @@ pub struct MeasureGeometryResult {
     pub intersections: Vec<EntityIntersectionPair>,
 }
 
+/// Requested accuracy enforcement mode for `spatial_query`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SpatialAccuracyMode {
+    /// Return all 2D broad-phase candidates annotated with `verification_accuracy` (`exact` | `approximate` | `unsupported`).
+    #[default]
+    Any,
+    /// Return narrow-phase verified hits (`exact` or `approximate`); exclude confirmed misses and `unsupported` shells.
+    Verified,
+    /// Strictly return ONLY analytical `exact` matches; NEVER return `approximate` (e.g., Ellipse, Spline, tilted Circle/Arc) or `unsupported` entities.
+    ExactOnly,
+}
+
 /// Window query match distinguishing 2D AABB broad-phase from narrow-phase geometry verification.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct SpatialWindowMatch {
@@ -109,6 +122,8 @@ pub struct SpatialQueryResult {
     pub drawing_token: String,
     /// Explicitly documents index dimensionality ("2d_xy" — Z is ignored during R-tree indexing).
     pub index_dimensions: String,
+    /// Effective accuracy filter applied to `window_matches` and `nearest_matches`.
+    pub applied_accuracy_mode: SpatialAccuracyMode,
     pub indexed_entity_count: usize,
     pub broad_phase_window_count: usize,
     /// Count of window hits confirmed with `verification_accuracy == "exact"`.
@@ -302,6 +317,9 @@ impl AutoCadMcpService {
     // -------------------------------------------------------------------------
 
     pub async fn remote_status(&self) -> Result<RemoteStatusResult, StructuredError> {
+        let server_version = Some(env!("CARGO_PKG_VERSION").to_string());
+        let server_git_commit = Some(env!("MCP_BUILD_GIT_COMMIT").to_string());
+        let server_git_tree_state = Some(env!("MCP_BUILD_GIT_TREE_STATE").to_string());
         match self
             .bridge_call::<RemoteStatusResult>("remote_status", serde_json::json!({}), Some(5_000))
             .await
@@ -311,6 +329,9 @@ impl AutoCadMcpService {
                 if self.policy.permission_mode == PermissionMode::ReadOnly {
                     status.permission_mode = PermissionMode::ReadOnly;
                 }
+                status.server_version = server_version;
+                status.server_git_commit = server_git_commit;
+                status.server_git_tree_state = server_git_tree_state;
                 Ok(status)
             }
             Err(err) if err.code == ErrorCode::BridgeOffline => Ok(RemoteStatusResult {
@@ -325,6 +346,11 @@ impl AutoCadMcpService {
                 active_drawing_name: None,
                 supported_methods: vec![],
                 simulated: self.transport.is_simulated(),
+                server_version,
+                server_git_commit,
+                server_git_tree_state,
+                bridge_git_commit: None,
+                bridge_git_tree_state: None,
             }),
             Err(e) => Err(e),
         }
@@ -1075,9 +1101,15 @@ impl AutoCadMcpService {
         nearest_point: Option<Point3D>,
         nearest_k: usize,
         exact_geometry_only: bool,
+        required_accuracy: Option<SpatialAccuracyMode>,
         expand_blocks: bool,
         max_entities: usize,
     ) -> Result<SpatialQueryResult, StructuredError> {
+        let applied_accuracy_mode = match required_accuracy {
+            Some(mode) => mode,
+            None if exact_geometry_only => SpatialAccuracyMode::ExactOnly,
+            None => SpatialAccuracyMode::Any,
+        };
         let (drawing_token, mut entities) = self
             .fetch_entities_for_analysis(layers, None, max_entities, expand_blocks, None)
             .await?;
@@ -1134,9 +1166,15 @@ impl AutoCadMcpService {
                     }
                     _ => {}
                 }
-                // When exact_geometry_only=true, reject BOTH confirmed misses (Some(false))
-                // AND unverified/unsupported opaque shells (None).
-                if exact_geometry_only && check.intersects != Some(true) {
+                let keep_window = match applied_accuracy_mode {
+                    SpatialAccuracyMode::Any => true,
+                    SpatialAccuracyMode::Verified => check.intersects == Some(true),
+                    SpatialAccuracyMode::ExactOnly => {
+                        check.accuracy == GeometryVerificationAccuracy::Exact
+                            && check.intersects == Some(true)
+                    }
+                };
+                if !keep_window {
                     continue;
                 }
                 window_matches.push(SpatialWindowMatch {
@@ -1181,9 +1219,18 @@ impl AutoCadMcpService {
                         distance: None,
                         accuracy: GeometryVerificationAccuracy::Unsupported,
                     });
-                if exact_geometry_only
-                    && dist_check.accuracy == GeometryVerificationAccuracy::Unsupported
-                {
+                let keep_nearest = match applied_accuracy_mode {
+                    SpatialAccuracyMode::Any => true,
+                    SpatialAccuracyMode::Verified => {
+                        dist_check.accuracy != GeometryVerificationAccuracy::Unsupported
+                            && dist_check.distance.is_some()
+                    }
+                    SpatialAccuracyMode::ExactOnly => {
+                        dist_check.accuracy == GeometryVerificationAccuracy::Exact
+                            && dist_check.distance.is_some()
+                    }
+                };
+                if !keep_nearest {
                     continue;
                 }
 
@@ -1223,6 +1270,7 @@ impl AutoCadMcpService {
         Ok(SpatialQueryResult {
             drawing_token,
             index_dimensions: "2d_xy".into(),
+            applied_accuracy_mode,
             indexed_entity_count: rtree.len(),
             broad_phase_window_count,
             exact_window_match_count,
