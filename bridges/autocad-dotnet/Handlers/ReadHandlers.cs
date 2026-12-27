@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.IO;
 using System.Text.Json;
 using Autodesk.AutoCAD.ApplicationServices;
@@ -30,25 +31,33 @@ public static class ReadHandlers
         };
     }
 
-    public static DrawingInfoDto DrawingInfo(DocumentRouter router)
+    public static DrawingInfoDto DrawingInfo(DocumentRouter router, RequestExecutionContext ctx)
     {
+        var sw = Stopwatch.StartNew();
         var doc = router.RequireActiveDocument();
-        return BuildDrawingInfo(router, doc, isActive: true);
+        var res = BuildDrawingInfo(router, doc, isActive: true);
+        sw.Stop();
+        ctx.Timings.AutocadReadMs = sw.Elapsed.TotalMilliseconds;
+        return res;
     }
 
-    public static object ListOpenDrawings(DocumentRouter router)
+    public static object ListOpenDrawings(DocumentRouter router, RequestExecutionContext ctx)
     {
+        var sw = Stopwatch.StartNew();
         var active = AcadApp.DocumentManager.MdiActiveDocument;
         var list = new List<DrawingInfoDto>();
         foreach (Document doc in AcadApp.DocumentManager)
         {
             list.Add(BuildDrawingInfo(router, doc, ReferenceEquals(doc, active)));
         }
+        sw.Stop();
+        ctx.Timings.AutocadReadMs = sw.Elapsed.TotalMilliseconds;
         return new Dictionary<string, object?> { ["drawings"] = list };
     }
 
-    public static object GetSelection(DocumentRouter router)
+    public static object GetSelection(DocumentRouter router, RequestExecutionContext ctx)
     {
+        var sw = Stopwatch.StartNew();
         var doc = router.RequireActiveDocument();
         var db = doc.Database;
         var drawingId = router.GetRevisionState(db).DrawingId;
@@ -69,6 +78,8 @@ public static class ReadHandlers
             tr.Commit();
         }
 
+        sw.Stop();
+        ctx.Timings.AutocadReadMs = sw.Elapsed.TotalMilliseconds;
         return new Dictionary<string, object?>
         {
             ["drawing_token"] = router.GetDrawingToken(db),
@@ -77,8 +88,9 @@ public static class ReadHandlers
         };
     }
 
-    public static object InspectEntities(DocumentRouter router, JsonElement paramsElem)
+    public static object InspectEntities(DocumentRouter router, JsonElement paramsElem, RequestExecutionContext ctx)
     {
+        var sw = Stopwatch.StartNew();
         var handles = new List<string>();
         if (paramsElem.ValueKind == JsonValueKind.Object &&
             paramsElem.TryGetProperty("handles", out var arr) &&
@@ -109,6 +121,7 @@ public static class ReadHandlers
 
         foreach (var raw in handles)
         {
+            ctx.ThrowIfCancelledOrExpired();
             if (!TryParseHandle(raw, out var handleVal) ||
                 !db.TryGetObjectId(handleVal, out var objId) ||
                 objId.IsErased ||
@@ -129,6 +142,8 @@ public static class ReadHandlers
         }
 
         tr.Commit();
+        sw.Stop();
+        ctx.Timings.AutocadReadMs = sw.Elapsed.TotalMilliseconds;
 
         return new Dictionary<string, object?>
         {
@@ -138,8 +153,9 @@ public static class ReadHandlers
         };
     }
 
-    public static object QueryEntities(DocumentRouter router, JsonElement paramsElem)
+    public static object QueryEntities(DocumentRouter router, JsonElement paramsElem, RequestExecutionContext ctx)
     {
+        var sw = Stopwatch.StartNew();
         var doc = router.RequireActiveDocument();
         var db = doc.Database;
         var drawingId = router.GetRevisionState(db).DrawingId;
@@ -150,6 +166,7 @@ public static class ReadHandlers
         BoundingBox3DDto? window = null;
         int limit = 200;
         int offset = 0;
+        int maxResponseBytes = 8 * 1024 * 1024; // Soft budget safely below 32 MiB hard frame cap
 
         if (paramsElem.ValueKind == JsonValueKind.Object)
         {
@@ -185,17 +202,25 @@ public static class ReadHandlers
 
             if (paramsElem.TryGetProperty("limit", out var lim) && lim.TryGetInt32(out var lVal))
             {
-                limit = Math.Clamp(lVal, 1, 2000);
+                limit = Math.Clamp(lVal, 1, 5000);
             }
 
             if (paramsElem.TryGetProperty("offset", out var off) && off.TryGetInt32(out var oVal))
             {
                 offset = Math.Max(0, oVal);
             }
+
+            if (paramsElem.TryGetProperty("max_response_bytes", out var mrb) && mrb.TryGetInt32(out var mbVal))
+            {
+                maxResponseBytes = Math.Clamp(mbVal, 64 * 1024, 24 * 1024 * 1024);
+            }
         }
 
         var matched = new List<CadEntityDto>();
         int totalMatched = 0;
+        int estimatedBytes = 1024;
+        bool truncatedForFrameBudget = false;
+        int scanned = 0;
 
         using var tr = db.TransactionManager.StartTransaction();
         var lockedLayers = CollectLockedLayerNames(db, tr);
@@ -207,6 +232,10 @@ public static class ReadHandlers
 
         foreach (ObjectId id in btr)
         {
+            if ((++scanned & 0x3FF) == 0)
+            {
+                ctx.ThrowIfCancelledOrExpired();
+            }
             if (id.IsErased) continue;
             if (tr.GetObject(id, OpenMode.ForRead, false) is not Entity ent) continue;
 
@@ -217,7 +246,7 @@ public static class ReadHandlers
             if (typeFilter is not null && !typeFilter.Contains(kindKey))
                 continue;
 
-            BoundingBox3DDto? bounds = TryGetBounds(ent);
+            BoundingBox3DDto? bounds = window is not null ? TryGetBounds(ent) : null;
             if (window is not null)
             {
                 if (bounds is null || !Intersects2D(bounds, window))
@@ -225,13 +254,29 @@ public static class ReadHandlers
             }
 
             totalMatched++;
-            if (totalMatched > offset && matched.Count < limit)
+            if (totalMatched > offset && matched.Count < limit && !truncatedForFrameBudget)
             {
-                matched.Add(SerializeEntity(ent, db, drawingId, lockedLayers, bounds));
+                var dto = SerializeEntity(ent, db, drawingId, lockedLayers, bounds);
+                int est = EstimateEntityJsonBytes(dto);
+                if (matched.Count > 0 && estimatedBytes + est > maxResponseBytes)
+                {
+                    truncatedForFrameBudget = true;
+                }
+                else
+                {
+                    matched.Add(dto);
+                    estimatedBytes += est;
+                }
             }
         }
 
         tr.Commit();
+        sw.Stop();
+        ctx.Timings.AutocadReadMs = sw.Elapsed.TotalMilliseconds;
+
+        bool hasMore = offset + matched.Count < totalMatched;
+        int? nextOffset = hasMore ? offset + matched.Count : null;
+        string? nextCursor = nextOffset.HasValue ? $"offset:{nextOffset.Value}" : null;
 
         return new Dictionary<string, object?>
         {
@@ -239,17 +284,23 @@ public static class ReadHandlers
             ["total_matched"] = totalMatched,
             ["returned_count"] = matched.Count,
             ["offset"] = offset,
+            ["has_more"] = hasMore,
+            ["next_offset"] = nextOffset,
+            ["next_cursor"] = nextCursor,
+            ["truncated_for_frame_budget"] = truncatedForFrameBudget,
             ["filter"] = new Dictionary<string, object?>
             {
                 ["limit"] = limit,
-                ["offset"] = offset
+                ["offset"] = offset,
+                ["max_response_bytes"] = maxResponseBytes
             },
             ["entities"] = matched
         };
     }
 
-    public static object ListLayers(DocumentRouter router)
+    public static object ListLayers(DocumentRouter router, RequestExecutionContext ctx)
     {
+        var sw = Stopwatch.StartNew();
         var doc = router.RequireActiveDocument();
         var db = doc.Database;
         var layers = new List<LayerInfoDto>();
@@ -257,7 +308,6 @@ public static class ReadHandlers
 
         using var tr = db.TransactionManager.StartTransaction();
 
-        // Count entities per layer in ModelSpace
         var bt = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
         var ms = (BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForRead);
         foreach (ObjectId id in ms)
@@ -302,6 +352,8 @@ public static class ReadHandlers
 
         tr.Commit();
         layers.Sort((a, b) => string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase));
+        sw.Stop();
+        ctx.Timings.AutocadReadMs = sw.Elapsed.TotalMilliseconds;
 
         return new Dictionary<string, object?>
         {
@@ -310,8 +362,9 @@ public static class ReadHandlers
         };
     }
 
-    public static object ListBlocks(DocumentRouter router)
+    public static object ListBlocks(DocumentRouter router, RequestExecutionContext ctx)
     {
+        var sw = Stopwatch.StartNew();
         var doc = router.RequireActiveDocument();
         var db = doc.Database;
         var blocks = new List<BlockInfoDto>();
@@ -369,6 +422,8 @@ public static class ReadHandlers
 
         tr.Commit();
         blocks.Sort((a, b) => string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase));
+        sw.Stop();
+        ctx.Timings.AutocadReadMs = sw.Elapsed.TotalMilliseconds;
 
         return new Dictionary<string, object?>
         {
@@ -380,6 +435,7 @@ public static class ReadHandlers
     internal static DrawingInfoDto BuildDrawingInfo(DocumentRouter router, Document doc, bool isActive)
     {
         var db = doc.Database;
+        router.HookDatabaseEvents(db);
         var rev = router.GetRevisionState(db);
         ulong msCount = 0, layerCount = 0, blockCount = 0;
         BoundingBox3DDto? extents = null;
@@ -444,7 +500,10 @@ public static class ReadHandlers
             BlockCount = blockCount,
             Extents = extents,
             Ucs = ucsCs,
-            Revision = rev.Revision
+            Revision = rev.Revision,
+            FingerprintGuid = db.FingerprintGuid,
+            VersionGuid = db.VersionGuid,
+            UndoRecordingEnabled = db.UndoRecording
         };
     }
 
@@ -499,7 +558,7 @@ public static class ReadHandlers
         return new CadEntityDto
         {
             Handle = handle,
-            PersistentId = $"dwg:{drawingId}:{handle}",
+            PersistentId = $"dwg:{hostDb.FingerprintGuid}:{handle}",
             EntityType = entityType,
             Layer = ent.Layer,
             ColorIndex = ent.ColorIndex,
@@ -511,6 +570,17 @@ public static class ReadHandlers
             Bounds = precomputedBounds ?? TryGetBounds(ent),
             Geometry = geometry
         };
+    }
+
+    private static int EstimateEntityJsonBytes(CadEntityDto dto)
+    {
+        // Fast conservative byte estimate without double-serializing every entity
+        int baseBytes = 360 + dto.Layer.Length * 2;
+        if (dto.Geometry.TryGetValue("vertices", out var vObj) && vObj is List<PolylineVertexDto> verts)
+        {
+            baseBytes += verts.Count * 96;
+        }
+        return baseBytes;
     }
 
     private static Dictionary<string, object?> BuildGeometryPayload(Entity ent)

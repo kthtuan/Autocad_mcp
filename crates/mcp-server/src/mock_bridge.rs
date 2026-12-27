@@ -20,7 +20,9 @@ use std::sync::RwLock;
 struct RollbackRecord {
     drawing_id: String,
     created_handles: Vec<String>,
+    created_post_states: HashMap<String, CadEntity>,
     modified_snapshots: Vec<CadEntity>,
+    modified_post_states: HashMap<String, CadEntity>,
     deleted_snapshots: Vec<CadEntity>,
 }
 
@@ -99,6 +101,9 @@ impl MockDrawing {
             extents: None,
             ucs: CoordinateSystem::default(),
             revision: 1,
+            fingerprint_guid: Some(format!("mock-fp-{id}")),
+            version_guid: Some(format!("mock-ver-{id}-1")),
+            undo_recording_enabled: true,
         };
 
         let blocks = vec![BlockInfo {
@@ -524,17 +529,30 @@ impl BridgeTransport for MockAutoCadBridge {
                     .collect();
                 matched.sort_by(|a, b| a.handle.cmp(&b.handle));
                 let total_matched = matched.len();
-                let limit = filter.limit.clamp(1, 2000);
+                let limit = filter.limit.clamp(1, 5000);
                 let slice: Vec<CadEntity> = matched
                     .into_iter()
                     .skip(filter.offset)
                     .take(limit)
                     .collect();
+                let returned_count = slice.len();
+                let has_more = filter.offset + returned_count < total_matched;
+                let next_offset = if has_more {
+                    Some(filter.offset + returned_count)
+                } else {
+                    None
+                };
+                let next_cursor = next_offset.map(|n| format!("offset:{n}"));
                 let out = QueryEntitiesResult {
                     drawing_token: d.info.drawing_token.clone(),
                     total_matched,
-                    returned_count: slice.len(),
+                    returned_count,
                     offset: filter.offset,
+                    has_more,
+                    next_offset,
+                    next_cursor,
+                    truncated_for_frame_budget: false,
+                    timings: None,
                     filter,
                     entities: slice,
                 };
@@ -763,6 +781,20 @@ impl BridgeTransport for MockAutoCadBridge {
                     }
                 }
 
+                // Capture post-execution snapshots for rollback conflict detection
+                let mut created_post_states = HashMap::new();
+                for h in &created_handles {
+                    if let Some(e) = tx_drawing.entities.get(&h.to_uppercase()) {
+                        created_post_states.insert(h.to_uppercase(), e.clone());
+                    }
+                }
+                let mut modified_post_states = HashMap::new();
+                for h in &modified_handles {
+                    if let Some(e) = tx_drawing.entities.get(&h.to_uppercase()) {
+                        modified_post_states.insert(h.to_uppercase(), e.clone());
+                    }
+                }
+
                 // Commit simulated transaction
                 tx_drawing.bump_revision();
                 let token_after = tx_drawing.info.drawing_token.clone();
@@ -774,7 +806,9 @@ impl BridgeTransport for MockAutoCadBridge {
                     RollbackRecord {
                         drawing_id,
                         created_handles: created_handles.clone(),
+                        created_post_states,
                         modified_snapshots,
+                        modified_post_states,
                         deleted_snapshots,
                     },
                 );
@@ -799,7 +833,7 @@ impl BridgeTransport for MockAutoCadBridge {
                             format!("Invalid rollback params: {e}"),
                         )
                     })?;
-                let record = st.journals.remove(&params.execution_id).ok_or_else(|| {
+                let record = st.journals.get(&params.execution_id).cloned().ok_or_else(|| {
                     StructuredError::new(
                         ErrorCode::ExecutionNotFound,
                         format!("No rollback journal found for execution '{}'.", params.execution_id),
@@ -816,6 +850,53 @@ impl BridgeTransport for MockAutoCadBridge {
                             format!("Drawing '{}' is no longer open.", record.drawing_id),
                         )
                     })?;
+
+                // Detect rollback conflicts against post-execution state
+                let mut conflicts = Vec::new();
+                for (h, expected) in &record.created_post_states {
+                    match d.entities.get(h) {
+                        None => conflicts.push(format!("{h}: created entity was already deleted externally")),
+                        Some(cur) if cur != expected => {
+                            conflicts.push(format!("{h}: created entity was modified after execution"))
+                        }
+                        _ => {}
+                    }
+                }
+                for (h, expected) in &record.modified_post_states {
+                    match d.entities.get(h) {
+                        None => conflicts.push(format!("{h}: modified entity was deleted after execution")),
+                        Some(cur) if cur != expected => {
+                            conflicts.push(format!("{h}: modified entity was modified again after execution"))
+                        }
+                        _ => {}
+                    }
+                }
+                for snap in &record.deleted_snapshots {
+                    let h = snap.handle.to_uppercase();
+                    if d.entities.contains_key(&h) {
+                        conflicts.push(format!("{h}: deleted entity already exists again"));
+                    }
+                }
+
+                if !conflicts.is_empty() && !params.force {
+                    return Err(StructuredError::new(
+                        ErrorCode::RollbackConflict,
+                        format!(
+                            "Rollback aborted due to {} conflict(s): {}. Pass force=true to override.",
+                            conflicts.len(),
+                            conflicts.join("; ")
+                        ),
+                    )
+                    .with_details(serde_json::json!({ "conflicts": conflicts })));
+                }
+
+                // Consume journal only after conflict check passes
+                let _ = st.journals.remove(&params.execution_id);
+                let d = st
+                    .drawings
+                    .iter_mut()
+                    .find(|d| d.info.drawing_id == record.drawing_id)
+                    .expect("drawing exists");
 
                 for h in &record.created_handles {
                     d.entities.remove(&h.to_uppercase());
@@ -838,8 +919,10 @@ impl BridgeTransport for MockAutoCadBridge {
                     erased_created_handles: record.created_handles,
                     restored_modified_handles,
                     restored_deleted_handles,
+                    conflicts_overridden: conflicts,
                     drawing_token_after: d.info.drawing_token.clone(),
                     verified: true,
+                    timings: None,
                 };
                 Ok(serde_json::to_value(out).unwrap())
             }
@@ -857,6 +940,7 @@ impl BridgeTransport for MockAutoCadBridge {
                 result: Some(val),
                 error: None,
                 duration_ms: 1,
+                timings: None,
             }),
             Err(err) => Ok(BridgeResponse {
                 protocol_version: BRIDGE_PROTOCOL_VERSION,
@@ -865,6 +949,7 @@ impl BridgeTransport for MockAutoCadBridge {
                 result: None,
                 error: Some(err),
                 duration_ms: 1,
+                timings: None,
             }),
         }
     }

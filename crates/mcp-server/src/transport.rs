@@ -112,8 +112,15 @@ pub struct NamedPipeTransport {
 
 impl NamedPipeTransport {
     pub fn new(pipe_name: impl Into<String>) -> Self {
+        let raw = pipe_name.into();
+        let trimmed = raw.trim();
+        let normalized = if trimmed.starts_with(r"\\.\pipe\") {
+            trimmed.to_string()
+        } else {
+            format!(r"\\.\pipe\{trimmed}")
+        };
         Self {
-            pipe_name: pipe_name.into(),
+            pipe_name: normalized,
             connect_retries: 8,
         }
     }

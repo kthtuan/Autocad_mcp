@@ -3,6 +3,22 @@
 All notable changes to `MCP_AutoCAD` will be documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [0.1.1] - 2026-12-27
+
+### Fixed (Live AutoCAD 2026 Integration)
+- **Named Pipe Startup on .NET 8:** Fixed `ArgumentException` in `PipeServer` caused by passing both `PipeOptions.CurrentUserOnly` and a non-null `PipeSecurity` object; initial OS pipe handle is now created synchronously in `Start()` and errors are surfaced directly via `MCPSTATUS` (`LastError`).
+- **AutoCAD .NET Wrapper Identity:** Keyed `DocumentRouter` revision state by native `AcDbDatabase*` (`db.UnmanagedObject`) instead of managed `Database` object reference identity so `drawing_token` remains stable across calls on the same open drawing.
+- **CLI `--pipe` Normalization:** Normalized short pipe names in `NamedPipeTransport::new()` to prepend `\\.\pipe\`.
+
+### Added
+- **Late-Execution Prevention:** Atomic `RequestExecutionContext` lease (`Interlocked.CompareExchange`) in `MainThreadDispatcher` plus pre-commit cancellation/deadline guards in `WriteHandlers`.
+- **Live `Database` & `DocumentManager` Event Hooks:** Automatic `drawing_token` revision invalidation on manual user edits, `UNDO`, `REDO`, MDI tab switches, and close/reopen.
+- **Rollback Conflict Detection (`ROLLBACK_CONFLICT`):** Post-execution entity fingerprinting in `ExecutionJournal`; aborts rollback cleanly unless `force: true` is explicitly passed.
+- **High-Risk Execution Policies (`HIGH_RISK_CONFIRMATION_REQUIRED`):** Risk classification (`Low` / `Medium` / `High`) in `validation` + `planner`, requiring `confirm_high_risk: true` for high-impact batches.
+- **Cursor Pagination & Soft Frame Budget:** `cursor`, `has_more`, `next_cursor`, `max_response_bytes` (default 8 MiB, safely under 32 MiB hard cap) in `query_entities`.
+- **Per-Stage Timing Telemetry (`StageTimings`):** Real breakdown of `autocad_read_ms`, `autocad_execute_ms`, `bridge_serialize_ms`, `ipc_roundtrip_ms`, and `rust_processing_ms`, plus `fingerprint_guid`, `version_guid`, and `undo_recording_enabled` in `drawing_info`.
+- **Live Verification Suite & Report:** `scripts/test-live-v011-full.ps1` (28/28 live AutoCAD 2026 tests passed including 1k/10k/100k DWG benchmarks) and `docs/TEST_REPORT_v0.1.1.md`.
+
 ## [0.1.0] - 2026-12-27
 
 ### Added

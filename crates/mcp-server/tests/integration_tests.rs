@@ -95,7 +95,7 @@ async fn end_to_end_read_plan_execute_verify_and_rollback() {
     assert!(val.valid);
 
     // 4. Execute -> Verify -> Report
-    let report = svc.execute_operations(&plan.plan_id).await.unwrap();
+    let report = svc.execute_operations(&plan.plan_id, false).await.unwrap();
     assert!(report.success);
     assert!(report.verification.verified);
     assert_eq!(report.created_handles.len(), 3);
@@ -132,6 +132,7 @@ async fn end_to_end_read_plan_execute_verify_and_rollback() {
                 radius: Some(600.0),
             }],
             false,
+            false,
         )
         .await
         .unwrap();
@@ -145,12 +146,12 @@ async fn end_to_end_read_plan_execute_verify_and_rollback() {
     };
 
     // Rollback modification
-    let rb_mod = svc.rollback_operations(mod_exec_id, None).await.unwrap();
+    let rb_mod = svc.rollback_operations(mod_exec_id, None, false).await.unwrap();
     assert!(rb_mod.rolled_back && rb_mod.verified);
 
     // Rollback initial creation
     let rb_create = svc
-        .rollback_operations(report.execution_id, None)
+        .rollback_operations(report.execution_id, None, false)
         .await
         .unwrap();
     assert!(rb_create.rolled_back && rb_create.verified);
@@ -196,7 +197,7 @@ async fn protects_locked_layers_and_xref_entities() {
         .any(|d| d.code == ErrorCode::XrefReadOnly));
 
     // Attempting to execute rejected plan must fail cleanly
-    let err = svc.execute_operations(&plan.plan_id).await.unwrap_err();
+    let err = svc.execute_operations(&plan.plan_id, false).await.unwrap_err();
     assert!(err.code == ErrorCode::LayerLocked || err.code == ErrorCode::XrefReadOnly);
 }
 
@@ -225,7 +226,7 @@ async fn handles_offline_bridge_closed_drawing_and_tab_switch() {
 
     // User switches active AutoCAD tab to Drawing 2 before execution!
     mock.switch_active_drawing(Some(1));
-    let switch_err = svc.execute_operations(&plan.plan_id).await.unwrap_err();
+    let switch_err = svc.execute_operations(&plan.plan_id, false).await.unwrap_err();
     assert_eq!(switch_err.code, ErrorCode::DrawingTokenMismatch);
 
     // User closes all drawings
@@ -265,6 +266,7 @@ async fn rejects_invalid_ai_parameters_and_read_only_mode() {
                 layer: None,
                 color_index: None,
             }],
+            false,
             false,
         )
         .await
@@ -342,6 +344,7 @@ async fn real_windows_named_pipe_wire_protocol_roundtrip() {
             })),
             error: None,
             duration_ms: 1,
+            timings: None,
         };
         let framed = encode_frame(&resp).expect("encode resp");
         server.write_all(&framed).await.expect("write resp");

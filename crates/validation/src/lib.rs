@@ -10,7 +10,28 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
-/// Configurable safety limits enforced before any AutoCAD mutation.
+/// Execution risk classification used to gate high-impact CAD mutations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RiskLevel {
+    Low,
+    Medium,
+    High,
+}
+
+/// Risk evaluation attached to every `OperationPlan`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct RiskAssessment {
+    pub level: RiskLevel,
+    pub requires_confirmation: bool,
+    pub total_affected_entities: usize,
+    pub delete_count: usize,
+    pub distinct_layer_count: usize,
+    #[serde(default)]
+    pub reasons: Vec<String>,
+}
+
+/// Configurable safety & execution policies enforced before any AutoCAD mutation.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ValidationPolicy {
     pub max_operations_per_plan: usize,
@@ -21,6 +42,14 @@ pub struct ValidationPolicy {
     pub min_circle_radius: f64,
     pub max_polyline_vertices: usize,
     pub permission_mode: PermissionMode,
+    /// Deletions strictly greater than this count are classified as High risk.
+    pub high_risk_delete_threshold: usize,
+    /// Total entities mutated/created strictly greater than this count are High risk.
+    pub high_risk_entity_threshold: usize,
+    /// Destructive mutations touching >= this many distinct layers are High risk.
+    pub high_risk_multi_layer_threshold: usize,
+    /// When true (default), High-risk plans require `confirm_high_risk: true` to execute.
+    pub require_confirmation_for_high_risk: bool,
 }
 
 impl Default for ValidationPolicy {
@@ -34,7 +63,129 @@ impl Default for ValidationPolicy {
             min_circle_radius: 1e-4,
             max_polyline_vertices: 2048,
             permission_mode: PermissionMode::ReadWrite,
+            high_risk_delete_threshold: 5,
+            high_risk_entity_threshold: 50,
+            high_risk_multi_layer_threshold: 3,
+            require_confirmation_for_high_risk: true,
         }
+    }
+}
+
+/// Evaluate the operational risk level of a batch of CAD operations.
+pub fn assess_operation_risk(
+    operations: &[CadOperation],
+    policy: &ValidationPolicy,
+    ctx: Option<&LiveValidationContext>,
+) -> RiskAssessment {
+    let mut total_affected = 0usize;
+    let mut delete_count = 0usize;
+    let mut modify_count = 0usize;
+    let mut layers = HashSet::new();
+
+    for op in operations {
+        match op {
+            CadOperation::CreateLines { lines } => {
+                total_affected += lines.len();
+                for l in lines {
+                    if let Some(layer) = &l.layer {
+                        layers.insert(layer.to_lowercase());
+                    }
+                }
+            }
+            CadOperation::CreatePolylines { polylines } => {
+                total_affected += polylines.len();
+                for p in polylines {
+                    if let Some(layer) = &p.layer {
+                        layers.insert(layer.to_lowercase());
+                    }
+                }
+            }
+            CadOperation::CreateCircles { circles } => {
+                total_affected += circles.len();
+                for c in circles {
+                    if let Some(layer) = &c.layer {
+                        layers.insert(layer.to_lowercase());
+                    }
+                }
+            }
+            CadOperation::ModifyEntities { modifications } => {
+                total_affected += modifications.len();
+                modify_count += modifications.len();
+                for m in modifications {
+                    if let Some(layer) = &m.layer {
+                        layers.insert(layer.to_lowercase());
+                    }
+                    if let Some(live) = ctx {
+                        if let Some(ent) = live.target_entities.get(&m.handle.to_uppercase()) {
+                            layers.insert(ent.layer.to_lowercase());
+                        }
+                    }
+                }
+            }
+            CadOperation::DeleteEntities { handles } => {
+                total_affected += handles.len();
+                delete_count += handles.len();
+                if let Some(live) = ctx {
+                    for h in handles {
+                        if let Some(ent) = live.target_entities.get(&h.to_uppercase()) {
+                            layers.insert(ent.layer.to_lowercase());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut reasons = Vec::new();
+    let mut level = RiskLevel::Low;
+
+    if delete_count > policy.high_risk_delete_threshold {
+        level = RiskLevel::High;
+        reasons.push(format!(
+            "Deletes {delete_count} entities (threshold: {}).",
+            policy.high_risk_delete_threshold
+        ));
+    }
+    if total_affected > policy.high_risk_entity_threshold {
+        level = RiskLevel::High;
+        reasons.push(format!(
+            "Affects {total_affected} total entities (threshold: {}).",
+            policy.high_risk_entity_threshold
+        ));
+    }
+    if (delete_count > 0 || modify_count > 0) && layers.len() >= policy.high_risk_multi_layer_threshold
+    {
+        level = RiskLevel::High;
+        reasons.push(format!(
+            "Modifies/deletes entities across {} distinct layers (threshold: {}).",
+            layers.len(),
+            policy.high_risk_multi_layer_threshold
+        ));
+    }
+
+    if level == RiskLevel::Low && (delete_count > 0 || modify_count > 0 || total_affected > 10) {
+        level = RiskLevel::Medium;
+        if delete_count > 0 {
+            reasons.push(format!("Deletes {delete_count} entity(ies)."));
+        }
+        if modify_count > 0 {
+            reasons.push(format!("Modifies {modify_count} existing entity(ies)."));
+        }
+        if total_affected > 10 {
+            reasons.push(format!("Batch affects {total_affected} entities."));
+        }
+    }
+
+    let requires_confirmation =
+        level == RiskLevel::High && policy.require_confirmation_for_high_risk;
+
+    RiskAssessment {
+        level,
+        requires_confirmation,
+        total_affected_entities: total_affected,
+        delete_count,
+        distinct_layer_count: layers.len(),
+        reasons,
     }
 }
 

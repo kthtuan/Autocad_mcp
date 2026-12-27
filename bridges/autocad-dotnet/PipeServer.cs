@@ -2,27 +2,28 @@ using System.Buffers.Binary;
 using System.Diagnostics;
 using System.IO;
 using System.IO.Pipes;
-using System.Security.AccessControl;
-using System.Security.Principal;
 using System.Text.Json;
 
 namespace KtsData.AutoCadMcp.Bridge;
 
 /// <summary>
 /// Local Windows Named Pipe IPC server secured to the current Windows user SID.
-/// Uses 4-byte little-endian length prefix + UTF-8 JSON framing.
+/// Uses 4-byte little-endian length prefix + UTF-8 JSON framing with per-stage timing telemetry.
 /// </summary>
 public sealed class PipeServer : IDisposable
 {
     private readonly string _pipeShortName;
-    private readonly Func<BridgeRequest, CancellationToken, Task<object?>> _handler;
+    private readonly Func<BridgeRequest, RequestExecutionContext, Task<object?>> _handler;
     private CancellationTokenSource? _cts;
     private Task? _listenLoop;
+    private volatile bool _isListening;
+    private volatile string? _lastError;
 
     public string FullPipeName => $@"\\.\pipe\{_pipeShortName}";
-    public bool IsRunning => _listenLoop is { IsCompleted: false };
+    public bool IsRunning => _isListening && _listenLoop is { IsCompleted: false };
+    public string? LastError => _lastError;
 
-    public PipeServer(string pipeShortName, Func<BridgeRequest, CancellationToken, Task<object?>> handler)
+    public PipeServer(string pipeShortName, Func<BridgeRequest, RequestExecutionContext, Task<object?>> handler)
     {
         _pipeShortName = NormalizePipeShortName(pipeShortName);
         _handler = handler;
@@ -55,13 +56,19 @@ public sealed class PipeServer : IDisposable
     public void Start()
     {
         if (IsRunning) return;
+        _lastError = null;
+        // Create the first OS Named Pipe handle synchronously so startup errors fail fast
+        // and Running=True is NEVER reported unless the pipe actually exists in \\.\pipe\.
+        var initialPipe = CreateSecuredPipeStream();
         _cts = new CancellationTokenSource();
         var token = _cts.Token;
-        _listenLoop = Task.Run(() => ListenLoopAsync(token), token);
+        _isListening = true;
+        _listenLoop = Task.Run(() => ListenLoopAsync(initialPipe, token), token);
     }
 
     public void Stop()
     {
+        _isListening = false;
         if (_cts is null) return;
         try { _cts.Cancel(); } catch { /* ignore */ }
         try { _listenLoop?.Wait(TimeSpan.FromSeconds(2)); } catch { /* ignore */ }
@@ -72,49 +79,52 @@ public sealed class PipeServer : IDisposable
 
     private NamedPipeServerStream CreateSecuredPipeStream()
     {
-        var security = new PipeSecurity();
-        var currentUser = WindowsIdentity.GetCurrent().User
-            ?? throw new InvalidOperationException("Cannot resolve current Windows user SID.");
-        security.AddAccessRule(new PipeAccessRule(
-            currentUser,
-            PipeAccessRights.ReadWrite | PipeAccessRights.CreateNewInstance,
-            AccessControlType.Allow));
-
-        return NamedPipeServerStreamAcl.Create(
+        // On .NET 8 Windows, PipeOptions.CurrentUserOnly natively enforces a strict
+        // current-user SID DACL (passing a separate PipeSecurity throws ArgumentException).
+        return new NamedPipeServerStream(
             _pipeShortName,
             PipeDirection.InOut,
             NamedPipeServerStream.MaxAllowedServerInstances,
             PipeTransmissionMode.Byte,
             PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly,
             inBufferSize: 65536,
-            outBufferSize: 65536,
-            pipeSecurity: security);
+            outBufferSize: 65536);
     }
 
-    private async Task ListenLoopAsync(CancellationToken ct)
+    private async Task ListenLoopAsync(NamedPipeServerStream? initialPipe, CancellationToken ct)
     {
-        while (!ct.IsCancellationRequested)
+        try
         {
-            NamedPipeServerStream? pipe = null;
-            try
+            while (!ct.IsCancellationRequested)
             {
-                pipe = CreateSecuredPipeStream();
-                await pipe.WaitForConnectionAsync(ct).ConfigureAwait(false);
-                var clientPipe = pipe;
-                pipe = null;
-                _ = Task.Run(() => HandleClientAsync(clientPipe, ct), ct);
+                NamedPipeServerStream? pipe = null;
+                try
+                {
+                    pipe = initialPipe ?? CreateSecuredPipeStream();
+                    initialPipe = null;
+                    await pipe.WaitForConnectionAsync(ct).ConfigureAwait(false);
+                    var clientPipe = pipe;
+                    pipe = null;
+                    _ = Task.Run(() => HandleClientAsync(clientPipe, ct), ct);
+                }
+                catch (OperationCanceledException)
+                {
+                    pipe?.Dispose();
+                    break;
+                }
+                catch (Exception ex)
+                {
+                    _lastError = $"{ex.GetType().Name}: {ex.Message}";
+                    pipe?.Dispose();
+                    try { await Task.Delay(250, ct).ConfigureAwait(false); }
+                    catch (OperationCanceledException) { break; }
+                }
             }
-            catch (OperationCanceledException)
-            {
-                pipe?.Dispose();
-                break;
-            }
-            catch
-            {
-                pipe?.Dispose();
-                try { await Task.Delay(200, ct).ConfigureAwait(false); }
-                catch (OperationCanceledException) { break; }
-            }
+        }
+        finally
+        {
+            initialPipe?.Dispose();
+            _isListening = false;
         }
     }
 
@@ -122,8 +132,9 @@ public sealed class PipeServer : IDisposable
     {
         await using (pipe)
         {
-            var sw = Stopwatch.StartNew();
+            var swTotal = Stopwatch.StartNew();
             var requestId = string.Empty;
+            var timings = new StageTimingsDto();
             BridgeResponse response;
 
             try
@@ -138,12 +149,16 @@ public sealed class PipeServer : IDisposable
                         $"Unsupported protocol version {request.ProtocolVersion}; expected {ProtocolJson.ProtocolVersion}.");
                 }
 
-                var timeoutMs = Math.Clamp((int)Math.Min(request.TimeoutMs, 120_000UL), 1000, 120_000);
+                var timeoutMs = Math.Clamp((int)Math.Min(request.TimeoutMs, 120_000UL), 1, 120_000);
                 using var reqCts = CancellationTokenSource.CreateLinkedTokenSource(serverCt);
                 reqCts.CancelAfter(timeoutMs);
+                var execCtx = new RequestExecutionContext(requestId, reqCts.Token, TimeSpan.FromMilliseconds(timeoutMs));
+                timings = execCtx.Timings;
 
-                var result = await _handler(request, reqCts.Token).ConfigureAwait(false);
-                sw.Stop();
+                var result = await _handler(request, execCtx).ConfigureAwait(false);
+                swTotal.Stop();
+                timings.BridgeTotalMs = swTotal.Elapsed.TotalMilliseconds;
+
                 response = new BridgeResponse
                 {
                     ProtocolVersion = ProtocolJson.ProtocolVersion,
@@ -151,49 +166,68 @@ public sealed class PipeServer : IDisposable
                     Ok = true,
                     Result = result,
                     Error = null,
-                    DurationMs = (ulong)sw.ElapsedMilliseconds
+                    DurationMs = (ulong)swTotal.ElapsedMilliseconds,
+                    Timings = timings
                 };
             }
             catch (BridgeException bex)
             {
-                sw.Stop();
+                swTotal.Stop();
+                timings.BridgeTotalMs = swTotal.Elapsed.TotalMilliseconds;
                 response = new BridgeResponse
                 {
                     ProtocolVersion = ProtocolJson.ProtocolVersion,
                     RequestId = requestId,
                     Ok = false,
                     Error = bex.Structured,
-                    DurationMs = (ulong)sw.ElapsedMilliseconds
+                    DurationMs = (ulong)swTotal.ElapsedMilliseconds,
+                    Timings = timings
                 };
             }
             catch (OperationCanceledException)
             {
-                sw.Stop();
+                swTotal.Stop();
+                timings.BridgeTotalMs = swTotal.Elapsed.TotalMilliseconds;
                 response = new BridgeResponse
                 {
                     ProtocolVersion = ProtocolJson.ProtocolVersion,
                     RequestId = requestId,
                     Ok = false,
-                    Error = StructuredError.Create("TIMEOUT", "Request timed out or AutoCAD bridge is shutting down."),
-                    DurationMs = (ulong)sw.ElapsedMilliseconds
+                    Error = StructuredError.Create("TIMEOUT", "Request timed out or was cancelled; late AutoCAD execution prevented."),
+                    DurationMs = (ulong)swTotal.ElapsedMilliseconds,
+                    Timings = timings
                 };
             }
             catch (Exception ex)
             {
-                sw.Stop();
+                swTotal.Stop();
+                timings.BridgeTotalMs = swTotal.Elapsed.TotalMilliseconds;
                 response = new BridgeResponse
                 {
                     ProtocolVersion = ProtocolJson.ProtocolVersion,
                     RequestId = requestId,
                     Ok = false,
                     Error = StructuredError.Create("INTERNAL_ERROR", ex.Message),
-                    DurationMs = (ulong)sw.ElapsedMilliseconds
+                    DurationMs = (ulong)swTotal.ElapsedMilliseconds,
+                    Timings = timings
                 };
             }
 
             try
             {
-                await WriteFrameAsync(pipe, response, serverCt).ConfigureAwait(false);
+                var swSer = Stopwatch.StartNew();
+                var body = JsonSerializer.SerializeToUtf8Bytes(response, ProtocolJson.Options);
+                swSer.Stop();
+                if (response.Timings is not null)
+                {
+                    response.Timings.BridgeSerializeMs = swSer.Elapsed.TotalMilliseconds;
+                    // Re-serialize only the tiny timings field if payload is modest, or accept first-pass for huge frames
+                    if (body.Length < 1024 * 1024)
+                    {
+                        body = JsonSerializer.SerializeToUtf8Bytes(response, ProtocolJson.Options);
+                    }
+                }
+                await WriteRawFrameAsync(pipe, body, serverCt).ConfigureAwait(false);
             }
             catch
             {
@@ -218,12 +252,11 @@ public sealed class PipeServer : IDisposable
         return parsed ?? throw new BridgeException("PROTOCOL_MISMATCH", "Empty JSON IPC payload.");
     }
 
-    private static async Task WriteFrameAsync<T>(Stream stream, T payload, CancellationToken ct)
+    private static async Task WriteRawFrameAsync(Stream stream, byte[] body, CancellationToken ct)
     {
-        var body = JsonSerializer.SerializeToUtf8Bytes(payload, ProtocolJson.Options);
         if (body.Length > ProtocolJson.MaxFrameBytes)
         {
-            throw new BridgeException("INTERNAL_ERROR", "Serialized IPC response exceeds 32 MiB frame limit.");
+            throw new BridgeException("INTERNAL_ERROR", $"Serialized IPC response ({body.Length} bytes) exceeds 32 MiB frame limit.");
         }
 
         var lenBuf = new byte[4];

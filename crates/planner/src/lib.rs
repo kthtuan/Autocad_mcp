@@ -7,14 +7,14 @@
 
 use chrono::{DateTime, Utc};
 use project_schema::{
-    CadEntity, CadOperation, ErrorCode, ExecuteBatchResult, StructuredError,
+    CadEntity, CadOperation, ErrorCode, ExecuteBatchResult, StageTimings, StructuredError,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::RwLock;
 use uuid::Uuid;
-use validation::ValidationReport;
+use validation::{RiskAssessment, ValidationReport};
 
 /// Discrete stages of the mandatory AI-CAD execution workflow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -66,6 +66,7 @@ pub struct OperationPlan {
     pub description: Option<String>,
     pub operations: Vec<CadOperation>,
     pub preview: PlanPreview,
+    pub risk: RiskAssessment,
     pub validation: ValidationReport,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_id: Option<String>,
@@ -104,6 +105,8 @@ pub struct ExecutionReport {
     pub verified_entities: Vec<CadEntity>,
     #[serde(default)]
     pub warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timings: Option<StageTimings>,
 }
 
 /// Collect all target handles referenced by Modify/Delete operations.
@@ -290,6 +293,7 @@ impl PlanStore {
         drawing_token: String,
         description: Option<String>,
         operations: Vec<CadOperation>,
+        risk: RiskAssessment,
         validation: ValidationReport,
     ) -> OperationPlan {
         let preview = build_preview(&operations);
@@ -313,6 +317,7 @@ impl PlanStore {
             description,
             operations,
             preview,
+            risk,
             validation,
             execution_id: None,
         };
@@ -388,7 +393,7 @@ impl PlanStore {
 mod tests {
     use super::*;
     use project_schema::{LineSpec, Point3D};
-    use validation::{validate_operations, ValidationPolicy};
+    use validation::{assess_operation_risk, validate_operations, ValidationPolicy};
 
     #[test]
     fn plan_store_lifecycle_and_verification() {
@@ -401,8 +406,10 @@ mod tests {
                 color_index: None,
             }],
         }];
-        let report = validate_operations(&ops, &ValidationPolicy::default(), None);
-        let plan = store.create_plan("sess:dwg:1".into(), Some("Wall test".into()), ops, report);
+        let policy = ValidationPolicy::default();
+        let risk = assess_operation_risk(&ops, &policy, None);
+        let report = validate_operations(&ops, &policy, None);
+        let plan = store.create_plan("sess:dwg:1".into(), Some("Wall test".into()), ops, risk, report);
         assert_eq!(plan.status, PlanStatus::Planned);
         assert_eq!(plan.preview.lines_to_create, 1);
         assert!(!plan.preview.destructive);

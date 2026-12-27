@@ -22,6 +22,7 @@ public sealed class BridgePlugin : IExtensionApplication
         {
             _dispatcher = new MainThreadDispatcher();
             _router = new DocumentRouter(_dispatcher);
+            _router.AttachAutoCadEvents();
             var pipeShortName = PipeServer.ResolveDefaultPipeShortName();
             _pipeServer = new PipeServer(pipeShortName, _router.DispatchAsync);
             _router.PipeName = _pipeServer.FullPipeName;
@@ -46,6 +47,7 @@ public sealed class BridgePlugin : IExtensionApplication
     public void Terminate()
     {
         try { _pipeServer?.Dispose(); } catch { /* ignore */ }
+        try { _router?.Dispose(); } catch { /* ignore */ }
         try { _dispatcher?.Dispose(); } catch { /* ignore */ }
         _pipeServer = null;
         _router = null;
@@ -90,11 +92,13 @@ public sealed class BridgePlugin : IExtensionApplication
         var running = _pipeServer?.IsRunning == true;
         var pipe = _pipeServer?.FullPipeName ?? "(uninitialized)";
         var mode = _router?.PermissionModeString ?? "unknown";
+        var lastErr = _pipeServer?.LastError;
         var doc = AcadApp.DocumentManager.MdiActiveDocument;
         var token = (doc is not null && _router is not null) ? _router.GetDrawingToken(doc.Database) : "(none)";
 
+        var errPart = string.IsNullOrEmpty(lastErr) ? "" : $" | LastError={lastErr}";
         WriteMessage(
-            $"[MCP_AutoCAD v{ProtocolJson.BridgeVersion}] Running={running} | Pipe={pipe} | Mode={mode} | ActiveToken={token}");
+            $"[MCP_AutoCAD v{ProtocolJson.BridgeVersion}] Running={running} | Pipe={pipe} | Mode={mode} | ActiveToken={token}{errPart}");
     }
 
     [CommandMethod("MCPREADONLY", CommandFlags.Session)]

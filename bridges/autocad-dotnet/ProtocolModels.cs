@@ -7,7 +7,7 @@ public static class ProtocolJson
 {
     public const uint ProtocolVersion = 1;
     public const int MaxFrameBytes = 32 * 1024 * 1024;
-    public const string BridgeVersion = "0.1.0";
+    public const string BridgeVersion = "0.1.1";
 
     public static readonly JsonSerializerOptions Options = new()
     {
@@ -36,6 +36,27 @@ public sealed class BridgeRequest
     public JsonElement Params { get; set; }
 }
 
+public sealed class StageTimingsDto
+{
+    [JsonPropertyName("autocad_read_ms")]
+    public double AutocadReadMs { get; set; }
+
+    [JsonPropertyName("autocad_execute_ms")]
+    public double AutocadExecuteMs { get; set; }
+
+    [JsonPropertyName("bridge_serialize_ms")]
+    public double BridgeSerializeMs { get; set; }
+
+    [JsonPropertyName("bridge_total_ms")]
+    public double BridgeTotalMs { get; set; }
+
+    [JsonPropertyName("ipc_roundtrip_ms")]
+    public double IpcRoundtripMs { get; set; }
+
+    [JsonPropertyName("rust_processing_ms")]
+    public double RustProcessingMs { get; set; }
+}
+
 public sealed class BridgeResponse
 {
     [JsonPropertyName("protocol_version")]
@@ -55,6 +76,9 @@ public sealed class BridgeResponse
 
     [JsonPropertyName("duration_ms")]
     public ulong DurationMs { get; set; }
+
+    [JsonPropertyName("timings")]
+    public StageTimingsDto? Timings { get; set; }
 }
 
 public sealed class StructuredError
@@ -300,6 +324,15 @@ public sealed class DrawingInfoDto
 
     [JsonPropertyName("revision")]
     public ulong Revision { get; set; }
+
+    [JsonPropertyName("fingerprint_guid")]
+    public string? FingerprintGuid { get; set; }
+
+    [JsonPropertyName("version_guid")]
+    public string? VersionGuid { get; set; }
+
+    [JsonPropertyName("undo_recording_enabled")]
+    public bool UndoRecordingEnabled { get; set; }
 }
 
 public sealed class ExecuteBatchParamsDto
@@ -348,6 +381,9 @@ public sealed class RollbackParamsDto
 
     [JsonPropertyName("drawing_token")]
     public string? DrawingToken { get; set; }
+
+    [JsonPropertyName("force")]
+    public bool Force { get; set; }
 }
 
 public sealed class RollbackResultDto
@@ -366,6 +402,9 @@ public sealed class RollbackResultDto
 
     [JsonPropertyName("restored_deleted_handles")]
     public List<string> RestoredDeletedHandles { get; set; } = new();
+
+    [JsonPropertyName("conflicts_overridden")]
+    public List<string> ConflictsOverridden { get; set; } = new();
 
     [JsonPropertyName("drawing_token_after")]
     public string DrawingTokenAfter { get; set; } = string.Empty;

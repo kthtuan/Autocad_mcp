@@ -11,7 +11,7 @@
     <LangVersion>12.0</LangVersion>
     <AssemblyName>AutoCadMcpBridge</AssemblyName>
     <RootNamespace>KtsData.AutoCadMcp.Bridge</RootNamespace>
-    <Version>0.1.0</Version>
+    <Version>0.1.1</Version>
     <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
     <AppendRuntimeIdentifier>false</AppendRuntimeIdentifier>
     <CopyLocalLockFileAssemblies>true</CopyLocalLockFileAssemblies>

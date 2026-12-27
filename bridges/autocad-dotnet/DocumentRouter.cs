@@ -1,6 +1,5 @@
 using System.Collections.Concurrent;
-using System.Runtime.CompilerServices;
-using System.Text.Json;
+using System.Threading;
 using Autodesk.AutoCAD.ApplicationServices;
 using Autodesk.AutoCAD.DatabaseServices;
 using Autodesk.AutoCAD.Geometry;
@@ -11,8 +10,18 @@ namespace KtsData.AutoCadMcp.Bridge;
 
 public sealed class RevisionState
 {
+    private long _revision = 1;
+    public IntPtr NativeDatabasePtr { get; init; }
     public string DrawingId { get; } = Guid.NewGuid().ToString("N")[..12];
-    public ulong Revision { get; set; } = 1;
+    public ulong Revision => (ulong)Volatile.Read(ref _revision);
+    public bool EventsHooked { get; set; }
+    /// <summary>
+    /// Strong reference to the managed Database wrapper used for event subscriptions
+    /// so AutoCAD database events remain alive until DocumentToBeDestroyed.
+    /// </summary>
+    public Database? HookedDatabaseRef { get; set; }
+
+    public ulong Increment() => (ulong)Interlocked.Increment(ref _revision);
 }
 
 public sealed class EntitySnapshot
@@ -37,19 +46,26 @@ public sealed class ExecutionJournal
     public List<string> CreatedHandles { get; init; } = new();
     public List<EntitySnapshot> ModifiedSnapshots { get; init; } = new();
     public List<string> DeletedHandles { get; init; } = new();
+    /// <summary>
+    /// Canonical post-execution fingerprint per handle (used to detect external edits / ROLLBACK_CONFLICT).
+    /// </summary>
+    public Dictionary<string, string> PostExecutionFingerprints { get; init; } = new(StringComparer.OrdinalIgnoreCase);
 }
 
 /// <summary>
-/// Routes typed IPC requests onto AutoCAD's main UI thread, manages drawing tokens,
-/// permission modes, and rollback journals across MDI drawings.
+/// Routes typed IPC requests onto AutoCAD's main UI thread, keys per-drawing revision state by
+/// native AcDbDatabase* pointer (db.UnmanagedObject) so managed wrapper recreation never resets
+/// DrawingId, hooks Database & DocumentManager events (edits/UNDO/REDO/tab-switch/close-reopen),
+/// and manages rollback journals with conflict detection.
 /// </summary>
-public sealed class DocumentRouter
+public sealed class DocumentRouter : IDisposable
 {
     private readonly MainThreadDispatcher _dispatcher;
     private readonly string _sessionId = Guid.NewGuid().ToString("N")[..12];
-    private readonly ConditionalWeakTable<Database, RevisionState> _revisions = new();
+    private readonly ConcurrentDictionary<IntPtr, RevisionState> _revisions = new();
     private readonly ConcurrentDictionary<string, ExecutionJournal> _journals = new();
     private volatile bool _readOnly;
+    private bool _documentManagerHooked;
 
     public string PipeName { get; set; } = string.Empty;
 
@@ -83,20 +99,107 @@ public sealed class DocumentRouter
                  || string.Equals(modeEnv, "readonly", StringComparison.OrdinalIgnoreCase);
     }
 
-    public RevisionState GetRevisionState(Database db) =>
-        _revisions.GetValue(db, _ => new RevisionState());
+    /// <summary>
+    /// Must be called on AutoCAD's main UI thread during Initialize().
+    /// </summary>
+    public void AttachAutoCadEvents()
+    {
+        if (_documentManagerHooked) return;
+        _documentManagerHooked = true;
+
+        var dm = AcadApp.DocumentManager;
+        dm.DocumentCreated += OnDocumentCreated;
+        dm.DocumentToBeDestroyed += OnDocumentToBeDestroyed;
+
+        foreach (Document doc in dm)
+        {
+            HookDatabaseEvents(doc.Database);
+        }
+    }
+
+    private void OnDocumentCreated(object sender, DocumentCollectionEventArgs e)
+    {
+        if (e.Document?.Database is { } db)
+        {
+            HookDatabaseEvents(db);
+        }
+    }
+
+    private void OnDocumentToBeDestroyed(object sender, DocumentCollectionEventArgs e)
+    {
+        if (e.Document?.Database is { } db)
+        {
+            UnhookDatabaseEvents(db.UnmanagedObject);
+        }
+    }
+
+    internal void HookDatabaseEvents(Database db)
+    {
+        var state = GetRevisionState(db);
+        if (state.EventsHooked) return;
+        state.EventsHooked = true;
+        state.HookedDatabaseRef = db;
+
+        db.ObjectAppended += OnDatabaseMutated;
+        db.ObjectModified += OnDatabaseMutated;
+        db.ObjectErased += OnDatabaseObjectErased;
+        db.ObjectUnappended += OnDatabaseMutated;
+        db.ObjectReappended += OnDatabaseMutated;
+    }
+
+    private void UnhookDatabaseEvents(IntPtr nativePtr)
+    {
+        if (_revisions.TryRemove(nativePtr, out var state) && state.HookedDatabaseRef is { } db)
+        {
+            try
+            {
+                db.ObjectAppended -= OnDatabaseMutated;
+                db.ObjectModified -= OnDatabaseMutated;
+                db.ObjectErased -= OnDatabaseObjectErased;
+                db.ObjectUnappended -= OnDatabaseMutated;
+                db.ObjectReappended -= OnDatabaseMutated;
+            }
+            catch { /* Database already disposing */ }
+            state.HookedDatabaseRef = null;
+            state.EventsHooked = false;
+        }
+    }
+
+    private void OnDatabaseMutated(object sender, ObjectEventArgs e)
+    {
+        if (sender is Database db)
+        {
+            GetRevisionState(db).Increment();
+        }
+    }
+
+    private void OnDatabaseObjectErased(object sender, ObjectErasedEventArgs e)
+    {
+        if (sender is Database db)
+        {
+            GetRevisionState(db).Increment();
+        }
+    }
+
+    public RevisionState GetRevisionState(Database db)
+    {
+        var ptr = db.UnmanagedObject;
+        return _revisions.GetOrAdd(ptr, p => new RevisionState { NativeDatabasePtr = p });
+    }
 
     public string GetDrawingToken(Database db)
     {
+        HookDatabaseEvents(db);
         var state = GetRevisionState(db);
         return $"{_sessionId}:{state.DrawingId}:{state.Revision}";
     }
 
     public string BumpDrawingRevision(Database db)
     {
+        HookDatabaseEvents(db);
         var state = GetRevisionState(db);
-        state.Revision += 1;
-        return $"{_sessionId}:{state.DrawingId}:{state.Revision}";
+        var next = state.Increment();
+        return $"{_sessionId}:{state.DrawingId}:{next}";
     }
 
     public Document RequireActiveDocument()
@@ -106,6 +209,7 @@ public sealed class DocumentRouter
         {
             throw new BridgeException("NO_ACTIVE_DRAWING", "No active drawing is currently open in AutoCAD.");
         }
+        HookDatabaseEvents(doc.Database);
         return doc;
     }
 
@@ -124,26 +228,53 @@ public sealed class DocumentRouter
     public void StoreJournal(ExecutionJournal journal) =>
         _journals[journal.ExecutionId] = journal;
 
-    public bool TryTakeJournal(string executionId, out ExecutionJournal? journal) =>
-        _journals.TryRemove(executionId, out journal);
+    public bool TryGetJournal(string executionId, out ExecutionJournal? journal) =>
+        _journals.TryGetValue(executionId, out journal);
 
-    public Task<object?> DispatchAsync(BridgeRequest request, CancellationToken ct)
+    public bool RemoveJournal(string executionId) =>
+        _journals.TryRemove(executionId, out _);
+
+    public Task<object?> DispatchAsync(BridgeRequest request, RequestExecutionContext execCtx)
     {
-        return _dispatcher.InvokeAsync<object?>(() => request.Method switch
+        return _dispatcher.InvokeAsync<object?>(execCtx, ctx =>
         {
-            "remote_status" => ReadHandlers.RemoteStatus(this),
-            "drawing_info" => ReadHandlers.DrawingInfo(this),
-            "list_open_drawings" => ReadHandlers.ListOpenDrawings(this),
-            "get_selection" => ReadHandlers.GetSelection(this),
-            "inspect_entities" => ReadHandlers.InspectEntities(this, request.Params),
-            "query_entities" => ReadHandlers.QueryEntities(this, request.Params),
-            "list_layers" => ReadHandlers.ListLayers(this),
-            "list_blocks" => ReadHandlers.ListBlocks(this),
-            "execute_batch" => WriteHandlers.ExecuteBatch(this, request.Params),
-            "rollback_execution" => WriteHandlers.RollbackExecution(this, request.Params),
-            _ => throw new BridgeException(
-                "INVALID_PARAMETERS",
-                $"Unsupported bridge method '{request.Method}'. Arbitrary code/command execution is disabled.")
-        }, ct);
+            ctx.ThrowIfCancelledOrExpired();
+            return request.Method switch
+            {
+                "remote_status" => ReadHandlers.RemoteStatus(this),
+                "drawing_info" => ReadHandlers.DrawingInfo(this, ctx),
+                "list_open_drawings" => ReadHandlers.ListOpenDrawings(this, ctx),
+                "get_selection" => ReadHandlers.GetSelection(this, ctx),
+                "inspect_entities" => ReadHandlers.InspectEntities(this, request.Params, ctx),
+                "query_entities" => ReadHandlers.QueryEntities(this, request.Params, ctx),
+                "list_layers" => ReadHandlers.ListLayers(this, ctx),
+                "list_blocks" => ReadHandlers.ListBlocks(this, ctx),
+                "execute_batch" => WriteHandlers.ExecuteBatch(this, request.Params, ctx),
+                "rollback_execution" => WriteHandlers.RollbackExecution(this, request.Params, ctx),
+                _ => throw new BridgeException(
+                    "INVALID_PARAMETERS",
+                    $"Unsupported bridge method '{request.Method}'. Arbitrary code/command execution is disabled.")
+            };
+        });
+    }
+
+    public void Dispose()
+    {
+        if (_documentManagerHooked)
+        {
+            try
+            {
+                var dm = AcadApp.DocumentManager;
+                dm.DocumentCreated -= OnDocumentCreated;
+                dm.DocumentToBeDestroyed -= OnDocumentToBeDestroyed;
+            }
+            catch { /* AutoCAD shutting down */ }
+            _documentManagerHooked = false;
+        }
+
+        foreach (var ptr in _revisions.Keys.ToList())
+        {
+            UnhookDatabaseEvents(ptr);
+        }
     }
 }

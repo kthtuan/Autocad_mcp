@@ -31,6 +31,23 @@ impl BridgeRequest {
     }
 }
 
+/// Per-stage timing breakdown for end-to-end performance profiling.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct StageTimings {
+    #[serde(default)]
+    pub autocad_read_ms: f64,
+    #[serde(default)]
+    pub autocad_execute_ms: f64,
+    #[serde(default)]
+    pub bridge_serialize_ms: f64,
+    #[serde(default)]
+    pub bridge_total_ms: f64,
+    #[serde(default)]
+    pub ipc_roundtrip_ms: f64,
+    #[serde(default)]
+    pub rust_processing_ms: f64,
+}
+
 /// Inbound IPC response from C# AutoCAD Bridge to Rust MCP Server.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct BridgeResponse {
@@ -43,6 +60,8 @@ pub struct BridgeResponse {
     pub error: Option<StructuredError>,
     #[serde(default)]
     pub duration_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timings: Option<StageTimings>,
 }
 
 /// Result of `remote_status`.
@@ -92,6 +111,16 @@ pub struct QueryEntitiesResult {
     pub total_matched: usize,
     pub returned_count: usize,
     pub offset: usize,
+    #[serde(default)]
+    pub has_more: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_offset: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+    #[serde(default)]
+    pub truncated_for_frame_budget: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timings: Option<StageTimings>,
     pub filter: EntityQueryFilter,
     pub entities: Vec<CadEntity>,
 }
@@ -137,6 +166,9 @@ pub struct RollbackParams {
     pub execution_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drawing_token: Option<String>,
+    /// If false (default), rollback aborts with ROLLBACK_CONFLICT if affected entities were edited after execution.
+    #[serde(default)]
+    pub force: bool,
 }
 
 /// Result of `rollback_operations`.
@@ -147,6 +179,10 @@ pub struct RollbackResult {
     pub erased_created_handles: Vec<String>,
     pub restored_modified_handles: Vec<String>,
     pub restored_deleted_handles: Vec<String>,
+    #[serde(default)]
+    pub conflicts_overridden: Vec<String>,
     pub drawing_token_after: String,
     pub verified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timings: Option<StageTimings>,
 }

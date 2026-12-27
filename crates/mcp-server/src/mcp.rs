@@ -47,6 +47,9 @@ pub struct CreateLinesArgs {
     /// If true, run Inspect/Validate/Plan/Preview without mutating AutoCAD.
     #[serde(default)]
     pub dry_run: bool,
+    /// Required true when the batch exceeds the high-risk entity threshold.
+    #[serde(default)]
+    pub confirm_high_risk: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -57,6 +60,8 @@ pub struct CreatePolylinesArgs {
     pub polylines: Vec<PolylineSpec>,
     #[serde(default)]
     pub dry_run: bool,
+    #[serde(default)]
+    pub confirm_high_risk: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -67,6 +72,8 @@ pub struct CreateCirclesArgs {
     pub circles: Vec<CircleSpec>,
     #[serde(default)]
     pub dry_run: bool,
+    #[serde(default)]
+    pub confirm_high_risk: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -77,6 +84,8 @@ pub struct ModifyEntitiesArgs {
     pub modifications: Vec<EntityModification>,
     #[serde(default)]
     pub dry_run: bool,
+    #[serde(default)]
+    pub confirm_high_risk: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -87,6 +96,9 @@ pub struct DeleteEntitiesArgs {
     pub handles: Vec<String>,
     #[serde(default)]
     pub dry_run: bool,
+    /// Required true when deleting more than 5 entities or across >= 3 layers.
+    #[serde(default)]
+    pub confirm_high_risk: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -122,6 +134,9 @@ fn default_true() -> bool {
 pub struct ExecuteOperationsArgs {
     /// Plan ID returned by `plan_operations`.
     pub plan_id: String,
+    /// Set true to confirm execution of a plan classified as HIGH RISK.
+    #[serde(default)]
+    pub confirm_high_risk: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -130,6 +145,9 @@ pub struct RollbackOperationsArgs {
     pub execution_id: String,
     #[serde(default)]
     pub drawing_token: Option<String>,
+    /// Set true to override ROLLBACK_CONFLICT if affected entities were modified after execution.
+    #[serde(default)]
+    pub force: bool,
 }
 
 /// MCP Server handler exposing AutoCAD tools over stdio (or future remote transport).
@@ -263,7 +281,12 @@ impl AutoCadMcpServer {
         Parameters(args): Parameters<CreateLinesArgs>,
     ) -> Result<Json<DirectMutationOutcome>, ErrorData> {
         self.service
-            .create_lines(args.drawing_token, args.lines, args.dry_run)
+            .create_lines(
+                args.drawing_token,
+                args.lines,
+                args.dry_run,
+                args.confirm_high_risk,
+            )
             .await
             .map(Json)
             .map_err(to_mcp_error)
@@ -278,7 +301,12 @@ impl AutoCadMcpServer {
         Parameters(args): Parameters<CreatePolylinesArgs>,
     ) -> Result<Json<DirectMutationOutcome>, ErrorData> {
         self.service
-            .create_polylines(args.drawing_token, args.polylines, args.dry_run)
+            .create_polylines(
+                args.drawing_token,
+                args.polylines,
+                args.dry_run,
+                args.confirm_high_risk,
+            )
             .await
             .map(Json)
             .map_err(to_mcp_error)
@@ -293,7 +321,12 @@ impl AutoCadMcpServer {
         Parameters(args): Parameters<CreateCirclesArgs>,
     ) -> Result<Json<DirectMutationOutcome>, ErrorData> {
         self.service
-            .create_circles(args.drawing_token, args.circles, args.dry_run)
+            .create_circles(
+                args.drawing_token,
+                args.circles,
+                args.dry_run,
+                args.confirm_high_risk,
+            )
             .await
             .map(Json)
             .map_err(to_mcp_error)
@@ -308,7 +341,12 @@ impl AutoCadMcpServer {
         Parameters(args): Parameters<ModifyEntitiesArgs>,
     ) -> Result<Json<DirectMutationOutcome>, ErrorData> {
         self.service
-            .modify_entities(args.drawing_token, args.modifications, args.dry_run)
+            .modify_entities(
+                args.drawing_token,
+                args.modifications,
+                args.dry_run,
+                args.confirm_high_risk,
+            )
             .await
             .map(Json)
             .map_err(to_mcp_error)
@@ -323,7 +361,12 @@ impl AutoCadMcpServer {
         Parameters(args): Parameters<DeleteEntitiesArgs>,
     ) -> Result<Json<DirectMutationOutcome>, ErrorData> {
         self.service
-            .delete_entities(args.drawing_token, args.handles, args.dry_run)
+            .delete_entities(
+                args.drawing_token,
+                args.handles,
+                args.dry_run,
+                args.confirm_high_risk,
+            )
             .await
             .map(Json)
             .map_err(to_mcp_error)
@@ -368,7 +411,7 @@ impl AutoCadMcpServer {
         Parameters(args): Parameters<ExecuteOperationsArgs>,
     ) -> Result<Json<ExecutionReport>, ErrorData> {
         self.service
-            .execute_operations(&args.plan_id)
+            .execute_operations(&args.plan_id, args.confirm_high_risk)
             .await
             .map(Json)
             .map_err(to_mcp_error)
@@ -376,14 +419,14 @@ impl AutoCadMcpServer {
 
     #[tool(
         name = "rollback_operations",
-        description = "Atomically undo a previously executed batch by execution_id (erasing created handles and restoring modified/deleted entities) and verify restoration."
+        description = "Atomically undo a previously executed batch by execution_id (detects ROLLBACK_CONFLICT if entities changed afterward unless force=true) and verify restoration."
     )]
     async fn rollback_operations(
         &self,
         Parameters(args): Parameters<RollbackOperationsArgs>,
     ) -> Result<Json<RollbackResult>, ErrorData> {
         self.service
-            .rollback_operations(args.execution_id, args.drawing_token)
+            .rollback_operations(args.execution_id, args.drawing_token, args.force)
             .await
             .map(Json)
             .map_err(to_mcp_error)

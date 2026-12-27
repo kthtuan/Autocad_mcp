@@ -11,15 +11,19 @@ use project_schema::{
     BlocksResult, BridgeRequest, CadOperation, CircleSpec, DrawingInfo, EntityModification,
     EntityQueryFilter, ErrorCode, ExecuteBatchParams, ExecuteBatchResult, InspectEntitiesResult,
     LayersResult, LineSpec, OpenDrawingsResult, PermissionMode, PolylineSpec, QueryEntitiesResult,
-    RemoteStatusResult, RollbackParams, RollbackResult, SelectionResult, StructuredError,
-    BRIDGE_PROTOCOL_VERSION,
+    RemoteStatusResult, RollbackParams, RollbackResult, SelectionResult, StageTimings,
+    StructuredError, BRIDGE_PROTOCOL_VERSION,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Instant;
 use uuid::Uuid;
-use validation::{validate_operations, LiveValidationContext, ValidationPolicy, ValidationReport};
+use validation::{
+    assess_operation_risk, validate_operations, LiveValidationContext, ValidationPolicy,
+    ValidationReport,
+};
 
 /// Unified response for direct write convenience tools (`create_lines`,
 /// `create_polylines`, `create_circles`, `modify_entities`, `delete_entities`)
@@ -52,14 +56,17 @@ impl AutoCadMcpService {
         }
     }
 
-    async fn bridge_call<T: serde::de::DeserializeOwned>(
+    async fn bridge_call_timed<T: serde::de::DeserializeOwned>(
         &self,
         method: &str,
         params: serde_json::Value,
         timeout_ms: Option<u64>,
-    ) -> Result<T, StructuredError> {
+    ) -> Result<(T, StageTimings), StructuredError> {
         let req = BridgeRequest::new(method, params, timeout_ms.unwrap_or(self.default_timeout_ms));
+        let t_ipc_start = Instant::now();
         let resp = self.transport.call(req).await?;
+        let wall_ms = t_ipc_start.elapsed().as_secs_f64() * 1000.0;
+
         if !resp.ok {
             return Err(resp.error.unwrap_or_else(|| {
                 StructuredError::new(
@@ -74,12 +81,34 @@ impl AutoCadMcpService {
                 format!("Bridge method '{method}' returned ok=true with null result."),
             )
         })?;
-        serde_json::from_value(val).map_err(|e| {
+        let t_rust_start = Instant::now();
+        let parsed: T = serde_json::from_value(val).map_err(|e| {
             StructuredError::new(
                 ErrorCode::ProtocolMismatch,
                 format!("Failed decoding '{method}' response: {e}"),
             )
-        })
+        })?;
+        let rust_decode_ms = t_rust_start.elapsed().as_secs_f64() * 1000.0;
+
+        let mut timings = resp.timings.unwrap_or_default();
+        if timings.bridge_total_ms <= 0.0 {
+            timings.bridge_total_ms = resp.duration_ms as f64;
+        }
+        timings.ipc_roundtrip_ms = (wall_ms - timings.bridge_total_ms).max(0.0);
+        timings.rust_processing_ms += rust_decode_ms;
+
+        Ok((parsed, timings))
+    }
+
+    async fn bridge_call<T: serde::de::DeserializeOwned>(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+        timeout_ms: Option<u64>,
+    ) -> Result<T, StructuredError> {
+        self.bridge_call_timed(method, params, timeout_ms)
+            .await
+            .map(|(v, _)| v)
     }
 
     // -------------------------------------------------------------------------
@@ -152,15 +181,43 @@ impl AutoCadMcpService {
         &self,
         mut filter: EntityQueryFilter,
     ) -> Result<QueryEntitiesResult, StructuredError> {
+        // Resolve cursor ("offset:<n>") into explicit offset if provided
+        if let Some(cur) = &filter.cursor {
+            if let Some(rest) = cur.strip_prefix("offset:") {
+                if let Ok(parsed_offset) = rest.parse::<usize>() {
+                    filter.offset = parsed_offset;
+                } else {
+                    return Err(StructuredError::new(
+                        ErrorCode::InvalidParameters,
+                        format!("Invalid pagination cursor '{cur}'."),
+                    ));
+                }
+            } else {
+                return Err(StructuredError::new(
+                    ErrorCode::InvalidParameters,
+                    format!("Unsupported pagination cursor format '{cur}'."),
+                ));
+            }
+        }
         if filter.limit == 0 {
             filter.limit = 200;
         }
-        filter.limit = filter.limit.min(2000);
+        filter.limit = filter.limit.min(5000);
+        // Default soft page budget = 8 MiB (safely below 32 MiB hard frame ceiling)
+        let budget = filter
+            .max_response_bytes
+            .unwrap_or(8 * 1024 * 1024)
+            .clamp(64 * 1024, 24 * 1024 * 1024);
+        filter.max_response_bytes = Some(budget);
+
         let params = serde_json::to_value(&filter).map_err(|e| {
             StructuredError::new(ErrorCode::InvalidParameters, format!("Invalid filter: {e}"))
         })?;
-        self.bridge_call("query_entities", params, Some(30_000))
-            .await
+        let (mut res, timings): (QueryEntitiesResult, StageTimings) = self
+            .bridge_call_timed("query_entities", params, Some(60_000))
+            .await?;
+        res.timings = Some(timings);
+        Ok(res)
     }
 
     pub async fn list_layers(&self) -> Result<LayersResult, StructuredError> {
@@ -256,13 +313,18 @@ impl AutoCadMcpService {
             }
         }
         let report = validate_operations(&operations, &self.policy, Some(&live_ctx));
+        let risk = assess_operation_risk(&operations, &self.policy, Some(&live_ctx));
         let plan = self
             .plans
-            .create_plan(live_token, description, operations, report);
+            .create_plan(live_token, description, operations, risk, report);
         Ok(plan)
     }
 
-    pub async fn execute_operations(&self, plan_id: &str) -> Result<ExecutionReport, StructuredError> {
+    pub async fn execute_operations(
+        &self,
+        plan_id: &str,
+        confirm_high_risk: bool,
+    ) -> Result<ExecutionReport, StructuredError> {
         if self.policy.permission_mode == PermissionMode::ReadOnly {
             return Err(StructuredError::new(
                 ErrorCode::PermissionDenied,
@@ -270,6 +332,7 @@ impl AutoCadMcpService {
             ));
         }
 
+        let t_rust_begin = Instant::now();
         let plan = self.plans.get_plan(plan_id)?;
         if plan.status == PlanStatus::Executed {
             return Err(StructuredError::new(
@@ -284,6 +347,17 @@ impl AutoCadMcpService {
                     "Plan failed validation and cannot be executed.",
                 )
             }));
+        }
+
+        if plan.risk.requires_confirmation && !confirm_high_risk {
+            return Err(StructuredError::new(
+                ErrorCode::HighRiskConfirmationRequired,
+                format!(
+                    "Plan '{plan_id}' is classified as HIGH RISK ({}). Re-run execute_operations with confirm_high_risk=true after review.",
+                    plan.risk.reasons.join(" ")
+                ),
+            )
+            .with_details(serde_json::to_value(&plan.risk).unwrap_or_default()));
         }
 
         // Re-validate against live drawing right before commit (Stage 6 guard)
@@ -315,8 +389,8 @@ impl AutoCadMcpService {
         };
 
         // Stage 6: Execute atomically inside AutoCAD Transaction
-        let batch_res: ExecuteBatchResult = self
-            .bridge_call(
+        let (batch_res, mut timings): (ExecuteBatchResult, StageTimings) = self
+            .bridge_call_timed(
                 "execute_batch",
                 serde_json::to_value(&batch_params).unwrap(),
                 Some(30_000),
@@ -337,7 +411,11 @@ impl AutoCadMcpService {
             missing_handles.extend(inspect.missing_handles);
         }
 
+        let t_verify_rust = Instant::now();
         let verification = verify_execution_state(&batch_res, &verified_entities, &missing_handles);
+        timings.rust_processing_ms += t_verify_rust.elapsed().as_secs_f64() * 1000.0;
+        let _total_elapsed_ms = t_rust_begin.elapsed().as_secs_f64() * 1000.0;
+
         if !verification.verified {
             return Err(StructuredError::new(
                 ErrorCode::VerificationFailed,
@@ -383,6 +461,7 @@ impl AutoCadMcpService {
             verification,
             verified_entities,
             warnings,
+            timings: Some(timings),
         })
     }
 
@@ -390,6 +469,7 @@ impl AutoCadMcpService {
         &self,
         execution_id: String,
         drawing_token: Option<String>,
+        force: bool,
     ) -> Result<RollbackResult, StructuredError> {
         if self.policy.permission_mode == PermissionMode::ReadOnly {
             return Err(StructuredError::new(
@@ -400,9 +480,10 @@ impl AutoCadMcpService {
         let params = RollbackParams {
             execution_id: execution_id.clone(),
             drawing_token,
+            force,
         };
-        let mut res: RollbackResult = self
-            .bridge_call(
+        let (mut res, timings): (RollbackResult, StageTimings) = self
+            .bridge_call_timed(
                 "rollback_execution",
                 serde_json::to_value(&params).unwrap(),
                 Some(30_000),
@@ -439,6 +520,7 @@ impl AutoCadMcpService {
             verified = res.rolled_back && created_gone && modified_back && deleted_back;
         }
         res.verified = verified;
+        res.timings = Some(timings);
         if !verified {
             return Err(StructuredError::new(
                 ErrorCode::RollbackFailed,
@@ -459,6 +541,7 @@ impl AutoCadMcpService {
         description: &str,
         operation: CadOperation,
         dry_run: bool,
+        confirm_high_risk: bool,
     ) -> Result<DirectMutationOutcome, StructuredError> {
         let plan = self
             .plan_operations(drawing_token, Some(description.to_string()), vec![operation])
@@ -466,7 +549,9 @@ impl AutoCadMcpService {
         if dry_run || !plan.validation.valid {
             return Ok(DirectMutationOutcome::DryRun { plan });
         }
-        let report = self.execute_operations(&plan.plan_id).await?;
+        let report = self
+            .execute_operations(&plan.plan_id, confirm_high_risk)
+            .await?;
         Ok(DirectMutationOutcome::Executed { report })
     }
 
@@ -475,12 +560,14 @@ impl AutoCadMcpService {
         drawing_token: Option<String>,
         lines: Vec<LineSpec>,
         dry_run: bool,
+        confirm_high_risk: bool,
     ) -> Result<DirectMutationOutcome, StructuredError> {
         self.run_direct_mutation(
             drawing_token,
             "Direct create_lines",
             CadOperation::CreateLines { lines },
             dry_run,
+            confirm_high_risk,
         )
         .await
     }
@@ -490,12 +577,14 @@ impl AutoCadMcpService {
         drawing_token: Option<String>,
         polylines: Vec<PolylineSpec>,
         dry_run: bool,
+        confirm_high_risk: bool,
     ) -> Result<DirectMutationOutcome, StructuredError> {
         self.run_direct_mutation(
             drawing_token,
             "Direct create_polylines",
             CadOperation::CreatePolylines { polylines },
             dry_run,
+            confirm_high_risk,
         )
         .await
     }
@@ -505,12 +594,14 @@ impl AutoCadMcpService {
         drawing_token: Option<String>,
         circles: Vec<CircleSpec>,
         dry_run: bool,
+        confirm_high_risk: bool,
     ) -> Result<DirectMutationOutcome, StructuredError> {
         self.run_direct_mutation(
             drawing_token,
             "Direct create_circles",
             CadOperation::CreateCircles { circles },
             dry_run,
+            confirm_high_risk,
         )
         .await
     }
@@ -520,12 +611,14 @@ impl AutoCadMcpService {
         drawing_token: Option<String>,
         modifications: Vec<EntityModification>,
         dry_run: bool,
+        confirm_high_risk: bool,
     ) -> Result<DirectMutationOutcome, StructuredError> {
         self.run_direct_mutation(
             drawing_token,
             "Direct modify_entities",
             CadOperation::ModifyEntities { modifications },
             dry_run,
+            confirm_high_risk,
         )
         .await
     }
@@ -535,12 +628,14 @@ impl AutoCadMcpService {
         drawing_token: Option<String>,
         handles: Vec<String>,
         dry_run: bool,
+        confirm_high_risk: bool,
     ) -> Result<DirectMutationOutcome, StructuredError> {
         self.run_direct_mutation(
             drawing_token,
             "Direct delete_entities",
             CadOperation::DeleteEntities { handles },
             dry_run,
+            confirm_high_risk,
         )
         .await
     }

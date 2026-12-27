@@ -1,7 +1,7 @@
 # MCP_AutoCAD — AI-Powered Architectural CAD Platform
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
-[![Milestone: v0.1.0](https://img.shields.io/badge/Milestone-v0.1.0-green.svg)](ROADMAP.md)
+[![Milestone: v0.1.1](https://img.shields.io/badge/Milestone-v0.1.1-green.svg)](ROADMAP.md)
 
 **MCP_AutoCAD** is an open-source plugin and Rust Core engine connecting **Autodesk AutoCAD** with AI assistants via the **Model Context Protocol (MCP)**. Built within the **KTS Data** ecosystem, it is designed as a foundation for architectural CAD understanding, safe transactional drafting, standards compliance, and future 2D-to-3D interoperability with **MCP_Sketchup**.
 
@@ -61,7 +61,8 @@ Full parameter and error code reference: [docs/MCP_TOOLS.md](docs/MCP_TOOLS.md).
 - [docs/MCP_TOOLS.md](docs/MCP_TOOLS.md) — Complete API reference for all 17 v0.1 tools
 - [docs/INSTALL_AND_DEBUG.md](docs/INSTALL_AND_DEBUG.md) — Build, NETLOAD, MCP client config, and debugging guide
 - [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) — AutoCAD / .NET / Rust / MCP compatibility matrix
-- [docs/TEST_REPORT_v0.1.md](docs/TEST_REPORT_v0.1.md) — Verified test results, benchmarks, and known limitations
+- [docs/TEST_REPORT_v0.1.1.md](docs/TEST_REPORT_v0.1.1.md) — Live AutoCAD 2026 verification report (28/28 passed), 1k/10k/100k DWG benchmarks, and identity audit
+- [docs/TEST_REPORT_v0.1.md](docs/TEST_REPORT_v0.1.md) — Initial v0.1.0 build & simulated test report
 - [ROADMAP.md](ROADMAP.md) — Milestone plan from v0.1 through v1.0
 - [SECURITY.md](SECURITY.md) — Security model & policy
 - [CHANGELOG.md](CHANGELOG.md) — Release history

@@ -108,7 +108,22 @@ cargo test -p geometry-core --test benchmarks --release -- --nocapture
    dotnet build bridges/autocad-dotnet/AutoCadMcpBridge.csproj -c Debug
    ```
 2. Attach Visual Studio / VS Code (`coreclr` debugger) to `acad.exe`, then `NETLOAD` the Debug DLL.
-3. Verify Named Pipe responsiveness without an AI client by running:
+3. Verify live end-to-end connection against AutoCAD 2025/2026:
    ```powershell
-   cargo test -p mcp-server --test integration_tests real_windows_named_pipe_wire_protocol_roundtrip
+   .\scripts\test-live-autocad.ps1
+   .\scripts\test-live-v011-full.ps1
    ```
+
+---
+
+## 6. Troubleshooting Connection & Build Errors
+
+| Symptom / Error | Cause | Resolution |
+|---|---|---|
+| `BRIDGE_OFFLINE` even after `NETLOAD` | Either AutoCAD Bridge is v0.1.0 (which had a `.NET 8` `CurrentUserOnly`+`PipeSecurity` bug), `MCPSTOP` was run, or AutoCAD and MCP client run under different Windows user/elevation contexts. | Run `MCPSTATUS` in AutoCAD: confirm `v0.1.1`, `Running=True`, and no `LastError`. Verify the pipe exists in PowerShell: `[System.IO.Directory]::GetFiles("\\.\pipe\") \| Where-Object { $_ -match "kts" }`. Ensure AutoCAD and the MCP client run under the **same Windows user account** (avoid running one as Administrator and the other as standard user). |
+| `dotnet build` fails with `MSB3021` / locked `AutoCadMcpBridge.dll` | AutoCAD currently has `AutoCadMcpBridge.dll` loaded in memory (`.NET` locks loaded DLLs until `acad.exe` closes). | Close AutoCAD before rebuilding into `bin/Release`, or build to a separate folder (`-o bridges/autocad-dotnet/bin/v0.1.1`). |
+| `DRAWING_TOKEN_MISMATCH` | You edited the drawing manually, ran `UNDO`/`REDO`, switched MDI tabs, or closed & reopened the DWG after planning. | Call `drawing_info` again and re-plan with the new `drawing_token`. |
+| `HIGH_RISK_CONFIRMATION_REQUIRED` | Batch deletes > 5 entities, affects > 50 entities, or modifies/deletes across >= 3 layers. | Review `plan.preview` and `plan.risk`, then call `execute_operations` with `confirm_high_risk: true`. |
+| `ROLLBACK_CONFLICT` | Entities created/modified/deleted by an earlier execution were subsequently changed by another command or user edit. | Inspect the conflicting handles reported in `error.message`; undo later edits first, or call `rollback_operations` with `force: true` only if you intentionally want to overwrite newer changes. |
+| `TIMEOUT` / `CANCELLED` | AutoCAD was blocked in a modal dialog (e.g., Layer/Plot/Save dialog) or active interactive command. | Close the modal dialog or press `Esc` in AutoCAD and retry. The v0.1.1 atomic lease guarantees timed-out edits never commit late. |
+| Enable verbose MCP server logs | Diagnosing JSON-RPC or IPC framing issues. | Set `"RUST_LOG": "debug"` in the MCP client `env` block; inspect `stderr` logs. |

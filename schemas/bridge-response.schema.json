@@ -31,7 +31,17 @@
     "request_id": {
       "type": "string"
     },
-    "result": true
+    "result": true,
+    "timings": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/StageTimings"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
   },
   "required": [
     "protocol_version",
@@ -58,12 +68,51 @@
         "PLAN_NOT_FOUND",
         "PLAN_ALREADY_EXECUTED",
         "EXECUTION_NOT_FOUND",
+        "HIGH_RISK_CONFIRMATION_REQUIRED",
+        "ROLLBACK_CONFLICT",
         "TIMEOUT",
+        "CANCELLED",
         "TRANSACTION_FAILED",
         "VERIFICATION_FAILED",
         "ROLLBACK_FAILED",
         "INTERNAL_ERROR"
       ]
+    },
+    "StageTimings": {
+      "description": "Per-stage timing breakdown for end-to-end performance profiling.",
+      "type": "object",
+      "properties": {
+        "autocad_execute_ms": {
+          "type": "number",
+          "format": "double",
+          "default": 0.0
+        },
+        "autocad_read_ms": {
+          "type": "number",
+          "format": "double",
+          "default": 0.0
+        },
+        "bridge_serialize_ms": {
+          "type": "number",
+          "format": "double",
+          "default": 0.0
+        },
+        "bridge_total_ms": {
+          "type": "number",
+          "format": "double",
+          "default": 0.0
+        },
+        "ipc_roundtrip_ms": {
+          "type": "number",
+          "format": "double",
+          "default": 0.0
+        },
+        "rust_processing_ms": {
+          "type": "number",
+          "format": "double",
+          "default": 0.0
+        }
+      }
     },
     "StructuredError": {
       "description": "Structured error payload returned across IPC and MCP tool responses.",

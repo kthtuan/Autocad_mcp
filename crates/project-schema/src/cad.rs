@@ -300,6 +300,12 @@ pub struct DrawingInfo {
     #[serde(default)]
     pub ucs: CoordinateSystem,
     pub revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint_guid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_guid: Option<String>,
+    #[serde(default)]
+    pub undo_recording_enabled: bool,
 }
 
 /// Specification for creating a LINE entity.
@@ -385,6 +391,12 @@ pub struct EntityQueryFilter {
     pub limit: usize,
     #[serde(default)]
     pub offset: usize,
+    /// Optional opaque cursor returned by a previous page (`offset:<n>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+    /// Soft JSON payload byte budget per page to stay safely below the 32 MiB IPC frame limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_response_bytes: Option<usize>,
 }
 
 fn default_query_limit() -> usize {

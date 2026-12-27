@@ -1,3 +1,6 @@
+using System.Diagnostics;
+using System.Globalization;
+using System.Text;
 using System.Text.Json;
 using Autodesk.AutoCAD.DatabaseServices;
 using Autodesk.AutoCAD.Geometry;
@@ -6,8 +9,14 @@ namespace KtsData.AutoCadMcp.Bridge.Handlers;
 
 public static class WriteHandlers
 {
-    public static ExecuteBatchResultDto ExecuteBatch(DocumentRouter router, JsonElement paramsElem)
+    public static ExecuteBatchResultDto ExecuteBatch(
+        DocumentRouter router,
+        JsonElement paramsElem,
+        RequestExecutionContext ctx)
     {
+        ctx.ThrowIfCancelledOrExpired();
+        var sw = Stopwatch.StartNew();
+
         if (router.IsReadOnly)
         {
             throw new BridgeException("PERMISSION_DENIED", "AutoCAD Bridge is in read_only mode. Run MCPREADWRITE to allow edits.");
@@ -35,15 +44,23 @@ public static class WriteHandlers
         var modifiedHandles = new List<string>();
         var deletedHandles = new List<string>();
         var modifiedSnapshots = new List<EntitySnapshot>();
+        var postFingerprints = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
         using (doc.LockDocument())
         using (var tr = db.TransactionManager.StartTransaction())
         {
+            // Preserve native AutoCAD UNDO recording so operator can always Ctrl+Z
+            if (!db.UndoRecording)
+            {
+                db.DisableUndoRecording(false);
+            }
+
             var bt = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
             var ms = (BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForWrite);
 
             foreach (var opElem in batch.Operations)
             {
+                ctx.ThrowIfCancelledOrExpired();
                 if (!opElem.TryGetProperty("op", out var opProp) || opProp.GetString() is not { } opName)
                 {
                     throw new BridgeException("INVALID_PARAMETERS", "Operation missing 'op' discriminator.");
@@ -52,30 +69,34 @@ public static class WriteHandlers
                 switch (opName)
                 {
                     case "create_lines":
-                        HandleCreateLines(db, tr, ms, opElem, createdHandles);
+                        HandleCreateLines(db, tr, ms, opElem, createdHandles, postFingerprints, ctx);
                         break;
                     case "create_polylines":
-                        HandleCreatePolylines(db, tr, ms, opElem, createdHandles);
+                        HandleCreatePolylines(db, tr, ms, opElem, createdHandles, postFingerprints, ctx);
                         break;
                     case "create_circles":
-                        HandleCreateCircles(db, tr, ms, opElem, createdHandles);
+                        HandleCreateCircles(db, tr, ms, opElem, createdHandles, postFingerprints, ctx);
                         break;
                     case "modify_entities":
-                        HandleModifyEntities(db, tr, opElem, modifiedHandles, modifiedSnapshots);
+                        HandleModifyEntities(db, tr, opElem, modifiedHandles, modifiedSnapshots, postFingerprints, ctx);
                         break;
                     case "delete_entities":
-                        HandleDeleteEntities(db, tr, opElem, deletedHandles);
+                        HandleDeleteEntities(db, tr, opElem, deletedHandles, postFingerprints, ctx);
                         break;
                     default:
                         throw new BridgeException("INVALID_PARAMETERS", $"Unsupported CAD operation '{opName}'.");
                 }
             }
 
+            // Final atomic gate right before committing to DWG: prevents late commit after timeout/cancel!
+            ctx.ThrowIfCancelledOrExpired();
             tr.Commit();
         }
 
         doc.Editor.Regen();
         var tokenAfter = router.BumpDrawingRevision(db);
+        sw.Stop();
+        ctx.Timings.AutocadExecuteMs = sw.Elapsed.TotalMilliseconds;
 
         router.StoreJournal(new ExecutionJournal
         {
@@ -83,7 +104,8 @@ public static class WriteHandlers
             DrawingId = router.GetRevisionState(db).DrawingId,
             CreatedHandles = createdHandles,
             ModifiedSnapshots = modifiedSnapshots,
-            DeletedHandles = deletedHandles
+            DeletedHandles = deletedHandles,
+            PostExecutionFingerprints = postFingerprints
         });
 
         return new ExecuteBatchResultDto
@@ -99,8 +121,14 @@ public static class WriteHandlers
         };
     }
 
-    public static RollbackResultDto RollbackExecution(DocumentRouter router, JsonElement paramsElem)
+    public static RollbackResultDto RollbackExecution(
+        DocumentRouter router,
+        JsonElement paramsElem,
+        RequestExecutionContext ctx)
     {
+        ctx.ThrowIfCancelledOrExpired();
+        var sw = Stopwatch.StartNew();
+
         if (router.IsReadOnly)
         {
             throw new BridgeException("PERMISSION_DENIED", "AutoCAD Bridge is in read_only mode.");
@@ -109,7 +137,7 @@ public static class WriteHandlers
         var req = JsonSerializer.Deserialize<RollbackParamsDto>(paramsElem.GetRawText(), ProtocolJson.Options)
             ?? throw new BridgeException("INVALID_PARAMETERS", "Malformed rollback_execution payload.");
 
-        if (!router.TryTakeJournal(req.ExecutionId, out var journal) || journal is null)
+        if (!router.TryGetJournal(req.ExecutionId, out var journal) || journal is null)
         {
             throw new BridgeException(
                 "EXECUTION_NOT_FOUND",
@@ -123,13 +151,50 @@ public static class WriteHandlers
         var erasedCreated = new List<string>();
         var restoredModified = new List<string>();
         var restoredDeleted = new List<string>();
+        var conflicts = new List<string>();
 
         using (doc.LockDocument())
         using (var tr = db.TransactionManager.StartTransaction())
         {
-            // 1. Erase entities created in that execution
+            // Phase 1: Conflict detection against post-execution fingerprints BEFORE mutating anything
+            foreach (var kv in journal.PostExecutionFingerprints)
+            {
+                ctx.ThrowIfCancelledOrExpired();
+                var h = kv.Key;
+                var expectedFp = kv.Value;
+
+                if (!ReadHandlers.TryParseHandle(h, out var hv) || !db.TryGetObjectId(hv, out var id) || id.IsNull)
+                {
+                    conflicts.Add($"{h}: handle no longer resolvable in database");
+                    continue;
+                }
+
+                var obj = tr.GetObject(id, OpenMode.ForRead, openErased: true);
+                if (obj is not Entity ent)
+                {
+                    conflicts.Add($"{h}: object is no longer an Entity");
+                    continue;
+                }
+
+                var actualFp = ent.IsErased ? "ERASED" : ComputeEntityFingerprint(ent);
+                if (!string.Equals(actualFp, expectedFp, StringComparison.Ordinal))
+                {
+                    conflicts.Add($"{h}: state changed externally after execution (expected={expectedFp}, actual={actualFp})");
+                }
+            }
+
+            if (conflicts.Count > 0 && !req.Force)
+            {
+                // Abort transaction cleanly and keep journal intact so caller can inspect or retry with force=true
+                throw new BridgeException(
+                    "ROLLBACK_CONFLICT",
+                    $"Rollback aborted due to {conflicts.Count} conflict(s): {string.Join("; ", conflicts)}. Pass force=true to override.");
+            }
+
+            // Phase 2: Perform atomic rollback
             foreach (var h in journal.CreatedHandles)
             {
+                ctx.ThrowIfCancelledOrExpired();
                 if (ReadHandlers.TryParseHandle(h, out var hv) && db.TryGetObjectId(hv, out var id) && !id.IsErased)
                 {
                     if (tr.GetObject(id, OpenMode.ForWrite, false) is Entity ent)
@@ -140,23 +205,24 @@ public static class WriteHandlers
                 }
             }
 
-            // 2. Restore modified entities in reverse order
             for (int i = journal.ModifiedSnapshots.Count - 1; i >= 0; i--)
             {
+                ctx.ThrowIfCancelledOrExpired();
                 var snap = journal.ModifiedSnapshots[i];
                 if (ReadHandlers.TryParseHandle(snap.Handle, out var hv) && db.TryGetObjectId(hv, out var id))
                 {
-                    if (tr.GetObject(id, OpenMode.ForWrite, false) is Entity ent)
+                    if (tr.GetObject(id, OpenMode.ForWrite, openErased: true) is Entity ent)
                     {
+                        if (ent.IsErased) ent.Erase(false);
                         RestoreEntitySnapshot(ent, snap);
                         restoredModified.Add(snap.Handle);
                     }
                 }
             }
 
-            // 3. Un-erase deleted entities
             foreach (var h in journal.DeletedHandles)
             {
+                ctx.ThrowIfCancelledOrExpired();
                 if (ReadHandlers.TryParseHandle(h, out var hv) && db.TryGetObjectId(hv, out var id))
                 {
                     if (tr.GetObject(id, OpenMode.ForWrite, openErased: true) is Entity ent && ent.IsErased)
@@ -167,11 +233,16 @@ public static class WriteHandlers
                 }
             }
 
+            ctx.ThrowIfCancelledOrExpired();
             tr.Commit();
         }
 
+        // Consume journal only after successful commit
+        router.RemoveJournal(req.ExecutionId);
         doc.Editor.Regen();
         var tokenAfter = router.BumpDrawingRevision(db);
+        sw.Stop();
+        ctx.Timings.AutocadExecuteMs = sw.Elapsed.TotalMilliseconds;
 
         return new RollbackResultDto
         {
@@ -180,9 +251,52 @@ public static class WriteHandlers
             ErasedCreatedHandles = erasedCreated,
             RestoredModifiedHandles = restoredModified,
             RestoredDeletedHandles = restoredDeleted,
+            ConflictsOverridden = conflicts,
             DrawingTokenAfter = tokenAfter,
             Verified = true
         };
+    }
+
+    internal static string ComputeEntityFingerprint(Entity ent)
+    {
+        var ci = CultureInfo.InvariantCulture;
+        var sb = new StringBuilder(128);
+        sb.Append(ent.GetType().Name).Append('|')
+          .Append(ent.Layer).Append('|')
+          .Append(ent.ColorIndex.ToString(ci));
+
+        switch (ent)
+        {
+            case Line l:
+                sb.Append('|')
+                  .Append(l.StartPoint.X.ToString("R", ci)).Append(',')
+                  .Append(l.StartPoint.Y.ToString("R", ci)).Append(',')
+                  .Append(l.StartPoint.Z.ToString("R", ci)).Append("->")
+                  .Append(l.EndPoint.X.ToString("R", ci)).Append(',')
+                  .Append(l.EndPoint.Y.ToString("R", ci)).Append(',')
+                  .Append(l.EndPoint.Z.ToString("R", ci));
+                break;
+            case Circle c:
+                sb.Append('|')
+                  .Append(c.Center.X.ToString("R", ci)).Append(',')
+                  .Append(c.Center.Y.ToString("R", ci)).Append(',')
+                  .Append(c.Center.Z.ToString("R", ci)).Append(":r=")
+                  .Append(c.Radius.ToString("R", ci));
+                break;
+            case Polyline pl:
+                sb.Append("|n=").Append(pl.NumberOfVertices.ToString(ci))
+                  .Append("|cl=").Append(pl.Closed ? "1" : "0")
+                  .Append("|el=").Append(pl.Elevation.ToString("R", ci));
+                for (int i = 0; i < pl.NumberOfVertices; i++)
+                {
+                    var pt = pl.GetPoint2dAt(i);
+                    sb.Append(';').Append(pt.X.ToString("R", ci)).Append(',')
+                      .Append(pt.Y.ToString("R", ci)).Append(',')
+                      .Append(pl.GetBulgeAt(i).ToString("R", ci));
+                }
+                break;
+        }
+        return sb.ToString();
     }
 
     private static void HandleCreateLines(
@@ -190,13 +304,16 @@ public static class WriteHandlers
         Transaction tr,
         BlockTableRecord ms,
         JsonElement opElem,
-        List<string> createdHandles)
+        List<string> createdHandles,
+        Dictionary<string, string> postFingerprints,
+        RequestExecutionContext ctx)
     {
         if (!opElem.TryGetProperty("lines", out var arr) || arr.ValueKind != JsonValueKind.Array)
             throw new BridgeException("INVALID_PARAMETERS", "create_lines missing 'lines' array.");
 
         foreach (var item in arr.EnumerateArray())
         {
+            ctx.ThrowIfCancelledOrExpired();
             var start = ReadPoint(item, "start");
             var end = ReadPoint(item, "end");
             var layer = EnsureWritableLayer(db, tr, ReadOptionalString(item, "layer"));
@@ -207,7 +324,9 @@ public static class WriteHandlers
 
             ms.AppendEntity(line);
             tr.AddNewlyCreatedDBObject(line, true);
-            createdHandles.Add(line.Handle.ToString());
+            var h = line.Handle.ToString();
+            createdHandles.Add(h);
+            postFingerprints[h] = ComputeEntityFingerprint(line);
         }
     }
 
@@ -216,13 +335,16 @@ public static class WriteHandlers
         Transaction tr,
         BlockTableRecord ms,
         JsonElement opElem,
-        List<string> createdHandles)
+        List<string> createdHandles,
+        Dictionary<string, string> postFingerprints,
+        RequestExecutionContext ctx)
     {
         if (!opElem.TryGetProperty("polylines", out var arr) || arr.ValueKind != JsonValueKind.Array)
             throw new BridgeException("INVALID_PARAMETERS", "create_polylines missing 'polylines' array.");
 
         foreach (var item in arr.EnumerateArray())
         {
+            ctx.ThrowIfCancelledOrExpired();
             if (!item.TryGetProperty("vertices", out var verts) || verts.ValueKind != JsonValueKind.Array)
                 throw new BridgeException("INVALID_PARAMETERS", "Polyline missing 'vertices' array.");
 
@@ -249,7 +371,9 @@ public static class WriteHandlers
 
             ms.AppendEntity(pl);
             tr.AddNewlyCreatedDBObject(pl, true);
-            createdHandles.Add(pl.Handle.ToString());
+            var h = pl.Handle.ToString();
+            createdHandles.Add(h);
+            postFingerprints[h] = ComputeEntityFingerprint(pl);
         }
     }
 
@@ -258,13 +382,16 @@ public static class WriteHandlers
         Transaction tr,
         BlockTableRecord ms,
         JsonElement opElem,
-        List<string> createdHandles)
+        List<string> createdHandles,
+        Dictionary<string, string> postFingerprints,
+        RequestExecutionContext ctx)
     {
         if (!opElem.TryGetProperty("circles", out var arr) || arr.ValueKind != JsonValueKind.Array)
             throw new BridgeException("INVALID_PARAMETERS", "create_circles missing 'circles' array.");
 
         foreach (var item in arr.EnumerateArray())
         {
+            ctx.ThrowIfCancelledOrExpired();
             var center = ReadPoint(item, "center");
             double radius = item.GetProperty("radius").GetDouble();
             if (!double.IsFinite(radius) || radius <= 1e-6)
@@ -277,7 +404,9 @@ public static class WriteHandlers
 
             ms.AppendEntity(circle);
             tr.AddNewlyCreatedDBObject(circle, true);
-            createdHandles.Add(circle.Handle.ToString());
+            var h = circle.Handle.ToString();
+            createdHandles.Add(h);
+            postFingerprints[h] = ComputeEntityFingerprint(circle);
         }
     }
 
@@ -286,13 +415,16 @@ public static class WriteHandlers
         Transaction tr,
         JsonElement opElem,
         List<string> modifiedHandles,
-        List<EntitySnapshot> snapshots)
+        List<EntitySnapshot> snapshots,
+        Dictionary<string, string> postFingerprints,
+        RequestExecutionContext ctx)
     {
         if (!opElem.TryGetProperty("modifications", out var arr) || arr.ValueKind != JsonValueKind.Array)
             throw new BridgeException("INVALID_PARAMETERS", "modify_entities missing 'modifications' array.");
 
         foreach (var item in arr.EnumerateArray())
         {
+            ctx.ThrowIfCancelledOrExpired();
             var rawHandle = item.GetProperty("handle").GetString()
                 ?? throw new BridgeException("INVALID_PARAMETERS", "Modification missing handle.");
 
@@ -329,7 +461,9 @@ public static class WriteHandlers
                 c.Radius = radProp.GetDouble();
             }
 
-            modifiedHandles.Add(ent.Handle.ToString());
+            var h = ent.Handle.ToString();
+            modifiedHandles.Add(h);
+            postFingerprints[h] = ComputeEntityFingerprint(ent);
         }
     }
 
@@ -337,19 +471,23 @@ public static class WriteHandlers
         Database db,
         Transaction tr,
         JsonElement opElem,
-        List<string> deletedHandles)
+        List<string> deletedHandles,
+        Dictionary<string, string> postFingerprints,
+        RequestExecutionContext ctx)
     {
         if (!opElem.TryGetProperty("handles", out var arr) || arr.ValueKind != JsonValueKind.Array)
             throw new BridgeException("INVALID_PARAMETERS", "delete_entities missing 'handles' array.");
 
         foreach (var item in arr.EnumerateArray())
         {
+            ctx.ThrowIfCancelledOrExpired();
             var rawHandle = item.GetString()
                 ?? throw new BridgeException("INVALID_PARAMETERS", "Delete handle must be a string.");
             var ent = ResolveMutableEntity(db, tr, rawHandle);
             var h = ent.Handle.ToString();
             ent.Erase(true);
             deletedHandles.Add(h);
+            postFingerprints[h] = "ERASED";
         }
     }
 
