@@ -1,6 +1,6 @@
-# MCP_AutoCAD v0.2.2 — Tool API Reference
+# MCP_AutoCAD v0.2.4 — Tool API Reference
 
-All 28 tools are exposed by `autocad-mcp-server` over MCP `stdio` with strongly typed `schemars` JSON Schemas and structured error payloads (`ErrorCode`, `message`, optional `handle` and `layer`).
+All 35 tools are exposed by `autocad-mcp-server` over MCP `stdio` with strongly typed `schemars` JSON Schemas and structured error payloads (`ErrorCode`, `message`, optional `handle` and `layer`).
 
 ---
 
@@ -116,7 +116,7 @@ Every direct mutation tool internally runs the full `Inspect -> Validate -> Plan
 
 ### 16. `modify_entities`
 - **Parameters:** `drawing_token?`, `modifications: EntityModification[]` (1..=500), `dry_run?: boolean`, `confirm_high_risk?: boolean`
-- Supports: `layer`, `color_index`, `translate`, `rotate_z_deg`, `pivot`, `scale_factor`, `radius` (for circles), `closed` (open/close `Polyline`), and `text_content` (update `DBText`/`MText` string). Refuses locked layers and Xrefs.
+- Supports: `layer`, `color_index`, `translate`, `rotate_z_deg`, `pivot`, `scale_factor`, `radius` (for circles), `closed` (open/close `Polyline`), `text_content` (update `DBText`/`MText` string with `AdjustAlignment`), and **in-place Polyline vertex editing** (`move_vertices`: `{ index, x, y, bulge? }[]`, or `set_vertices`: `PolylineVertex[]`) preserving exact DWG Handle, XDATA, `KTS_DATA_ID`, layer, elevation, and full vertex-level rollback. Refuses locked layers and Xrefs.
 
 ### 17. `delete_entities`
 - **Parameters:** `drawing_token?`, `handles: string[]` (1..=500), `dry_run?: boolean`, `confirm_high_risk?: boolean`
@@ -152,7 +152,7 @@ Every direct mutation tool internally runs the full `Inspect -> Validate -> Plan
   - `"verified"`: returns confirmed `"exact"` and `"approximate"` hits; excludes misses and `"unsupported"`.
   - `"exact_only"` (also triggered by legacy `exact_geometry_only: true` when `required_accuracy` is omitted): **strictly** returns ONLY analytical `"exact"` matches — NEVER returns `"approximate"` or `"unsupported"` results for window or nearest queries.
 - **Parameters:** `layers?: string[]`, `window?: BoundingBox3D`, `nearest_point?: Point3D`, `nearest_k?: number` (default `10`), `exact_geometry_only?: boolean` (default `false`), `required_accuracy?: "any" | "verified" | "exact_only"`, `expand_blocks?: boolean` (default `false`), `max_block_depth?: number` (default `3`), `max_entities?: number` (default `20000`)
-- **Returns:** `index_dimensions: "2d_xy"`, `applied_accuracy_mode`, `broad_phase_window_count`, `exact_window_match_count`, `approximate_window_match_count`, `unsupported_window_match_count`, `rtree_build_ms`, `rtree_query_ms`, `narrow_phase_ms`, `window_matches[]` (`bbox_intersects`, `exact_geometry_intersects`, `verification_accuracy`), `nearest_matches[]` (`bbox_distance`, `exact_distance`, `verification_accuracy`).
+- **Returns:** `index_dimensions: "2d_xy"`, `applied_accuracy_mode`, `indexed_entity_count`, `total_available_entities`, `data_truncated`, `warnings[]`, `broad_phase_window_count`, `exact_window_match_count`, `approximate_window_match_count`, `unsupported_window_match_count`, `rtree_build_ms`, `rtree_query_ms`, `narrow_phase_ms`, `window_matches[]` (`bbox_intersects`, `exact_geometry_intersects`, `verification_accuracy`), `nearest_matches[]` (`bbox_distance`, `exact_distance`, `verification_accuracy`).
 
 ### 23. `detect_drawing_clusters`
 - Segment multi-sheet / multi-floor Model Space drawings into spatially connected floor-plan clusters using R-tree proximity grouping while filtering out infinite `XLINE`s and isolating stray far-away outliers (`is_likely_outlier: true`), returning each cluster's bounding window, entity count, and decoded title labels.
@@ -167,6 +167,31 @@ Every direct mutation tool internally runs the full `Inspect -> Validate -> Plan
 - Write, read, or audit durable `KTS_DATA_ID` UUIDs stored inside each entity's AutoCAD `ExtensionDictionary` (`Xrecord`), with deterministic duplicate detection and remint policy for clones produced by `COPY`, `COPYCLIP`/`PASTECLIP`, `ARRAY`, `WBLOCK`, and `INSERT`+`EXPLODE`.
 - **Remint Policy:** When `remint_duplicates: true` (default), scans ModelSpace for duplicate `KTS_DATA_ID` values, preserves the original UUID on the oldest entity (lowest numeric DWG handle), mints a fresh UUID on every newer clone, and stores the source UUID in a companion `KTS_PARENT_ID` `Xrecord` for lineage tracking. Refuses locked layers and Xrefs.
 - **Parameters:** `handles?: string[]` (1..=200 unless `audit_all_model_space: true`), `remint_duplicates?: boolean` (default `true`), `audit_all_model_space?: boolean` (default `false`)
+
+---
+
+## E. v0.2.4 Architectural Drafting, Annotation, Layer & Capture Tools (7)
+
+### 29. `create_texts`
+- Create 1..=500 single-line `DBText` entities reusing existing drawing `TextStyle`s (`content`, `position`, `height`, `rotation_rad`, `text_style?`, `alignment?`, `layer?`, `color_index?`) via the validated transactional pipeline with rollback.
+
+### 30. `create_mtexts`
+- Create 1..=500 multi-line `MText` entities reusing existing drawing `TextStyle`s (`content`, `position`, `height`, `width?`, `rotation_rad`, `text_style?`, `attachment?`, `layer?`, `color_index?`) with rollback.
+
+### 31. `create_hatches`
+- Create 1..=500 `Hatch` entities (`pattern_name`, `scale`, `angle_rad`, `outer_boundary_handles`, `island_boundary_handles?`, `associative?`, `layer?`, `color_index?`) using `HatchLoopTypes.External` + `HatchStyle.Normal` with rollback.
+
+### 32. `create_dimensions`
+- Create 1..=500 `linear` (`RotatedDimension`) or `aligned` (`AlignedDimension`) dimensions (`dim_kind`, `point1`, `point2`, `dim_line_point`, `rotation_rad`, `dim_style?`, `text_override?`, `layer?`, `color_index?`) reusing existing drawing `DimStyle`s and deriving exact measurements directly from live geometry.
+
+### 33. `insert_blocks`
+- Insert 1..=500 `BlockReference` instances from existing block definitions (`block_name`, `insertion`, `scale?`, `rotation_rad`, `attributes?`, `layer?`, `color_index?`), automatically instantiating `AttributeReference`s from `AttributeDefinition`s in the block with full rollback.
+
+### 34. `manage_layers`
+- Create or modify 1..=50 named non-Xref layers (`action: "create" | "modify"`, `name`, `color_index?`, `linetype?`, `lineweight?`, `is_off?`, `is_frozen?`, `is_locked?`, `is_plottable?`) inside a rollback-capable transaction. Rejects Xref-dependent layers.
+
+### 35. `capture_view`
+- Export a direct PNG visual verification image (`output_path` ending in `.png`, optional WCS `window`, optional `layout_name`, `width_px`, `height_px`) via native AutoCAD `.NET` `PlotEngine` (`PublishToWeb PNG.pc3`), read-only with zero command-line or LISP execution.
 
 ---
 

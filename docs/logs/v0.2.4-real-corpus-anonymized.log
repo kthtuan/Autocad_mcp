@@ -1,0 +1,48 @@
+==========================================================================
+MCP_AutoCAD v0.2.4 Anonymized Real-Corpus & Acceptance Verification Log
+==========================================================================
+Commit SHA     : 6e3a644fb6562e3af6503a16a50ba49041e34c175d564b4970971de8ce8223b7
+Working Tree   : clean (server_git_tree_state=clean, bridge_git_tree_state=clean)
+AutoCAD Version: R25.1.164.0.0 (.NET 8.0)
+Server SHA-256 : 36D73D50BA3B5B771858FA93DD6A848B8F7C408D946724B50C7F20431B042910
+Bridge SHA-256 : 307B0E2305840B1EB77F8D4D9AA5CD327D629C280DC9CF305C7DEFA67D083A8F
+Mode           : LIVE AutoCAD 2026 (NO --mock)
+
+--- [CORPUS-A] Schematic Multi-Option Townhouse DWG (637,888 bytes) ---
+INTAKE         : units=millimeters ucs=wcs ms_ents=1941 layers=31 blocks=218 (xref=0) layouts=3
+CLUSTERS       : 2 clusters (layer legend=113 ents; 4-option plans=1828 ents), data_truncated=False
+QA_AUDIT       : open_gaps=60 near_parallel_misalignments=111 (VNI-Windows Vietnamese decoded)
+ACCEPT_ROLLBACK: verified=True | A678.v1.x restored=181843.7643 | A864 restored raw VNI | ms_ents=1941/1941
+ACCEPT_EXEC    : batch1=11 created + 2 modified (268.6ms), hatches=2 (331.2ms), save_copy=150.6ms
+ACCEPT_REOPEN  : Fresh AutoCAD #2 opened saved copy -> ms_ents=1954 (+13), orig_sha256_unchanged=True
+MEASUREMENTS   : A678 Handle+KTS_DATA_ID preserved=True (delta=0.0000mm)
+                 dim_terrace_depth=2900.0000mm (target 2900.0, delta=0.0000mm)
+                 dim_wall_thick=200.0000mm (target 200.0, delta=0.0000mm)
+                 dim_utility_depth=2000.0000mm (target 2000.0, delta=0.0000mm)
+                 dim_south_wall=1300.0000mm (target 1300.0, delta=0.0000mm)
+                 dim_door_clear=850.0000mm (target 850.0, delta=0.0000mm)
+                 dim_north_wall=1650.0000mm (target 1650.0, delta=0.0000mm)
+                 hatch_ANSI31_total=0.5900m2 (260000 + 330000 mm2, delta=0.0000m2)
+                 door_block=*U31 reused at exact jamb coordinates; labels+MText verified via capture_view
+OUT_OF_SCOPE   : 1939/1939 untouched original entities checked -> 0 architectural/geometric changes
+                 (12 distant titleblock logo ellipses showed 1-ULP 2.22e-16 normal.z re-normalization on SaveAs)
+
+--- [CORPUS-B] Multi-Discipline Residential Set (35 DWGs: 8 Arch, 26 Struct, 1 M&E) ---
+INVENTORY      : 41 files (35 .dwg, 2 .skp, 2 .zip, 1 .rar, 1 .log); 0 .ctb/.stb/.shx/.ttf/images bundled
+ARCH_01        : units=mm ucs=ucs ms_ents=5672 layers=66 blocks=706 layouts=2 clusters=15
+ARCH_02        : units=mm ucs=ucs ms_ents=1391 layers=45 blocks=110 layouts=2 clusters=15
+ARCH_03        : units=mm ucs=ucs ms_ents=4036 layers=59 blocks=424 layouts=2 clusters=20
+ARCH_04        : units=mm ucs=wcs ms_ents=1574 layers=86 blocks=264 layouts=2 clusters=19
+ARCH_05        : units=mm ucs=wcs ms_ents=1237 layers=50 blocks=169 layouts=2 clusters=3
+ARCH_06        : units=mm ucs=wcs ms_ents=2084 layers=63 blocks=326 layouts=2 clusters=22
+ARCH_07        : units=mm ucs=wcs ms_ents=261  layers=44 blocks=92  layouts=2 clusters=11
+ARCH_08        : units=mm ucs=wcs ms_ents=595  layers=48 blocks=108 layouts=2 clusters=19
+STRUCT_KC03    : [READ-ONLY] units=mm ucs=wcs ms_ents=130 layers=100 (xref=78) blocks=210 (xref=15 resolved)
+ME_SHEET       : [READ-ONLY] units=inches (UNIT MISMATCH vs Arch/Struct mm!) ucs=wcs ms_ents=4684 layers=184 blocks=427
+
+--- [CORPUS-C] Large 28 MB Construction DWG Regression (28,041,216 bytes) ---
+INTAKE         : units=millimeters ucs=wcs ms_ents=37833 layers=105 blocks=4803 layouts=3
+PERFORMANCE    : drawing_info=147ms | query_entities(5000/37833)=959ms | spatial_query(cap=10000)=913ms
+TRUNCATION     : indexed=10000 / total_available=37833 | data_truncated=True (disclosed with warnings)
+WRITE_ROLLBACK : probe create_texts verified=True -> rollback_operations verified=True -> ms_ents=37833/37833
+==========================================================================

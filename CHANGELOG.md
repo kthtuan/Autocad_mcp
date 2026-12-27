@@ -3,6 +3,23 @@
 All notable changes to `MCP_AutoCAD` will be documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [0.2.4] - 2026-12-27
+
+### Fixed (Geometry Accuracy, Block Affine Conics, Disclosure & Aligned DBText Rollback)
+- **Analytical Conic Arc Bounds (`crates/geometry-core/src/metrics.rs`, `bridges/autocad-dotnet/Handlers/ReadHandlers.cs`):** Replaced 9-point arc sampling with exact closed-form critical-angle extrema (`P(t) = C + u·cos(t) + v·sin(t)`, `t = atan2(v_i, u_i)` ± `π` + endpoints) for `Circle`, `Arc`, `Ellipse`, and bulged `Polyline` segments (fixes R-tree peak misses such as `Arc(r=1000 mm, 10°–150°)` at `Y=1000`).
+- **Non-Uniformly Scaled Block `Circle`/`Arc` & `Ellipse` (`ReadHandlers.cs`):** Removed `radius * max(sx, sy)` circle fabrication; affine-transformed OCS axes `(u, v)` with `|u| ≠ |v|` or `u·v ≠ 0` (including rotation & mirror) are now diagonalized via exact 2×2 Gram decomposition into true `entity_type: "ellipse"` (`verification_accuracy: "approximate"`, strictly excluded by `required_accuracy: "exact_only"`), or `generic` (`unsupported`) if degenerate.
+- **Explicit Truncation & Incomplete-Read Disclosure (`service.rs`, `ReadHandlers.cs`, `protocol.rs`):** Added `total_available_entities`, `data_truncated`, and `warnings` to `SpatialQueryResult`, `AnalyzeGeometryQualityResult`, and `DetectDrawingClustersResult`, plus `truncated_by_safety_cap` on `QueryEntitiesResult`.
+- **Aligned `DBText` Rollback Stability (`WriteHandlers.cs`):** Anchored `DBText` rollback fingerprints on invariant `AlignmentPoint` for non-left-baseline text and invoked `AdjustAlignment(db)` on edit/restore to prevent false `ROLLBACK_CONFLICT` after `Regen()`.
+
+### Added (7 Architectural Drafting Tools — 35 MCP Tools Total)
+- **P0 `create_texts` & `create_mtexts`:** Single-line `DBText` (style reuse, height, rotation, 13 alignments with `AdjustAlignment`) and multi-line `MText` (style reuse, width, attachment, rotation) with full transactional rollback.
+- **P0 In-Place Polyline Vertex Editing (`modify_entities`):** Added `move_vertices` and `set_vertices` mutating existing `LWPOLYLINE` entities in-place while preserving exact DWG Handle, XDATA, `KTS_DATA_ID`, layer, elevation, and full vertex-level rollback.
+- **P0 `create_hatches`:** Pattern, scale, angle, outer (`HatchLoopTypes.External`) and island loops, `associative` flag, and rollback.
+- **P1 `create_dimensions`:** `linear` (`RotatedDimension`) and `aligned` (`AlignedDimension`) reusing existing drawing `DimStyle` and deriving exact measurements directly from live geometry.
+- **P1 `insert_blocks`:** Insert existing block definitions with scale, rotation, and `AttributeReference` population (also surfaced in `inspect_entities` `BlockReference.attributes`).
+- **P2 `capture_view` & `manage_layers`:** Native AutoCAD `.NET` `PlotEngine` PNG visual-proof export (`PublishToWeb PNG.pc3`, zero command-line/LISP execution) and scoped rollback-capable non-Xref layer create/modify.
+- **Live Verification & Real-Corpus Acceptance (`docs/TEST_REPORT_v0.2.4.md`):** 44/44 Rust tests + 12/12 clean-tree live AutoCAD 2026 tests + 3-source real architectural corpus verification + end-to-end fresh-reopen acceptance task (`Δ = 0.0000 mm`).
+
 ## [0.2.3] - 2026-12-27
 
 ### Added & Fixed (Tilted OCS Exact Scope, Accuracy Modes & Build Provenance)

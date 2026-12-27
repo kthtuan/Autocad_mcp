@@ -1,7 +1,7 @@
 # MCP_AutoCAD — AI-Powered Architectural CAD Platform
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
-[![Milestone: v0.2.3](https://img.shields.io/badge/Milestone-v0.2.3-green.svg)](ROADMAP.md)
+[![Milestone: v0.2.4](https://img.shields.io/badge/Milestone-v0.2.4-green.svg)](ROADMAP.md)
 
 **MCP_AutoCAD** is an open-source plugin and Rust Core engine connecting **Autodesk AutoCAD** with AI assistants via the **Model Context Protocol (MCP)**. Built within the **KTS Data** ecosystem, it is designed as a foundation for architectural CAD understanding, safe transactional drafting, standards compliance, and future 2D-to-3D interoperability with **MCP_Sketchup**.
 
@@ -26,13 +26,13 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) and [docs/ADR-001-architecture.md](docs/A
 
 ---
 
-## v0.2.2 MCP Tools (28)
+## v0.2.4 MCP Tools (35)
 
 | Group | Tools |
 |---|---|
-| **Inspection, Layouts & Blocks (10)** | `remote_status`, `drawing_info`, `list_open_drawings`, `get_selection`, `inspect_entities`, `query_entities`, `list_layers`, `list_blocks`, `inspect_block_definition`, `list_layouts` |
+| **Inspection, Layouts, Blocks & Capture (11)** | `remote_status`, `drawing_info`, `list_open_drawings`, `get_selection`, `inspect_entities`, `query_entities`, `list_layers`, `list_blocks`, `inspect_block_definition`, `list_layouts`, `capture_view` |
 | **Workflow, Safety & Persistence (5)** | `plan_operations`, `validate_operations`, `execute_operations`, `rollback_operations`, `save_drawing` |
-| **Typed Drafting (7)** | `create_lines`, `create_polylines`, `create_circles`, `create_arcs`, `create_splines`, `modify_entities`, `delete_entities` |
+| **Typed Drafting & Annotation (13)** | `create_lines`, `create_polylines`, `create_circles`, `create_arcs`, `create_splines`, `create_texts`, `create_mtexts`, `create_hatches`, `create_dimensions`, `insert_blocks`, `manage_layers`, `modify_entities` (incl. in-place polyline `move_vertices`/`set_vertices`), `delete_entities` |
 | **Geometry, Spatial, Clusters & Identity (6)** | `measure_geometry`, `analyze_geometry_quality`, `spatial_query`, `detect_drawing_clusters`, `compute_geometry_operation`, `assign_persistent_ids` |
 
 Full parameter and error code reference: [docs/MCP_TOOLS.md](docs/MCP_TOOLS.md).
@@ -57,9 +57,10 @@ Full parameter and error code reference: [docs/MCP_TOOLS.md](docs/MCP_TOOLS.md).
 
 - [ARCHITECTURE.md](ARCHITECTURE.md) — System architecture, IPC framing, threading, and rollback design
 - [docs/ADR-001-architecture.md](docs/ADR-001-architecture.md) — Technical decisions & environment audit
-- [docs/MCP_TOOLS.md](docs/MCP_TOOLS.md) — Complete API reference for all 28 v0.2.3 MCP tools
+- [docs/MCP_TOOLS.md](docs/MCP_TOOLS.md) — Complete API reference for all 35 v0.2.4 MCP tools
 - [docs/INSTALL_AND_DEBUG.md](docs/INSTALL_AND_DEBUG.md) — Build, NETLOAD, MCP client config, and debugging guide
 - [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) — AutoCAD / .NET / Rust / MCP compatibility matrix
+- [docs/TEST_REPORT_v0.2.4.md](docs/TEST_REPORT_v0.2.4.md) — Analytical conic bounds, non-uniform block affine ellipses, truncation disclosure, 7 new P0/P1/P2 drafting tools (35 total), 3-source real corpus audit, and fresh-reopen architectural acceptance report (`Δ = 0.0000 mm`)
 - [docs/TEST_REPORT_v0.2.3.md](docs/TEST_REPORT_v0.2.3.md) — Tilted OCS Circle/Arc exact scope, strict `required_accuracy` modes, clean-tree embedded binary provenance, and full end-to-end real architectural DWG task report (with dimensional deviations & missing-tool gap analysis)
 - [docs/TEST_REPORT_v0.2.2.md](docs/TEST_REPORT_v0.2.2.md) — Real-DWG Hardening verification report (28 MCP tools, recursive WCS block expansion, `Table`/`Ellipse`/`Leader`/`MLeader`/`Solid`, VNI/TCVN3 decoding, polyline/misalignment QA, clusters, safe `save_drawing`, snapshot cache)
 - [docs/TEST_REPORT_v0.2.1.md](docs/TEST_REPORT_v0.2.1.md) — Sandboxed Live AutoCAD 2026 v0.2.1 Reliability & Verification report (37/37 live tests, all 24 tools, narrow-phase R-tree, KTS_DATA_ID remint, realistic architectural DWG benchmark, disjoint timings, raw logs)
