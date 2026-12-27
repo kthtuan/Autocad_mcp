@@ -130,6 +130,8 @@ async fn end_to_end_read_plan_execute_verify_and_rollback() {
                 pivot: None,
                 scale_factor: None,
                 radius: Some(600.0),
+                closed: None,
+                text_content: None,
             }],
             false,
             false,

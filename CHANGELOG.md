@@ -3,6 +3,23 @@
 All notable changes to `MCP_AutoCAD` will be documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [0.2.2] - 2026-12-27
+
+### Added (Real-DWG Hardening — Prerequisite for v0.3 Architectural Intelligence)
+- **Recursive `BlockReference` WCS Expansion (`inspect_block_definition` + `expand_blocks`):** C# Bridge `v0.2.2` recursively expands nested `BlockReference` geometry transformed into WCS (`max_block_depth: 1..5`, 25,000 entity safety cap, Layer `"0"` inheritance, mirror-aware arc/bulge transforms), tagging each expanded entity with a globally unique nested instance handle (`"<outer_ref>/<inner_ref>:<leaf>"`), `source_entity_handle`, `block_instance_path`, `block_name_path`, `parent_block_handle`, `parent_block_name`, and `block_depth` (preventing collisions when a parent block holds multiple instances of the same child block at different positions/rotations). Supported in `inspect_block_definition`, `query_entities`, `spatial_query`, and `analyze_geometry_quality`.
+- **Exact Branch-and-Bound K-Nearest & 3-Tier Narrow-Phase Accuracy (`exact` / `approximate` / `unsupported`):** Replaced fixed `4×` nearest oversampling with provably exact R-tree branch-and-bound K-nearest (`SpatialIndex::iter_nearest`), upgraded `Arc`, bulged `Polyline`, and filled `AcDbSolid` to analytical `Exact` math, fixed `Ellipse` narrow-phase & bounds to honor `major_axis`, `radius_ratio`, and arc angles (`Approximate`), classified opaque/composite shells (`BlockReference`, `Table`, `Hatch`, `Dimension`, `Generic`) honestly as `Unsupported`, and enforced strict `exact_geometry_only: true` filtering (excluding both confirmed misses and `Unsupported` entities).
+- **Full Architectural Entity Extraction:** Fixed `AcDbTable` classification (checked before `BlockReference` since `Table` inherits `BlockReference`) with cell extraction (`rows`, `columns`, `cells`), plus native extraction for `AcDbEllipse`, `AcDbLeader`, `AcDbMLeader`, and `AcDbSolid`.
+- **Vietnamese CAD Text Normalization (`crates/geometry-core/src/vn_text.rs`):** Automatic single-pass AutoCAD formatting stripper (`%%U`, `%%C`, `{\f...;}`) + **VNI-Windows & TCVN3 → Unicode** decoder surfacing `plain_text` and `detected_encoding` on all `Text`, `MText`, `Leader`, and `MLeader` entities.
+- **Multi-Sheet Drawing Cluster & Outlier Segmentation (`detect_drawing_clusters`):** R-tree connected-component clustering (`crates/geometry-core/src/clusters.rs`) resilient to infinite `XLINE`s and stray outliers, returning bounding windows and decoded titles per floor-plan sheet.
+- **Full Layout & Viewport Enumeration (`list_layouts`):** Enumerates all Model Space and Paper Space layouts in tab order along with all user `Viewport`s (including viewports on un-activated layout tabs where `Viewport.Number == -1`).
+- **Safe Drawing Persistence (`save_drawing`):** Saves a copy via `Database.SaveAs` to a distinct path; blocks overwriting the open source DWG or existing files unless `confirm_overwrite_source: true` is explicitly passed.
+- **Drafting Ergonomics:** Added `closed` (open/close `Polyline`) and `text_content` (`DBText`/`MText` update with full rollback snapshot support) to `modify_entities`, plus `side: "inward" | "outward" | "left" | "right"` to `compute_geometry_operation(kind="offset")`.
+- **Revision-Coherent Snapshot Cache:** Cached ModelSpace entity snapshots in `mcp-server` keyed by `(drawing_token, expand_blocks, max_block_depth)`, cutting repeated `spatial_query` / `analyze_geometry_quality` calls from `~500 ms` to `~5 ms` (~93× faster) while auto-invalidating on any drawing edit.
+
+### Fixed
+- **Polyline & Misalignment QA (`analysis.rs`, `topology.rs`):** Exploded `Polyline` edges into duplicate-segment and collinear-overlap checks; added `near_parallel_misalignments` detection (covering both constant `1–25 mm` offsets and single-corner drifted wall edges); restricted `open_gaps` to genuinely dangling endpoints (degree ≤ 1, excluding closed corners, interior polyline vertices, door-arc endpoints, and optional cross-layer noise); extended `non_zero_z_handles` audit across ALL entity kinds including `BlockReference` and entity bounds.
+- **`BlockReference` Narrow-Phase False Negative (`narrow_phase.rs`):** Returns `None` (indeterminate without block expansion) instead of `false` when a `BlockReference` insertion point lies outside the query window while its AABB intersects the window.
+
 ## [0.2.1] - 2026-12-27
 
 ### Added (Reliability & Verification)

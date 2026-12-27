@@ -295,6 +295,12 @@
             "content": {
               "type": "string"
             },
+            "detected_encoding": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "height": {
               "type": "number",
               "format": "double"
@@ -302,6 +308,12 @@
             "kind": {
               "type": "string",
               "const": "text"
+            },
+            "plain_text": {
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "position": {
               "$ref": "#/$defs/Point3D"
@@ -317,6 +329,179 @@
             "content",
             "position",
             "height"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "center": {
+              "$ref": "#/$defs/Point3D"
+            },
+            "end_angle_rad": {
+              "type": "number",
+              "format": "double",
+              "default": 0.0
+            },
+            "kind": {
+              "type": "string",
+              "const": "ellipse"
+            },
+            "major_axis": {
+              "$ref": "#/$defs/Point3D"
+            },
+            "normal": {
+              "$ref": "#/$defs/Point3D",
+              "default": {
+                "x": 0.0,
+                "y": 0.0,
+                "z": 1.0
+              }
+            },
+            "radius_ratio": {
+              "type": "number",
+              "format": "double"
+            },
+            "start_angle_rad": {
+              "type": "number",
+              "format": "double",
+              "default": 0.0
+            }
+          },
+          "required": [
+            "kind",
+            "center",
+            "major_axis",
+            "radius_ratio"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "annotation_text": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "kind": {
+              "type": "string",
+              "const": "leader"
+            },
+            "plain_text": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "vertices": {
+              "type": "array",
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/Point3D"
+              }
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "m_leader"
+            },
+            "leader_lines": {
+              "type": "array",
+              "default": [],
+              "items": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/Point3D"
+                }
+              }
+            },
+            "plain_text": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "text": {
+              "type": "string",
+              "default": ""
+            },
+            "text_position": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Point3D"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "solid"
+            },
+            "vertices": {
+              "type": "array",
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/Point3D"
+              }
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "cells": {
+              "type": "array",
+              "default": [],
+              "items": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            },
+            "columns": {
+              "type": "integer",
+              "format": "uint",
+              "minimum": 0
+            },
+            "kind": {
+              "type": "string",
+              "const": "table"
+            },
+            "position": {
+              "$ref": "#/$defs/Point3D"
+            },
+            "rows": {
+              "type": "integer",
+              "format": "uint",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "kind",
+            "position",
+            "rows",
+            "columns"
           ]
         },
         {

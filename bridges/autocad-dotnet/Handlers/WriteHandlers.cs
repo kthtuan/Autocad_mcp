@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Globalization;
+using System.IO;
 using System.Text;
 using System.Text.Json;
 using Autodesk.AutoCAD.DatabaseServices;
@@ -782,6 +783,20 @@ public static class WriteHandlers
                 c.Radius = radProp.GetDouble();
             }
 
+            if (item.TryGetProperty("closed", out var clProp) &&
+                (clProp.ValueKind == JsonValueKind.True || clProp.ValueKind == JsonValueKind.False) &&
+                ent is Polyline modPl)
+            {
+                modPl.Closed = clProp.GetBoolean();
+            }
+
+            if (item.TryGetProperty("text_content", out var txtProp) && txtProp.ValueKind == JsonValueKind.String)
+            {
+                var newText = txtProp.GetString() ?? string.Empty;
+                if (ent is DBText dbt) dbt.TextString = newText;
+                else if (ent is MText mtxt) mtxt.Contents = newText;
+            }
+
             var h = ent.Handle.ToString();
             modifiedHandles.Add(h);
             postFingerprints[h] = ComputeEntityFingerprint(ent);
@@ -933,6 +948,22 @@ public static class WriteHandlers
                     .Select(i => (pl.GetPoint2dAt(i), pl.GetBulgeAt(i), pl.GetStartWidthAt(i), pl.GetEndWidthAt(i)))
                     .ToList()
             },
+            DBText dbt => new EntitySnapshot
+            {
+                Handle = ent.Handle.ToString(),
+                Layer = ent.Layer,
+                ColorIndex = ent.ColorIndex,
+                Kind = "text",
+                TextContent = dbt.TextString
+            },
+            MText mtxt => new EntitySnapshot
+            {
+                Handle = ent.Handle.ToString(),
+                Layer = ent.Layer,
+                ColorIndex = ent.ColorIndex,
+                Kind = "m_text",
+                TextContent = mtxt.Contents
+            },
             _ => new EntitySnapshot
             {
                 Handle = ent.Handle.ToString(),
@@ -981,7 +1012,122 @@ public static class WriteHandlers
                 pl.Closed = snap.PolylineClosed;
                 pl.Elevation = snap.PolylineElevation;
                 break;
+            case DBText dbt when snap.TextContent is not null:
+                dbt.TextString = snap.TextContent;
+                break;
+            case MText mtxt when snap.TextContent is not null:
+                mtxt.Contents = snap.TextContent;
+                break;
         }
+    }
+
+    public static SaveDrawingResultDto SaveDrawing(DocumentRouter router, JsonElement paramsElem, RequestExecutionContext ctx)
+    {
+        if (router.IsReadOnly)
+        {
+            throw new BridgeException("PERMISSION_DENIED", "AutoCAD Bridge is running in read_only mode.");
+        }
+
+        var sw = Stopwatch.StartNew();
+        var doc = router.RequireActiveDocument();
+        var db = doc.Database;
+
+        string? saveAsPath = null;
+        bool confirmOverwrite = false;
+        if (paramsElem.ValueKind == JsonValueKind.Object)
+        {
+            saveAsPath = ReadOptionalString(paramsElem, "save_as_path");
+            if (paramsElem.TryGetProperty("confirm_overwrite_source", out var ov) && ov.ValueKind == JsonValueKind.True)
+            {
+                confirmOverwrite = true;
+            }
+        }
+
+        string currentPath = File.Exists(doc.Name) ? Path.GetFullPath(doc.Name) : string.Empty;
+        string targetPath;
+        bool savedAsCopy;
+
+        if (!string.IsNullOrWhiteSpace(saveAsPath))
+        {
+            targetPath = Path.GetFullPath(saveAsPath.Trim());
+            if (!targetPath.EndsWith(".dwg", StringComparison.OrdinalIgnoreCase))
+            {
+                throw new BridgeException("INVALID_PARAMETERS", "save_as_path must end with .dwg.");
+            }
+            var parentDir = Path.GetDirectoryName(targetPath);
+            if (!string.IsNullOrEmpty(parentDir) && !Directory.Exists(parentDir))
+            {
+                Directory.CreateDirectory(parentDir);
+            }
+            bool sameAsOpen = !string.IsNullOrEmpty(currentPath) &&
+                              string.Equals(targetPath, currentPath, StringComparison.OrdinalIgnoreCase);
+            if (sameAsOpen)
+            {
+                throw new BridgeException(
+                    "INVALID_PARAMETERS",
+                    "save_as_path matches the currently open drawing path (AutoCAD locks open DWG handles during SaveAs). Provide a different copy path.");
+            }
+            if (File.Exists(targetPath) && !confirmOverwrite)
+            {
+                throw new BridgeException(
+                    "HIGH_RISK_CONFIRMATION_REQUIRED",
+                    $"Target file '{Path.GetFileName(targetPath)}' already exists. Pass confirm_overwrite_source=true to overwrite.");
+            }
+            savedAsCopy = true;
+        }
+        else
+        {
+            if (string.IsNullOrEmpty(currentPath))
+            {
+                throw new BridgeException("INVALID_PARAMETERS", "Active drawing has never been saved; provide save_as_path.");
+            }
+            if (!confirmOverwrite)
+            {
+                throw new BridgeException(
+                    "HIGH_RISK_CONFIRMATION_REQUIRED",
+                    "Overwriting the active source DWG requires confirm_overwrite_source=true (or pass save_as_path to save a safe copy).");
+            }
+            targetPath = currentPath;
+            savedAsCopy = false;
+        }
+
+        using (var docLock = doc.LockDocument())
+        {
+            ctx.ThrowIfCancelledOrExpired();
+            if (savedAsCopy)
+            {
+                db.SaveAs(targetPath, DwgVersion.Current);
+            }
+            else
+            {
+                // AutoCAD .NET SaveAs with bak=true / SecurityParameters handles in-place save cleanly on active doc;
+                // fall back with clear actionable error if external OS lock prevents in-place overwrite.
+                try
+                {
+                    db.SaveAs(targetPath, true, DwgVersion.Current, db.SecurityParameters);
+                }
+                catch (Autodesk.AutoCAD.Runtime.Exception aex)
+                {
+                    throw new BridgeException(
+                        "TRANSACTION_FAILED",
+                        $"In-place save failed ({aex.ErrorStatus}). Pass save_as_path to save a clean copy without locking conflicts.");
+                }
+            }
+        }
+
+        long sizeBytes = 0;
+        try { if (File.Exists(targetPath)) sizeBytes = new FileInfo(targetPath).Length; } catch { }
+        sw.Stop();
+        ctx.Timings.AutocadExecuteMs = sw.Elapsed.TotalMilliseconds;
+
+        return new SaveDrawingResultDto
+        {
+            SavedPath = targetPath,
+            DwgVersion = DwgVersion.Current.ToString(),
+            SizeBytes = sizeBytes,
+            SavedAsCopy = savedAsCopy,
+            DrawingTokenAfter = router.GetDrawingToken(db)
+        };
     }
 
     private static Point3d ReadPoint(JsonElement parent, string propName)

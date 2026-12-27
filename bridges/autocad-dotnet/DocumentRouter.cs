@@ -46,6 +46,7 @@ public sealed class EntitySnapshot
     public List<(Point2d Pt, double Bulge, double StartWidth, double EndWidth)>? PolylineVertices { get; init; }
     public bool PolylineClosed { get; init; }
     public double PolylineElevation { get; init; }
+    public string? TextContent { get; init; }
 }
 
 public sealed class ExecutionJournal
@@ -96,9 +97,12 @@ public sealed class DocumentRouter : IDisposable
         "query_entities",
         "list_layers",
         "list_blocks",
+        "inspect_block_definition",
+        "list_layouts",
         "execute_batch",
         "rollback_execution",
-        "assign_kts_ids"
+        "assign_kts_ids",
+        "save_drawing"
     };
 
     public DocumentRouter(MainThreadDispatcher dispatcher)
@@ -259,9 +263,12 @@ public sealed class DocumentRouter : IDisposable
                 "query_entities" => ReadHandlers.QueryEntities(this, request.Params, ctx),
                 "list_layers" => ReadHandlers.ListLayers(this, ctx),
                 "list_blocks" => ReadHandlers.ListBlocks(this, ctx),
+                "inspect_block_definition" => ReadHandlers.InspectBlockDefinition(this, request.Params, ctx),
+                "list_layouts" => ReadHandlers.ListLayouts(this, ctx),
                 "execute_batch" => WriteHandlers.ExecuteBatch(this, request.Params, ctx),
                 "rollback_execution" => WriteHandlers.RollbackExecution(this, request.Params, ctx),
                 "assign_kts_ids" => WriteHandlers.AssignKtsIds(this, request.Params, ctx),
+                "save_drawing" => WriteHandlers.SaveDrawing(this, request.Params, ctx),
                 _ => throw new BridgeException(
                     "INVALID_PARAMETERS",
                     $"Unsupported bridge method '{request.Method}'. Arbitrary code/command execution is disabled.")

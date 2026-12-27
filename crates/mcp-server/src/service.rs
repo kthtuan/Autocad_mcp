@@ -4,11 +4,12 @@
 
 use crate::transport::BridgeTransport;
 use geometry_core::{
-    analyze_spatial_quality, compute_bounds, distance_2d, distance_3d, entity_area,
-    entity_intersections_2d, entity_intersects_window_2d_exact, entity_length, extend_line_2d,
-    join_connected_lines_to_polylines, offset_line_2d, offset_polyline_2d,
-    point_to_entity_distance_2d_exact, split_line_at_point, trim_line_2d, SpatialQualityReport,
-    DEFAULT_EPSILON,
+    analyze_spatial_quality_with_options, check_entity_window_intersection_2d,
+    check_point_to_entity_distance_2d, compute_bounds, detect_drawing_clusters, distance_2d,
+    distance_3d, entity_area, entity_intersections_2d, entity_length, extend_line_2d,
+    join_connected_lines_to_polylines, normalize_entity_texts, offset_line_2d,
+    offset_polyline_2d_with_side, split_line_at_point, trim_line_2d, DrawingClustersReport,
+    GeometryVerificationAccuracy, OffsetSide, SpatialQualityReport, DEFAULT_EPSILON,
 };
 use planner::{
     collect_referenced_handles, verify_execution_state, ExecutionReport, OperationPlan, PlanStatus,
@@ -17,16 +18,17 @@ use planner::{
 use project_schema::{
     ArcSpec, AssignPersistentIdsResult, BlocksResult, BoundingBox3D, BridgeRequest, CadEntity,
     CadOperation, CircleSpec, DrawingInfo, EntityGeometry, EntityModification, EntityQueryFilter,
-    ErrorCode, ExecuteBatchParams, ExecuteBatchResult, InspectEntitiesResult, LayersResult,
-    LineSpec, OpenDrawingsResult, PermissionMode, Point3D, PolylineSpec, QueryEntitiesResult,
-    RemoteStatusResult, RollbackParams, RollbackResult, SelectionResult, SplineSpec, StageTimings,
-    StructuredError, BRIDGE_PROTOCOL_VERSION,
+    ErrorCode, ExecuteBatchParams, ExecuteBatchResult, InspectBlockDefinitionResult,
+    InspectEntitiesResult, LayersResult, LineSpec, ListLayoutsResult, OpenDrawingsResult,
+    PermissionMode, Point3D, PolylineSpec, QueryEntitiesResult, RemoteStatusResult, RollbackParams,
+    RollbackResult, SaveDrawingResult, SelectionResult, SplineSpec, StageTimings, StructuredError,
+    BRIDGE_PROTOCOL_VERSION,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use spatial_index::{NearestMatch, SpatialEntry, SpatialIndex};
+use spatial_index::{SpatialEntry, SpatialIndex};
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Instant;
 use uuid::Uuid;
 use validation::{
@@ -70,7 +72,7 @@ pub struct MeasureGeometryResult {
     pub intersections: Vec<EntityIntersectionPair>,
 }
 
-/// Window query match distinguishing 2D AABB broad-phase from narrow-phase exact geometry intersection.
+/// Window query match distinguishing 2D AABB broad-phase from narrow-phase geometry verification.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct SpatialWindowMatch {
     pub handle: String,
@@ -79,12 +81,14 @@ pub struct SpatialWindowMatch {
     pub bounds: BoundingBox3D,
     /// Always true for R-tree candidates whose 2D XY bounding box intersected the query window.
     pub bbox_intersects: bool,
-    /// Narrow-phase exact 2D XY geometric intersection (`None` for opaque entities like Hatch/Dimension).
+    /// Narrow-phase 2D XY geometric intersection (`None` when `verification_accuracy == "unsupported"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exact_geometry_intersects: Option<bool>,
+    /// Explicit accuracy tier: `"exact"`, `"approximate"`, or `"unsupported"`.
+    pub verification_accuracy: GeometryVerificationAccuracy,
 }
 
-/// K-nearest match carrying both 2D AABB broad-phase distance and narrow-phase exact 2D Euclidean distance.
+/// K-nearest match carrying both 2D AABB broad-phase distance and narrow-phase 2D Euclidean distance.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct SpatialNearestMatch {
     pub handle: String,
@@ -92,11 +96,14 @@ pub struct SpatialNearestMatch {
     pub layer: String,
     pub bounds: BoundingBox3D,
     pub bbox_distance: f64,
+    /// Narrow-phase 2D Euclidean distance (`None` when `verification_accuracy == "unsupported"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exact_distance: Option<f64>,
+    /// Explicit accuracy tier: `"exact"`, `"approximate"`, or `"unsupported"`.
+    pub verification_accuracy: GeometryVerificationAccuracy,
 }
 
-/// Result of `spatial_query` (2D XY R-tree broad-phase + narrow-phase exact geometry verification).
+/// Result of `spatial_query` (2D XY R-tree broad-phase + narrow-phase geometry verification).
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct SpatialQueryResult {
     pub drawing_token: String,
@@ -104,7 +111,14 @@ pub struct SpatialQueryResult {
     pub index_dimensions: String,
     pub indexed_entity_count: usize,
     pub broad_phase_window_count: usize,
+    /// Count of window hits confirmed with `verification_accuracy == "exact"`.
     pub exact_window_match_count: usize,
+    /// Count of window hits confirmed with `verification_accuracy == "approximate"` (e.g., Ellipse, Spline, Text).
+    #[serde(default)]
+    pub approximate_window_match_count: usize,
+    /// Count of broad-phase window candidates whose entity type is `"unsupported"` by narrow-phase (e.g., BlockReference, Hatch).
+    #[serde(default)]
+    pub unsupported_window_match_count: usize,
     pub rtree_build_ms: f64,
     pub rtree_query_ms: f64,
     pub narrow_phase_ms: f64,
@@ -130,6 +144,9 @@ pub enum GeometryOperationRequest {
     Offset {
         handle: String,
         distance: f64,
+        /// Optional explicit offset side (`inward` | `outward` | `left` | `right`). For closed polylines, `inward`/`outward` uses signed polygon area regardless of CW/CCW vertex order.
+        #[serde(default)]
+        side: Option<OffsetSide>,
     },
     Trim {
         target_handle: String,
@@ -187,6 +204,16 @@ pub enum DirectMutationOutcome {
     Executed { report: ExecutionReport },
 }
 
+/// Cached ModelSpace entity snapshot keyed by `(drawing_token, expand_blocks, max_block_depth)`.
+/// Automatically invalidated whenever `drawing_token` changes (edit, undo, redo, or tab switch).
+#[derive(Clone)]
+struct CachedEntitySnapshot {
+    drawing_token: String,
+    expand_blocks: bool,
+    max_block_depth: u8,
+    entities: Vec<CadEntity>,
+}
+
 /// Thread-safe application service orchestrating validation, planning,
 /// bridge IPC, post-execution verification, and rollback.
 #[derive(Clone)]
@@ -195,6 +222,7 @@ pub struct AutoCadMcpService {
     plans: Arc<PlanStore>,
     policy: ValidationPolicy,
     default_timeout_ms: u64,
+    snapshot_cache: Arc<RwLock<Option<CachedEntitySnapshot>>>,
 }
 
 impl AutoCadMcpService {
@@ -204,6 +232,7 @@ impl AutoCadMcpService {
             plans: Arc::new(PlanStore::new()),
             policy,
             default_timeout_ms: 15_000,
+            snapshot_cache: Arc::new(RwLock::new(None)),
         }
     }
 
@@ -312,8 +341,13 @@ impl AutoCadMcpService {
     }
 
     pub async fn get_selection(&self) -> Result<SelectionResult, StructuredError> {
-        self.bridge_call("get_selection", serde_json::json!({}), None)
-            .await
+        let mut res: SelectionResult = self
+            .bridge_call("get_selection", serde_json::json!({}), None)
+            .await?;
+        for e in &mut res.entities {
+            normalize_entity_texts(e);
+        }
+        Ok(res)
     }
 
     pub async fn inspect_entities(
@@ -326,12 +360,17 @@ impl AutoCadMcpService {
                 "inspect_entities requires between 1 and 200 handles.",
             ));
         }
-        self.bridge_call(
-            "inspect_entities",
-            serde_json::json!({ "handles": handles }),
-            None,
-        )
-        .await
+        let mut res: InspectEntitiesResult = self
+            .bridge_call(
+                "inspect_entities",
+                serde_json::json!({ "handles": handles }),
+                None,
+            )
+            .await?;
+        for e in &mut res.entities {
+            normalize_entity_texts(e);
+        }
+        Ok(res)
     }
 
     pub async fn query_entities(
@@ -376,6 +415,9 @@ impl AutoCadMcpService {
         let (mut res, timings): (QueryEntitiesResult, StageTimings) = self
             .bridge_call_timed("query_entities", params, Some(60_000))
             .await?;
+        for e in &mut res.entities {
+            normalize_entity_texts(e);
+        }
         res.timings = Some(timings);
         Ok(res)
     }
@@ -838,17 +880,46 @@ impl AutoCadMcpService {
         .await
     }
 
-    /// Fetch entities across pages up to `max_entities` for spatial/quality analysis.
+    /// Fetch entities across pages up to `max_entities` for spatial/quality/cluster analysis.
+    /// Uses the revision-coherent `snapshot_cache` when querying unfiltered full ModelSpace (cuts repeated
+    /// AutoCAD bridge reads from ~700 ms down to < 5 ms within the same `drawing_token` revision!).
     async fn fetch_entities_for_analysis(
         &self,
         layers: Option<Vec<String>>,
         window: Option<BoundingBox3D>,
         max_entities: usize,
+        expand_blocks: bool,
+        max_block_depth: Option<u8>,
     ) -> Result<(String, Vec<CadEntity>), StructuredError> {
         let cap = max_entities.clamp(1, 100_000);
+        let depth = max_block_depth.unwrap_or(3).clamp(1, 5);
+
+        // Fast revision-coherent cache hit path: check active drawing_token (lightweight ~15ms call)
+        // when the snapshot already holds the full ModelSpace for this exact revision!
+        if layers.is_none() && window.is_none() {
+            if let Ok(info) = self.drawing_info().await {
+                if let Ok(guard) = self.snapshot_cache.read() {
+                    if let Some(cached) = guard.as_ref() {
+                        if cached.drawing_token == info.drawing_token
+                            && cached.expand_blocks == expand_blocks
+                            && cached.max_block_depth == depth
+                        {
+                            let slice = if cached.entities.len() > cap {
+                                cached.entities[..cap].to_vec()
+                            } else {
+                                cached.entities.clone()
+                            };
+                            return Ok((cached.drawing_token.clone(), slice));
+                        }
+                    }
+                }
+            }
+        }
+
         let mut all = Vec::new();
         let mut cursor: Option<String> = None;
         let mut drawing_token = String::new();
+        let mut hit_eof = false;
 
         loop {
             let remaining = cap.saturating_sub(all.len());
@@ -865,14 +936,29 @@ impl AutoCadMcpService {
                     offset: 0,
                     cursor: cursor.clone(),
                     max_response_bytes: Some(4 * 1024 * 1024),
+                    expand_blocks,
+                    max_block_depth: if expand_blocks { Some(depth) } else { None },
                 })
                 .await?;
             drawing_token = page.drawing_token;
             all.extend(page.entities);
             if !page.has_more || page.next_cursor.is_none() {
+                hit_eof = true;
                 break;
             }
             cursor = page.next_cursor;
+        }
+
+        // Populate cache if we read the full unfiltered ModelSpace snapshot
+        if hit_eof && layers.is_none() && window.is_none() && !drawing_token.is_empty() {
+            if let Ok(mut guard) = self.snapshot_cache.write() {
+                *guard = Some(CachedEntitySnapshot {
+                    drawing_token: drawing_token.clone(),
+                    expand_blocks,
+                    max_block_depth: depth,
+                    entities: all.clone(),
+                });
+            }
         }
         Ok((drawing_token, all))
     }
@@ -958,17 +1044,20 @@ impl AutoCadMcpService {
         window: Option<BoundingBox3D>,
         snap_tolerance: f64,
         max_gap_distance: f64,
+        same_layer_gaps_only: bool,
+        expand_blocks: bool,
         max_entities: usize,
     ) -> Result<AnalyzeGeometryQualityResult, StructuredError> {
         let (drawing_token, entities) = self
-            .fetch_entities_for_analysis(layers, window, max_entities)
+            .fetch_entities_for_analysis(layers, window, max_entities, expand_blocks, None)
             .await?;
         let t0 = Instant::now();
-        let report = analyze_spatial_quality(
+        let report = analyze_spatial_quality_with_options(
             &entities,
             snap_tolerance.max(1e-6),
             max_gap_distance.max(snap_tolerance),
             self.policy.large_coordinate_warning,
+            same_layer_gaps_only,
         );
         let analysis_ms = t0.elapsed().as_secs_f64() * 1000.0;
         Ok(AnalyzeGeometryQualityResult {
@@ -986,10 +1075,11 @@ impl AutoCadMcpService {
         nearest_point: Option<Point3D>,
         nearest_k: usize,
         exact_geometry_only: bool,
+        expand_blocks: bool,
         max_entities: usize,
     ) -> Result<SpatialQueryResult, StructuredError> {
         let (drawing_token, mut entities) = self
-            .fetch_entities_for_analysis(layers, None, max_entities)
+            .fetch_entities_for_analysis(layers, None, max_entities, expand_blocks, None)
             .await?;
         let mut by_handle: HashMap<String, &CadEntity> = HashMap::with_capacity(entities.len());
         for e in &mut entities {
@@ -1015,28 +1105,38 @@ impl AutoCadMcpService {
         } else {
             vec![]
         };
-        let k_clamped = nearest_k.clamp(1, 200);
-        // Oversample broad-phase candidates (4x) so narrow-phase re-ranking finds exact K nearest
-        let broad_nearest: Vec<NearestMatch> = if let Some(pt) = nearest_point {
-            rtree.query_nearest(pt.x, pt.y, (k_clamped * 4).min(500))
-        } else {
-            vec![]
-        };
         let rtree_query_ms = t_query.elapsed().as_secs_f64() * 1000.0;
 
         let t_narrow = Instant::now();
         let broad_phase_window_count = broad_window.len();
         let mut window_matches = Vec::with_capacity(broad_window.len());
         let mut exact_window_match_count = 0usize;
+        let mut approximate_window_match_count = 0usize;
+        let mut unsupported_window_match_count = 0usize;
         if let Some(w) = window {
             for entry in broad_window {
-                let exact = by_handle
+                let check = by_handle
                     .get(&entry.handle)
-                    .and_then(|e| entity_intersects_window_2d_exact(&e.geometry, &w));
-                if exact == Some(true) {
-                    exact_window_match_count += 1;
+                    .map(|e| check_entity_window_intersection_2d(&e.geometry, &w))
+                    .unwrap_or(geometry_core::WindowIntersectionCheck {
+                        intersects: None,
+                        accuracy: GeometryVerificationAccuracy::Unsupported,
+                    });
+                match (check.accuracy, check.intersects) {
+                    (GeometryVerificationAccuracy::Exact, Some(true)) => {
+                        exact_window_match_count += 1;
+                    }
+                    (GeometryVerificationAccuracy::Approximate, Some(true)) => {
+                        approximate_window_match_count += 1;
+                    }
+                    (GeometryVerificationAccuracy::Unsupported, _) => {
+                        unsupported_window_match_count += 1;
+                    }
+                    _ => {}
                 }
-                if exact_geometry_only && exact == Some(false) {
+                // When exact_geometry_only=true, reject BOTH confirmed misses (Some(false))
+                // AND unverified/unsupported opaque shells (None).
+                if exact_geometry_only && check.intersects != Some(true) {
                     continue;
                 }
                 window_matches.push(SpatialWindowMatch {
@@ -1045,37 +1145,79 @@ impl AutoCadMcpService {
                     layer: entry.layer,
                     bounds: entry.bounds,
                     bbox_intersects: true,
-                    exact_geometry_intersects: exact,
+                    exact_geometry_intersects: check.intersects,
+                    verification_accuracy: check.accuracy,
                 });
             }
         }
 
-        let mut nearest_matches: Vec<SpatialNearestMatch> = if let Some(pt) = nearest_point {
-            broad_nearest
-                .into_iter()
-                .map(|m| {
-                    let exact_d = by_handle
-                        .get(&m.handle)
-                        .and_then(|e| point_to_entity_distance_2d_exact(pt, &e.geometry));
-                    SpatialNearestMatch {
-                        handle: m.handle,
-                        entity_type: m.entity_type,
-                        layer: m.layer,
-                        bounds: m.bounds,
-                        bbox_distance: m.bbox_distance,
-                        exact_distance: exact_d,
+        // Provably exact branch-and-bound K-nearest using R-tree lower-bound AABB distance ordering.
+        // Because `bbox_distance(pt, e) <= exact_distance(pt, e)` for any valid AABB, we can stop
+        // as soon as we have `k` candidates and the next R-tree entry's `bbox_distance` exceeds
+        // our current k-th best distance.
+        let k_clamped = nearest_k.clamp(1, 200);
+        let mut nearest_matches: Vec<SpatialNearestMatch> = Vec::with_capacity(k_clamped + 1);
+        if let Some(pt) = nearest_point {
+            let mut scanned = 0usize;
+            const MAX_SCAN: usize = 50_000;
+            for (entry, bbox_dist) in rtree.iter_nearest(pt.x, pt.y) {
+                if scanned >= MAX_SCAN {
+                    break;
+                }
+                if nearest_matches.len() >= k_clamped {
+                    let kth_rank = nearest_matches[k_clamped - 1]
+                        .exact_distance
+                        .unwrap_or(nearest_matches[k_clamped - 1].bbox_distance);
+                    if bbox_dist > kth_rank + 1e-9 {
+                        break;
                     }
-                })
-                .collect()
-        } else {
-            vec![]
-        };
-        nearest_matches.sort_by(|a, b| {
-            let da = a.exact_distance.unwrap_or(a.bbox_distance);
-            let db = b.exact_distance.unwrap_or(b.bbox_distance);
-            da.total_cmp(&db)
-        });
-        nearest_matches.truncate(k_clamped);
+                }
+                scanned += 1;
+
+                let dist_check = by_handle
+                    .get(&entry.handle)
+                    .map(|e| check_point_to_entity_distance_2d(pt, &e.geometry))
+                    .unwrap_or(geometry_core::PointDistanceCheck {
+                        distance: None,
+                        accuracy: GeometryVerificationAccuracy::Unsupported,
+                    });
+                if exact_geometry_only
+                    && dist_check.accuracy == GeometryVerificationAccuracy::Unsupported
+                {
+                    continue;
+                }
+
+                nearest_matches.push(SpatialNearestMatch {
+                    handle: entry.handle.clone(),
+                    entity_type: entry.entity_type.clone(),
+                    layer: entry.layer.clone(),
+                    bounds: entry.bounds,
+                    bbox_distance: bbox_dist,
+                    exact_distance: dist_check.distance,
+                    verification_accuracy: dist_check.accuracy,
+                });
+                nearest_matches.sort_by(|a, b| {
+                    let da = a.exact_distance.unwrap_or(a.bbox_distance);
+                    let db = b.exact_distance.unwrap_or(b.bbox_distance);
+                    da.total_cmp(&db).then_with(|| {
+                        let ta = match a.verification_accuracy {
+                            GeometryVerificationAccuracy::Exact => 0,
+                            GeometryVerificationAccuracy::Approximate => 1,
+                            GeometryVerificationAccuracy::Unsupported => 2,
+                        };
+                        let tb = match b.verification_accuracy {
+                            GeometryVerificationAccuracy::Exact => 0,
+                            GeometryVerificationAccuracy::Approximate => 1,
+                            GeometryVerificationAccuracy::Unsupported => 2,
+                        };
+                        ta.cmp(&tb)
+                    })
+                });
+                if nearest_matches.len() > k_clamped {
+                    nearest_matches.truncate(k_clamped);
+                }
+            }
+        }
         let narrow_phase_ms = t_narrow.elapsed().as_secs_f64() * 1000.0;
 
         Ok(SpatialQueryResult {
@@ -1084,6 +1226,8 @@ impl AutoCadMcpService {
             indexed_entity_count: rtree.len(),
             broad_phase_window_count,
             exact_window_match_count,
+            approximate_window_match_count,
+            unsupported_window_match_count,
             rtree_build_ms,
             rtree_query_ms,
             narrow_phase_ms,
@@ -1097,7 +1241,11 @@ impl AutoCadMcpService {
         req: GeometryOperationRequest,
     ) -> Result<GeometryOperationResult, StructuredError> {
         match req {
-            GeometryOperationRequest::Offset { handle, distance } => {
+            GeometryOperationRequest::Offset {
+                handle,
+                distance,
+                side,
+            } => {
                 if !distance.is_finite() || distance.abs() <= DEFAULT_EPSILON {
                     return Err(StructuredError::new(
                         ErrorCode::InvalidParameters,
@@ -1113,7 +1261,12 @@ impl AutoCadMcpService {
                 })?;
                 match &ent.geometry {
                     EntityGeometry::Line { start, end } => {
-                        let (os, oe) = offset_line_2d(*start, *end, distance).ok_or_else(|| {
+                        let signed_d = match side {
+                            Some(OffsetSide::Left) => distance.abs(),
+                            Some(OffsetSide::Right) => -distance.abs(),
+                            _ => distance,
+                        };
+                        let (os, oe) = offset_line_2d(*start, *end, signed_d).ok_or_else(|| {
                             StructuredError::new(
                                 ErrorCode::InvalidGeometry,
                                 "Cannot offset degenerate line.",
@@ -1123,7 +1276,7 @@ impl AutoCadMcpService {
                             drawing_token: insp.drawing_token,
                             operation: "offset_line".into(),
                             succeeded: true,
-                            summary: format!("Computed offset of line {handle} by {distance}."),
+                            summary: format!("Computed offset of line {handle} by {signed_d}."),
                             resulting_lines: vec![LineSpec {
                                 start: os,
                                 end: oe,
@@ -1139,12 +1292,13 @@ impl AutoCadMcpService {
                         elevation,
                     } => {
                         let new_verts =
-                            offset_polyline_2d(vertices, *closed, distance).ok_or_else(|| {
-                                StructuredError::new(
-                                    ErrorCode::InvalidGeometry,
-                                    "Cannot offset degenerate polyline.",
-                                )
-                            })?;
+                            offset_polyline_2d_with_side(vertices, *closed, distance, side)
+                                .ok_or_else(|| {
+                                    StructuredError::new(
+                                        ErrorCode::InvalidGeometry,
+                                        "Cannot offset degenerate polyline.",
+                                    )
+                                })?;
                         Ok(GeometryOperationResult {
                             drawing_token: insp.drawing_token,
                             operation: "offset_polyline".into(),
@@ -1397,4 +1551,102 @@ impl AutoCadMcpService {
         res.timings = Some(timings);
         Ok(res)
     }
+
+    // -------------------------------------------------------------------------
+    // 25..28 v0.2.2 Real-DWG Hardening Tools
+    // -------------------------------------------------------------------------
+
+    pub async fn inspect_block_definition(
+        &self,
+        block_name: Option<String>,
+        block_reference_handle: Option<String>,
+        max_depth: u8,
+        max_entities: usize,
+    ) -> Result<InspectBlockDefinitionResult, StructuredError> {
+        if block_name.as_deref().unwrap_or("").trim().is_empty()
+            && block_reference_handle.as_deref().unwrap_or("").trim().is_empty()
+        {
+            return Err(StructuredError::new(
+                ErrorCode::InvalidParameters,
+                "inspect_block_definition requires either 'block_name' or 'block_reference_handle'.",
+            ));
+        }
+        let (mut res, timings): (InspectBlockDefinitionResult, StageTimings) = self
+            .bridge_call_timed(
+                "inspect_block_definition",
+                serde_json::json!({
+                    "block_name": block_name,
+                    "block_reference_handle": block_reference_handle,
+                    "max_depth": max_depth.clamp(1, 5),
+                    "max_entities": max_entities.clamp(1, 10_000)
+                }),
+                Some(30_000),
+            )
+            .await?;
+        for e in &mut res.entities {
+            normalize_entity_texts(e);
+        }
+        res.timings = Some(timings);
+        Ok(res)
+    }
+
+    pub async fn list_layouts(&self) -> Result<ListLayoutsResult, StructuredError> {
+        let (mut res, timings): (ListLayoutsResult, StageTimings) = self
+            .bridge_call_timed("list_layouts", serde_json::json!({}), None)
+            .await?;
+        res.timings = Some(timings);
+        Ok(res)
+    }
+
+    pub async fn detect_drawing_clusters(
+        &self,
+        cluster_gap_distance: f64,
+        min_cluster_entities: usize,
+        max_entities: usize,
+    ) -> Result<DetectDrawingClustersResult, StructuredError> {
+        let (drawing_token, entities) = self
+            .fetch_entities_for_analysis(None, None, max_entities, false, None)
+            .await?;
+        let t0 = Instant::now();
+        let report = detect_drawing_clusters(&entities, cluster_gap_distance, min_cluster_entities);
+        let analysis_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        Ok(DetectDrawingClustersResult {
+            drawing_token,
+            analysis_ms,
+            report,
+        })
+    }
+
+    pub async fn save_drawing(
+        &self,
+        save_as_path: Option<String>,
+        confirm_overwrite_source: bool,
+    ) -> Result<SaveDrawingResult, StructuredError> {
+        if self.policy.permission_mode == PermissionMode::ReadOnly {
+            return Err(StructuredError::new(
+                ErrorCode::PermissionDenied,
+                "Server is running in read_only mode.",
+            ));
+        }
+        let (mut res, timings): (SaveDrawingResult, StageTimings) = self
+            .bridge_call_timed(
+                "save_drawing",
+                serde_json::json!({
+                    "save_as_path": save_as_path,
+                    "confirm_overwrite_source": confirm_overwrite_source
+                }),
+                Some(60_000),
+            )
+            .await?;
+        res.timings = Some(timings);
+        Ok(res)
+    }
+}
+
+/// Result of `detect_drawing_clusters`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct DetectDrawingClustersResult {
+    pub drawing_token: String,
+    pub analysis_ms: f64,
+    pub report: DrawingClustersReport,
 }

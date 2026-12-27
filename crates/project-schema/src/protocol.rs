@@ -232,3 +232,66 @@ pub struct AssignPersistentIdsResult {
     #[serde(default)]
     pub timings: Option<StageTimings>,
 }
+
+/// Result of `inspect_block_definition`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct InspectBlockDefinitionResult {
+    pub drawing_token: String,
+    pub block_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_reference_handle: Option<String>,
+    pub transformed_to_wcs: bool,
+    pub returned_count: usize,
+    #[serde(default)]
+    pub truncated: bool,
+    pub entities: Vec<CadEntity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timings: Option<StageTimings>,
+}
+
+/// Paper Space Viewport descriptor inside a Layout.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ViewportInfo {
+    pub handle: String,
+    pub number: i32,
+    pub center: crate::cad::Point3D,
+    pub width: f64,
+    pub height: f64,
+    pub view_center: crate::cad::Point3D,
+    pub view_height: f64,
+    pub custom_scale: f64,
+    pub locked: bool,
+}
+
+/// Paper Space or Model Space Layout summary.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct LayoutInfo {
+    pub name: String,
+    pub is_model_space: bool,
+    pub is_active: bool,
+    pub tab_order: i32,
+    pub entity_count: u64,
+    #[serde(default)]
+    pub viewports: Vec<ViewportInfo>,
+}
+
+/// Result of `list_layouts`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ListLayoutsResult {
+    pub drawing_token: String,
+    pub layouts: Vec<LayoutInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timings: Option<StageTimings>,
+}
+
+/// Result of `save_drawing`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SaveDrawingResult {
+    pub saved_path: String,
+    pub dwg_version: String,
+    pub size_bytes: u64,
+    pub saved_as_copy: bool,
+    pub drawing_token_after: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timings: Option<StageTimings>,
+}

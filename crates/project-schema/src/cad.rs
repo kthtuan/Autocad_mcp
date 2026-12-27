@@ -155,11 +155,16 @@ pub enum EntityKind {
     Circle,
     Arc,
     Spline,
+    Table,
     BlockReference,
     Text,
     MText,
     Dimension,
     Hatch,
+    Ellipse,
+    Leader,
+    MLeader,
+    Solid,
     Other(String),
 }
 
@@ -202,10 +207,54 @@ pub enum EntityGeometry {
     },
     Text {
         content: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        plain_text: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detected_encoding: Option<String>,
         position: Point3D,
         height: f64,
         #[serde(default)]
         rotation_rad: f64,
+    },
+    Ellipse {
+        center: Point3D,
+        major_axis: Point3D,
+        radius_ratio: f64,
+        #[serde(default)]
+        start_angle_rad: f64,
+        #[serde(default)]
+        end_angle_rad: f64,
+        #[serde(default = "default_z_axis")]
+        normal: Point3D,
+    },
+    Leader {
+        #[serde(default)]
+        vertices: Vec<Point3D>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        annotation_text: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        plain_text: Option<String>,
+    },
+    MLeader {
+        #[serde(default)]
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        plain_text: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text_position: Option<Point3D>,
+        #[serde(default)]
+        leader_lines: Vec<Vec<Point3D>>,
+    },
+    Solid {
+        #[serde(default)]
+        vertices: Vec<Point3D>,
+    },
+    Table {
+        position: Point3D,
+        rows: usize,
+        columns: usize,
+        #[serde(default)]
+        cells: Vec<Vec<String>>,
     },
     Hatch {
         pattern_name: String,
@@ -265,6 +314,24 @@ pub struct CadEntity {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bounds: Option<BoundingBox3D>,
     pub geometry: EntityGeometry,
+    /// When extracted via `expand_blocks=true` or `inspect_block_definition`, the raw leaf DWG entity handle inside the innermost block definition.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_entity_handle: Option<String>,
+    /// Immediate parent BlockReference handle containing this expanded entity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_block_handle: Option<String>,
+    /// Immediate parent block definition name containing this expanded entity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_block_name: Option<String>,
+    /// Full nested chain of BlockReference handles from outermost ModelSpace instance to innermost parent (e.g. `["100", "201"]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub block_instance_path: Vec<String>,
+    /// Full nested chain of block definition names along `block_instance_path` (e.g. `["PARENT_BLK", "CHILD_BLK"]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub block_name_path: Vec<String>,
+    /// Nesting depth (`1` = direct child of top-level BlockReference).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_depth: Option<u8>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub metadata: BTreeMap<String, serde_json::Value>,
 }
@@ -430,6 +497,12 @@ pub struct EntityModification {
     /// Optional radius override for Circle entities.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub radius: Option<f64>,
+    /// Optional closed flag override for Polyline entities.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed: Option<bool>,
+    /// Optional text string override for DBText / MText entities.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_content: Option<String>,
 }
 
 /// Typed, whitelisted CAD mutation operation.
@@ -466,6 +539,12 @@ pub struct EntityQueryFilter {
     /// Soft JSON payload byte budget per page to stay safely below the 32 MiB IPC frame limit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_response_bytes: Option<usize>,
+    /// When true, recursively expands `BlockReference` entities into WCS primitives with `parent_block_handle` provenance.
+    #[serde(default)]
+    pub expand_blocks: bool,
+    /// Maximum nesting depth when `expand_blocks=true` (1..=5, default 3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_block_depth: Option<u8>,
 }
 
 fn default_query_limit() -> usize {

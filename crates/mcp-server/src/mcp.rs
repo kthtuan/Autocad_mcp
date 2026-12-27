@@ -1,15 +1,17 @@
 //! Official MCP Server (`rmcp`) tool router exposing all 17 v0.1 AutoCAD tools.
 
 use crate::service::{
-    AnalyzeGeometryQualityResult, AutoCadMcpService, DirectMutationOutcome,
-    GeometryOperationRequest, GeometryOperationResult, MeasureGeometryResult, SpatialQueryResult,
+    AnalyzeGeometryQualityResult, AutoCadMcpService, DetectDrawingClustersResult,
+    DirectMutationOutcome, GeometryOperationRequest, GeometryOperationResult,
+    MeasureGeometryResult, SpatialQueryResult,
 };
 use planner::{ExecutionReport, OperationPlan};
 use project_schema::{
     ArcSpec, AssignPersistentIdsResult, BlocksResult, BoundingBox3D, CadOperation, CircleSpec,
-    DrawingInfo, EntityModification, EntityQueryFilter, InspectEntitiesResult, LayersResult,
-    LineSpec, OpenDrawingsResult, Point3D, PolylineSpec, QueryEntitiesResult, RemoteStatusResult,
-    RollbackResult, SelectionResult, SplineSpec, StructuredError,
+    DrawingInfo, EntityModification, EntityQueryFilter, InspectBlockDefinitionResult,
+    InspectEntitiesResult, LayersResult, LineSpec, ListLayoutsResult, OpenDrawingsResult, Point3D,
+    PolylineSpec, QueryEntitiesResult, RemoteStatusResult, RollbackResult, SaveDrawingResult,
+    SelectionResult, SplineSpec, StructuredError,
 };
 use rmcp::{
     handler::server::{
@@ -203,6 +205,12 @@ pub struct AnalyzeGeometryQualityArgs {
     /// Maximum distance to flag near-miss open gaps (default 50.0 drawing units).
     #[serde(default = "default_max_gap")]
     pub max_gap_distance: f64,
+    /// When true (default), only flags open gaps between entities on the same layer (avoids door-frame/axis cross-layer false positives).
+    #[serde(default = "default_true")]
+    pub same_layer_gaps_only: bool,
+    /// When true, expands nested BlockReferences into WCS primitives before QA analysis.
+    #[serde(default)]
+    pub expand_blocks: bool,
     #[serde(default = "default_max_entities")]
     pub max_entities: usize,
 }
@@ -232,12 +240,67 @@ pub struct SpatialQueryArgs {
     /// When true (default false), filters out AABB-only false positives where narrow-phase exact geometry intersection is false.
     #[serde(default)]
     pub exact_geometry_only: bool,
+    /// When true, recursively expands BlockReferences into WCS primitives before spatial indexing.
+    #[serde(default)]
+    pub expand_blocks: bool,
     #[serde(default = "default_max_entities")]
     pub max_entities: usize,
 }
 
 fn default_nearest_k() -> usize {
     10
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct InspectBlockDefinitionArgs {
+    /// Block definition name (returns internal entities in block-local coordinates).
+    #[serde(default)]
+    pub block_name: Option<String>,
+    /// Optional DWG handle of an inserted BlockReference (transforms all nested entities into WCS!).
+    #[serde(default)]
+    pub block_reference_handle: Option<String>,
+    /// Maximum recursive nesting depth (1..=5, default 3).
+    #[serde(default = "default_block_depth")]
+    pub max_depth: u8,
+    /// Maximum number of expanded entities to return (1..=10000, default 2000).
+    #[serde(default = "default_block_max_ents")]
+    pub max_entities: usize,
+}
+
+fn default_block_depth() -> u8 {
+    3
+}
+fn default_block_max_ents() -> usize {
+    2000
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct DetectDrawingClustersArgs {
+    /// Proximity gap distance (in drawing units, default 3000 mm) used to merge nearby entities into the same floor-plan/sheet cluster.
+    #[serde(default = "default_cluster_gap")]
+    pub cluster_gap_distance: f64,
+    /// Clusters with fewer than this many entities are flagged `is_likely_outlier=true` (default 5).
+    #[serde(default = "default_min_cluster_ents")]
+    pub min_cluster_entities: usize,
+    #[serde(default = "default_max_entities")]
+    pub max_entities: usize,
+}
+
+fn default_cluster_gap() -> f64 {
+    3000.0
+}
+fn default_min_cluster_ents() -> usize {
+    5
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SaveDrawingArgs {
+    /// Target `.dwg` file path to save a copy to (recommended safe workflow). Omit only when saving in-place with `confirm_overwrite_source=true`.
+    #[serde(default)]
+    pub save_as_path: Option<String>,
+    /// Must be explicitly `true` to overwrite an existing file or save in-place over the active source DWG.
+    #[serde(default)]
+    pub confirm_overwrite_source: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -604,7 +667,7 @@ impl AutoCadMcpServer {
 
     #[tool(
         name = "analyze_geometry_quality",
-        description = "Run R-tree spatial topology and geometry QA audit: duplicates, partial collinear overlaps, open endpoint gaps, non-zero Z, large coordinates, and closed-loop topology."
+        description = "Run R-tree spatial topology and geometry QA audit across LINE and POLYLINE edges: duplicates, collinear overlaps, near-parallel misalignments, open endpoint gaps (filtered against door arcs & cross-layer false positives), non-zero Z (including BlockReferences), large coordinates, and closed-loop topology."
     )]
     async fn analyze_geometry_quality(
         &self,
@@ -616,6 +679,8 @@ impl AutoCadMcpServer {
                 args.window,
                 args.snap_tolerance,
                 args.max_gap_distance,
+                args.same_layer_gaps_only,
+                args.expand_blocks,
                 args.max_entities,
             )
             .await
@@ -625,7 +690,7 @@ impl AutoCadMcpServer {
 
     #[tool(
         name = "spatial_query",
-        description = "Execute 2D XY R-tree broad-phase + narrow-phase exact geometry window intersection and/or K-nearest neighbor queries against live AutoCAD entities (Z is ignored for 2D XY indexing)."
+        description = "Execute 2D XY R-tree broad-phase + narrow-phase exact geometry window intersection and/or K-nearest neighbor queries against live AutoCAD entities (supports optional expand_blocks=true; Z is ignored for 2D XY indexing)."
     )]
     async fn spatial_query(
         &self,
@@ -638,6 +703,7 @@ impl AutoCadMcpServer {
                 args.nearest_point,
                 args.nearest_k,
                 args.exact_geometry_only,
+                args.expand_blocks,
                 args.max_entities,
             )
             .await
@@ -674,6 +740,72 @@ impl AutoCadMcpServer {
                 args.remint_duplicates,
                 args.audit_all_model_space,
             )
+            .await
+            .map(Json)
+            .map_err(to_mcp_error)
+    }
+
+    #[tool(
+        name = "inspect_block_definition",
+        description = "Inspect internal geometry and text entities inside a BlockTableRecord by block_name (local coordinates) or by an inserted block_reference_handle (recursively transformed to WCS coordinates with VNI/TCVN3 text decoding)."
+    )]
+    async fn inspect_block_definition(
+        &self,
+        Parameters(args): Parameters<InspectBlockDefinitionArgs>,
+    ) -> Result<Json<InspectBlockDefinitionResult>, ErrorData> {
+        self.service
+            .inspect_block_definition(
+                args.block_name,
+                args.block_reference_handle,
+                args.max_depth,
+                args.max_entities,
+            )
+            .await
+            .map(Json)
+            .map_err(to_mcp_error)
+    }
+
+    #[tool(
+        name = "list_layouts",
+        description = "Enumerate all Model Space and Paper Space layouts (e.g., A000..A009, Layout1) including entity counts and Paper Space Viewport definitions."
+    )]
+    async fn list_layouts(&self) -> Result<Json<ListLayoutsResult>, ErrorData> {
+        self.service
+            .list_layouts()
+            .await
+            .map(Json)
+            .map_err(to_mcp_error)
+    }
+
+    #[tool(
+        name = "detect_drawing_clusters",
+        description = "Spatially cluster ModelSpace entities into distinct floor-plan/sheet zones while ignoring infinite XLINEs and flagging stray outlier entities; returns bounding windows and decoded Vietnamese titles per cluster."
+    )]
+    async fn detect_drawing_clusters(
+        &self,
+        Parameters(args): Parameters<DetectDrawingClustersArgs>,
+    ) -> Result<Json<DetectDrawingClustersResult>, ErrorData> {
+        self.service
+            .detect_drawing_clusters(
+                args.cluster_gap_distance,
+                args.min_cluster_entities,
+                args.max_entities,
+            )
+            .await
+            .map(Json)
+            .map_err(to_mcp_error)
+    }
+
+    #[tool(
+        name = "save_drawing",
+        description = "Safely save the active AutoCAD drawing to a new `.dwg` copy (`save_as_path`) or in-place (requires explicit `confirm_overwrite_source=true`)."
+    )]
+    async fn save_drawing(
+        &self,
+        Parameters(args): Parameters<SaveDrawingArgs>,
+    ) -> Result<Json<SaveDrawingResult>, ErrorData> {
+        self.service
+            .save_drawing(args.save_as_path, args.confirm_overwrite_source)
             .await
             .map(Json)
             .map_err(to_mcp_error)

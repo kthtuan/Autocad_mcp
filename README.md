@@ -1,7 +1,7 @@
 # MCP_AutoCAD — AI-Powered Architectural CAD Platform
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
-[![Milestone: v0.2.1](https://img.shields.io/badge/Milestone-v0.2.1-green.svg)](ROADMAP.md)
+[![Milestone: v0.2.2](https://img.shields.io/badge/Milestone-v0.2.2-green.svg)](ROADMAP.md)
 
 **MCP_AutoCAD** is an open-source plugin and Rust Core engine connecting **Autodesk AutoCAD** with AI assistants via the **Model Context Protocol (MCP)**. Built within the **KTS Data** ecosystem, it is designed as a foundation for architectural CAD understanding, safe transactional drafting, standards compliance, and future 2D-to-3D interoperability with **MCP_Sketchup**.
 
@@ -10,12 +10,12 @@
 ## Architecture Overview (Rust-First, Not Rust-Only)
 
 - **Rust Core & MCP Server (`crates/`):**
-  - `project-schema` — Shared IPC protocol contracts, CAD DTOs (`LINE`, `POLYLINE`, `CIRCLE`, `ARC`, `SPLINE`, `TEXT`, `HATCH`, `DIMENSION`), structured error codes, and KTS Data cross-app `KtsCadObject` schema.
+  - `project-schema` — Shared IPC protocol contracts, CAD DTOs (`LINE`, `POLYLINE`, `CIRCLE`, `ARC`, `SPLINE`, `ELLIPSE`, `TEXT`/`MTEXT`, `LEADER`/`MLEADER`, `SOLID`, `TABLE`, `HATCH`, `DIMENSION`, `BLOCK_REFERENCE`), structured error codes, and KTS Data cross-app `KtsCadObject` schema.
   - `spatial-index` — High-performance **2D XY planar** R-tree (`rstar`) spatial index for broad-phase window queries, K-nearest lookups, and proximity discovery (Z is ignored by the index; exact 2D narrow-phase geometry verification runs in `geometry-core`).
-  - `geometry-core` — Deterministic 2D/3D CAD math (length, perimeter, area with bulge arcs, intersections, OCS/UCS transforms, `offset/trim/extend/split/join`, exact 2D narrow-phase window/distance checks, and R-tree topology/gap QA).
+  - `geometry-core` — Deterministic 2D/3D CAD math (length, perimeter, area with bulge arcs, intersections, OCS/UCS transforms, `offset` with `inward`/`outward` side, `trim/extend/split/join`, exact 2D narrow-phase window/distance checks, R-tree polyline/line topology QA with near-parallel misalignment detection, drawing cluster/outlier segmentation, and VNI-Windows / TCVN3 → Unicode text normalization).
   - `validation` — Coordinate/parameter guardrails, batch limits, execution risk policies, `read_only` enforcement, locked-layer and Xref protection.
   - `planner` — Mandatory 8-stage workflow (`Inspect -> Analyze -> Recognize -> Plan -> Preview -> Execute -> Verify -> Report`), deterministic `PlanStore`, and post-execution verification.
-  - `mcp-server` — Official `rmcp` stdio MCP server (`autocad-mcp-server.exe`) + Windows Named Pipe IPC client + `MockAutoCadBridge`.
+  - `mcp-server` — Official `rmcp` stdio MCP server (`autocad-mcp-server.exe`) + Windows Named Pipe IPC client + revision-coherent snapshot cache + `MockAutoCadBridge`.
 - **C# AutoCAD .NET 8 Bridge (`bridges/autocad-dotnet/`):**
   - `AutoCadMcpBridge.dll` targeting `net8.0-windows` (AutoCAD 2025/2026) with zero third-party NuGet dependencies and zero hardcoded paths.
   - Current-user SID-secured Windows Named Pipe server (`\\.\pipe\kts-autocad-mcp-<user>`).
@@ -26,14 +26,14 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) and [docs/ADR-001-architecture.md](docs/A
 
 ---
 
-## v0.2.0 MCP Tools (24)
+## v0.2.2 MCP Tools (28)
 
 | Group | Tools |
 |---|---|
-| **Inspection & Query (8)** | `remote_status`, `drawing_info`, `list_open_drawings`, `get_selection`, `inspect_entities`, `query_entities`, `list_layers`, `list_blocks` |
-| **Workflow & Safety (4)** | `plan_operations`, `validate_operations`, `execute_operations`, `rollback_operations` |
+| **Inspection, Layouts & Blocks (10)** | `remote_status`, `drawing_info`, `list_open_drawings`, `get_selection`, `inspect_entities`, `query_entities`, `list_layers`, `list_blocks`, `inspect_block_definition`, `list_layouts` |
+| **Workflow, Safety & Persistence (5)** | `plan_operations`, `validate_operations`, `execute_operations`, `rollback_operations`, `save_drawing` |
 | **Typed Drafting (7)** | `create_lines`, `create_polylines`, `create_circles`, `create_arcs`, `create_splines`, `modify_entities`, `delete_entities` |
-| **Geometry, Spatial & Identity (5)** | `measure_geometry`, `analyze_geometry_quality`, `spatial_query`, `compute_geometry_operation`, `assign_persistent_ids` |
+| **Geometry, Spatial, Clusters & Identity (6)** | `measure_geometry`, `analyze_geometry_quality`, `spatial_query`, `detect_drawing_clusters`, `compute_geometry_operation`, `assign_persistent_ids` |
 
 Full parameter and error code reference: [docs/MCP_TOOLS.md](docs/MCP_TOOLS.md).
 
@@ -57,9 +57,10 @@ Full parameter and error code reference: [docs/MCP_TOOLS.md](docs/MCP_TOOLS.md).
 
 - [ARCHITECTURE.md](ARCHITECTURE.md) — System architecture, IPC framing, threading, and rollback design
 - [docs/ADR-001-architecture.md](docs/ADR-001-architecture.md) — Technical decisions & environment audit
-- [docs/MCP_TOOLS.md](docs/MCP_TOOLS.md) — Complete API reference for all 24 v0.2 MCP tools
+- [docs/MCP_TOOLS.md](docs/MCP_TOOLS.md) — Complete API reference for all 28 v0.2.2 MCP tools
 - [docs/INSTALL_AND_DEBUG.md](docs/INSTALL_AND_DEBUG.md) — Build, NETLOAD, MCP client config, and debugging guide
 - [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) — AutoCAD / .NET / Rust / MCP compatibility matrix
+- [docs/TEST_REPORT_v0.2.2.md](docs/TEST_REPORT_v0.2.2.md) — Real-DWG Hardening verification report (28 MCP tools, recursive WCS block expansion, `Table`/`Ellipse`/`Leader`/`MLeader`/`Solid`, VNI/TCVN3 decoding, polyline/misalignment QA, clusters, safe `save_drawing`, snapshot cache)
 - [docs/TEST_REPORT_v0.2.1.md](docs/TEST_REPORT_v0.2.1.md) — Sandboxed Live AutoCAD 2026 v0.2.1 Reliability & Verification report (37/37 live tests, all 24 tools, narrow-phase R-tree, KTS_DATA_ID remint, realistic architectural DWG benchmark, disjoint timings, raw logs)
 - [docs/TEST_REPORT_v0.2.0.md](docs/TEST_REPORT_v0.2.0.md) — Live AutoCAD 2026 v0.2.0 baseline report (18.2x indexed-cursor 100k speedup)
 - [docs/TEST_REPORT_v0.1.1.md](docs/TEST_REPORT_v0.1.1.md) — Live AutoCAD 2026 v0.1.1 stability report (28/28 passed)

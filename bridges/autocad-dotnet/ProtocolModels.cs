@@ -7,7 +7,7 @@ public static class ProtocolJson
 {
     public const uint ProtocolVersion = 1;
     public const int MaxFrameBytes = 32 * 1024 * 1024;
-    public const string BridgeVersion = "0.2.0";
+    public const string BridgeVersion = "0.2.2";
 
     public static readonly JsonSerializerOptions Options = new()
     {
@@ -220,8 +220,95 @@ public sealed class CadEntityDto
     [JsonPropertyName("geometry")]
     public Dictionary<string, object?> Geometry { get; set; } = new();
 
+    [JsonPropertyName("source_entity_handle")]
+    public string? SourceEntityHandle { get; set; }
+
+    [JsonPropertyName("parent_block_handle")]
+    public string? ParentBlockHandle { get; set; }
+
+    [JsonPropertyName("parent_block_name")]
+    public string? ParentBlockName { get; set; }
+
+    [JsonPropertyName("block_instance_path")]
+    public List<string>? BlockInstancePath { get; set; }
+
+    [JsonPropertyName("block_name_path")]
+    public List<string>? BlockNamePath { get; set; }
+
+    [JsonPropertyName("block_depth")]
+    public int? BlockDepth { get; set; }
+
     [JsonPropertyName("metadata")]
     public Dictionary<string, object?> Metadata { get; set; } = new();
+}
+
+public sealed class ViewportInfoDto
+{
+    [JsonPropertyName("handle")]
+    public string Handle { get; set; } = string.Empty;
+
+    [JsonPropertyName("number")]
+    public int Number { get; set; }
+
+    [JsonPropertyName("center")]
+    public Point3DDto Center { get; set; } = new();
+
+    [JsonPropertyName("width")]
+    public double Width { get; set; }
+
+    [JsonPropertyName("height")]
+    public double Height { get; set; }
+
+    [JsonPropertyName("view_center")]
+    public Point3DDto ViewCenter { get; set; } = new();
+
+    [JsonPropertyName("view_height")]
+    public double ViewHeight { get; set; }
+
+    [JsonPropertyName("custom_scale")]
+    public double CustomScale { get; set; }
+
+    [JsonPropertyName("locked")]
+    public bool Locked { get; set; }
+}
+
+public sealed class LayoutInfoDto
+{
+    [JsonPropertyName("name")]
+    public string Name { get; set; } = string.Empty;
+
+    [JsonPropertyName("is_model_space")]
+    public bool IsModelSpace { get; set; }
+
+    [JsonPropertyName("is_active")]
+    public bool IsActive { get; set; }
+
+    [JsonPropertyName("tab_order")]
+    public int TabOrder { get; set; }
+
+    [JsonPropertyName("entity_count")]
+    public ulong EntityCount { get; set; }
+
+    [JsonPropertyName("viewports")]
+    public List<ViewportInfoDto> Viewports { get; set; } = new();
+}
+
+public sealed class SaveDrawingResultDto
+{
+    [JsonPropertyName("saved_path")]
+    public string SavedPath { get; set; } = string.Empty;
+
+    [JsonPropertyName("dwg_version")]
+    public string DwgVersion { get; set; } = string.Empty;
+
+    [JsonPropertyName("size_bytes")]
+    public long SizeBytes { get; set; }
+
+    [JsonPropertyName("saved_as_copy")]
+    public bool SavedAsCopy { get; set; }
+
+    [JsonPropertyName("drawing_token_after")]
+    public string DrawingTokenAfter { get; set; } = string.Empty;
 }
 
 public sealed class LayerInfoDto

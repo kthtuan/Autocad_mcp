@@ -139,7 +139,27 @@ impl KtsCadObject {
             EntityGeometry::BlockReference { .. } => {
                 (KtsObjectType::BlockInstance, KtsDimensionsMm::default())
             }
-            EntityGeometry::Generic { .. } => (KtsObjectType::Generic, KtsDimensionsMm::default()),
+            EntityGeometry::Ellipse {
+                major_axis,
+                radius_ratio,
+                ..
+            } => {
+                let a_mm = (major_axis.x * major_axis.x + major_axis.y * major_axis.y).sqrt() * factor;
+                let b_mm = a_mm * radius_ratio.abs();
+                (
+                    KtsObjectType::Generic,
+                    KtsDimensionsMm {
+                        radius_mm: Some(a_mm),
+                        area_mm2: Some(std::f64::consts::PI * a_mm * b_mm),
+                        ..Default::default()
+                    },
+                )
+            }
+            EntityGeometry::Leader { .. }
+            | EntityGeometry::MLeader { .. }
+            | EntityGeometry::Solid { .. }
+            | EntityGeometry::Table { .. }
+            | EntityGeometry::Generic { .. } => (KtsObjectType::Generic, KtsDimensionsMm::default()),
         };
 
         let bounds_mm = entity.bounds.map(|b| BoundingBox3D {

@@ -711,7 +711,9 @@ fn validate_modification(
         || m.translate.is_some()
         || m.rotate_z_deg.is_some()
         || m.scale_factor.is_some()
-        || m.radius.is_some();
+        || m.radius.is_some()
+        || m.closed.is_some()
+        || m.text_content.is_some();
     if !has_any_change {
         diags.push(ValidationDiagnostic {
             severity: DiagnosticSeverity::Error,
@@ -1038,6 +1040,12 @@ mod tests {
                     start: Point3D::ORIGIN,
                     end: Point3D::xy(100.0, 0.0),
                 },
+                source_entity_handle: None,
+                parent_block_handle: None,
+                parent_block_name: None,
+                block_instance_path: vec![],
+                block_name_path: vec![],
+                block_depth: None,
                 metadata: BTreeMap::new(),
             },
         );
@@ -1060,6 +1068,12 @@ mod tests {
                     start: Point3D::ORIGIN,
                     end: Point3D::xy(100.0, 0.0),
                 },
+                source_entity_handle: None,
+                parent_block_handle: None,
+                parent_block_name: None,
+                block_instance_path: vec![],
+                block_name_path: vec![],
+                block_depth: None,
                 metadata: BTreeMap::new(),
             },
         );
