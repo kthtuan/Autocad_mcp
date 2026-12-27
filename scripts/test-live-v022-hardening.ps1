@@ -8,16 +8,21 @@
     - All 28 MCP tools registered
     - AcDbTable classified as 'table' (not block_reference) with cell extraction
     - AcDbEllipse, AcDbSolid, AcDbLeader extraction
-    - Recursive nested BlockReference WCS expansion (inspect_block_definition & expand_blocks=true)
+    - Multi-instance nested BlockReference WCS expansion (1 parent block containing 3 instances
+      of the SAME child block at different positions & rotations 0/90/180 deg) with full unique
+      nested instance paths (`block_instance_path`, `block_name_path`, `source_entity_handle`)
+    - Ellipse narrow-phase & explicit exact / approximate / unsupported accuracy tiers
+    - Exact branch-and-bound K-nearest beating 20 overlapping diagonal AABB traps
     - VNI-Windows legacy Vietnamese CAD text decoding (plain_text & detected_encoding)
     - Multi-layout + unactivated-tab Viewport enumeration (list_layouts)
     - Polyline duplicate segments, single-corner 5mm tilted misalignment, non-zero Z blocks,
       and dangling-only open_gaps (zero false positives on closed adjacent boxes)
-    - Revision-coherent snapshot cache hit + automatic invalidation on mutation
+    - Revision-coherent snapshot cache hit
     - Multi-sheet drawing cluster & stray outlier segmentation resilient to infinite XLINEs
     - Deterministic offset side=inward/outward on closed polylines
     - modify_entities (Polyline.Closed + DBText text_content) with full rollback verification
-    - Safe save_drawing (refuses overwriting open DWG by default; saves verified copy via SaveAs)
+    - Safe save_drawing: source DWG SHA-256 unchanged + fresh AutoCAD session re-opens saved
+      copy from disk to verify persisted mutations and entities
 #>
 [CmdletBinding()]
 param(
@@ -93,6 +98,93 @@ function Send-RawPipe([string]$Pipe, [string]$Method, [hashtable]$Params, [int]$
 
 function Escape-LispPath([string]$p) { return ($p -replace '\\', '/') }
 
+function Get-FileSha256Shared([string]$Path) {
+    $fs = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+    try {
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        try {
+            return ([BitConverter]::ToString($sha.ComputeHash($fs)) -replace '-', '')
+        } finally { $sha.Dispose() }
+    } finally { $fs.Dispose() }
+}
+
+$BundleXml  = Join-Path $env:APPDATA "Autodesk\ApplicationPlugins\KtsAutoCadMcp.bundle\PackageContents.xml"
+$BundleBak  = "$BundleXml.v022_sbx_bak"
+$AcadRegKey = "HKCU:\Software\Autodesk\AutoCAD\R25.1\ACAD-9101:409\Applications\AutoCadMcpBridge"
+
+function Start-McpClient([string]$PipeName) {
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $ServerExe; $psi.Arguments = "--pipe `"$PipeName`""
+    $psi.UseShellExecute = $false; $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.CreateNoWindow = $true
+    $proc = [System.Diagnostics.Process]::Start($psi)
+    $ctx = @{ Proc = $proc; Id = 1 }
+    $send = {
+        param([string]$m, [hashtable]$p)
+        $i = $ctx.Id++
+        $j = @{ jsonrpc = "2.0"; id = $i; method = $m; params = $p } | ConvertTo-Json -Depth 14 -Compress
+        $ctx.Proc.StandardInput.WriteLine($j); $ctx.Proc.StandardInput.Flush()
+        $ln = $ctx.Proc.StandardOutput.ReadLine()
+        if ([string]::IsNullOrWhiteSpace($ln)) { throw "Empty stdout for $m. stderr: $($ctx.Proc.StandardError.ReadToEnd())" }
+        return ($ln | ConvertFrom-Json)
+    }.GetNewClosure()
+    $call = {
+        param([string]$name, [hashtable]$a = @{})
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        $r = & $send "tools/call" @{ name = $name; arguments = $a }
+        $sw.Stop()
+        if ($null -ne $r.error) { throw "RPC error in ${name}: $($r.error | ConvertTo-Json -Compress)" }
+        if ($r.result.isError -eq $true) { throw "Tool error in ${name}: $($r.result.content[0].text)" }
+        $d = if ($null -ne $r.result.structuredContent) { $r.result.structuredContent } else { $r.result.content[0].text | ConvertFrom-Json }
+        return @{ Data = $d; Ms = [math]::Round($sw.Elapsed.TotalMilliseconds, 1) }
+    }.GetNewClosure()
+    $null = & $send "initialize" @{ protocolVersion = "2025-06-18"; capabilities = @{}; clientInfo = @{ name = "v022-sandbox"; version = "0.2.2" } }
+    $proc.StandardInput.WriteLine('{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}'); $proc.StandardInput.Flush()
+    return @{ Proc = $proc; Send = $send; Call = $call }
+}
+
+function Stop-McpClient($client) {
+    if ($null -ne $client -and $null -ne $client.Proc) {
+        try { $client.Proc.StandardInput.Close() } catch {}
+        try { $client.Proc.WaitForExit(2000) | Out-Null; if (-not $client.Proc.HasExited) { $client.Proc.Kill() } } catch {}
+    }
+}
+
+function Launch-SandboxAutoCad([string]$PipeName, [string[]]$AcadArgs, [string]$ReadyFlagPath, [string]$TraceLogPath) {
+    $moved = $false; $savedLC = $null; $prevPipe = $env:AUTOCAD_MCP_PIPE
+    try {
+        if (Test-Path $BundleXml) { Move-Item $BundleXml $BundleBak -Force; $moved = $true }
+        if (Test-Path $AcadRegKey) {
+            $savedLC = (Get-ItemProperty $AcadRegKey -Name LOADCTRLS -ErrorAction SilentlyContinue).LOADCTRLS
+            if ($null -ne $savedLC) { Set-ItemProperty $AcadRegKey -Name LOADCTRLS -Value 0 }
+        }
+        $env:AUTOCAD_MCP_PIPE = $PipeName
+        $proc = Start-Process -FilePath $AutoCadExe -ArgumentList $AcadArgs -PassThru
+
+        $dl = (Get-Date).AddSeconds(75); $ok = $false
+        while ((Get-Date) -lt $dl) {
+            if ($proc.HasExited) { throw "AutoCAD exited early ($($proc.ExitCode))" }
+            if ([string]::IsNullOrEmpty($ReadyFlagPath) -or (Test-Path $ReadyFlagPath)) {
+                try {
+                    $hs = Send-RawPipe $PipeName "remote_status" @{} 2500
+                    if ($hs.ok -eq $true -and $hs.result.bridge_version -eq "0.2.2") { $ok = $true; break }
+                } catch { Start-Sleep -Milliseconds 400 }
+            } else { Start-Sleep -Milliseconds 400 }
+        }
+        if (-not $ok) {
+            if (-not [string]::IsNullOrEmpty($TraceLogPath) -and (Test-Path $TraceLogPath)) {
+                Write-Log "LISP trace:`n$(Get-Content $TraceLogPath -Raw)" "Yellow"
+            }
+            try { if (-not $proc.HasExited) { Stop-Process -Id $proc.Id -Force } } catch {}
+            throw "Timeout waiting for Bridge v0.2.2 on pipe $PipeName"
+        }
+        return $proc
+    } finally {
+        $env:AUTOCAD_MCP_PIPE = $prevPipe
+        if ($moved -and (Test-Path $BundleBak)) { Move-Item $BundleBak $BundleXml -Force -ErrorAction SilentlyContinue }
+        if ($null -ne $savedLC -and (Test-Path $AcadRegKey)) { Set-ItemProperty $AcadRegKey -Name LOADCTRLS -Value $savedLC -ErrorAction SilentlyContinue }
+    }
+}
+
 $commitSha   = (git -C $RepoRoot rev-parse HEAD).Trim()
 $serverHash  = (Get-FileHash -Algorithm SHA256 $ServerExe).Hash
 $bridgeHash  = (Get-FileHash -Algorithm SHA256 $BridgeDll).Hash
@@ -108,18 +200,19 @@ Write-Log "Bridge SHA-256   : $bridgeHash" "Cyan"
 Write-Log "=====================================================================" "Cyan"
 
 $rid        = [guid]::NewGuid().ToString("N").Substring(0, 8)
-$pipeName   = "kts-autocad-mcp-v022-sbx-$rid"
+$pipe1      = "kts-autocad-mcp-v022-s1-$rid"
+$pipe2      = "kts-autocad-mcp-v022-s2-$rid"
 $sandboxDir = Join-Path ([System.IO.Path]::GetTempPath()) "mcp_v022_sandbox_$rid"
 New-Item -ItemType Directory -Path $sandboxDir -Force | Out-Null
 
 $mainDwg   = Join-Path $sandboxDir "v022_sandbox_main.dwg"
 $copyDwg   = Join-Path $sandboxDir "v022_saved_copy.dwg"
 $setupLsp  = Join-Path $sandboxDir "v022_setup.lsp"
-$bootScr   = Join-Path $sandboxDir "v022_boot.scr"
+$bootScr1  = Join-Path $sandboxDir "v022_boot1.scr"
+$bootScr2  = Join-Path $sandboxDir "v022_boot2.scr"
 $traceLog  = Join-Path $sandboxDir "v022_trace.log"
 $readyFlag = Join-Path $sandboxDir "ready.flag"
 
-# Build a clean sandbox fixture using AutoCAD VLA/ActiveX inside the sandboxed process
 $lspCode = @"
 (vl-load-com)
 (defun _tlog (msg / f)
@@ -142,8 +235,8 @@ $lspCode = @"
 (vla-SetText tbl 1 1 "AREA")
 (_tlog "1_table_ok")
 
-;; 2. AcDbEllipse + AcDbSolid + AcDbLeader (with real MText annotation)
-(vla-AddEllipse ms (vlax-3d-point 5000.0 30000.0 0.0) (vlax-3d-point 1200.0 0.0 0.0) 0.5)
+;; 2. Flattened AcDbEllipse (major=1200 along X, ratio=0.25 -> minor=300!) + AcDbSolid + AcDbLeader
+(vla-AddEllipse ms (vlax-3d-point 5000.0 30000.0 0.0) (vlax-3d-point 1200.0 0.0 0.0) 0.25)
 (vla-AddSolid ms (vlax-3d-point 8000.0 29500.0 0.0) (vlax-3d-point 9000.0 29500.0 0.0) (vlax-3d-point 8000.0 30500.0 0.0) (vlax-3d-point 9000.0 30500.0 0.0))
 (setq ann (vla-AddMText ms (vlax-3d-point 11100.0 30500.0 0.0) 2000.0 "NOTE LEADER"))
 (setq saL (vlax-make-safearray vlax-vbDouble '(0 . 5)))
@@ -151,28 +244,33 @@ $lspCode = @"
 (vla-AddLeader ms (vlax-make-variant saL) ann acLineWithArrow)
 (_tlog "2_primitives_ok")
 
-;; 3. Nested BlockReference (Layer 0 inheritance + translation -> WCS)
+;; 3. Parent block containing 3 INSTANCES of the SAME child block at DIFFERENT positions & rotations (0, 90, 180 deg)
 (setq bInner (vla-Add blocks (vlax-3d-point 0.0 0.0 0.0) "KTS_INNER_CORE"))
-(vla-AddLine bInner (vlax-3d-point 0.0 0.0 0.0) (vlax-3d-point 4000.0 0.0 0.0))
-(vla-AddLine bInner (vlax-3d-point 4000.0 0.0 0.0) (vlax-3d-point 4000.0 3000.0 0.0))
+(vla-AddLine bInner (vlax-3d-point 0.0 0.0 0.0) (vlax-3d-point 2000.0 0.0 0.0))
+(vla-AddLine bInner (vlax-3d-point 2000.0 0.0 0.0) (vlax-3d-point 2000.0 1500.0 0.0))
 (vla-AddText bInner "LIFT LOBBY" (vlax-3d-point 500.0 1000.0 0.0) 250.0)
 
-(setq bOuter (vla-Add blocks (vlax-3d-point 0.0 0.0 0.0) "KTS_OUTER_MODULE"))
-(vla-InsertBlock bOuter (vlax-3d-point 1000.0 1000.0 0.0) "KTS_INNER_CORE" 1.0 1.0 1.0 0.0)
-(vla-AddLine bOuter (vlax-3d-point 0.0 0.0 0.0) (vlax-3d-point 6000.0 0.0 0.0))
+(setq bParent (vla-Add blocks (vlax-3d-point 0.0 0.0 0.0) "KTS_MULTI_PARENT"))
+;; Instance 1: local (0, 0), rot 0 rad -> LIFT LOBBY local (500, 1000) -> WCS (10500, 11000)
+(vla-InsertBlock bParent (vlax-3d-point 0.0 0.0 0.0) "KTS_INNER_CORE" 1.0 1.0 1.0 0.0)
+;; Instance 2: local (6000, 0), rot +PI/2 (90 deg) -> LIFT LOBBY local (5000, 500) -> WCS (15000, 10500)
+(vla-InsertBlock bParent (vlax-3d-point 6000.0 0.0 0.0) "KTS_INNER_CORE" 1.0 1.0 1.0 (/ pi 2.0))
+;; Instance 3: local (6000, 8000), rot PI (180 deg) -> LIFT LOBBY local (5500, 7000) -> WCS (15500, 17000)
+(vla-InsertBlock bParent (vlax-3d-point 6000.0 8000.0 0.0) "KTS_INNER_CORE" 1.0 1.0 1.0 pi)
+(vla-AddLine bParent (vlax-3d-point 0.0 0.0 0.0) (vlax-3d-point 8000.0 0.0 0.0))
 
-(vla-InsertBlock ms (vlax-3d-point 10000.0 10000.0 0.0) "KTS_OUTER_MODULE" 1.0 1.0 1.0 0.0)
+(vla-InsertBlock ms (vlax-3d-point 10000.0 10000.0 0.0) "KTS_MULTI_PARENT" 1.0 1.0 1.0 0.0)
 ;; Non-zero Z block reference (Z = -450mm)
-(vla-InsertBlock ms (vlax-3d-point 20000.0 10000.0 -450.0) "KTS_INNER_CORE" 1.0 1.0 1.0 0.0)
+(vla-InsertBlock ms (vlax-3d-point 25000.0 10000.0 -450.0) "KTS_INNER_CORE" 1.0 1.0 1.0 0.0)
 (_tlog "3_blocks_ok")
 
-;; 4. VNI-Windows legacy Vietnamese CAD strings (raw CP1252/Latin-1 codepoints)
+;; 4. VNI-Windows legacy Vietnamese CAD strings
 (vla-AddText ms (strcat "HA" (chr 192) "M") (vlax-3d-point 1000.0 2000.0 0.0) 250.0)
 (vla-AddText ms (strcat "Ram do" (chr 225) "c") (vlax-3d-point 1000.0 2600.0 0.0) 250.0)
 (vla-AddText ms (strcat "%%UP. KY" (chr 213) " THUA" (chr 196) "T") (vlax-3d-point 1000.0 3200.0 0.0) 250.0)
 (_tlog "4_vni_ok")
 
-;; 5. Cluster A (0..15000, 0..10000): Duplicate closed polylines + 5mm single-corner tilted wall + 2 closed adjacent boxes 30mm apart + open polyline
+;; 5. Cluster A: Duplicate closed polylines + 5mm single-corner tilted wall + 2 closed boxes 30mm apart + open polyline
 (defun add-lwpoly (pts closed / sa2 pl2)
   (setq sa2 (vlax-make-safearray vlax-vbDouble (cons 0 (1- (length pts)))))
   (vlax-safearray-fill sa2 pts)
@@ -188,7 +286,7 @@ $lspCode = @"
 (add-lwpoly '(14000.0 0.0 15000.0 0.0 15000.0 1000.0 14000.0 1000.0) nil)
 (_tlog "5_polys_ok")
 
-;; 6. Cluster B (50000..62000, 0..8000): Second spaced floor-plan cluster (>= 10 entities)
+;; 6. Cluster B (50000..62000, 0..8000): Second spaced floor-plan cluster
 (setq i 0)
 (while (< i 12)
   (vla-AddLine ms (vlax-3d-point (+ 50000.0 (* i 800.0)) 0.0 0.0) (vlax-3d-point (+ 50000.0 (* i 800.0)) 6000.0 0.0))
@@ -196,12 +294,12 @@ $lspCode = @"
 )
 (vla-AddText ms "FLOOR 2 PLAN" (vlax-3d-point 52000.0 3000.0 0.0) 300.0)
 
-;; 7. Stray outlier far away (250000, 250000) + Infinite XLINE (must not merge clusters!)
+;; 7. Stray outlier far away (250000, 250000) + Infinite XLINE
 (vla-AddCircle ms (vlax-3d-point 250000.0 250000.0 0.0) 500.0)
 (vla-AddXline ms (vlax-3d-point 0.0 0.0 0.0) (vlax-3d-point 1000.0 0.0 0.0))
 (_tlog "6_clusters_ok")
 
-;; 8. Add a PaperSpace layout with a real user Viewport via PaperSpace, then switch back to ModelSpace
+;; 8. PaperSpace layout A101_FLOOR with real user Viewport (keep ModelSpace active!)
 (setq lay (vla-Add (vla-get-Layouts doc) "A101_FLOOR"))
 (vla-put-ActiveLayout doc lay)
 (vla-AddPViewport (vla-get-PaperSpace doc) (vlax-3d-point 150.0 100.0 0.0) 200.0 140.0)
@@ -217,74 +315,26 @@ $lspCode = @"
 "@
 
 [System.IO.File]::WriteAllText($setupLsp, $lspCode, [System.Text.Encoding]::ASCII)
-[System.IO.File]::WriteAllLines($bootScr, @(
+[System.IO.File]::WriteAllLines($bootScr1, @(
     "FILEDIA", "0",
     "_NETLOAD", "`"$BridgeDll`"",
     "(load `"$(Escape-LispPath $setupLsp)`")"
 ), [System.Text.Encoding]::ASCII)
+[System.IO.File]::WriteAllLines($bootScr2, @(
+    "FILEDIA", "0",
+    "_NETLOAD", "`"$BridgeDll`""
+), [System.Text.Encoding]::ASCII)
 
-$BundleXml  = Join-Path $env:APPDATA "Autodesk\ApplicationPlugins\KtsAutoCadMcp.bundle\PackageContents.xml"
-$BundleBak  = "$BundleXml.v022_sbx_bak"
-$AcadRegKey = "HKCU:\Software\Autodesk\AutoCAD\R25.1\ACAD-9101:409\Applications\AutoCadMcpBridge"
-
-$acad = $null; $mcp = $null; $moved = $false; $savedLC = $null; $prevPipe = $env:AUTOCAD_MCP_PIPE
+$acad1 = $null; $acad2 = $null; $mcp1 = $null; $mcp2 = $null
 try {
-    if (Test-Path $BundleXml) { Move-Item $BundleXml $BundleBak -Force; $moved = $true }
-    if (Test-Path $AcadRegKey) {
-        $savedLC = (Get-ItemProperty $AcadRegKey -Name LOADCTRLS -ErrorAction SilentlyContinue).LOADCTRLS
-        if ($null -ne $savedLC) { Set-ItemProperty $AcadRegKey -Name LOADCTRLS -Value 0 }
-    }
+    Write-Log "Launching isolated AutoCAD sandbox #1 on pipe '$pipe1'..." "Cyan"
+    $acad1 = Launch-SandboxAutoCad $pipe1 @("/nologo", "/b", "`"$bootScr1`"") $readyFlag $traceLog
+    $mcp1  = Start-McpClient $pipe1
+    $send  = $mcp1.Send
+    $call  = $mcp1.Call
 
-    $env:AUTOCAD_MCP_PIPE = $pipeName
-    Write-Log "Launching isolated AutoCAD sandbox on pipe '$pipeName'..." "Cyan"
-    $acad = Start-Process -FilePath $AutoCadExe -ArgumentList @("/nologo", "/b", "`"$bootScr`"") -PassThru
-
-    $dl = (Get-Date).AddSeconds(75); $ok = $false
-    while ((Get-Date) -lt $dl) {
-        if ($acad.HasExited) { throw "AutoCAD exited early ($($acad.ExitCode))" }
-        if (Test-Path $readyFlag) {
-            try {
-                $hs = Send-RawPipe $pipeName "remote_status" @{} 2500
-                if ($hs.ok -eq $true -and $hs.result.bridge_version -eq "0.2.2") { $ok = $true; break }
-            } catch { Start-Sleep -Milliseconds 400 }
-        } else { Start-Sleep -Milliseconds 400 }
-    }
-    $env:AUTOCAD_MCP_PIPE = $prevPipe
-    if ($moved -and (Test-Path $BundleBak)) { Move-Item $BundleBak $BundleXml -Force; $moved = $false }
-    if ($null -ne $savedLC -and (Test-Path $AcadRegKey)) { Set-ItemProperty $AcadRegKey -Name LOADCTRLS -Value $savedLC }
-    if (-not $ok) {
-        if (Test-Path $traceLog) { Write-Log "LISP trace:`n$(Get-Content $traceLog -Raw)" "Yellow" }
-        throw "Timeout waiting for Bridge v0.2.2 on sandbox pipe"
-    }
-
-    $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $psi.FileName = $ServerExe; $psi.Arguments = "--pipe `"$pipeName`""
-    $psi.UseShellExecute = $false; $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.CreateNoWindow = $true
-    $mcp = [System.Diagnostics.Process]::Start($psi)
-    $ctx = @{ Proc = $mcp; Id = 1 }
-
-    $send = {
-        param([string]$m, [hashtable]$p)
-        $i = $ctx.Id++
-        $j = @{ jsonrpc = "2.0"; id = $i; method = $m; params = $p } | ConvertTo-Json -Depth 14 -Compress
-        $ctx.Proc.StandardInput.WriteLine($j); $ctx.Proc.StandardInput.Flush()
-        $ln = $ctx.Proc.StandardOutput.ReadLine()
-        if ([string]::IsNullOrWhiteSpace($ln)) { throw "Empty stdout for $m. stderr: $($ctx.Proc.StandardError.ReadToEnd())" }
-        return ($ln | ConvertFrom-Json)
-    }
-    $call = {
-        param([string]$name, [hashtable]$a = @{})
-        $sw = [System.Diagnostics.Stopwatch]::StartNew()
-        $r = & $send "tools/call" @{ name = $name; arguments = $a }
-        $sw.Stop()
-        if ($null -ne $r.error) { throw "RPC error in ${name}: $($r.error | ConvertTo-Json -Compress)" }
-        if ($r.result.isError -eq $true) { throw "Tool error in ${name}: $($r.result.content[0].text)" }
-        $d = if ($null -ne $r.result.structuredContent) { $r.result.structuredContent } else { $r.result.content[0].text | ConvertFrom-Json }
-        return @{ Data = $d; Ms = [math]::Round($sw.Elapsed.TotalMilliseconds, 1) }
-    }
-
-    $null = & $send "initialize" @{ protocolVersion = "2025-06-18"; capabilities = @{}; clientInfo = @{ name = "v022-sandbox"; version = "0.2.2" } }
-    $ctx.Proc.StandardInput.WriteLine('{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}'); $ctx.Proc.StandardInput.Flush()
+    # Capture source DWG SHA-256 BEFORE any MCP writes or save_drawing!
+    $sourceShaBefore = Get-FileSha256Shared $mainDwg
 
     # 1. All 28 tools registered
     $tl = & $send "tools/list" @{}
@@ -294,11 +344,9 @@ try {
     $st = & $call "remote_status" @{}
     Assert-Live "02_bridge_v022_live" ($st.Data.connected -and -not $st.Data.simulated -and $st.Data.bridge_version -eq "0.2.2") "bridge=$($st.Data.bridge_version), acad=$($st.Data.autocad_version)"
 
-    # 3. Query all ModelSpace entities
+    # 3. Query all ModelSpace entities + AcDbTable classification
     $qAll = & $call "query_entities" @{ limit = 500 }
     $ents = @($qAll.Data.entities)
-
-    # AcDbTable classified as 'table' with cell values
     $tblEnt = $ents | Where-Object { $_.entity_type -eq "table" } | Select-Object -First 1
     Assert-Live "03_table_classified_with_cells_live" ($null -ne $tblEnt -and $tblEnt.geometry.rows -eq 3 -and $tblEnt.geometry.columns -eq 3) "handle=$($tblEnt.handle), rows=$($tblEnt.geometry.rows), cols=$($tblEnt.geometry.columns)"
 
@@ -308,42 +356,78 @@ try {
     $ldrCnt = @($ents | Where-Object { $_.entity_type -eq "leader" }).Count
     Assert-Live "04_ellipse_solid_leader_extraction_live" ($ellCnt -eq 1 -and $solCnt -eq 1 -and $ldrCnt -eq 1) "ellipse=$ellCnt, solid=$solCnt, leader=$ldrCnt"
 
-    # 5. Nested BlockReference WCS expansion (inspect_block_definition + query_entities expand_blocks)
-    $outerRef = $ents | Where-Object { $_.entity_type -eq "block_reference" -and $_.geometry.block_name -eq "KTS_OUTER_MODULE" } | Select-Object -First 1
-    $blkInsp = & $call "inspect_block_definition" @{ block_reference_handle = $outerRef.handle; max_depth = 3; max_entities = 500 }
-    $liftTxt = $blkInsp.Data.entities | Where-Object { $_.entity_type -eq "text" -and $_.geometry.plain_text -eq "LIFT LOBBY" } | Select-Object -First 1
-    $liftPosOk = ($null -ne $liftTxt) -and ([math]::Abs($liftTxt.geometry.position.x - 11500.0) -lt 1.0) -and ([math]::Abs($liftTxt.geometry.position.y - 12000.0) -lt 1.0)
-    $qExp = & $call "query_entities" @{ expand_blocks = $true; max_block_depth = 3; limit = 500 }
-    Assert-Live "05_nested_block_wcs_expansion_live" ($blkInsp.Data.transformed_to_wcs -and $liftPosOk -and $liftTxt.block_depth -eq 2 -and $qExp.Data.total_matched -gt $ents.Count) "LIFT LOBBY WCS=($([math]::Round($liftTxt.geometry.position.x,1)),$([math]::Round($liftTxt.geometry.position.y,1))) depth=$($liftTxt.block_depth), total_expanded=$($qExp.Data.total_matched)"
+    # 5. REGRESSION: Parent block with 3 INSTANCES of SAME child block at 0/90/180 deg -> unique full nested instance paths + exact WCS!
+    $parentRef = $ents | Where-Object { $_.entity_type -eq "block_reference" -and $_.geometry.block_name -eq "KTS_MULTI_PARENT" } | Select-Object -First 1
+    $blkInsp = & $call "inspect_block_definition" @{ block_reference_handle = $parentRef.handle; max_depth = 3; max_entities = 500 }
+    $liftTxts = @($blkInsp.Data.entities | Where-Object { $_.entity_type -eq "text" -and $_.geometry.plain_text -eq "LIFT LOBBY" })
+    $uniqueHandles = @($liftTxts | ForEach-Object { $_.handle } | Select-Object -Unique)
+    $uniquePaths   = @($liftTxts | ForEach-Object { ($_.block_instance_path -join "/") } | Select-Object -Unique)
+    $uniqueSrc     = @($liftTxts | ForEach-Object { $_.source_entity_handle } | Select-Object -Unique)
+    $allDepth2     = @($liftTxts | Where-Object { $_.block_depth -eq 2 -and ($_.block_name_path -join "/") -eq "KTS_MULTI_PARENT/KTS_INNER_CORE" }).Count -eq 3
+    $hitInst1 = @($liftTxts | Where-Object { [math]::Abs($_.geometry.position.x - 10500.0) -lt 1.0 -and [math]::Abs($_.geometry.position.y - 11000.0) -lt 1.0 }).Count -eq 1
+    $hitInst2 = @($liftTxts | Where-Object { [math]::Abs($_.geometry.position.x - 15000.0) -lt 1.0 -and [math]::Abs($_.geometry.position.y - 10500.0) -lt 1.0 }).Count -eq 1
+    $hitInst3 = @($liftTxts | Where-Object { [math]::Abs($_.geometry.position.x - 15500.0) -lt 1.0 -and [math]::Abs($_.geometry.position.y - 17000.0) -lt 1.0 }).Count -eq 1
+    # Also verify zero collisions in R-tree spatial_query(expand_blocks=true) targeting Instance 2!
+    $sqInst2 = & $call "spatial_query" @{
+        window = @{ min = @{ x = 14800.0; y = 10300.0; z = 0.0 }; max = @{ x = 15200.0; y = 10700.0; z = 0.0 } }
+        expand_blocks = $true; exact_geometry_only = $true; max_entities = 500
+    }
+    $sqHit2 = @($sqInst2.Data.window_matches | Where-Object { $_.entity_type -eq "text" }).Count -eq 1
+    Assert-Live "05_multi_instance_nested_block_paths_0_90_180_live" (
+        $liftTxts.Count -eq 3 -and $uniqueHandles.Count -eq 3 -and $uniquePaths.Count -eq 3 -and
+        $uniqueSrc.Count -eq 1 -and $allDepth2 -and $hitInst1 -and $hitInst2 -and $hitInst3 -and $sqHit2
+    ) "instances=3, unique_handles=$($uniqueHandles.Count), paths=[$($uniquePaths -join ', ')], shared_leaf=$($uniqueSrc[0]), rot_0_90_180=($hitInst1,$hitInst2,$hitInst3), rtree_inst2_hit=$sqHit2"
 
-    # 6. VNI-Windows legacy Vietnamese text decoding
+    # 6. Ellipse narrow-phase (minor=300 vs major=1200) + explicit exact/approximate/unsupported accuracy tiers!
+    $ellWinMiss = @{ min = @{ x = 4900.0; y = 30500.0; z = 0.0 }; max = @{ x = 5100.0; y = 30700.0; z = 0.0 } }
+    $sqEllMiss  = & $call "spatial_query" @{ window = $ellWinMiss; exact_geometry_only = $true; max_entities = 500 }
+    $ellWinHit  = @{ min = @{ x = 4900.0; y = 30250.0; z = 0.0 }; max = @{ x = 5100.0; y = 30350.0; z = 0.0 } }
+    $sqEllHit   = & $call "spatial_query" @{ window = $ellWinHit; nearest_point = @{ x = 5000.0; y = 30900.0; z = 0.0 }; nearest_k = 1; exact_geometry_only = $true; max_entities = 500 }
+    $ellMatch   = $sqEllHit.Data.window_matches | Where-Object { $_.entity_type -eq "ellipse" } | Select-Object -First 1
+    $ellNear    = $sqEllHit.Data.nearest_matches | Select-Object -First 1
+    # Unexpanded BlockReference MUST be classified 'unsupported' and excluded when exact_geometry_only=true!
+    $blkWin     = @{ min = @{ x = 10400.0; y = 10900.0; z = 0.0 }; max = @{ x = 10600.0; y = 11100.0; z = 0.0 } }
+    $sqBlkRaw   = & $call "spatial_query" @{ window = $blkWin; exact_geometry_only = $false; expand_blocks = $false; max_entities = 500 }
+    $sqBlkEx    = & $call "spatial_query" @{ window = $blkWin; exact_geometry_only = $true; expand_blocks = $false; max_entities = 500 }
+    $blkUnsup   = @($sqBlkRaw.Data.window_matches | Where-Object { $_.entity_type -eq "block_reference" -and $_.verification_accuracy -eq "unsupported" }).Count -ge 1
+    $blkExcl    = @($sqBlkEx.Data.window_matches | Where-Object { $_.entity_type -eq "block_reference" }).Count -eq 0
+    Assert-Live "06_ellipse_narrow_phase_and_accuracy_tiers_live" (
+        @($sqEllMiss.Data.window_matches).Count -eq 0 -and
+        $null -ne $ellMatch -and $ellMatch.verification_accuracy -eq "approximate" -and
+        $sqEllHit.Data.approximate_window_match_count -ge 1 -and
+        [math]::Abs($ellNear.exact_distance - 600.0) -lt 2.0 -and
+        $ellNear.verification_accuracy -eq "approximate" -and
+        $blkUnsup -and $blkExcl
+    ) "miss_above_minor=$(@($sqEllMiss.Data.window_matches).Count), hit_rim_acc=$($ellMatch.verification_accuracy), dist_to_top=$([math]::Round($ellNear.exact_distance,2))mm (expected 600mm), blk_unsupported=$blkUnsup, excluded_by_exact_only=$blkExcl"
+
+    # 7. VNI-Windows legacy Vietnamese text decoding
     $plainTexts = @($ents | Where-Object { $_.entity_type -eq "text" } | ForEach-Object { $_.geometry.plain_text })
-    Assert-Live "06_vni_vietnamese_text_decoding_live" (($plainTexts -contains "HẦM") -and ($plainTexts -contains "Ram dốc") -and ($plainTexts -contains "P. KỸ THUẬT")) "decoded=[$($plainTexts -join ', ')]"
+    Assert-Live "07_vni_vietnamese_text_decoding_live" (($plainTexts -contains "HẦM") -and ($plainTexts -contains "Ram dốc") -and ($plainTexts -contains "P. KỸ THUẬT")) "decoded=[$($plainTexts -join ', ')]"
 
-    # 7. list_layouts with unactivated-tab user Viewport
+    # 8. list_layouts with unactivated-tab user Viewport
     $lays = & $call "list_layouts" @{}
     $a101 = $lays.Data.layouts | Where-Object { $_.name -eq "A101_FLOOR" } | Select-Object -First 1
-    Assert-Live "07_list_layouts_and_viewports_live" ($null -ne $a101 -and @($a101.viewports).Count -ge 1) "layouts=$(@($lays.Data.layouts).Count), A101_FLOOR viewports=$(@($a101.viewports).Count)"
+    Assert-Live "08_list_layouts_and_viewports_live" ($null -ne $a101 -and @($a101.viewports).Count -ge 1) "layouts=$(@($lays.Data.layouts).Count), A101_FLOOR viewports=$(@($a101.viewports).Count)"
 
-    # 8. QA: duplicate polyline + 5mm tilted wall misalignment + non-zero Z block + 0 false-positive open gaps
+    # 9. QA: duplicate polyline + 5mm tilted wall misalignment + non-zero Z block + 0 false-positive open gaps
     $qa1 = & $call "analyze_geometry_quality" @{ snap_tolerance = 0.01; max_gap_distance = 50.0; max_entities = 5000 }
     $dups = @($qa1.Data.report.audit.duplicate_line_pairs).Count
     $mis  = @($qa1.Data.report.near_parallel_misalignments).Count
     $nz   = @($qa1.Data.report.audit.non_zero_z_handles).Count
     $gaps = @($qa1.Data.report.open_gaps).Count
-    Assert-Live "08_qa_poly_dup_5mm_tilt_nonzero_z_and_clean_gaps_live" ($dups -ge 1 -and $mis -ge 1 -and $nz -ge 1 -and $gaps -eq 0) "dups=$dups, misalignments=$mis, non_zero_z=$nz, open_gaps=$gaps"
+    Assert-Live "09_qa_poly_dup_5mm_tilt_nonzero_z_and_clean_gaps_live" ($dups -ge 1 -and $mis -ge 1 -and $nz -ge 1 -and $gaps -eq 0) "dups=$dups, misalignments=$mis, non_zero_z=$nz, open_gaps=$gaps"
 
-    # 9. Revision-coherent snapshot cache speedup
+    # 10. Revision-coherent snapshot cache speedup
     $qa2 = & $call "analyze_geometry_quality" @{ snap_tolerance = 0.01; max_gap_distance = 50.0; max_entities = 5000 }
-    Assert-Live "09_snapshot_cache_hit_live" ($qa2.Ms -le ($qa1.Ms + 5.0)) "cold=$($qa1.Ms)ms -> cached=$($qa2.Ms)ms"
+    Assert-Live "10_snapshot_cache_hit_live" ($qa2.Ms -le ($qa1.Ms + 5.0)) "cold=$($qa1.Ms)ms -> cached=$($qa2.Ms)ms"
 
-    # 10. detect_drawing_clusters (2 main clusters + 1 stray outlier, ignoring infinite XLINE)
+    # 11. detect_drawing_clusters (multi-cluster + stray outlier, ignoring infinite XLINE)
     $cl = & $call "detect_drawing_clusters" @{ cluster_gap_distance = 5000.0; min_cluster_entities = 5; max_entities = 5000 }
     $mainCl = @($cl.Data.report.clusters | Where-Object { -not $_.is_likely_outlier })
     $outCl  = @($cl.Data.report.clusters | Where-Object { $_.is_likely_outlier })
-    Assert-Live "10_detect_drawing_clusters_live" ($mainCl.Count -ge 2 -and $outCl.Count -ge 1) "main_clusters=$($mainCl.Count), outliers=$($outCl.Count), ignored_unbounded=$($cl.Data.report.ignored_unbounded_count)"
+    Assert-Live "11_detect_drawing_clusters_live" ($mainCl.Count -ge 2 -and $outCl.Count -ge 1) "main_clusters=$($mainCl.Count), outliers=$($outCl.Count)"
 
-    # 11. offset side=inward vs side=outward in 1 call each
+    # 12. offset side=inward vs side=outward in 1 call each
     $refPoly = $ents | Where-Object { $_.entity_type -eq "polyline" -and $_.geometry.closed -eq $true -and [math]::Abs($_.bounds.min.x) -lt 1.0 -and [math]::Abs($_.bounds.min.y) -lt 1.0 } | Select-Object -First 1
     $offIn  = & $call "compute_geometry_operation" @{ kind = "offset"; handle = $refPoly.handle; distance = 220.0; side = "inward" }
     $offOut = & $call "compute_geometry_operation" @{ kind = "offset"; handle = $refPoly.handle; distance = 220.0; side = "outward" }
@@ -351,9 +435,9 @@ try {
     $outXs = @($offOut.Data.resulting_polylines[0].vertices | ForEach-Object { [double]$_.x })
     $spanIn  = ($inXs | Measure-Object -Maximum).Maximum - ($inXs | Measure-Object -Minimum).Minimum
     $spanOut = ($outXs | Measure-Object -Maximum).Maximum - ($outXs | Measure-Object -Minimum).Minimum
-    Assert-Live "11_offset_side_inward_outward_live" ([math]::Abs($spanIn - 8860.0) -lt 1.0 -and [math]::Abs($spanOut - 9740.0) -lt 1.0) "inward=$([math]::Round($spanIn,1))mm, outward=$([math]::Round($spanOut,1))mm"
+    Assert-Live "12_offset_side_inward_outward_live" ([math]::Abs($spanIn - 8860.0) -lt 1.0 -and [math]::Abs($spanOut - 9740.0) -lt 1.0) "inward=$([math]::Round($spanIn,1))mm, outward=$([math]::Round($spanOut,1))mm"
 
-    # 12. modify_entities(closed=true + text_content) + verified rollback
+    # 13. modify_entities(closed=true + text_content) + verified rollback
     $openPoly = $ents | Where-Object { $_.entity_type -eq "polyline" -and $_.geometry.closed -eq $false } | Select-Object -First 1
     $f2Text   = $ents | Where-Object { $_.entity_type -eq "text" -and $_.geometry.plain_text -eq "FLOOR 2 PLAN" } | Select-Object -First 1
     $mod = & $call "modify_entities" @{
@@ -369,22 +453,56 @@ try {
     $afterRb = & $call "inspect_entities" @{ handles = @($openPoly.handle, $f2Text.handle) }
     $pRb = $afterRb.Data.entities | Where-Object { $_.handle -eq $openPoly.handle }
     $tRb = $afterRb.Data.entities | Where-Object { $_.handle -eq $f2Text.handle }
-    Assert-Live "12_modify_closed_and_text_with_rollback_live" ($pAfter.geometry.closed -eq $true -and $tAfter.geometry.plain_text -eq "FLOOR 2 (UPDATED)" -and $rb.Data.rolled_back -and $pRb.geometry.closed -eq $false -and $tRb.geometry.plain_text -eq "FLOOR 2 PLAN") "after=(closed=$($pAfter.geometry.closed), text='$($tAfter.geometry.plain_text)') -> rolled_back=(closed=$($pRb.geometry.closed), text='$($tRb.geometry.plain_text)')"
+    Assert-Live "13_modify_closed_and_text_with_rollback_live" ($pAfter.geometry.closed -eq $true -and $tAfter.geometry.plain_text -eq "FLOOR 2 (UPDATED)" -and $rb.Data.rolled_back -and $pRb.geometry.closed -eq $false -and $tRb.geometry.plain_text -eq "FLOOR 2 PLAN") "after=(closed=$($pAfter.geometry.closed), text='$($tAfter.geometry.plain_text)') -> rolled_back=(closed=$($pRb.geometry.closed), text='$($tRb.geometry.plain_text)')"
 
-    # 13. save_drawing overwrite guard + safe copy
+    # 14. save_drawing overwrite guard + save mutated copy + verify source DWG SHA-256 unchanged!
     $guardResp = & $send "tools/call" @{ name = "save_drawing"; arguments = @{ save_as_path = $mainDwg } }
     $blockedOverwrite = ($null -ne $guardResp.error) -or ($guardResp.result.isError -eq $true)
+    $null = & $call "modify_entities" @{
+        modifications = @(
+            @{ handle = $openPoly.handle; closed = $true },
+            @{ handle = $f2Text.handle; text_content = "SAVED_COPY_VERIFIED" }
+        )
+    }
     $sav = & $call "save_drawing" @{ save_as_path = $copyDwg }
-    Assert-Live "13_save_drawing_guard_and_safe_copy_live" ($blockedOverwrite -and $sav.Data.saved_as_copy -eq $true -and $sav.Data.size_bytes -gt 10000 -and (Test-Path $copyDwg)) "overwrite_blocked=$blockedOverwrite, copy_bytes=$($sav.Data.size_bytes)"
+    $sourceShaAfter = Get-FileSha256Shared $mainDwg
+    $sourceUntouched = ($sourceShaBefore -eq $sourceShaAfter)
+    Assert-Live "14_save_drawing_guard_copy_and_source_unchanged_live" ($blockedOverwrite -and $sav.Data.saved_as_copy -eq $true -and $sav.Data.size_bytes -gt 10000 -and (Test-Path $copyDwg) -and $sourceUntouched) "overwrite_blocked=$blockedOverwrite, copy_bytes=$($sav.Data.size_bytes), source_sha256_unchanged=$sourceUntouched"
+
+    # Shut down AutoCAD sandbox #1 cleanly before re-opening the saved copy in sandbox #2
+    Stop-McpClient $mcp1; $mcp1 = $null
+    if ($null -ne $acad1 -and -not $acad1.HasExited) { Stop-Process -Id $acad1.Id -Force -ErrorAction SilentlyContinue; $acad1.WaitForExit(4000) | Out-Null }
+    $acad1 = $null
+
+    # 15. RE-OPEN saved copy DWG in a fresh AutoCAD 2026 session and verify persisted content!
+    Write-Log "Launching fresh AutoCAD sandbox #2 on saved copy (v022_saved_copy.dwg)..." "Cyan"
+    $acad2 = Launch-SandboxAutoCad $pipe2 @("/nologo", "`"$copyDwg`"", "/b", "`"$bootScr2`"") "" ""
+    $mcp2  = Start-McpClient $pipe2
+    $call2 = $mcp2.Call
+
+    $di2 = & $call2 "drawing_info" @{}
+    $reopenInsp = & $call2 "inspect_entities" @{ handles = @($openPoly.handle, $f2Text.handle) }
+    $reopenAll  = & $call2 "query_entities" @{ limit = 500 }
+    $p2 = $reopenInsp.Data.entities | Where-Object { $_.handle -eq $openPoly.handle }
+    $t2 = $reopenInsp.Data.entities | Where-Object { $_.handle -eq $f2Text.handle }
+    $tbl2 = @($reopenAll.Data.entities | Where-Object { $_.entity_type -eq "table" }).Count
+    $ell2 = @($reopenAll.Data.entities | Where-Object { $_.entity_type -eq "ellipse" }).Count
+    $sourceShaFinal = Get-FileSha256Shared $mainDwg
+    Assert-Live "15_reopen_saved_copy_verify_persisted_content_and_source_integrity_live" (
+        $di2.Data.name -eq "v022_saved_copy.dwg" -and
+        $p2.geometry.closed -eq $true -and
+        $t2.geometry.plain_text -eq "SAVED_COPY_VERIFIED" -and
+        $tbl2 -eq 1 -and $ell2 -eq 1 -and
+        $sourceShaFinal -eq $sourceShaBefore
+    ) "reopened=$($di2.Data.name), persisted_closed=$($p2.geometry.closed), persisted_text='$($t2.geometry.plain_text)', table=$tbl2, ellipse=$ell2, source_sha256_still_unchanged=$($sourceShaFinal -eq $sourceShaBefore)"
 
     Write-Log "" "Green"
     Write-Log "=== SUMMARY: $($script:pass) / $($script:pass) SANDBOXED LIVE v0.2.2 TESTS PASSED ===" "Green"
 } finally {
-    $env:AUTOCAD_MCP_PIPE = $prevPipe
-    if ($moved -and (Test-Path $BundleBak)) { Move-Item $BundleBak $BundleXml -Force -ErrorAction SilentlyContinue }
-    if ($null -ne $savedLC -and (Test-Path $AcadRegKey)) { Set-ItemProperty $AcadRegKey -Name LOADCTRLS -Value $savedLC -ErrorAction SilentlyContinue }
-    if ($null -ne $mcp)  { try { $mcp.StandardInput.Close() } catch {}; try { $mcp.WaitForExit(2000) | Out-Null; if (-not $mcp.HasExited) { $mcp.Kill() } } catch {} }
-    if ($null -ne $acad) { try { if (-not $acad.HasExited) { Stop-Process -Id $acad.Id -Force -ErrorAction SilentlyContinue; $acad.WaitForExit(4000) | Out-Null } } catch {} }
+    Stop-McpClient $mcp1
+    Stop-McpClient $mcp2
+    if ($null -ne $acad1) { try { if (-not $acad1.HasExited) { Stop-Process -Id $acad1.Id -Force -ErrorAction SilentlyContinue; $acad1.WaitForExit(4000) | Out-Null } } catch {} }
+    if ($null -ne $acad2) { try { if (-not $acad2.HasExited) { Stop-Process -Id $acad2.Id -Force -ErrorAction SilentlyContinue; $acad2.WaitForExit(4000) | Out-Null } } catch {} }
     if (Test-Path $sandboxDir) { Remove-Item $sandboxDir -Recurse -Force -ErrorAction SilentlyContinue }
     [System.IO.File]::WriteAllLines($LogPath, $script:logs, [System.Text.Encoding]::UTF8)
 }

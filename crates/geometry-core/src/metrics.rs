@@ -257,19 +257,109 @@ pub fn segment_intersection_2d(
     }
 }
 
-/// Compute tight (or conservative for arcs/bulges) 3D bounding box for a CAD geometry primitive.
+/// Compute 2D CCW circular arc parameters `(center, radius, start_angle_rad, end_angle_rad)`
+/// for a polyline segment `(a -> b)` with non-zero `bulge = tan(sweep / 4)`.
+/// Returns `None` if `|bulge| <= 1e-9` or chord is degenerate.
+pub fn bulge_arc_2d(a: Point3D, b: Point3D, bulge: f64) -> Option<(Point3D, f64, f64, f64)> {
+    if bulge.abs() <= 1e-9 {
+        return None;
+    }
+    let dx = b.x - a.x;
+    let dy = b.y - a.y;
+    let chord = (dx * dx + dy * dy).sqrt();
+    if chord <= 1e-12 {
+        return None;
+    }
+    let theta = 4.0 * bulge.atan();
+    let half = 0.5 * theta;
+    let sin_half = half.sin().abs();
+    if sin_half <= 1e-12 {
+        return None;
+    }
+    let radius = chord / (2.0 * sin_half);
+    let h = chord * (1.0 - bulge * bulge) / (4.0 * bulge);
+    let mx = 0.5 * (a.x + b.x);
+    let my = 0.5 * (a.y + b.y);
+    let nx = -dy / chord;
+    let ny = dx / chord;
+    let center = Point3D::new(mx + h * nx, my + h * ny, a.z);
+    let ang_a = (a.y - center.y).atan2(a.x - center.x);
+    let ang_b = (b.y - center.y).atan2(b.x - center.x);
+    if bulge > 0.0 {
+        Some((center, radius, ang_a, ang_b))
+    } else {
+        Some((center, radius, ang_b, ang_a))
+    }
+}
+
+/// Tessellate an AutoCAD 2D ellipse or elliptical arc into `steps + 1` points in WCS XY.
+pub fn tessellate_ellipse(
+    center: Point3D,
+    major_axis: Point3D,
+    radius_ratio: f64,
+    start_angle_rad: f64,
+    end_angle_rad: f64,
+    normal: Point3D,
+    steps: usize,
+) -> Vec<Point3D> {
+    let sign = if normal.z < 0.0 { -1.0 } else { 1.0 };
+    let ratio = radius_ratio.abs();
+    let min_x = -major_axis.y * ratio * sign;
+    let min_y = major_axis.x * ratio * sign;
+    let tau = 2.0 * PI;
+    let raw_diff = end_angle_rad - start_angle_rad;
+    let sweep = if raw_diff.abs() < 1e-9 || (raw_diff.abs() - tau).abs() < 1e-6 {
+        tau
+    } else {
+        let mut s = raw_diff.rem_euclid(tau);
+        if s < 1e-6 {
+            s = tau;
+        }
+        s
+    };
+    let n = steps.max(16);
+    let mut pts = Vec::with_capacity(n + 1);
+    for i in 0..=n {
+        let t = start_angle_rad + sweep * (i as f64 / n as f64);
+        let (st, ct) = t.sin_cos();
+        pts.push(Point3D::new(
+            center.x + major_axis.x * ct + min_x * st,
+            center.y + major_axis.y * ct + min_y * st,
+            center.z,
+        ));
+    }
+    pts
+}
+
+/// Compute tight (or exact analytical for circles/full ellipses) 3D bounding box for a CAD geometry primitive.
 pub fn compute_bounds(geometry: &EntityGeometry) -> Option<BoundingBox3D> {
     match geometry {
         EntityGeometry::Line { start, end } => BoundingBox3D::from_points(&[*start, *end]),
         EntityGeometry::Polyline {
             vertices,
+            closed,
             elevation,
-            ..
         } => {
-            let pts: Vec<Point3D> = vertices
+            let mut pts: Vec<Point3D> = vertices
                 .iter()
                 .map(|v| Point3D::new(v.x, v.y, *elevation))
                 .collect();
+            let seg_count = if *closed && vertices.len() >= 2 {
+                vertices.len()
+            } else {
+                vertices.len().saturating_sub(1)
+            };
+            for i in 0..seg_count {
+                let va = &vertices[i];
+                if va.bulge.abs() > 1e-9 {
+                    let vb = &vertices[(i + 1) % vertices.len()];
+                    let pa = Point3D::new(va.x, va.y, *elevation);
+                    let pb = Point3D::new(vb.x, vb.y, *elevation);
+                    if let Some((ctr, r, sa, ea)) = bulge_arc_2d(pa, pb, va.bulge) {
+                        pts.extend(tessellate_arc(ctr, r, sa, ea, 24));
+                    }
+                }
+            }
             BoundingBox3D::from_points(&pts)
         }
         EntityGeometry::Circle { center, radius, .. } => Some(BoundingBox3D {
@@ -305,13 +395,39 @@ pub fn compute_bounds(geometry: &EntityGeometry) -> Option<BoundingBox3D> {
             })
         }
         EntityGeometry::Ellipse {
-            center, major_axis, ..
+            center,
+            major_axis,
+            radius_ratio,
+            start_angle_rad,
+            end_angle_rad,
+            normal,
         } => {
-            let r = (major_axis.x * major_axis.x + major_axis.y * major_axis.y).sqrt();
-            Some(BoundingBox3D {
-                min: Point3D::new(center.x - r, center.y - r, center.z),
-                max: Point3D::new(center.x + r, center.y + r, center.z),
-            })
+            let tau = 2.0 * PI;
+            let raw_diff = (end_angle_rad - start_angle_rad).abs();
+            let is_full = raw_diff < 1e-9 || (raw_diff - tau).abs() < 1e-6;
+            if is_full {
+                let sign = if normal.z < 0.0 { -1.0 } else { 1.0 };
+                let ratio = radius_ratio.abs();
+                let min_x = -major_axis.y * ratio * sign;
+                let min_y = major_axis.x * ratio * sign;
+                let hx = major_axis.x.hypot(min_x);
+                let hy = major_axis.y.hypot(min_y);
+                Some(BoundingBox3D {
+                    min: Point3D::new(center.x - hx, center.y - hy, center.z),
+                    max: Point3D::new(center.x + hx, center.y + hy, center.z),
+                })
+            } else {
+                let pts = tessellate_ellipse(
+                    *center,
+                    *major_axis,
+                    *radius_ratio,
+                    *start_angle_rad,
+                    *end_angle_rad,
+                    *normal,
+                    64,
+                );
+                BoundingBox3D::from_points(&pts)
+            }
         }
         EntityGeometry::Leader { vertices, .. } | EntityGeometry::Solid { vertices } => {
             BoundingBox3D::from_points(vertices)

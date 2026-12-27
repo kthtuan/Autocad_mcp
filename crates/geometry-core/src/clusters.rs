@@ -257,8 +257,11 @@ mod tests {
                 start: Point3D::xy(x, y),
                 end: Point3D::xy(x + 1000.0, y),
             },
+            source_entity_handle: None,
             parent_block_handle: None,
             parent_block_name: None,
+            block_instance_path: vec![],
+            block_name_path: vec![],
             block_depth: None,
             metadata: BTreeMap::new(),
         }

@@ -111,6 +111,14 @@ impl SpatialIndex {
         self.tree.locate_in_envelope_intersecting(&env).collect()
     }
 
+    /// Lazily iterate all indexed entries in strictly non-decreasing 2D AABB distance from `(x, y)`.
+    /// Enables provably exact branch-and-bound narrow-phase K-nearest search without fixed oversampling caps.
+    pub fn iter_nearest(&self, x: f64, y: f64) -> impl Iterator<Item = (&SpatialEntry, f64)> {
+        self.tree
+            .nearest_neighbor_iter_with_distance_2(&[x, y])
+            .map(|(entry, d2)| (entry, d2.max(0.0).sqrt()))
+    }
+
     /// Query up to `k` nearest entities to `(x, y)` ordered by increasing bounding-box distance.
     pub fn query_nearest(&self, x: f64, y: f64, k: usize) -> Vec<NearestMatch> {
         if k == 0 {
@@ -172,8 +180,11 @@ mod tests {
             is_on_locked_layer: false,
             bounds: Some(BoundingBox3D { min, max }),
             geometry: EntityGeometry::Line { start: min, end: max },
+            source_entity_handle: None,
             parent_block_handle: None,
             parent_block_name: None,
+            block_instance_path: vec![],
+            block_name_path: vec![],
             block_depth: None,
             metadata: BTreeMap::new(),
         }

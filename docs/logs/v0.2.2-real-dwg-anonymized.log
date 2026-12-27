@@ -1,0 +1,59 @@
+﻿=============================================================================
+MCP_AutoCAD v0.2.2 — Anonymized Real Architectural DWG Regression Log (NO --mock)
+Timestamp        : 2026-12-27T20:42:10.2883014+07:00
+Git Commit SHA   : ba447be3a300bc1fa9369269d99400e98b7dc44b7338bc9d3db5bad7a690850d
+AutoCAD Version  : R25.1.164.0.0
+Server SHA-256   : DBB5150CD12F358139E4313FC3B668B2B7CB4D370E56FCB677338B5C5FE2A56C
+Bridge SHA-256   : C4EEA59C98F255008698F543A4F5C44DC1122DC123A421A5915054FFD65E1368
+Corpus (Private) : 4 real Vietnamese architectural DWG projects (anonymized as RealDWG_A..D)
+=============================================================================
+[PASS] [RealDWG_A_CommercialTower] 01_28_mcp_tools_registered
+       EXPECTED : tools == 28
+       ACTUAL   : tools=28
+[PASS] [RealDWG_A_CommercialTower] 02_bridge_v022_live
+       EXPECTED : bridge_version == 0.2.2 && simulated == false
+       ACTUAL   : bridge=0.2.2, simulated=False
+[PASS] [RealDWG_A_CommercialTower] 03_table_classified_correctly_live
+       EXPECTED : entity_type == 'table' && rows > 0 && columns > 0
+       ACTUAL   : type=table, rows=9, cols=3
+[PASS] [RealDWG_A_CommercialTower] 04_list_layouts_all_12_live
+       EXPECTED : layouts == 12 && viewports >= 20
+       ACTUAL   : layouts=12, viewports=21
+[PASS] [RealDWG_A_CommercialTower] 05_inspect_block_wcs_core_labels_and_unique_paths_live
+       EXPECTED : transformed_to_wcs == true && returned > 100 && room labels extracted && 100% unique nested instance IDs
+       ACTUAL   : expanded=5000, unique_instance_ids=5000 in 1028.3ms, room_labels_found=True
+[PASS] [RealDWG_A_CommercialTower] 06_query_entities_expand_blocks_zone_live
+       EXPECTED : total_matched > 500 expanded WCS primitives
+       ACTUAL   : zone_expanded=16041 primitives (was 50 shells in v0.2.1) in 1366.6ms
+[PASS] [RealDWG_A_CommercialTower] 07_qa_polyline_dup_and_5mm_misalignment_live
+       EXPECTED : detect exact polyline duplicate pair && 5mm single-corner tilted wall misalignment
+       ACTUAL   : dups=22 (target_pair=True), overlaps=82, misalignments=15 (5mm_tilted_wall=True)
+[PASS] [RealDWG_A_CommercialTower] 08_qa_nonzero_z_blocks_and_snapshot_cache_live
+       EXPECTED : non_zero_z_handles >= 60 && cached_ms < 0.5 * cold_ms
+       ACTUAL   : non_zero_z_handles=65 (was 0 in v0.2.1), cold=420.3ms -> cached=6.3ms
+[PASS] [RealDWG_A_CommercialTower] 09_offset_side_inward_single_call_live
+       EXPECTED : |inward_spanX - 8860.0mm| < 1.0mm in 1 call
+       ACTUAL   : inward_spanX=8860mm
+[PASS] [RealDWG_A_CommercialTower] 10_modify_text_and_polyline_closed_with_rollback_live
+       EXPECTED : closed == true && text updated && rollback verified
+       ACTUAL   : closed=True, text='ZONE_LABEL_VERIFIED', rolled_back=True, verified=True
+[PASS] [RealDWG_A_CommercialTower] 11_save_drawing_safe_copy_and_source_unchanged_live
+       EXPECTED : saved_as_copy == true && size > 1MB && source DWG SHA-256 unchanged
+       ACTUAL   : saved_size=2377733 bytes in 172ms, source_sha256_unchanged=True
+[PASS] [RealDWG_B_PrelimTownhouse] 12_vni_ellipse_solid_full_pagination_live
+       EXPECTED : total == 5947 && ellipses == 101 && solids == 24 && VNI setback label decoded to Unicode
+       ACTUAL   : total=5947, ellipses=101, solids=24, decoded_vni_match=True (enc=vni_windows)
+[PASS] [RealDWG_B_PrelimTownhouse] 13_detect_drawing_clusters_outlier_isolation_live
+       EXPECTED : main_clusters >= 1 && stray outlier isolated (outliers >= 1)
+       ACTUAL   : total_clusters=2, main=1 (5946 ents), outliers=1
+[PASS] [RealDWG_C_MultiStoryTownhouse] 14_vni_room_names_and_leaders_live
+       EXPECTED : VNI room labels decoded to Unicode && leaders == 5
+       ACTUAL   : decoded_basement=True, decoded_ramp=True, decoded_mep_room=True, leaders=5
+[PASS] [RealDWG_C_MultiStoryTownhouse] 15_filtered_dangling_gaps_and_nonzero_z_live
+       EXPECTED : open_gaps < 7 && non_zero_z >= 5 && clusters >= 1
+       ACTUAL   : ground_floor_open_gaps=6 (down from 7 in v0.2.1), full_non_zero_z=5 (was 0), clusters=1
+[PASS] [RealDWG_D_BasicDesign] 16_mleaders_and_ellipses_extraction_live
+       EXPECTED : m_leaders == 24 && ellipses == 32
+       ACTUAL   : m_leaders=24, ellipses=32
+
+=== SUMMARY: 16 / 16 ANONYMIZED REAL-DWG LIVE TESTS PASSED (FAIL=0) ===

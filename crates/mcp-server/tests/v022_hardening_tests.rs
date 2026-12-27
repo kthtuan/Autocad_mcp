@@ -1,9 +1,12 @@
 //! Integration tests for v0.2.2 Real-DWG Hardening tools and behaviors.
 
 use geometry_core::ops::OffsetSide;
+use geometry_core::GeometryVerificationAccuracy;
 use mcp_server::mock_bridge::MockAutoCadBridge;
 use mcp_server::service::{AutoCadMcpService, DirectMutationOutcome, GeometryOperationRequest};
-use project_schema::{EntityModification, Point3D, PolylineSpec, PolylineVertex};
+use project_schema::{
+    BoundingBox3D, EntityModification, LineSpec, Point3D, PolylineSpec, PolylineVertex,
+};
 use std::sync::Arc;
 use validation::ValidationPolicy;
 
@@ -150,4 +153,74 @@ async fn v022_layouts_blocks_clusters_offset_side_modify_closed_and_save() {
 
     // Keep unused import check happy
     let _ = Point3D::xy(0.0, 0.0);
+}
+
+#[tokio::test]
+async fn v022_branch_and_bound_exact_nearest_beats_4x_aabb_trap() {
+    let mock = Arc::new(MockAutoCadBridge::new());
+    let svc = AutoCadMcpService::new(mock, ValidationPolicy::default());
+
+    // Create 25 overlapping huge diagonal lines (0,0)->(1000,1000):
+    // Their AABBs all cover (0, 1000) with bbox_distance = 0.0, but exact_distance = 707.11 mm!
+    let mut lines: Vec<LineSpec> = (0..25)
+        .map(|i| LineSpec {
+            start: Point3D::xy(i as f64 * 0.1, 0.0),
+            end: Point3D::xy(1000.0, 1000.0 - i as f64 * 0.1),
+            layer: Some("TRAP".into()),
+            color_index: None,
+        })
+        .collect();
+    // Add 1 true nearest small line at (0, 988) -> (10, 988):
+    // bbox_distance = 12.0 mm, exact_distance = 12.0 mm (would be missed by a fixed 4x cap!)
+    lines.push(LineSpec {
+        start: Point3D::xy(0.0, 988.0),
+        end: Point3D::xy(10.0, 988.0),
+        layer: Some("TRAP".into()),
+        color_index: None,
+    });
+
+    let res = svc
+        .create_lines(None, lines, false, false)
+        .await
+        .unwrap();
+    let created = match res {
+        DirectMutationOutcome::Executed { report } => report.created_handles,
+        _ => panic!("expected executed"),
+    };
+    let true_nearest_handle = created.last().unwrap().clone();
+
+    let sq = svc
+        .spatial_query(
+            Some(vec!["TRAP".into()]),
+            Some(BoundingBox3D {
+                min: Point3D::xy(0.0, 980.0),
+                max: Point3D::xy(20.0, 1000.0),
+            }),
+            Some(Point3D::xy(0.0, 1000.0)),
+            1,
+            true,
+            false,
+            1000,
+        )
+        .await
+        .unwrap();
+
+    // Window [0..20] x [980..1000]: broad-phase hits all 26, narrow-phase exact_geometry_only=true keeps ONLY the 1 true line!
+    assert_eq!(sq.broad_phase_window_count, 26);
+    assert_eq!(sq.exact_window_match_count, 1);
+    assert_eq!(sq.window_matches.len(), 1);
+    assert_eq!(sq.window_matches[0].handle, true_nearest_handle);
+    assert_eq!(
+        sq.window_matches[0].verification_accuracy,
+        GeometryVerificationAccuracy::Exact
+    );
+
+    // Branch-and-bound K-nearest MUST return the 12.0 mm line despite 25 zero-bbox-distance traps ahead of it!
+    assert_eq!(sq.nearest_matches.len(), 1);
+    assert_eq!(sq.nearest_matches[0].handle, true_nearest_handle);
+    assert!((sq.nearest_matches[0].exact_distance.unwrap() - 12.0).abs() < 1e-6);
+    assert_eq!(
+        sq.nearest_matches[0].verification_accuracy,
+        GeometryVerificationAccuracy::Exact
+    );
 }

@@ -259,12 +259,11 @@ public static class ReadHandlers
 
                 if (ent is BlockReference br && ent is not Table)
                 {
-                    var rootHandle = br.Handle.ToString();
                     ExpandBlockRecursive(
                         br,
                         Matrix3d.Identity,
-                        rootHandle,
-                        br.Name,
+                        new List<string>(),
+                        new List<string>(),
                         1,
                         maxBlockDepth,
                         db,
@@ -276,7 +275,8 @@ public static class ReadHandlers
                         window,
                         allExpanded,
                         MaxExpandedSafetyCap,
-                        ctx);
+                        ctx,
+                        null);
                 }
                 else
                 {
@@ -618,8 +618,8 @@ public static class ReadHandlers
             ExpandBlockRecursive(
                 br,
                 Matrix3d.Identity,
-                br.Handle.ToString(),
-                br.Name,
+                new List<string>(),
+                new List<string>(),
                 1,
                 maxDepth,
                 db,
@@ -631,7 +631,8 @@ public static class ReadHandlers
                 null,
                 entities,
                 maxEntities,
-                ctx);
+                ctx,
+                null);
         }
         else
         {
@@ -644,8 +645,8 @@ public static class ReadHandlers
             ExpandBlockTableRecord(
                 btr,
                 Matrix3d.Identity,
-                btr.Handle.ToString(),
-                btr.Name,
+                new List<string> { btr.Handle.ToString() },
+                new List<string> { btr.Name },
                 1,
                 maxDepth,
                 db,
@@ -657,7 +658,8 @@ public static class ReadHandlers
                 null,
                 entities,
                 maxEntities,
-                ctx);
+                ctx,
+                null);
         }
 
         tr.Commit();
@@ -973,8 +975,8 @@ public static class ReadHandlers
     private static void ExpandBlockRecursive(
         BlockReference br,
         Matrix3d parentTransform,
-        string rootBlockHandle,
-        string rootBlockName,
+        IReadOnlyList<string> parentInstancePath,
+        IReadOnlyList<string> parentBlockNamePath,
         int depth,
         int maxDepth,
         Database hostDb,
@@ -986,18 +988,31 @@ public static class ReadHandlers
         BoundingBox3DDto? window,
         List<CadEntityDto> output,
         int maxCap,
-        RequestExecutionContext ctx)
+        RequestExecutionContext ctx,
+        string? inheritLayer0)
     {
         if (depth > maxDepth || output.Count >= maxCap) return;
         if (!br.BlockTableRecord.IsValid || br.BlockTableRecord.IsErased) return;
         if (tr.GetObject(br.BlockTableRecord, OpenMode.ForRead, false) is not BlockTableRecord btr) return;
 
         var composed = parentTransform * br.BlockTransform;
+        var nextInstancePath = new List<string>(parentInstancePath.Count + 1);
+        nextInstancePath.AddRange(parentInstancePath);
+        nextInstancePath.Add(br.Handle.ToString());
+
+        var nextBlockNamePath = new List<string>(parentBlockNamePath.Count + 1);
+        nextBlockNamePath.AddRange(parentBlockNamePath);
+        nextBlockNamePath.Add(br.Name);
+
+        var nextInheritLayer0 = (string.Equals(br.Layer, "0", StringComparison.Ordinal) && !string.IsNullOrEmpty(inheritLayer0))
+            ? inheritLayer0
+            : br.Layer;
+
         ExpandBlockTableRecord(
             btr,
             composed,
-            rootBlockHandle,
-            br.Name,
+            nextInstancePath,
+            nextBlockNamePath,
             depth,
             maxDepth,
             hostDb,
@@ -1010,14 +1025,14 @@ public static class ReadHandlers
             output,
             maxCap,
             ctx,
-            br.Layer);
+            nextInheritLayer0);
     }
 
     private static void ExpandBlockTableRecord(
         BlockTableRecord btr,
         Matrix3d xf,
-        string parentHandle,
-        string parentName,
+        IReadOnlyList<string> instancePath,
+        IReadOnlyList<string> blockNamePath,
         int depth,
         int maxDepth,
         Database hostDb,
@@ -1032,6 +1047,10 @@ public static class ReadHandlers
         RequestExecutionContext ctx,
         string? inheritLayer0 = null)
     {
+        var pathKey = string.Join("/", instancePath);
+        var immediateParentHandle = instancePath.Count > 0 ? instancePath[instancePath.Count - 1] : btr.Handle.ToString();
+        var immediateParentName = blockNamePath.Count > 0 ? blockNamePath[blockNamePath.Count - 1] : btr.Name;
+
         int i = 0;
         foreach (ObjectId eid in btr)
         {
@@ -1049,8 +1068,8 @@ public static class ReadHandlers
                     ExpandBlockRecursive(
                         nestedBr,
                         xf,
-                        parentHandle,
-                        nestedBr.Name,
+                        instancePath,
+                        blockNamePath,
                         depth + 1,
                         maxDepth,
                         hostDb,
@@ -1062,7 +1081,8 @@ public static class ReadHandlers
                         window,
                         output,
                         maxCap,
-                        ctx);
+                        ctx,
+                        inheritLayer0);
                 }
                 continue;
             }
@@ -1102,8 +1122,9 @@ public static class ReadHandlers
             var childHandle = child.Handle.ToString();
             output.Add(new CadEntityDto
             {
-                Handle = $"{parentHandle}:{childHandle}",
-                PersistentId = $"dwg:{hostDb.FingerprintGuid}:{parentHandle}:{childHandle}",
+                Handle = $"{pathKey}:{childHandle}",
+                PersistentId = $"dwg:{hostDb.FingerprintGuid}:{pathKey}:{childHandle}",
+                SourceEntityHandle = childHandle,
                 EntityType = entityType,
                 Layer = effectiveLayer,
                 ColorIndex = child.ColorIndex,
@@ -1114,8 +1135,10 @@ public static class ReadHandlers
                 IsOnLockedLayer = lockedLayers.Contains(effectiveLayer),
                 Bounds = bounds,
                 Geometry = geom,
-                ParentBlockHandle = parentHandle,
-                ParentBlockName = parentName,
+                ParentBlockHandle = immediateParentHandle,
+                ParentBlockName = immediateParentName,
+                BlockInstancePath = new List<string>(instancePath),
+                BlockNamePath = new List<string>(blockNamePath),
                 BlockDepth = depth
             });
         }
@@ -1219,11 +1242,17 @@ public static class ReadHandlers
             {
                 var ctr = isId ? el.Center : el.Center.TransformBy(xf);
                 var maj = isId ? el.MajorAxis : el.MajorAxis.TransformBy(xf);
-                double r = maj.Length;
+                var norm = isId ? el.Normal : el.Normal.TransformBy(xf).GetNormal();
+                double sign = norm.Z < 0.0 ? -1.0 : 1.0;
+                double ratio = Math.Abs(el.RadiusRatio);
+                double minX = -maj.Y * ratio * sign;
+                double minY = maj.X * ratio * sign;
+                double hx = Math.Sqrt(maj.X * maj.X + minX * minX);
+                double hy = Math.Sqrt(maj.Y * maj.Y + minY * minY);
                 return new BoundingBox3DDto
                 {
-                    Min = new Point3DDto { X = ctr.X - r, Y = ctr.Y - r, Z = ctr.Z },
-                    Max = new Point3DDto { X = ctr.X + r, Y = ctr.Y + r, Z = ctr.Z }
+                    Min = new Point3DDto { X = ctr.X - hx, Y = ctr.Y - hy, Z = ctr.Z },
+                    Max = new Point3DDto { X = ctr.X + hx, Y = ctr.Y + hy, Z = ctr.Z }
                 };
             }
             case Leader ldr when ldr.NumVertices > 0:

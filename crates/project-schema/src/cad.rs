@@ -314,12 +314,21 @@ pub struct CadEntity {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bounds: Option<BoundingBox3D>,
     pub geometry: EntityGeometry,
-    /// When extracted via `expand_blocks=true` or `inspect_block_definition`, the root BlockReference handle.
+    /// When extracted via `expand_blocks=true` or `inspect_block_definition`, the raw leaf DWG entity handle inside the innermost block definition.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_entity_handle: Option<String>,
+    /// Immediate parent BlockReference handle containing this expanded entity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_block_handle: Option<String>,
-    /// Block definition name containing this expanded entity.
+    /// Immediate parent block definition name containing this expanded entity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_block_name: Option<String>,
+    /// Full nested chain of BlockReference handles from outermost ModelSpace instance to innermost parent (e.g. `["100", "201"]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub block_instance_path: Vec<String>,
+    /// Full nested chain of block definition names along `block_instance_path` (e.g. `["PARENT_BLK", "CHILD_BLK"]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub block_name_path: Vec<String>,
     /// Nesting depth (`1` = direct child of top-level BlockReference).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub block_depth: Option<u8>,

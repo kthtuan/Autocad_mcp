@@ -220,11 +220,20 @@ public sealed class CadEntityDto
     [JsonPropertyName("geometry")]
     public Dictionary<string, object?> Geometry { get; set; } = new();
 
+    [JsonPropertyName("source_entity_handle")]
+    public string? SourceEntityHandle { get; set; }
+
     [JsonPropertyName("parent_block_handle")]
     public string? ParentBlockHandle { get; set; }
 
     [JsonPropertyName("parent_block_name")]
     public string? ParentBlockName { get; set; }
+
+    [JsonPropertyName("block_instance_path")]
+    public List<string>? BlockInstancePath { get; set; }
+
+    [JsonPropertyName("block_name_path")]
+    public List<string>? BlockNamePath { get; set; }
 
     [JsonPropertyName("block_depth")]
     public int? BlockDepth { get; set; }

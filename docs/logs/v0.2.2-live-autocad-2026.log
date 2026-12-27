@@ -1,24 +1,27 @@
-﻿[19:11:49.556] =====================================================================
-[19:11:49.564] MCP_AutoCAD v0.2.2 Sandboxed Live Hardening Suite (NO --mock)
-[19:11:49.567] Timestamp        : 2026-12-27T19:11:49.5650555+07:00
-[19:11:49.568] Git Commit SHA   : efe59417952ce31a89d2dc74aa9985701bf52d840167846b72a7ee832c3c0432
-[19:11:49.568] AutoCAD Version  : R25.1.164.0.0
-[19:11:49.569] Server SHA-256   : 53C6E26007542E1DFE17DE119F10073304038994BD903981952D1D8F334F5B34
-[19:11:49.569] Bridge SHA-256   : 7A9A87A5A9F36281A3E51C45DCF44921A15A2B627AD1313837C3B1F71F7F9CD0
-[19:11:49.570] =====================================================================
-[19:11:49.605] Launching isolated AutoCAD sandbox on pipe 'kts-autocad-mcp-v022-sbx-a8279c72'...
-[19:11:59.588] [PASS] 01_28_mcp_tools_registered :: tools=28
-[19:11:59.613] [PASS] 02_bridge_v022_live :: bridge=0.2.2, acad=25.1.0.0
-[19:11:59.671] [PASS] 03_table_classified_with_cells_live :: handle=25A, rows=3, cols=3
-[19:11:59.677] [PASS] 04_ellipse_solid_leader_extraction_live :: ellipse=1, solid=1, leader=1
-[19:11:59.708] [PASS] 05_nested_block_wcs_expansion_live :: LIFT LOBBY WCS=(11500.0,12000.0) depth=2, total_expanded=36
-[19:11:59.718] [PASS] 06_vni_vietnamese_text_decoding_live :: decoded=[HẦM, Ram dốc, P. KỸ THUẬT, FLOOR 2 PLAN]
-[19:11:59.732] [PASS] 07_list_layouts_and_viewports_live :: layouts=4, A101_FLOOR viewports=2
-[19:11:59.745] [PASS] 08_qa_poly_dup_5mm_tilt_nonzero_z_and_clean_gaps_live :: dups=2, misalignments=2, non_zero_z=1, open_gaps=0
-[19:11:59.752] [PASS] 09_snapshot_cache_hit_live :: cold=7.4ms -> cached=1.6ms
-[19:11:59.763] [PASS] 10_detect_drawing_clusters_live :: main_clusters=3, outliers=1, ignored_unbounded=
-[19:11:59.801] [PASS] 11_offset_side_inward_outward_live :: inward=8860mm, outward=9740mm
-[19:11:59.871] [PASS] 12_modify_closed_and_text_with_rollback_live :: after=(closed=True, text='FLOOR 2 (UPDATED)') -> rolled_back=(closed=False, text='FLOOR 2 PLAN')
-[19:11:59.899] [PASS] 13_save_drawing_guard_and_safe_copy_live :: overwrite_blocked=True, copy_bytes=35118
-[19:11:59.900] 
-[19:11:59.900] === SUMMARY: 13 / 13 SANDBOXED LIVE v0.2.2 TESTS PASSED ===
+﻿[20:41:41.627] =====================================================================
+[20:41:41.641] MCP_AutoCAD v0.2.2 Sandboxed Live Hardening Suite (NO --mock)
+[20:41:41.645] Timestamp        : 2026-12-27T20:41:41.6430090+07:00
+[20:41:41.646] Git Commit SHA   : ba447be3a300bc1fa9369269d99400e98b7dc44b7338bc9d3db5bad7a690850d
+[20:41:41.647] AutoCAD Version  : R25.1.164.0.0
+[20:41:41.648] Server SHA-256   : DBB5150CD12F358139E4313FC3B668B2B7CB4D370E56FCB677338B5C5FE2A56C
+[20:41:41.648] Bridge SHA-256   : C4EEA59C98F255008698F543A4F5C44DC1122DC123A421A5915054FFD65E1368
+[20:41:41.650] =====================================================================
+[20:41:41.675] Launching isolated AutoCAD sandbox #1 on pipe 'kts-autocad-mcp-v022-s1-7cc00649'...
+[20:41:59.462] [PASS] 01_28_mcp_tools_registered :: tools=28
+[20:41:59.481] [PASS] 02_bridge_v022_live :: bridge=0.2.2, acad=25.1.0.0
+[20:41:59.535] [PASS] 03_table_classified_with_cells_live :: handle=25A, rows=3, cols=3
+[20:41:59.551] [PASS] 04_ellipse_solid_leader_extraction_live :: ellipse=1, solid=1, leader=1
+[20:41:59.650] [PASS] 05_multi_instance_nested_block_paths_0_90_180_live :: instances=3, unique_handles=3, paths=[27D/279, 27D/27A, 27D/27B], shared_leaf=275, rot_0_90_180=(True,True,True), rtree_inst2_hit=True
+[20:41:59.677] [PASS] 06_ellipse_narrow_phase_and_accuracy_tiers_live :: miss_above_minor=0, hit_rim_acc=approximate, dist_to_top=600.0mm (expected 600mm), blk_unsupported=True, excluded_by_exact_only=True
+[20:41:59.685] [PASS] 07_vni_vietnamese_text_decoding_live :: decoded=[HẦM, Ram dốc, P. KỸ THUẬT, FLOOR 2 PLAN]
+[20:41:59.699] [PASS] 08_list_layouts_and_viewports_live :: layouts=4, A101_FLOOR viewports=2
+[20:41:59.704] [PASS] 09_qa_poly_dup_5mm_tilt_nonzero_z_and_clean_gaps_live :: dups=2, misalignments=2, non_zero_z=1, open_gaps=0
+[20:41:59.708] [PASS] 10_snapshot_cache_hit_live :: cold=1.3ms -> cached=1.3ms
+[20:41:59.720] [PASS] 11_detect_drawing_clusters_live :: main_clusters=3, outliers=2
+[20:41:59.749] [PASS] 12_offset_side_inward_outward_live :: inward=8860mm, outward=9740mm
+[20:41:59.913] [PASS] 13_modify_closed_and_text_with_rollback_live :: after=(closed=True, text='FLOOR 2 (UPDATED)') -> rolled_back=(closed=False, text='FLOOR 2 PLAN')
+[20:41:59.956] [PASS] 14_save_drawing_guard_copy_and_source_unchanged_live :: overwrite_blocked=True, copy_bytes=35276, source_sha256_unchanged=True
+[20:42:00.245] Launching fresh AutoCAD sandbox #2 on saved copy (v022_saved_copy.dwg)...
+[20:42:08.781] [PASS] 15_reopen_saved_copy_verify_persisted_content_and_source_integrity_live :: reopened=v022_saved_copy.dwg, persisted_closed=True, persisted_text='SAVED_COPY_VERIFIED', table=1, ellipse=1, source_sha256_still_unchanged=True
+[20:42:08.782] 
+[20:42:08.783] === SUMMARY: 15 / 15 SANDBOXED LIVE v0.2.2 TESTS PASSED ===

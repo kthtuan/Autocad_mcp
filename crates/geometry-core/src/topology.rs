@@ -510,8 +510,11 @@ mod tests {
             is_on_locked_layer: false,
             bounds: compute_bounds(&g),
             geometry: g,
+            source_entity_handle: None,
             parent_block_handle: None,
             parent_block_name: None,
+            block_instance_path: vec![],
+            block_name_path: vec![],
             block_depth: None,
             metadata: BTreeMap::new(),
         }

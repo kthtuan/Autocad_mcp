@@ -4,12 +4,12 @@
 
 use crate::transport::BridgeTransport;
 use geometry_core::{
-    analyze_spatial_quality_with_options, compute_bounds, detect_drawing_clusters, distance_2d,
-    distance_3d, entity_area, entity_intersections_2d, entity_intersects_window_2d_exact,
-    entity_length, extend_line_2d, join_connected_lines_to_polylines, normalize_entity_texts,
-    offset_line_2d, offset_polyline_2d_with_side, point_to_entity_distance_2d_exact,
-    split_line_at_point, trim_line_2d, DrawingClustersReport, OffsetSide, SpatialQualityReport,
-    DEFAULT_EPSILON,
+    analyze_spatial_quality_with_options, check_entity_window_intersection_2d,
+    check_point_to_entity_distance_2d, compute_bounds, detect_drawing_clusters, distance_2d,
+    distance_3d, entity_area, entity_intersections_2d, entity_length, extend_line_2d,
+    join_connected_lines_to_polylines, normalize_entity_texts, offset_line_2d,
+    offset_polyline_2d_with_side, split_line_at_point, trim_line_2d, DrawingClustersReport,
+    GeometryVerificationAccuracy, OffsetSide, SpatialQualityReport, DEFAULT_EPSILON,
 };
 use planner::{
     collect_referenced_handles, verify_execution_state, ExecutionReport, OperationPlan, PlanStatus,
@@ -26,7 +26,7 @@ use project_schema::{
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use spatial_index::{NearestMatch, SpatialEntry, SpatialIndex};
+use spatial_index::{SpatialEntry, SpatialIndex};
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
@@ -72,7 +72,7 @@ pub struct MeasureGeometryResult {
     pub intersections: Vec<EntityIntersectionPair>,
 }
 
-/// Window query match distinguishing 2D AABB broad-phase from narrow-phase exact geometry intersection.
+/// Window query match distinguishing 2D AABB broad-phase from narrow-phase geometry verification.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct SpatialWindowMatch {
     pub handle: String,
@@ -81,12 +81,14 @@ pub struct SpatialWindowMatch {
     pub bounds: BoundingBox3D,
     /// Always true for R-tree candidates whose 2D XY bounding box intersected the query window.
     pub bbox_intersects: bool,
-    /// Narrow-phase exact 2D XY geometric intersection (`None` for opaque entities like Hatch/Dimension).
+    /// Narrow-phase 2D XY geometric intersection (`None` when `verification_accuracy == "unsupported"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exact_geometry_intersects: Option<bool>,
+    /// Explicit accuracy tier: `"exact"`, `"approximate"`, or `"unsupported"`.
+    pub verification_accuracy: GeometryVerificationAccuracy,
 }
 
-/// K-nearest match carrying both 2D AABB broad-phase distance and narrow-phase exact 2D Euclidean distance.
+/// K-nearest match carrying both 2D AABB broad-phase distance and narrow-phase 2D Euclidean distance.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct SpatialNearestMatch {
     pub handle: String,
@@ -94,11 +96,14 @@ pub struct SpatialNearestMatch {
     pub layer: String,
     pub bounds: BoundingBox3D,
     pub bbox_distance: f64,
+    /// Narrow-phase 2D Euclidean distance (`None` when `verification_accuracy == "unsupported"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exact_distance: Option<f64>,
+    /// Explicit accuracy tier: `"exact"`, `"approximate"`, or `"unsupported"`.
+    pub verification_accuracy: GeometryVerificationAccuracy,
 }
 
-/// Result of `spatial_query` (2D XY R-tree broad-phase + narrow-phase exact geometry verification).
+/// Result of `spatial_query` (2D XY R-tree broad-phase + narrow-phase geometry verification).
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct SpatialQueryResult {
     pub drawing_token: String,
@@ -106,7 +111,14 @@ pub struct SpatialQueryResult {
     pub index_dimensions: String,
     pub indexed_entity_count: usize,
     pub broad_phase_window_count: usize,
+    /// Count of window hits confirmed with `verification_accuracy == "exact"`.
     pub exact_window_match_count: usize,
+    /// Count of window hits confirmed with `verification_accuracy == "approximate"` (e.g., Ellipse, Spline, Text).
+    #[serde(default)]
+    pub approximate_window_match_count: usize,
+    /// Count of broad-phase window candidates whose entity type is `"unsupported"` by narrow-phase (e.g., BlockReference, Hatch).
+    #[serde(default)]
+    pub unsupported_window_match_count: usize,
     pub rtree_build_ms: f64,
     pub rtree_query_ms: f64,
     pub narrow_phase_ms: f64,
@@ -1093,28 +1105,38 @@ impl AutoCadMcpService {
         } else {
             vec![]
         };
-        let k_clamped = nearest_k.clamp(1, 200);
-        // Oversample broad-phase candidates (4x) so narrow-phase re-ranking finds exact K nearest
-        let broad_nearest: Vec<NearestMatch> = if let Some(pt) = nearest_point {
-            rtree.query_nearest(pt.x, pt.y, (k_clamped * 4).min(500))
-        } else {
-            vec![]
-        };
         let rtree_query_ms = t_query.elapsed().as_secs_f64() * 1000.0;
 
         let t_narrow = Instant::now();
         let broad_phase_window_count = broad_window.len();
         let mut window_matches = Vec::with_capacity(broad_window.len());
         let mut exact_window_match_count = 0usize;
+        let mut approximate_window_match_count = 0usize;
+        let mut unsupported_window_match_count = 0usize;
         if let Some(w) = window {
             for entry in broad_window {
-                let exact = by_handle
+                let check = by_handle
                     .get(&entry.handle)
-                    .and_then(|e| entity_intersects_window_2d_exact(&e.geometry, &w));
-                if exact == Some(true) {
-                    exact_window_match_count += 1;
+                    .map(|e| check_entity_window_intersection_2d(&e.geometry, &w))
+                    .unwrap_or(geometry_core::WindowIntersectionCheck {
+                        intersects: None,
+                        accuracy: GeometryVerificationAccuracy::Unsupported,
+                    });
+                match (check.accuracy, check.intersects) {
+                    (GeometryVerificationAccuracy::Exact, Some(true)) => {
+                        exact_window_match_count += 1;
+                    }
+                    (GeometryVerificationAccuracy::Approximate, Some(true)) => {
+                        approximate_window_match_count += 1;
+                    }
+                    (GeometryVerificationAccuracy::Unsupported, _) => {
+                        unsupported_window_match_count += 1;
+                    }
+                    _ => {}
                 }
-                if exact_geometry_only && exact == Some(false) {
+                // When exact_geometry_only=true, reject BOTH confirmed misses (Some(false))
+                // AND unverified/unsupported opaque shells (None).
+                if exact_geometry_only && check.intersects != Some(true) {
                     continue;
                 }
                 window_matches.push(SpatialWindowMatch {
@@ -1123,37 +1145,79 @@ impl AutoCadMcpService {
                     layer: entry.layer,
                     bounds: entry.bounds,
                     bbox_intersects: true,
-                    exact_geometry_intersects: exact,
+                    exact_geometry_intersects: check.intersects,
+                    verification_accuracy: check.accuracy,
                 });
             }
         }
 
-        let mut nearest_matches: Vec<SpatialNearestMatch> = if let Some(pt) = nearest_point {
-            broad_nearest
-                .into_iter()
-                .map(|m| {
-                    let exact_d = by_handle
-                        .get(&m.handle)
-                        .and_then(|e| point_to_entity_distance_2d_exact(pt, &e.geometry));
-                    SpatialNearestMatch {
-                        handle: m.handle,
-                        entity_type: m.entity_type,
-                        layer: m.layer,
-                        bounds: m.bounds,
-                        bbox_distance: m.bbox_distance,
-                        exact_distance: exact_d,
+        // Provably exact branch-and-bound K-nearest using R-tree lower-bound AABB distance ordering.
+        // Because `bbox_distance(pt, e) <= exact_distance(pt, e)` for any valid AABB, we can stop
+        // as soon as we have `k` candidates and the next R-tree entry's `bbox_distance` exceeds
+        // our current k-th best distance.
+        let k_clamped = nearest_k.clamp(1, 200);
+        let mut nearest_matches: Vec<SpatialNearestMatch> = Vec::with_capacity(k_clamped + 1);
+        if let Some(pt) = nearest_point {
+            let mut scanned = 0usize;
+            const MAX_SCAN: usize = 50_000;
+            for (entry, bbox_dist) in rtree.iter_nearest(pt.x, pt.y) {
+                if scanned >= MAX_SCAN {
+                    break;
+                }
+                if nearest_matches.len() >= k_clamped {
+                    let kth_rank = nearest_matches[k_clamped - 1]
+                        .exact_distance
+                        .unwrap_or(nearest_matches[k_clamped - 1].bbox_distance);
+                    if bbox_dist > kth_rank + 1e-9 {
+                        break;
                     }
-                })
-                .collect()
-        } else {
-            vec![]
-        };
-        nearest_matches.sort_by(|a, b| {
-            let da = a.exact_distance.unwrap_or(a.bbox_distance);
-            let db = b.exact_distance.unwrap_or(b.bbox_distance);
-            da.total_cmp(&db)
-        });
-        nearest_matches.truncate(k_clamped);
+                }
+                scanned += 1;
+
+                let dist_check = by_handle
+                    .get(&entry.handle)
+                    .map(|e| check_point_to_entity_distance_2d(pt, &e.geometry))
+                    .unwrap_or(geometry_core::PointDistanceCheck {
+                        distance: None,
+                        accuracy: GeometryVerificationAccuracy::Unsupported,
+                    });
+                if exact_geometry_only
+                    && dist_check.accuracy == GeometryVerificationAccuracy::Unsupported
+                {
+                    continue;
+                }
+
+                nearest_matches.push(SpatialNearestMatch {
+                    handle: entry.handle.clone(),
+                    entity_type: entry.entity_type.clone(),
+                    layer: entry.layer.clone(),
+                    bounds: entry.bounds,
+                    bbox_distance: bbox_dist,
+                    exact_distance: dist_check.distance,
+                    verification_accuracy: dist_check.accuracy,
+                });
+                nearest_matches.sort_by(|a, b| {
+                    let da = a.exact_distance.unwrap_or(a.bbox_distance);
+                    let db = b.exact_distance.unwrap_or(b.bbox_distance);
+                    da.total_cmp(&db).then_with(|| {
+                        let ta = match a.verification_accuracy {
+                            GeometryVerificationAccuracy::Exact => 0,
+                            GeometryVerificationAccuracy::Approximate => 1,
+                            GeometryVerificationAccuracy::Unsupported => 2,
+                        };
+                        let tb = match b.verification_accuracy {
+                            GeometryVerificationAccuracy::Exact => 0,
+                            GeometryVerificationAccuracy::Approximate => 1,
+                            GeometryVerificationAccuracy::Unsupported => 2,
+                        };
+                        ta.cmp(&tb)
+                    })
+                });
+                if nearest_matches.len() > k_clamped {
+                    nearest_matches.truncate(k_clamped);
+                }
+            }
+        }
         let narrow_phase_ms = t_narrow.elapsed().as_secs_f64() * 1000.0;
 
         Ok(SpatialQueryResult {
@@ -1162,6 +1226,8 @@ impl AutoCadMcpService {
             indexed_entity_count: rtree.len(),
             broad_phase_window_count,
             exact_window_match_count,
+            approximate_window_match_count,
+            unsupported_window_match_count,
             rtree_build_ms,
             rtree_query_ms,
             narrow_phase_ms,

@@ -35,7 +35,7 @@ Query entities in Model Space or Paper Space with cursor pagination, filtering, 
   - `layers?`: `string[]`
   - `window?`: `{ min: Point3D, max: Point3D }` (2D bounding-box intersection)
   - `space?`: `"model_space" | "paper_space"`
-  - `expand_blocks?`: `boolean` (default `false` — when `true`, recursively expands `BlockReference` geometry transformed into WCS with `parent_block_handle`, `parent_block_name`, and `block_depth`)
+  - `expand_blocks?`: `boolean` (default `false` — when `true`, recursively expands `BlockReference` geometry transformed into WCS with unique composite `handle` `"<outer_ref>/<inner_ref>:<leaf>"`, `source_entity_handle`, `block_instance_path`, `block_name_path`, `parent_block_handle`, `parent_block_name`, and `block_depth`)
   - `max_block_depth?`: `number` (`1..=5`, default `3`, only used when `expand_blocks=true`)
   - `limit?`: `number` (default `200`, max `5000`)
   - `offset?`: `number` (default `0`)
@@ -141,11 +141,15 @@ Every direct mutation tool internally runs the full `Inspect -> Validate -> Plan
 - **Parameters:** `layers?: string[]`, `window?: BoundingBox3D`, `snap_tolerance?: number` (default `0.01`), `max_gap_distance?: number` (default `50.0`), `same_layer_gaps_only?: boolean` (default `true`), `expand_blocks?: boolean` (default `false`), `max_block_depth?: number` (default `3`), `max_entities?: number` (default `20000`)
 
 ### 22. `spatial_query`
-- Execute **2D XY planar** R-tree (`spatial-index`) broad-phase queries followed by **exact 2D narrow-phase geometry verification** (`geometry-core`) against live AutoCAD entities (backed by the revision-coherent snapshot cache).
+- Execute **2D XY planar** R-tree (`spatial-index`) broad-phase queries followed by **narrow-phase 2D geometry verification** (`geometry-core`) and **provably exact branch-and-bound K-nearest** search against live AutoCAD entities (backed by the revision-coherent snapshot cache).
 - **2D Scope Note:** Indexing, window intersection, and nearest-neighbor distances operate strictly in the **2D XY plane** (`index_dimensions: "2d_xy"`). Z elevation is ignored and exact 3D spatial queries are **not** claimed.
-- **Note on `BlockReference` Narrow-Phase:** When a `BlockReference` insertion point lies outside the query window while its AABB intersects the window, narrow-phase returns `exact_geometry_intersects: null` (indeterminate without block expansion) instead of a false-negative `false`. Pass `expand_blocks: true` to verify exact nested geometry.
+- **Explicit 3-Tier Accuracy (`verification_accuracy`):**
+  - `"exact"`: Analytical 2D math (`Line`, `Polyline` incl. bulge arcs, `Circle`, analytical `Arc`, `Leader`, filled `Solid`).
+  - `"approximate"`: High-resolution curve tessellation (`Ellipse` honoring `major_axis`/`radius_ratio`/`start..end`, `Spline`) or anchor checks (`Text`/`MText`, `MLeader`).
+  - `"unsupported"`: Opaque/composite shells (`BlockReference`, `Table`, `Hatch`, `Dimension`, `Generic`) returning `exact_geometry_intersects: null` / `exact_distance: null`. Pass `expand_blocks: true` to inspect nested block geometry directly.
+- **Strict `exact_geometry_only: true`:** Filters out BOTH confirmed misses (`false`) AND `unsupported` (`null`) entities for both window and nearest queries.
 - **Parameters:** `layers?: string[]`, `window?: BoundingBox3D`, `nearest_point?: Point3D`, `nearest_k?: number` (default `10`), `exact_geometry_only?: boolean` (default `false`), `expand_blocks?: boolean` (default `false`), `max_block_depth?: number` (default `3`), `max_entities?: number` (default `20000`)
-- **Returns:** `index_dimensions: "2d_xy"`, `broad_phase_window_count`, `exact_window_match_count`, `rtree_build_ms`, `rtree_query_ms`, `narrow_phase_ms`, `window_matches[]` (`bbox_intersects`, `exact_geometry_intersects`), `nearest_matches[]` (`bbox_distance`, `exact_distance`).
+- **Returns:** `index_dimensions: "2d_xy"`, `broad_phase_window_count`, `exact_window_match_count`, `approximate_window_match_count`, `unsupported_window_match_count`, `rtree_build_ms`, `rtree_query_ms`, `narrow_phase_ms`, `window_matches[]` (`bbox_intersects`, `exact_geometry_intersects`, `verification_accuracy`), `nearest_matches[]` (`bbox_distance`, `exact_distance`, `verification_accuracy`).
 
 ### 23. `detect_drawing_clusters`
 - Segment multi-sheet / multi-floor Model Space drawings into spatially connected floor-plan clusters using R-tree proximity grouping while filtering out infinite `XLINE`s and isolating stray far-away outliers (`is_likely_outlier: true`), returning each cluster's bounding window, entity count, and decoded title labels.
