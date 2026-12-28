@@ -736,7 +736,7 @@ mod tests {
 
     #[test]
     fn swing_door_adjacent_to_side_wall_seals_wc_threshold_separating_room_and_wc() {
-        // Exact reproduction of MR.TUAN Q.2 Lầu 1 WC03 adjoining bedroom:
+        // Exact reproduction of Corpus-B Level 1 WC03 adjoining bedroom:
         // Outer shell: X=[0..4800], Y=[0..4000]
         // WC alcove at top-right: X=[3200..4800], Y=[1300..4000]
         // Vertical left WC wall at X=3200, Y=[1300..4000]
