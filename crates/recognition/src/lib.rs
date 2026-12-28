@@ -823,4 +823,222 @@ mod tests {
         assert!((areas[0] - 4.32).abs() < 0.45, "WC area should be ~4.32 m², got {}", areas[0]);
         assert!((areas[1] - 14.88).abs() < 0.65, "Bedroom area should be ~14.88 m², got {}", areas[1]);
     }
+
+    #[test]
+    fn exported_true_l_shaped_boundary_polygon_matches_reported_area_and_perimeter() {
+        // L-shaped room: 4000x4000 minus 1800x1800 top-right cutout -> true clear area ~12.76 m² (NOT 16.0 m² bbox!)
+        let l_wall = make_poly(
+            "WL",
+            "NETCAT",
+            &[
+                (0.0, 0.0),
+                (4000.0, 0.0),
+                (4000.0, 2200.0),
+                (2200.0, 2200.0),
+                (2200.0, 4000.0),
+                (0.0, 4000.0),
+            ],
+            true,
+        );
+        let rep = recognize_plan(&[l_wall.clone()], &[l_wall], &RecognitionOptions::default(), false, vec![]);
+        assert_eq!(rep.spaces.len(), 1);
+        let sp = &rep.spaces[0];
+        // True L-shape MUST have >= 6 vertices (never a 4-corner bounding box rectangle!)
+        assert!(
+            sp.boundary_polygon.len() >= 6,
+            "expected true L-shaped polygon (>=6 verts), got {} verts",
+            sp.boundary_polygon.len()
+        );
+        // Verify exact shoelace area consistency against reported area_m2 and polygon_area_m2!
+        let mut net_shoelace = crate::spaces::polygon_signed_area_m2(&sp.boundary_polygon);
+        for hole in &sp.boundary_holes {
+            net_shoelace += crate::spaces::polygon_signed_area_m2(hole);
+        }
+        assert!(
+            (sp.area_m2 - net_shoelace).abs() <= 0.011,
+            "reported area_m2 ({}) must match exact polygon shoelace ({})",
+            sp.area_m2,
+            net_shoelace
+        );
+        assert!(
+            (sp.polygon_area_m2 - net_shoelace).abs() <= 0.001,
+            "polygon_area_m2 ({}) must match shoelace ({})",
+            sp.polygon_area_m2,
+            net_shoelace
+        );
+        let mut total_perim = crate::spaces::polygon_perimeter_m(&sp.boundary_polygon);
+        for hole in &sp.boundary_holes {
+            total_perim += crate::spaces::polygon_perimeter_m(hole);
+        }
+        assert!(
+            (sp.perimeter_m - total_perim).abs() <= 0.02,
+            "reported perimeter_m ({}) must match polygon perimeter ({})",
+            sp.perimeter_m,
+            total_perim
+        );
+        // Must be strictly less than bounding box area (16 m²) and close to true L-shape (~12.4 m²)
+        assert!(sp.area_m2 > 11.5 && sp.area_m2 < 13.5, "got {}", sp.area_m2);
+    }
+
+    #[test]
+    fn clamped_open_wall_never_claims_direct_measurement_while_closed_wall_does() {
+        // 1. Open single cut-wall polyline (thickness clamped to 100..300 mm -> MUST be HeuristicEstimate!)
+        let open_w = make_poly("W_OPEN", "NETCAT", &[(0.0, 0.0), (3000.0, 0.0)], false);
+        // 2. Closed rectangular cut-wall strip 3000x200 mm -> analytical t=200 mm -> DirectMeasurement!
+        let closed_w = make_poly(
+            "W_CLOSED",
+            "NETCAT",
+            &[(0.0, 1000.0), (3000.0, 1000.0), (3000.0, 1200.0), (0.0, 1200.0)],
+            true,
+        );
+        let top = vec![open_w.clone(), closed_w.clone()];
+        let rep = recognize_plan(&top, &top, &RecognitionOptions::default(), false, vec![]);
+        let w_o = rep.walls.iter().find(|w| w.provenance.handle == "W_OPEN").expect("open wall");
+        let w_c = rep.walls.iter().find(|w| w.provenance.handle == "W_CLOSED").expect("closed wall");
+        assert_eq!(w_o.measurement_kind, MeasurementKind::HeuristicEstimate, "clamped open wall must NOT be DirectMeasurement");
+        assert_eq!(w_c.measurement_kind, MeasurementKind::DirectMeasurement, "closed wall polygon should be DirectMeasurement");
+    }
+
+    #[test]
+    fn blind_mode_flags_merged_kitchen_plus_staircase_without_any_room_names() {
+        // Room (6000x4000) containing BOTH geometric Cooktop (burner circles) AND geometric ModelSpace Staircase (6 parallel treads)
+        // with blind_mode=true, strip_block_names=true -> MUST flag `vung_gop_can_kiem_tra` with ZERO text!
+        let outer = make_poly(
+            "W0",
+            "NETCAT",
+            &[(0.0, 0.0), (6000.0, 0.0), (6000.0, 4000.0), (0.0, 4000.0)],
+            true,
+        );
+        let mut top = vec![outer.clone()];
+        let mut exp = vec![outer];
+        // 7 parallel staircase treads (1000 mm long, spaced 250 mm) inside right half of room
+        for i in 0..7 {
+            let y = 1000.0 + (i as f64) * 250.0;
+            let t = CadEntity {
+                handle: format!("TR{i}"),
+                persistent_id: None,
+                kts_object_id: None,
+                entity_type: EntityKind::Line,
+                layer: "NCUA".into(),
+                color_index: None,
+                linetype: None,
+                lineweight: None,
+                space: DrawingSpace::ModelSpace,
+                is_from_xref: false,
+                is_on_locked_layer: false,
+                bounds: Some(project_schema::BoundingBox3D {
+                    min: Point3D::xy(4200.0, y),
+                    max: Point3D::xy(5200.0, y),
+                }),
+                geometry: EntityGeometry::Line {
+                    start: Point3D::xy(4200.0, y),
+                    end: Point3D::xy(5200.0, y),
+                },
+                source_entity_handle: None,
+                parent_block_handle: None,
+                parent_block_name: None,
+                block_instance_path: vec![],
+                block_name_path: vec![],
+                block_depth: None,
+                metadata: BTreeMap::new(),
+            };
+            top.push(t.clone());
+            exp.push(t);
+        }
+        // Anonymous cooktop block on left half (2 burner circles r=90 mm)
+        let cooktop = CadEntity {
+            handle: "CK1".into(),
+            persistent_id: None,
+            kts_object_id: None,
+            entity_type: EntityKind::BlockReference,
+            layer: "FURNITURE".into(),
+            color_index: None,
+            linetype: None,
+            lineweight: None,
+            space: DrawingSpace::ModelSpace,
+            is_from_xref: false,
+            is_on_locked_layer: false,
+            bounds: Some(project_schema::BoundingBox3D {
+                min: Point3D::xy(600.0, 3200.0),
+                max: Point3D::xy(1350.0, 3650.0),
+            }),
+            geometry: EntityGeometry::BlockReference {
+                block_name: "*U99".into(),
+                insertion: Point3D::xy(975.0, 3425.0),
+                scale: Point3D::new(1.0, 1.0, 1.0),
+                rotation_rad: 0.0,
+                attributes: BTreeMap::new(),
+            },
+            source_entity_handle: None,
+            parent_block_handle: None,
+            parent_block_name: None,
+            block_instance_path: vec![],
+            block_name_path: vec![],
+            block_depth: None,
+            metadata: BTreeMap::new(),
+        };
+        top.push(cooktop);
+        let mut ck_frame = make_poly(
+            "CK1:P0",
+            "FURNITURE",
+            &[(600.0, 3200.0), (1350.0, 3200.0), (1350.0, 3650.0), (600.0, 3650.0)],
+            true,
+        );
+        ck_frame.parent_block_handle = Some("CK1".into());
+        ck_frame.parent_block_name = Some("*U99".into());
+        ck_frame.block_instance_path = vec!["CK1".into()];
+        ck_frame.block_name_path = vec!["*U99".into()];
+        ck_frame.block_depth = Some(1);
+        exp.push(ck_frame);
+        for (idx, cx) in [800.0_f64, 1150.0_f64].into_iter().enumerate() {
+            exp.push(CadEntity {
+                handle: format!("CK1:C{idx}"),
+                persistent_id: None,
+                kts_object_id: None,
+                entity_type: EntityKind::Circle,
+                layer: "FURNITURE".into(),
+                color_index: None,
+                linetype: None,
+                lineweight: None,
+                space: DrawingSpace::ModelSpace,
+                is_from_xref: false,
+                is_on_locked_layer: false,
+                bounds: Some(project_schema::BoundingBox3D {
+                    min: Point3D::xy(cx - 90.0, 3335.0),
+                    max: Point3D::xy(cx + 90.0, 3515.0),
+                }),
+                geometry: EntityGeometry::Circle {
+                    center: Point3D::xy(cx, 3425.0),
+                    radius: 90.0,
+                    normal: Point3D::new(0.0, 0.0, 1.0),
+                },
+                source_entity_handle: Some(format!("C{idx}")),
+                parent_block_handle: Some("CK1".into()),
+                parent_block_name: Some("*U99".into()),
+                block_instance_path: vec!["CK1".into()],
+                block_name_path: vec!["*U99".into()],
+                block_depth: Some(1),
+                metadata: BTreeMap::new(),
+            });
+        }
+        let rep = recognize_plan(
+            &top,
+            &exp,
+            &RecognitionOptions {
+                blind_mode: true,
+                strip_block_names: true,
+                ..Default::default()
+            },
+            false,
+            vec![],
+        );
+        assert_eq!(rep.spaces.len(), 1);
+        assert_eq!(
+            rep.spaces[0].space_category,
+            SpaceCategory::MergedNeedsReview,
+            "Kitchen + Staircase must trigger blind merge conflict warning without any text!"
+        );
+        assert_eq!(rep.spaces[0].proposed_function_code, "vung_gop_can_kiem_tra");
+        assert!(rep.spaces[0].existing_name.is_none());
+    }
 }

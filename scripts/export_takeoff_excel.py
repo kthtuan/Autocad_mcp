@@ -270,6 +270,7 @@ def space_category_vi(sc: str) -> str:
 def measurement_kind_vi(mk: str) -> str:
     return {
         "direct_measurement": "Đo trực tiếp",
+        "heuristic_estimate": "Ước lượng (suy đoán / giới hạn ngưỡng)",
         "grid_estimate": "Ước lượng (lưới 25mm)",
         "open_boundary_estimate": "Ước lượng (ranh mở)",
     }.get(mk, "Ước lượng (lưới 25mm)")
@@ -405,6 +406,9 @@ def build_takeoff_sheets(payload: dict, meta: dict):
         if conflicts:
             ev_list.insert(0, "XUNG ĐỘT: " + " vs ".join(conflicts))
 
+        poly_pts = sp.get("boundary_polygon") or []
+        poly_a = sp.get("polygon_area_m2")
+        poly_note = f"{boundary_kind_vi(bk)} ({len(poly_pts)} đỉnh, DT polygon={poly_a:.2f} m²)" if poly_a is not None else boundary_kind_vi(bk)
         row_cells = [
             Cell.text(floor_label, 0),
             Cell.text(option_label, 0),
@@ -418,7 +422,7 @@ def build_takeoff_sheets(payload: dict, meta: dict):
             Cell.num(conf, 3),
             Cell.text(status, st_style),
             Cell.formula_text(elig_formula, "", 10),
-            Cell.text(boundary_kind_vi(bk), 0),
+            Cell.text(poly_note, 0),
             Cell.text("; ".join(ev_list), 0),
             Cell.text("; ".join(sp.get("uncertainties") or []), 0),
             Cell.text(", ".join(sp.get("source_handles") or []), 0),
@@ -766,15 +770,29 @@ def build_takeoff_sheets(payload: dict, meta: dict):
 
     th_end = max(th_start, cur_r - 1)
     if cur_r > th_start:
-        # Subtotal 1: 2D directly measured walls (separate m and m²)
+        # Subtotal 1a: 2D directly measured walls (ONLY walls with E="Đo trực tiếp" — excludes clamped/open heuristic walls!)
+        wall_len_direct = sum(round(float(w.get("length_mm", 0.0)) / 1000.0, 3) for w in walls if w.get("measurement_kind", "direct_measurement") == "direct_measurement")
+        wall_fp_direct = sum(round(float(w.get("footprint_area_m2", 0.0)), 3) for w in walls if w.get("measurement_kind", "direct_measurement") == "direct_measurement")
+        wall_len_heur = sum(round(float(w.get("length_mm", 0.0)) / 1000.0, 3) for w in walls if w.get("measurement_kind", "direct_measurement") != "direct_measurement")
+        wall_fp_heur = sum(round(float(w.get("footprint_area_m2", 0.0)), 3) for w in walls if w.get("measurement_kind", "direct_measurement") != "direct_measurement")
         th_rows.append([
             Cell.text("TỔNG ĐO TRỰC TIẾP 2D THAM KHẢO — Tường cắt (Chiều dài: m | DT mặt bằng: m²)", 5), Cell.blank(5), Cell.blank(5), Cell.blank(5),
             Cell.text("Đo trực tiếp", 5),
-            Cell.formula_num(f'SUMIFS(F{th_start}:F{th_end},D{th_start}:D{th_end},"Tường cắt 2D",E{th_start}:E{th_end},"Đo trực tiếp")', round(wall_len_sum, 3), 6),
+            Cell.formula_num(f'SUMIFS(F{th_start}:F{th_end},D{th_start}:D{th_end},"Tường cắt 2D",E{th_start}:E{th_end},"Đo trực tiếp")', round(wall_len_direct, 3), 6),
             Cell.blank(5),
-            Cell.formula_num(f'SUMIFS(H{th_start}:H{th_end},D{th_start}:D{th_end},"Tường cắt 2D",E{th_start}:E{th_end},"Đo trực tiếp")', round(wall_fp_sum, 3), 6),
-            Cell.blank(5), Cell.blank(5), Cell.blank(5), Cell.blank(5), Cell.text("Chỉ tổng hợp đại lượng 2D đo trực tiếp (tách riêng theo cột)", 5),
+            Cell.formula_num(f'SUMIFS(H{th_start}:H{th_end},D{th_start}:D{th_end},"Tường cắt 2D",E{th_start}:E{th_end},"Đo trực tiếp")', round(wall_fp_direct, 3), 6),
+            Cell.blank(5), Cell.blank(5), Cell.blank(5), Cell.blank(5), Cell.text("Chỉ tổng hợp tường đa giác kín / cặp nét song song đo trực tiếp", 5),
             Cell.text("m | m²", 5), Cell.blank(5), Cell.text("Tham khảo 2D — chưa phải KL 3D", 8), Cell.blank(5), Cell.blank(5),
+        ])
+        # Subtotal 1b: Heuristic/clamped open walls separated cleanly from DirectMeasurement!
+        th_rows.append([
+            Cell.text("TỔNG ƯỚC LƯỢNG 2D (TƯỜNG HỞ / GIỚI HẠN NGƯỠNG BỀ DÀY — KHÔNG GỘP ĐO TRỰC TIẾP)", 8), Cell.blank(8), Cell.blank(8), Cell.blank(8),
+            Cell.text("Ước lượng*", 8),
+            Cell.formula_num(f'SUMIFS(F{th_start}:F{th_end},D{th_start}:D{th_end},"Tường cắt 2D",E{th_start}:E{th_end},"Ước lượng*")', round(wall_len_heur, 3), 6),
+            Cell.blank(8),
+            Cell.formula_num(f'SUMIFS(H{th_start}:H{th_end},D{th_start}:D{th_end},"Tường cắt 2D",E{th_start}:E{th_end},"Ước lượng*")', round(wall_fp_heur, 3), 6),
+            Cell.blank(8), Cell.blank(8), Cell.blank(8), Cell.blank(8), Cell.text("Tách riêng khỏi Đo trực tiếp & loại trừ khỏi KL xác nhận", 8),
+            Cell.text("m | m²", 8), Cell.blank(8), Cell.text("Ước lượng suy đoán / giới hạn ngưỡng", 8), Cell.blank(8), Cell.blank(8),
         ])
         # Subtotal 2: Eligible Wall Volume (m³ ONLY!)
         th_rows.append([

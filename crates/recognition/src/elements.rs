@@ -144,7 +144,21 @@ struct OrientedBox2D {
     centerline: (Point3D, Point3D),
 }
 
+fn is_annotation_geometry(geom: &EntityGeometry) -> bool {
+    matches!(
+        geom,
+        EntityGeometry::Text { .. }
+            | EntityGeometry::MLeader { .. }
+            | EntityGeometry::Leader { .. }
+            | EntityGeometry::Dimension { .. }
+            | EntityGeometry::Table { .. }
+    )
+}
+
 fn collect_geometry_sample_points_mm(ent: &CadEntity, to_mm: f64, pts: &mut Vec<(f64, f64)>) {
+    if is_annotation_geometry(&ent.geometry) {
+        return; // Never let text callouts inside a block (e.g. "1060 x 3") distort physical OBB or Pass A vs Pass B bounds!
+    }
     match &ent.geometry {
         EntityGeometry::Line { start, end } => {
             pts.push((start.x * to_mm, start.y * to_mm));
@@ -588,6 +602,9 @@ fn children_union_bounds_mm(children: &[&CadEntity], to_mm: f64) -> Option<Bound
     let mut max_y = f64::NEG_INFINITY;
     let mut max_z = f64::NEG_INFINITY;
     for ch in children {
+        if is_annotation_geometry(&ch.geometry) {
+            continue; // Physical bounds only — guarantees Pass A and Pass B produce identical physical geometry!
+        }
         if let Some(b) = entity_bounds_mm(ch, to_mm) {
             min_x = min_x.min(b.min.x);
             min_y = min_y.min(b.min.y);
@@ -904,6 +921,11 @@ pub fn extract_elements(
                         && !is_greenery_layer(&ent.layer);
                     if is_col_geom {
                         col_idx += 1;
+                        let col_meas = if use_obb && prof.closed_rect_count >= 1 {
+                            MeasurementKind::DirectMeasurement
+                        } else {
+                            MeasurementKind::HeuristicEstimate
+                        };
                         out.columns.push(RecognizedColumn {
                             column_id: format!("COL-{col_idx:02}"),
                             center: ctr,
@@ -911,10 +933,10 @@ pub fn extract_elements(
                             width_mm: w,
                             depth_mm: h,
                             area_m2: (w * h) / 1_000_000.0,
-                            measurement_kind: MeasurementKind::DirectMeasurement,
+                            measurement_kind: col_meas,
                             evidence: vec![format!(
-                                "True OBB structural column block {:.0}x{:.0} mm (children={}, solid/hatch={})",
-                                w, h, prof.total_children, prof.solid_or_hatch_count
+                                "Structural column block {:.0}x{:.0} mm (use_obb={}, children={}, closed_rects={})",
+                                w, h, use_obb, prof.total_children, prof.closed_rect_count
                             )],
                             provenance: make_provenance(ent, Some(block_name.clone())),
                             confidence: 0.90,
@@ -1023,6 +1045,17 @@ pub fn extract_elements(
                         if unc.is_empty() {
                             unc.push("Thiếu chiều cao cửa (không thể hiện trên mặt bằng 2D).".into());
                         }
+                        // Strict MeasurementKind: ONLY DirectMeasurement when true OBB from physical child geometry
+                        // was used AND width was not substituted/inferred from an arc-radius fallback or AABB!
+                        let open_meas = if use_obb && (open_w - max_s).abs() <= 2.0 {
+                            MeasurementKind::DirectMeasurement
+                        } else {
+                            unc.push(
+                                "Kích thước rộng ô cửa suy đoán từ AABB hoặc bán kính cung mở (không phải đo trực tiếp OBB khung cửa)."
+                                    .into(),
+                            );
+                            MeasurementKind::HeuristicEstimate
+                        };
                         out.openings.push(RecognizedOpening {
                             opening_id: format!("OP-{open_idx:02}"),
                             opening_kind: kind,
@@ -1030,7 +1063,7 @@ pub fn extract_elements(
                             bounds: bb,
                             width_mm: open_w,
                             depth_mm: open_d,
-                            measurement_kind: MeasurementKind::DirectMeasurement,
+                            measurement_kind: open_meas,
                             closure_line: if is_rotated
                                 && matches!(
                                     kind,
@@ -1140,25 +1173,54 @@ pub fn extract_elements(
                     }
                     if is_cut_wall_layer(&ent.layer) {
                         // Compute wall takeoff item using TRUE centerline/segment length (not diagonal AABB!)
+                        // STRICT MeasurementKind: open polylines or clamped wall thickness MUST be `HeuristicEstimate`, NEVER `DirectMeasurement`!
                         let perim_mm = polyline_true_length_mm(vertices, *closed, to_mm);
                         let area_m2 = entity_area(&ent.geometry)
                             .map(|a| a * to_mm * to_mm / 1_000_000.0)
                             .unwrap_or(0.0);
-                        let (true_len_mm, thick_mm) = if *closed && perim_mm >= 500.0 {
-                            // For a closed wall strip polygon: Area ≈ L * t and Perimeter ≈ 2*(L + t)
-                            // Solve t from t = (P - sqrt(max(0, P^2 - 16*A))) / 4
+                        let (true_len_mm, thick_mm, wall_meas, mut wall_unc) = if *closed && perim_mm >= 500.0 {
                             let area_mm2 = area_m2 * 1_000_000.0;
                             let disc = (perim_mm * perim_mm - 16.0 * area_mm2).max(0.0);
                             let est_t = 0.25 * (perim_mm - disc.sqrt());
-                            let t = if (80.0..=450.0).contains(&est_t) {
-                                est_t
+                            if area_m2 > 0.005 && (80.0..=450.0).contains(&est_t) {
+                                let l = (0.5 * perim_mm - est_t).max(true_long);
+                                (
+                                    l,
+                                    est_t,
+                                    MeasurementKind::DirectMeasurement,
+                                    vec![
+                                        "Thiếu chiều cao tường & quy tắc trừ ô mở — chưa đủ dữ liệu tính khối tích (m³)."
+                                            .into(),
+                                    ],
+                                )
                             } else {
-                                true_short.clamp(100.0, 300.0)
-                            };
-                            let l = (0.5 * perim_mm - t).max(true_long);
-                            (l, t)
+                                let t = true_short.clamp(100.0, 300.0);
+                                let l = (0.5 * perim_mm - t).max(true_long);
+                                (
+                                    l,
+                                    t,
+                                    MeasurementKind::HeuristicEstimate,
+                                    vec![
+                                        "Bề dày tường phải giới hạn ngưỡng (clamp 100–300 mm) do đa giác không đều — không gắn Đo trực tiếp."
+                                            .into(),
+                                        "Thiếu chiều cao tường & quy tắc trừ ô mở — chưa đủ dữ liệu tính khối tích (m³)."
+                                            .into(),
+                                    ],
+                                )
+                            }
                         } else {
-                            (perim_mm.max(true_long), true_short.clamp(100.0, 300.0))
+                            let t = true_short.clamp(100.0, 300.0);
+                            (
+                                perim_mm.max(true_long),
+                                t,
+                                MeasurementKind::HeuristicEstimate,
+                                vec![
+                                    "Polyline tường hở (closed=false): bề dày suy đoán/giới hạn ngưỡng (100–300 mm) và diện tích mặt bằng ước lượng — không gắn Đo trực tiếp."
+                                        .into(),
+                                    "Thiếu chiều cao tường & quy tắc trừ ô mở — chưa đủ dữ liệu tính khối tích (m³)."
+                                        .into(),
+                                ],
+                            )
                         };
                         if true_len_mm >= 250.0 {
                             wall_idx += 1;
@@ -1167,24 +1229,24 @@ pub fn extract_elements(
                                 bounds: bb,
                                 length_mm: true_len_mm,
                                 thickness_mm: thick_mm,
-                                footprint_area_m2: if area_m2 > 0.005 {
+                                footprint_area_m2: if *closed && area_m2 > 0.005 {
                                     area_m2
                                 } else {
                                     (true_len_mm * thick_mm) / 1_000_000.0
                                 },
-                                measurement_kind: MeasurementKind::DirectMeasurement,
+                                measurement_kind: wall_meas,
                                 height_mm: None,
                                 volume_m3: None,
                                 evidence: vec![format!(
-                                    "Cut-wall polyline on '{}' (true_len={:.0} mm, thick={:.0} mm, closed={}, verts={})",
-                                    ent.layer, true_len_mm, thick_mm, closed, vertices.len()
+                                    "Cut-wall polyline on '{}' (len={:.0} mm, thick={:.0} mm, closed={}, meas={:?}, verts={})",
+                                    ent.layer, true_len_mm, thick_mm, closed, wall_meas, vertices.len()
                                 )],
                                 provenance: make_provenance(ent, None),
-                                confidence: 0.86,
-                                uncertainties: vec![
-                                    "Thiếu chiều cao tường & quy tắc trừ ô mở — chưa đủ dữ liệu tính khối tích (m³)."
-                                        .into(),
-                                ],
+                                confidence: if wall_meas == MeasurementKind::DirectMeasurement { 0.88 } else { 0.72 },
+                                uncertainties: {
+                                    wall_unc.shrink_to_fit();
+                                    wall_unc
+                                },
                             });
                         }
                     } else if is_furniture_or_fixture_layer(&ent.layer) {
@@ -1604,12 +1666,12 @@ fn classify_block_fixture(
         ));
     }
 
-    // 8. Bed (Single/Double/Queen/King OR Master Bed + Nightstands — strict Bed-vs-Door separation!)
+    // 8. Bed (Single/Double/Queen/King OR Master Bed + Nightstands ~2200..3350 square-ish footprint — strict Bed-vs-Door separation!)
     let is_door_named = !anon && (u.contains("CUA") || u.contains("DOOR") || u.contains("SLID") || u.contains("TRUOT"));
     let is_standard_bed_size = (1100.0..=2350.0).contains(&min_s) && (1750.0..=2550.0).contains(&max_s);
     let is_master_bed_unit_size = (1950.0..=3200.0).contains(&min_s)
-        && (2100.0..=3300.0).contains(&max_s)
-        && prof.total_children <= 35
+        && (2100.0..=3350.0).contains(&max_s)
+        && aspect <= 1.38
         && prof.chair_rect_count < 4;
     if !is_door_named
         && !u.contains("BANAN")
@@ -1625,7 +1687,7 @@ fn classify_block_fixture(
                     && prof.chair_rect_count < 4)))
             || (is_master_bed_unit_size
                 && is_furniture_or_fixture_layer(layer)
-                && (prof.closed_rect_count >= 1 || prof.line_count >= 6)))
+                && (prof.closed_rect_count >= 1 || prof.line_count >= 6 || prof.arc_count >= 4)))
     {
         let basis = if !anon && (u.contains("GIUONG") || u.contains("BED")) {
             "geometry_plus_name"
@@ -1668,11 +1730,14 @@ fn classify_block_fixture(
         ));
     }
 
-    // 10. Sofa / Lounge Set (1800..4200 x 1200..2800 seating cluster — geometry-first even when block name stripped!)
-    if (!anon && (u.contains("SALOON") || u.contains("SOFA") || u.contains("LOUNGE") || u == "SF3" || u.starts_with("SF")))
+    // 10. Sofa / Lounge Set (require realistic seating footprint >= 1400 mm even on SF* block names so stools like `sfdsfsd` 584x561 never match!)
+    if (!anon
+        && max_s >= 1400.0
+        && (u.contains("SALOON") || u.contains("SOFA") || u.contains("LOUNGE") || u == "SF3" || (u.starts_with("SF") && u.len() <= 5)))
         || (is_furniture_or_fixture_layer(layer)
             && (2200.0..=4200.0).contains(&max_s)
-            && (1200.0..=2800.0).contains(&min_s)
+            && (1200.0..=2450.0).contains(&min_s)
+            && aspect >= 1.25
             && ((prof.closed_rect_count >= 3 && prof.chair_rect_count < 4)
                 || (prof.line_count >= 40 && prof.arc_count >= 8)))
     {

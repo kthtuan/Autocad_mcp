@@ -77,15 +77,19 @@ pub struct BlindFilterStats {
     pub stripped_table_cells: usize,
 }
 
-/// Explicit distinction between directly measured CAD vector quantities and grid/open-boundary estimates.
+/// Explicit distinction between directly measured CAD vector quantities and inferred/clamped/grid estimates.
+/// Any quantity relying on heuristic clamping, fallback bounds, or missing 2D dimensions MUST NOT use `DirectMeasurement`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum MeasurementKind {
-    /// Measured directly from exact CAD vector geometry (wall lengths, OBB openings, column rectangles).
+    /// Measured directly from exact CAD vector vertices/primitives without clamping, AABB fallback, or assumption.
     DirectMeasurement,
-    /// Estimated via 2D rasterized flood-fill grid (e.g. 25 mm resolution + boundary compensation).
+    /// Inferred or clamped using a heuristic rule (e.g. open wall polyline thickness clamped to 100..300 mm,
+    /// AABB fallback without expanded children, or arc-radius width substitution) — NEVER eligible as DirectMeasurement.
+    HeuristicEstimate,
+    /// Estimated via 2D rasterized flood-fill grid (e.g. 25 mm resolution) — NEVER DirectMeasurement.
     GridEstimate,
-    /// Estimated across an open-plan virtual line or semi-open exterior boundary (never eligible as confirmed BOQ).
+    /// Estimated across an open-plan virtual line or semi-open exterior boundary — NEVER DirectMeasurement.
     OpenBoundaryEstimate,
 }
 
@@ -255,12 +259,20 @@ pub struct RecognizedSpace {
     pub option_label: String,
     #[serde(default = "default_space_category")]
     pub space_category: SpaceCategory,
+    /// True outer boundary polygon traced in CCW order (WCS mm), with collinear points simplified cleanly.
     pub boundary_polygon: Vec<Point3D>,
+    /// Any interior hole polygons (e.g. isolated column/wall islands inside the space) in CW order (WCS mm).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub boundary_holes: Vec<Vec<Point3D>>,
     pub bounds: BoundingBox3D,
     pub boundary_kind: SpaceBoundaryKind,
     #[serde(default = "default_grid_estimate")]
     pub measurement_kind: MeasurementKind,
+    /// Reported zone area (m²), mathematically consistent with `polygon_area_m2` (within 0.01 m² rounding).
     pub area_m2: f64,
+    /// Exact net shoelace area (m²) computed directly from `boundary_polygon` minus `boundary_holes`.
+    #[serde(default)]
+    pub polygon_area_m2: f64,
     pub perimeter_m: f64,
     pub measurement_rule: String,
     /// Existing room label read from drawing text/attributes (always `None` in Pass B blind mode!).

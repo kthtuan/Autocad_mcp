@@ -60,25 +60,53 @@ pub fn extract_and_infer_spaces(
     };
 
     let rasterize_segment = |grid: &mut [u8], a: Point3D, b: Point3D, radius_cells: isize| {
-        let len = (b.x - a.x).hypot(b.y - a.y);
-        let steps = ((len / (cell_mm * 0.4)).ceil() as usize).max(1);
+        let dx_mm = b.x - a.x;
+        let dy_mm = b.y - a.y;
+        let len = dx_mm.hypot(dy_mm);
+        // Extend endpoints slightly (+35 mm) to seal tiny CAD corner snap gaps without fattening wall thickness
+        let (ax, ay, bx, by) = if len > 1e-3 && radius_cells == 0 {
+            let ext = 35.0;
+            (
+                a.x - (dx_mm / len) * ext,
+                a.y - (dy_mm / len) * ext,
+                b.x + (dx_mm / len) * ext,
+                b.y + (dy_mm / len) * ext,
+            )
+        } else {
+            (a.x, a.y, b.x, b.y)
+        };
+        let ext_len = (bx - ax).hypot(by - ay);
+        let steps = ((ext_len / (cell_mm * 0.35)).ceil() as usize).max(1);
+        let mut prev_g: Option<(isize, isize)> = None;
         for s in 0..=steps {
             let t = s as f64 / steps as f64;
-            let px = a.x + (b.x - a.x) * t;
-            let py = a.y + (b.y - a.y) * t;
+            let px = ax + (bx - ax) * t;
+            let py = ay + (by - ay) * t;
             let gx = to_gx(px);
             let gy = to_gy(py);
-            for dy in -radius_cells..=radius_cells {
-                for dx in -radius_cells..=radius_cells {
-                    set_barrier(grid, gx + dx, gy + dy);
+            // 4-connected diagonal leak guard: if both gx and gy stepped simultaneously, seal the orthogonal elbow!
+            if radius_cells == 0 {
+                if let Some((pgx, pgy)) = prev_g {
+                    if gx != pgx && gy != pgy {
+                        set_barrier(grid, gx, pgy);
+                    }
+                }
+                set_barrier(grid, gx, gy);
+            } else {
+                for dy in -radius_cells..=radius_cells {
+                    for dx in -radius_cells..=radius_cells {
+                        set_barrier(grid, gx + dx, gy + dy);
+                    }
                 }
             }
+            prev_g = Some((gx, gy));
         }
     };
 
-    // Rasterize all wall/glazing segments with 1-cell half-thickness (~50..75 mm total bridges tiny CAD snap gaps without eating small rooms!)
+    // Rasterize all wall/glazing segments as 4-connected 1-cell (25 mm) razor-sharp leak-proof barriers
+    // so true polygon shoelace area stays within ~1% of exact clear area with ZERO ad-hoc erosion hacks!
     for (a, b) in &elems.wall_segments {
-        rasterize_segment(&mut grid, *a, *b, 1);
+        rasterize_segment(&mut grid, *a, *b, 0);
     }
 
     // Rasterize columns as solid barriers
@@ -660,34 +688,17 @@ pub fn extract_and_infer_spaces(
         None
     };
 
-    // Construct initial RecognizedSpace list with exact cell-area + perimeter
+    // Construct initial RecognizedSpace list with TRUE traced boundary polygon + interior holes
+    // and 100% mathematically consistent shoelace area & perimeter (ZERO bbox-rectangle substitution!).
     let mut spaces: Vec<RecognizedSpace> = Vec::with_capacity(final_comps.len());
     for (i, comp) in final_comps.iter().enumerate() {
         let sid = format!("SP-{:02}", i + 1);
-        // Compensate 1-cell half-barrier erosion on wall-adjacent boundary cells:
-        // Count boundary faces where neighbor != this space
-        let mut boundary_edges = 0usize;
         let my_id = i + 1;
-        for &(gx, gy) in &comp.cells {
-            for (dx, dy) in [(-1isize, 0), (1, 0), (0, -1), (0, 1)] {
-                let xx = gx as isize + dx;
-                let yy = gy as isize + dy;
-                let neigh = if xx >= 0 && yy >= 0 && (xx as usize) < nx && (yy as usize) < ny {
-                    cell_to_space[(yy as usize) * nx + (xx as usize)]
-                } else {
-                    0
-                };
-                if neigh != my_id {
-                    boundary_edges += 1;
-                }
-            }
-        }
-        let raw_area_m2 = (comp.cells.len() as f64) * cell_mm * cell_mm / 1_000_000.0;
-        let perimeter_m = (boundary_edges as f64) * cell_mm / 1000.0;
-        // Compensate 0.5*cell_mm inward erosion along rasterized barrier edges (only on wall faces, not virtual splits)
-        let erosion_comp_m2 = (perimeter_m * (cell_mm * 0.5 / 1000.0)).min(raw_area_m2 * 0.15);
-        let area_m2 = ((raw_area_m2 + erosion_comp_m2) * 100.0).round() / 100.0;
-        let perimeter_rounded = (perimeter_m * 100.0).round() / 100.0;
+        let (poly, holes, net_poly_area_m2, poly_perim_m) =
+            trace_cell_boundary_polygons(&comp.cells, &cell_to_space, nx, ny, my_id, x0, y0, cell_mm);
+        let polygon_area_m2 = (net_poly_area_m2 * 10000.0).round() / 10000.0;
+        let area_m2 = (net_poly_area_m2 * 100.0).round() / 100.0;
+        let perimeter_rounded = (poly_perim_m * 100.0).round() / 100.0;
 
         let bb = BoundingBox3D {
             min: Point3D::xy(
@@ -699,12 +710,6 @@ pub fn extract_and_infer_spaces(
                 y0 + ((comp.max_gy + 1) as f64) * cell_mm,
             ),
         };
-        let poly = vec![
-            Point3D::xy(bb.min.x, bb.min.y),
-            Point3D::xy(bb.max.x, bb.min.y),
-            Point3D::xy(bb.max.x, bb.max.y),
-            Point3D::xy(bb.min.x, bb.max.y),
-        ];
 
         let boundary_kind = if comp.semi_open {
             SpaceBoundaryKind::SemiOpenBoundary
@@ -722,15 +727,21 @@ pub fn extract_and_infer_spaces(
         let rule = match boundary_kind {
             SpaceBoundaryKind::WallEnclosed => {
                 format!(
-                    "Diện tích phân khu ước lượng trên lưới {:.0}mm trong ranh tường/vách kính/cửa (tách biệt với diện tích hoàn thiện; cần KTS xác nhận)",
+                    "Diện tích phân khu = diện tích shoelace thực của boundary_polygon (trừ lỗ rỗng) trên lưới {:.0}mm (khớp 100% đa giác xuất ra; tách biệt diện tích hoàn thiện; cần KTS xác nhận)",
                     cell_mm
                 )
             }
             SpaceBoundaryKind::OpenPlanBaySubdivision => {
-                "Diện tích phân khu ước lượng không gian mở chia theo lưới trục cột kết cấu (không có tường ngăn thực — không tính vào KL đã xác nhận)".into()
+                format!(
+                    "Diện tích phân khu = diện tích shoelace của boundary_polygon (lưới {:.0}mm, chia lưới trục cột không gian mở — không tính vào KL đã xác nhận)",
+                    cell_mm
+                )
             }
             SpaceBoundaryKind::SemiOpenBoundary => {
-                "Diện tích phân khu ước lượng không gian bán mở (khép dây cung biên ngoài tại cạnh hở — không tính vào KL đã xác nhận)".into()
+                format!(
+                    "Diện tích phân khu = diện tích shoelace của boundary_polygon (lưới {:.0}mm, khép dây cung biên ngoài tại cạnh hở — không tính vào KL đã xác nhận)",
+                    cell_mm
+                )
             }
         };
 
@@ -758,10 +769,12 @@ pub fn extract_and_infer_spaces(
             option_label: opts.option_label.clone(),
             space_category: SpaceCategory::Room,
             boundary_polygon: poly,
+            boundary_holes: holes,
             bounds: bb,
             boundary_kind,
             measurement_kind,
             area_m2,
+            polygon_area_m2,
             perimeter_m: perimeter_rounded,
             measurement_rule: rule,
             existing_name: None,
@@ -781,9 +794,29 @@ pub fn extract_and_infer_spaces(
         });
     }
 
-    // Assign fixtures to containing spaces
+    // Assign fixtures to containing spaces (for large multi-cell fixtures like Staircase flights,
+    // sample a 3x3 grid across the fixture bounds so staircases swallowed inside a merged room link reliably!)
     for fix in &mut elems.fixtures {
-        if let Some(sidx) = lookup_space_at(fix.center) {
+        let mut matched_sidx = lookup_space_at(fix.center);
+        if matched_sidx.is_none() && fix.category == FixtureCategory::Staircase {
+            let mut votes: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+            let b = fix.bounds;
+            for ix in 0..=2 {
+                for iy in 0..=2 {
+                    let px = b.min.x + (b.max.x - b.min.x) * (ix as f64 / 2.0);
+                    let py = b.min.y + (b.max.y - b.min.y) * (iy as f64 / 2.0);
+                    if let Some(sidx) = lookup_space_at(Point3D::xy(px, py)) {
+                        *votes.entry(sidx).or_insert(0) += 1;
+                    }
+                }
+            }
+            if let Some((&best_sidx, &cnt)) = votes.iter().max_by_key(|&(_, c)| *c) {
+                if cnt >= 2 {
+                    matched_sidx = Some(best_sidx);
+                }
+            }
+        }
+        if let Some(sidx) = matched_sidx {
             let sid = spaces[sidx].space_id.clone();
             fix.space_id = Some(sid);
             spaces[sidx].contained_fixture_ids.push(fix.fixture_id.clone());
@@ -1131,6 +1164,14 @@ fn infer_space_function(
     }
     if label_has_void && (has_bed || label_has_bed || has_sofa || label_has_living) {
         conflict_groups.push(("Thông tầng / Sàn kính", "nhãn Thông tầng/Sàn kính".into()));
+    }
+    // Pure-geometry blind merge-conflict rule: a Staircase swallowed into a habitable room
+    // (Bedroom, Kitchen, Living, or WC) MUST flag `Vùng gộp / cần kiểm tra` EVEN WHEN ALL ROOM NAMES ARE STRIPPED (Pass B)!
+    if has_stair
+        && sp.area_m2 >= 10.0
+        && (has_bed || has_cooktop || has_sink || has_dining || has_toilet || has_sofa || label_has_bed || label_has_kitchen || label_has_wc)
+    {
+        conflict_groups.push(("Ô cầu thang / Giao thông đứng", "Cầu thang bộ (hình học bậc thang)".into()));
     }
     if (has_sofa && !has_bed && !label_has_bed) || label_has_living {
         let mut detail = Vec::new();
@@ -1641,6 +1682,175 @@ fn box_expanded_intersects(a: &BoundingBox3D, b: &BoundingBox3D, pad: f64) -> bo
         && a.max.x + pad >= b.min.x
         && a.min.y - pad <= b.max.y
         && a.max.y + pad >= b.min.y
+}
+
+/// Trace exact CCW outer boundary polygon and any CW interior hole polygons directly from a
+/// 4-connected set of grid cells. Simplifies collinear grid-aligned vertices with exact integer
+/// arithmetic (ZERO area or perimeter distortion!).
+/// Returns `(outer_polygon, interior_holes, net_shoelace_area_m2, total_perimeter_m)`.
+#[allow(clippy::too_many_arguments)]
+fn trace_cell_boundary_polygons(
+    cells: &[(usize, usize)],
+    cell_to_space: &[usize],
+    nx: usize,
+    ny: usize,
+    my_id: usize,
+    x0: f64,
+    y0: f64,
+    cell_mm: f64,
+) -> (Vec<Point3D>, Vec<Vec<Point3D>>, f64, f64) {
+    // Directed unit boundary edges on integer corner grid (vx, vy) in [0..=nx] x [0..=ny].
+    // Interior cell always lies strictly to the LEFT of every directed edge!
+    // Direction encoding: 0 = East (+x), 1 = North (+y), 2 = West (-x), 3 = South (-y).
+    let mut edges: Vec<((usize, usize), (usize, usize), u8)> = Vec::new();
+    let is_mine = |gx: isize, gy: isize| -> bool {
+        gx >= 0
+            && gy >= 0
+            && (gx as usize) < nx
+            && (gy as usize) < ny
+            && cell_to_space[(gy as usize) * nx + (gx as usize)] == my_id
+    };
+
+    for &(gx, gy) in cells {
+        let ix = gx as isize;
+        let iy = gy as isize;
+        if !is_mine(ix, iy - 1) {
+            edges.push(((gx, gy), (gx + 1, gy), 0));
+        }
+        if !is_mine(ix + 1, iy) {
+            edges.push(((gx + 1, gy), (gx + 1, gy + 1), 1));
+        }
+        if !is_mine(ix, iy + 1) {
+            edges.push(((gx + 1, gy + 1), (gx, gy + 1), 2));
+        }
+        if !is_mine(ix - 1, iy) {
+            edges.push(((gx, gy + 1), (gx, gy), 3));
+        }
+    }
+
+    let mut outgoing: std::collections::HashMap<(usize, usize), Vec<usize>> =
+        std::collections::HashMap::new();
+    for (idx, &(start, _, _)) in edges.iter().enumerate() {
+        outgoing.entry(start).or_default().push(idx);
+    }
+
+    let mut used = vec![false; edges.len()];
+    let mut raw_loops: Vec<Vec<(usize, usize)>> = Vec::new();
+
+    for start_idx in 0..edges.len() {
+        if used[start_idx] {
+            continue;
+        }
+        let mut loop_pts: Vec<(usize, usize)> = Vec::new();
+        let mut cur_idx = start_idx;
+        let start_v = edges[start_idx].0;
+        loop {
+            used[cur_idx] = true;
+            let (u, v, in_dir) = edges[cur_idx];
+            loop_pts.push(u);
+            if v == start_v {
+                break;
+            }
+            // Pick unused outgoing edge from `v` preferring sharpest RIGHT turn `(in_dir + 3) % 4`
+            // (keeps interior to the left and prevents figure-8 self-crossings at 4-valent corners!)
+            let Some(cands) = outgoing.get(&v) else {
+                break;
+            };
+            let pref = [(in_dir + 3) % 4, in_dir, (in_dir + 1) % 4, (in_dir + 2) % 4];
+            let mut next_edge = None;
+            for pdir in pref {
+                if let Some(&eidx) = cands.iter().find(|&&ei| !used[ei] && edges[ei].2 == pdir) {
+                    next_edge = Some(eidx);
+                    break;
+                }
+            }
+            match next_edge {
+                Some(ne) => cur_idx = ne,
+                None => break,
+            }
+        }
+        if loop_pts.len() >= 4 {
+            // Simplify strictly collinear grid points (exact integer arithmetic — ZERO area distortion!)
+            let mut simp: Vec<(usize, usize)> = Vec::with_capacity(loop_pts.len());
+            let m = loop_pts.len();
+            for k in 0..m {
+                let prev = loop_pts[(k + m - 1) % m];
+                let cur = loop_pts[k];
+                let next = loop_pts[(k + 1) % m];
+                let dx1 = cur.0 as isize - prev.0 as isize;
+                let dy1 = cur.1 as isize - prev.1 as isize;
+                let dx2 = next.0 as isize - cur.0 as isize;
+                let dy2 = next.1 as isize - cur.1 as isize;
+                if dx1 * dy2 != dy1 * dx2 {
+                    simp.push(cur);
+                }
+            }
+            if simp.len() >= 3 {
+                raw_loops.push(simp);
+            }
+        }
+    }
+
+    let mut outer_poly: Vec<Point3D> = Vec::new();
+    let mut best_outer_area = 0.0_f64;
+    let mut holes: Vec<Vec<Point3D>> = Vec::new();
+    let mut total_signed_area_m2 = 0.0_f64;
+    let mut total_perim_m = 0.0_f64;
+
+    for lp in raw_loops {
+        let pts: Vec<Point3D> = lp
+            .into_iter()
+            .map(|(vx, vy)| Point3D::xy(x0 + (vx as f64) * cell_mm, y0 + (vy as f64) * cell_mm))
+            .collect();
+        let sa = polygon_signed_area_m2(&pts);
+        let pm = polygon_perimeter_m(&pts);
+        total_signed_area_m2 += sa;
+        total_perim_m += pm;
+        if sa > 0.0 {
+            if sa > best_outer_area {
+                best_outer_area = sa;
+                outer_poly = pts;
+            }
+        } else if sa < -1e-6 {
+            holes.push(pts);
+        }
+    }
+
+    // Fallback safety (should never trigger on valid 4-connected cell sets)
+    if outer_poly.len() < 3 {
+        let cell_area = (cells.len() as f64) * cell_mm * cell_mm / 1_000_000.0;
+        return (vec![], vec![], cell_area, total_perim_m);
+    }
+
+    (outer_poly, holes, total_signed_area_m2.max(0.0), total_perim_m)
+}
+
+pub fn polygon_signed_area_m2(pts: &[Point3D]) -> f64 {
+    let n = pts.len();
+    if n < 3 {
+        return 0.0;
+    }
+    let mut sum = 0.0_f64;
+    for i in 0..n {
+        let a = pts[i];
+        let b = pts[(i + 1) % n];
+        sum += a.x * b.y - b.x * a.y;
+    }
+    0.5 * sum / 1_000_000.0
+}
+
+pub fn polygon_perimeter_m(pts: &[Point3D]) -> f64 {
+    let n = pts.len();
+    if n < 2 {
+        return 0.0;
+    }
+    let mut sum = 0.0_f64;
+    for i in 0..n {
+        let a = pts[i];
+        let b = pts[(i + 1) % n];
+        sum += (b.x - a.x).hypot(b.y - a.y);
+    }
+    sum / 1000.0
 }
 
 #[allow(dead_code)]
