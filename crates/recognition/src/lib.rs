@@ -8,7 +8,13 @@ pub mod blind;
 pub mod elements;
 pub mod layout;
 pub mod model;
+pub mod rough_doors_levels;
 pub mod spaces;
+
+pub use rough_doors_levels::{
+    build_idempotent_completion_proposals, clean_room_label_excluding_tags_and_levels,
+    normalize_vn_door_or_cad_token, parse_door_or_glazing_mark, parse_floor_level_line,
+};
 
 pub use layout::{
     analyze_sheet_context, analyze_sheet_context_with_drawing, evaluate_placement_layout,
@@ -32,15 +38,47 @@ pub fn recognize_plan(
     data_truncated: bool,
     input_warnings: Vec<String>,
 ) -> RecognitionReport {
+    // Exclude non-architectural diagnostic overlays (`KTS_REVIEW*`) so review lines/markers
+    // never alter physical walls, rough openings, micro-gaps, space polygons, or BOQ quantities.
+    let non_review_top: Vec<CadEntity> = top_entities
+        .iter()
+        .filter(|e| !e.layer.to_ascii_uppercase().starts_with("KTS_REVIEW"))
+        .cloned()
+        .collect();
+    let non_review_exp: Vec<CadEntity> = expanded_entities
+        .iter()
+        .filter(|e| !e.layer.to_ascii_uppercase().starts_with("KTS_REVIEW"))
+        .cloned()
+        .collect();
+
     let (proc_top, proc_exp, blind_stats) = apply_blind_filter(
-        top_entities,
-        expanded_entities,
+        &non_review_top,
+        &non_review_exp,
         opts.blind_mode,
         opts.strip_block_names,
     );
 
     let mut extracted = extract_elements(&proc_top, &proc_exp, opts);
-    let spaces = extract_and_infer_spaces(&mut extracted, opts);
+    let mut spaces = extract_and_infer_spaces(&mut extracted, opts);
+    rough_doors_levels::snap_space_polygons_to_exact_wall_faces(
+        &mut spaces,
+        &extracted.wall_segments,
+    );
+    let (micro_gaps, unclassified_strokes, virtual_closure_scenarios) =
+        rough_doors_levels::analyze_rough_plan_features(&proc_top, &mut extracted, &mut spaces, opts);
+    let (door_tags, door_reconciliation) = rough_doors_levels::extract_and_reconcile_door_tags(
+        &proc_top,
+        &proc_exp,
+        &mut extracted.openings,
+        opts,
+    );
+    let room_label_audit = rough_doors_levels::build_room_label_audit(&spaces);
+    let (floor_levels, floor_level_audit) = rough_doors_levels::extract_and_audit_floor_levels(
+        &proc_top,
+        &proc_exp,
+        &mut spaces,
+        opts,
+    );
 
     let mut needs_confirmation: Vec<NeedsConfirmationItem> = Vec::new();
     let mut nc_idx = 0usize;
@@ -228,6 +266,76 @@ pub fn recognize_plan(
         }
     }
 
+    for mg in &micro_gaps {
+        push_nc(
+            "wall_micro_gap",
+            if mg.conflict { "high" } else { "medium" },
+            Some(mg.gap_id.clone()),
+            format!(
+                "{}: khe hở {:.3} mm giữa handle {} và {}{} — không tự động nối (snap), cần KTS xác nhận.",
+                mg.gap_id,
+                mg.gap_mm,
+                mg.handle_a,
+                mg.handle_b,
+                mg.opposite_continuous_handle
+                    .as_ref()
+                    .map(|h| format!(" (mặt đối diện {h} liền mạch)"))
+                    .unwrap_or_default()
+            ),
+            vec![mg.handle_a.clone(), mg.handle_b.clone()],
+        );
+    }
+
+    for st in &unclassified_strokes {
+        push_nc(
+            "unclassified_stroke",
+            "medium",
+            Some(st.stroke_id.clone()),
+            format!(
+                "{} (handle {}): đoạn thẳng đơn rời dài {:.1} mm thiếu bằng chứng để tính thành tường (có thể là đồ đạc, đường gióng hoặc vách vẽ dở).",
+                st.stroke_id, st.handle, st.length_mm
+            ),
+            vec![st.handle.clone()],
+        );
+    }
+
+    for op in &extracted.openings {
+        if op.is_rough_candidate {
+            push_nc(
+                "rough_opening_candidate",
+                "high",
+                Some(op.opening_id.clone()),
+                format!(
+                    "{}: khoảng đứt đôi rộng {:.1} mm có bịt đầu tường nhưng thiếu cánh/cung mở và ký hiệu cửa — chưa biết là cửa đi hay lối thông, chưa gán mã cửa hoặc chiều cao.",
+                    op.opening_id, op.width_mm
+                ),
+                vec![op.provenance.handle.clone()],
+            );
+        } else if op.mark_status == "conflict" {
+            push_nc(
+                "door_mark_conflict",
+                "high",
+                Some(op.opening_id.clone()),
+                format!(
+                    "{}: xung đột ký hiệu hoặc bề rộng cửa đối với mã '{}'.",
+                    op.opening_id,
+                    op.project_mark.as_deref().unwrap_or("?")
+                ),
+                vec![op.provenance.handle.clone()],
+            );
+        }
+    }
+
+    for sid in &floor_level_audit.spaces_with_conflicting_levels {
+        push_nc(
+            "floor_level_conflict",
+            "high",
+            Some(sid.clone()),
+            format!("{sid}: phát hiện nhiều giá trị cốt sàn khác nhau trong cùng một không gian — cần kiểm tra vạch chênh cốt cục bộ."),
+            vec![],
+        );
+    }
+
     // Prepare native AutoCAD AcDbTable payloads with proper Vietnamese Unicode display strings,
     // human-readable status labels (keeping machine codes inside `RecognizedSpace.confirmation_status`),
     // clean numeric right-alignment, code center-alignment, and content-aware column widths!
@@ -367,6 +475,14 @@ pub fn recognize_plan(
         openings: extracted.openings,
         fixtures: extracted.fixtures,
         spaces,
+        micro_gaps,
+        unclassified_strokes,
+        virtual_closure_scenarios,
+        door_tags,
+        door_reconciliation: Some(door_reconciliation),
+        room_label_audit: Some(room_label_audit),
+        floor_levels,
+        floor_level_audit: Some(floor_level_audit),
         needs_confirmation,
         autocad_tables: vec![room_table, door_table],
     }

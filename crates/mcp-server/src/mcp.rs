@@ -299,6 +299,41 @@ fn default_min_cluster_ents() -> usize {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct PlanDrawingCompletionArgs {
+    /// Explicitly authorized placement zone in ModelSpace WCS for proposed review markers or approved annotations.
+    pub approved_zone: BoundingBox3D,
+    /// Optional recognition scope window (defaults to `approved_zone`).
+    #[serde(default)]
+    pub window: Option<BoundingBox3D>,
+    #[serde(default)]
+    pub floor_label: Option<String>,
+    #[serde(default)]
+    pub option_label: Option<String>,
+    /// When true (default), includes read-only review overlay proposals (`KTS_REVIEW_VIRTUAL_CLOSURE`, `KTS_REVIEW_CHECK_MARKERS`) for virtual closures, micro-gaps, and unclassified strokes.
+    #[serde(default = "default_true_mcp")]
+    pub include_review_overlay: bool,
+    /// Explicitly approved room labels keyed by `space_id` (e.g. `{"SP-01": "PHÒNG KHÁCH"}`). Unapproved spaces are never auto-labeled.
+    #[serde(default)]
+    pub approved_room_labels: std::collections::BTreeMap<String, String>,
+    /// Explicitly approved project door marks keyed by `opening_id` (e.g. `{"OP-01": "Đ1"}`). Unapproved openings never receive invented marks.
+    #[serde(default)]
+    pub approved_door_marks: std::collections::BTreeMap<String, String>,
+    /// Explicitly approved floor level notes keyed by `space_id` (e.g. `{"SP-01": "NT ±0.000"}`). Never inferred from 2D `Entity.Z`.
+    #[serde(default)]
+    pub approved_floor_levels: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub text_height_mm: Option<f64>,
+    #[serde(default)]
+    pub paper_margin_mm: Option<f64>,
+    #[serde(default)]
+    pub sheet_scale: Option<f64>,
+}
+
+fn default_true_mcp() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct SaveDrawingArgs {
     /// Target `.dwg` file path to save a copy to (recommended safe workflow). Omit only when saving in-place with `confirm_overwrite_source=true`.
     #[serde(default)]
@@ -1208,6 +1243,33 @@ impl AutoCadMcpServer {
                 args.subdivide_open_plan_by_columns,
                 args.max_entities,
                 args.max_block_depth,
+            )
+            .await
+            .map(Json)
+            .map_err(to_mcp_error)
+    }
+
+    #[tool(
+        name = "plan_drawing_completion",
+        description = "Read-only, preview-first, idempotent architectural completion planner: proposes collision-checked review overlays (virtual closures, micro-gap & unclassified-stroke markers on KTS_REVIEW_* layers) and explicitly approved room labels, door marks, and floor level notes with placement_guard, skipping items already present so re-runs never create duplicates."
+    )]
+    async fn plan_drawing_completion(
+        &self,
+        Parameters(args): Parameters<PlanDrawingCompletionArgs>,
+    ) -> Result<Json<crate::service::PlanDrawingCompletionResult>, ErrorData> {
+        self.service
+            .plan_drawing_completion(
+                args.approved_zone,
+                args.window,
+                args.floor_label,
+                args.option_label,
+                args.include_review_overlay,
+                args.approved_room_labels,
+                args.approved_door_marks,
+                args.approved_floor_levels,
+                args.text_height_mm,
+                args.paper_margin_mm,
+                args.sheet_scale,
             )
             .await
             .map(Json)

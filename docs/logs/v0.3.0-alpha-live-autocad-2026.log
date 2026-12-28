@@ -76,4 +76,24 @@ Corpus-B (Flr1)  : frames=5 (vertical pitch 21389.5mm) | 2-table batch (Room + D
                    Geo=PASS (scan_complete=True, unmeas=0, Reopen=VALID/VALID, Collisions=0/0) | Arch=GOOD (85/100 in-sheet, confusion=False, ready=True vs 90/100 dedicated GOOD)
 Corpus-C (Mezz)  : 37833 ents | frames=19 (horizontal adjacent Ground/Mezzanine/Floor2, no false option tags) | P0.2+P0.4 oversized batch blocked (1/2 PARTIAL_BATCH_FIT_1_OF_2, guard=null)=PASS | balanced 140mm 2-table batch created=(2626C90F, 2626C94F)
                    Geo=PASS (scan_complete=True, unmeas=0, Reopen=VALID/VALID, Collisions=0/0) | Arch=ACCEPTABLE_WITH_NOTES (Room=82/100 GOOD, Door=78/100 ACCEPTABLE_WITH_NOTES, confusion=False vs 87/100 dedicated GOOD)
+
+--- [PARALLEL SKILL_AUTOCAD + AUTOCAD_MCP L01-L04 LIVE EVALUATION (2026-12-28T16:33Z)] ---
+Autocad_mcp SHA  : 0c41c1fb12bfac4f83d2a6ba5afc92cf2448bd88 (tree=clean, 39 MCP tools, 80/80 Rust tests PASS)
+Skill_autocad SHA: 9ea04d7 (tree=clean, PR #1 DRAFT, 6 MCP tools, 32/32 Node tests PASS)
+Server Binary    : autocad-mcp-server.exe (SHA-256: 056796060FCB0BC169D6DA4641D5ED98E3C5FABC16C1A94761C89BC38833A12E)
+Bridge Binary    : AutoCadMcpBridge.dll   (SHA-256: 8EE07B5CC670019684CF243503E84203F3D9970FDD4953B1593964ED222EBA87)
+AutoCAD Runtime  : AutoCAD 2026 (25.1.0.0, simulated=false)
+L01 Live Suite   : DXFCapture=True | MicroGaps=1 (5.001mm, opp=38, conflict=True) | RoughOpen=1 (900mm, mark=null/unknown_width_only) | UnclassStrokes=1 (1300mm) | Area=23.69 m2 vs Virtual=(12.00 + 11.60 m2, approved_for_boq=False) | Idempotent=True (4/4 skipped) | Layer0Preserved=18/18 | Rollback=True (18 entities)
+3-Corpus Masking : Corpus-C Mezz  [Pool=61] 0%:(sp=11,op=19,tags=9,lvls=3) | 30%:(tags=6,lvls=2) | 70%:(tags=3,lvls=1) | 100%-strict:(sp=11,tags=0,lvls=0)
+                   Corpus-B Flr1  [Pool=39] 0%:(sp=9,op=13,tags=12,lvls=1) | 30%:(tags=8,lvls=0) | 70%:(tags=4,lvls=0) | 100%-strict:(sp=9,tags=0,lvls=0)
+                   Corpus-B Flr0  [Pool=27] 0%:(sp=5,op=11,tags=4,lvls=3)  | 30%:(tags=3,lvls=2) | 70%:(tags=1,lvls=1) | 100%-strict:(sp=5,tags=0,lvls=0)
+                   Corpus-A PA1F1 [Pool=11] 0%:(sp=6,op=4,tags=0,lvls=5)   | 30%:(tags=0,lvls=3) | 70%:(tags=0,lvls=1) | 100%-strict:(sp=6,tags=0,lvls=0)
+                   Corpus-A PA2F1 [Pool=11] 0%:(sp=6,op=4,tags=0,lvls=5)   | 30%:(tags=0,lvls=3) | 70%:(tags=0,lvls=1) | 100%-strict:(sp=6,tags=0,lvls=0)
+Agg Metrics      : 00_ref [door:17/17 prec=1.0 cov=1.0 | room:32/34 prec=1.0 cov=0.941 | lvl:14/14 prec=1.0 cov=1.0]
+                   30_msk [door:9/17 prec=0.900 cov=0.529 | room:27/34 prec=0.871 cov=0.794 | lvl:10/14 prec=1.0 cov=0.714]
+                   70_msk [door:6/17 prec=1.0 cov=0.353 | room:25/34 prec=0.862 cov=0.735 | lvl:4/14 prec=1.0 cov=0.286]
+                   100_bl [door:0/17 ans=0/insuff=16 | room:25/34 prec=0.926 cov=0.735 | lvl:0/14 ans=0/insuff=14] (entity_z_used_as_floor_level=False across all runs)
+Real Completion  : Corpus-B Flr1 70%-masked copy -> Created=4 | Reopened=4 (0 collisions) | Idempotent=True (0 duplicates) | Separate Rollback=True
+Same-Model Eval  : L01 (Skill OFF: hallucinated D-01 & gap weld bias vs Skill ON: 100% rubric match, 0 leaks)
+                   Corpus-C 70%-masked (Skill OFF: 5 correct + 17 wrong invented door marks [prec=22.7%] + invented +2.950 WC drop vs Skill ON: 5/5 correct [prec=100.0%], 16 honest abstentions, 0 fabricated marks/levels, 0 privacy leaks)
 ========================================================================

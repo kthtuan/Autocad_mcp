@@ -50,11 +50,21 @@ pub struct NearParallelMisalignment {
     pub overlap_length: f64,
 }
 
+/// Genuine degree-1 dangling endpoint with source handle, layer, and WCS coordinates.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct DanglingEndpoint {
+    pub handle: String,
+    pub layer: String,
+    pub point: Point3D,
+}
+
 /// Combined v0.2 geometry & spatial quality report.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct SpatialQualityReport {
     pub audit: GeometryAuditReport,
     pub open_gaps: Vec<OpenGap>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dangling_endpoints: Vec<DanglingEndpoint>,
     pub collinear_overlaps: Vec<CollinearOverlap>,
     #[serde(default)]
     pub near_parallel_misalignments: Vec<NearParallelMisalignment>,
@@ -448,6 +458,26 @@ pub fn analyze_spatial_quality_with_options(
     let node_count = adj.len();
     let dangling_endpoint_count = adj.values().filter(|nbrs| nbrs.len() == 1).count();
 
+    let mut dangling_endpoints: Vec<DanglingEndpoint> = Vec::new();
+    let mut seen_dangling: HashSet<(String, i64, i64)> = HashSet::new();
+    for seg in seg_map.values() {
+        for (pt, is_free) in [(seg.a, seg.free_a), (seg.b, seg.free_b)] {
+            if is_dangling(pt, is_free) {
+                let q = quant(pt);
+                if dangling_endpoints.len() < 500
+                    && seen_dangling.insert((seg.source_handle.clone(), q.0, q.1))
+                {
+                    dangling_endpoints.push(DanglingEndpoint {
+                        handle: seg.source_handle.clone(),
+                        layer: seg.layer.clone(),
+                        point: pt,
+                    });
+                }
+            }
+        }
+    }
+    dangling_endpoints.sort_by(|a, b| a.handle.cmp(&b.handle));
+
     let mut visited: HashSet<(i64, i64)> = HashSet::with_capacity(node_count);
     let mut connected_components = 0usize;
     for &start_node in adj.keys() {
@@ -473,6 +503,7 @@ pub fn analyze_spatial_quality_with_options(
     SpatialQualityReport {
         audit,
         open_gaps,
+        dangling_endpoints,
         collinear_overlaps,
         near_parallel_misalignments,
         topology: TopologySummary {

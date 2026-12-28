@@ -195,7 +195,7 @@ Every direct mutation tool internally runs the full `Inspect -> Validate -> Plan
 
 ---
 
-## F. Architectural Recognition, Verified Placement & Native AutoCAD Tables (`v0.3.0-alpha`) (3)
+## F. Architectural Recognition, Verified Placement, Guarded Completion & Native AutoCAD Tables (`v0.3.0-alpha`) (4)
 
 ### 36. `plan_object_placement`
 - **Read-only, preview-first empty-zone, collision, and architectural sheet layout planner** for `AcDbTable` (new or existing handle relocation), `TEXT`, `MTEXT`, `DIM`, symbols/blocks, and annotations inside an explicitly authorized rectangular zone (`approved_zone`, `owner_space`, `paper_margin_mm?`, `sheet_scale?`, `clearance?`, `sheet_rotation_deg?`, `exclude_handles?`, `target_floor?`, `target_option?`, `candidate_zones?`, `preferred_zone_id?`, `items[]`).
@@ -219,6 +219,15 @@ Every direct mutation tool internally runs the full `Inspect -> Validate -> Plan
 ### 38. `recognize_architectural_plan`
 - Read-only scoped architectural recognition & quantity takeoff engine (`window?`, `layers?`, `floor_label?`, `option_label?`, `blind_mode?`, `strip_block_names?`, `subdivide_open_plan_by_columns?`, `max_entities?`, `max_block_depth?`).
 - Detects walls, columns, doors/windows, fixtures/equipment (including anonymous blocks, nested blocks, and exploded polylines), room boundaries, Pass B blind nameless-room function inference (with explicit abstention `"chua_xac_dinh"` when evidence is insufficient), `needs_confirmation[]`, and `AcDbTable`-ready `autocad_tables[]` payloads without mutating the DWG.
+- **L01–L04 Architectural Intelligence Extensions (excludes `KTS_REVIEW*` diagnostic overlay layers):**
+  - **L01 Rough Linework:** `micro_gaps[]` (collinear `0.05..35 mm` breaks with opposite-face continuity check & competing interpretations), paired-break rough opening candidates (`is_rough_candidate = true`, `mark_status = "unknown_width_only"`, never inventing door codes from width), `unclassified_strokes[]` (isolated free-end strokes `>= 300 mm`), 1D stroke raster-hole removal + exact orthogonal wall-face snapping, and mutually exclusive `virtual_closure_scenarios[]` (`approved_for_boq = false`).
+  - **L02 Door & Glazing Reconciliation:** `door_tags[]` + `door_reconciliation` (short VNI prefix decoding `Ñ* -> Đ*`, preserving `D` vs `Đ`, `VK*`, `WS*`, `W*`, `CĐ*`, `CS*`, `CL*`, `Dw`, `WvH`, separating `project_mark` from `OP-xx` instance ID, flagging missing/orphan/duplicate/width-conflict marks, and cross-checking schedule `AcDbTable`s).
+  - **L03 Room Label Audit:** Strips standalone door marks and floor-level lines from `existing_name` and surfaces `room_label_audit` (`labeled_and_consistent_ids`, `inferred_without_label_ids`, `merged_or_conflicting_ids`, `undetermined_space_ids`).
+  - **L04 Floor Level & Datum Audit:** `floor_levels[]` + `floor_level_audit` distinguishing `finished_floor` (`NT`/`FFL`), `structural_slab` (`KC`/`SSL`), and `unspecified_surface`, strictly guaranteeing `entity_z_used_as_floor_level = false`.
+
+### 39. `plan_drawing_completion`
+- **Read-only, preview-first, idempotent architectural completion planner** (`approved_zone`, `window?`, `floor_label?`, `option_label?`, `include_review_overlay?`, `approved_room_labels?`, `approved_door_marks?`, `approved_floor_levels?`, `text_height_mm?`, `paper_margin_mm?`, `sheet_scale?`).
+- Proposes virtual closure review lines (`KTS_REVIEW_VIRTUAL_CLOSURE`), diagnostic check markers (`KTS_REVIEW_CHECK_MARKERS`), and explicitly architect-approved room labels (`KTS_COMPLETED_ROOM_LABELS`), door marks (`KTS_COMPLETED_DOOR_TAGS`), and floor-level notes (`KTS_COMPLETED_LEVELS`) with conservative Vietnamese `DBText` bounds, concentric target-centered neighborhood placement (`±1.8 m -> ±4.2 m -> ±7.5 m`), `recommended_placement_guard`, and 1-to-1 existing-annotation deduplication (`idempotent_no_new_items = true` on re-runs). Never fabricates unapproved marks or floor levels.
 
 ---
 
