@@ -38,9 +38,22 @@ pub fn recognize_plan(
     data_truncated: bool,
     input_warnings: Vec<String>,
 ) -> RecognitionReport {
+    // Exclude non-architectural diagnostic overlays (`KTS_REVIEW*`) so review lines/markers
+    // never alter physical walls, rough openings, micro-gaps, space polygons, or BOQ quantities.
+    let non_review_top: Vec<CadEntity> = top_entities
+        .iter()
+        .filter(|e| !e.layer.to_ascii_uppercase().starts_with("KTS_REVIEW"))
+        .cloned()
+        .collect();
+    let non_review_exp: Vec<CadEntity> = expanded_entities
+        .iter()
+        .filter(|e| !e.layer.to_ascii_uppercase().starts_with("KTS_REVIEW"))
+        .cloned()
+        .collect();
+
     let (proc_top, proc_exp, blind_stats) = apply_blind_filter(
-        top_entities,
-        expanded_entities,
+        &non_review_top,
+        &non_review_exp,
         opts.blind_mode,
         opts.strip_block_names,
     );

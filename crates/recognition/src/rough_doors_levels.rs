@@ -253,7 +253,9 @@ fn collect_linework_segments(entities: &[CadEntity], scope: Option<BoundingBox3D
     let mut out = Vec::new();
     for e in entities {
         let lu = e.layer.to_uppercase();
-        if lu.contains("DIM")
+        if lu.starts_with("KTS_REVIEW")
+            || lu.starts_with("KTS_COMPLETED")
+            || lu.contains("DIM")
             || lu.contains("KICH")
             || lu.contains("TRUC")
             || lu.contains("GRID")
@@ -852,7 +854,9 @@ pub fn analyze_rough_plan_features(
             continue;
         }
         let lu = e.layer.to_uppercase();
-        if lu.contains("DIM")
+        if lu.starts_with("KTS_REVIEW")
+            || lu.starts_with("KTS_COMPLETED")
+            || lu.contains("DIM")
             || lu.contains("KICH")
             || lu.contains("TRUC")
             || lu.contains("GRID")
@@ -1644,7 +1648,20 @@ pub fn build_idempotent_completion_proposals(
     let mut skipped_existing: Vec<String> = Vec::new();
     let th = text_height_mm.max(90.0);
 
-    // Collect existing text/MText/Line markers to enforce strict idempotency on re-runs!
+    // Conservative post-layout DBText bounding box around baseline-left anchor `pos`,
+    // accounting for Vietnamese below-baseline descenders (`g, p, q, y, (, ), ệ, ộ`)
+    // and stacked uppercase diacritics (`Ấ, Ề, Ổ, Ữ`) plus wide TTF/SHX glyph factors.
+    let estimate_dbtext_bounds = |pos: Point3D, text: &str| -> BoundingBox3D {
+        let chars = (text.chars().count().max(2)) as f64;
+        let w = chars * th * 1.15 + th * 1.20;
+        BoundingBox3D {
+            min: Point3D::xy(pos.x - th * 0.25, pos.y - th * 0.50),
+            max: Point3D::xy(pos.x + w, pos.y + th * 1.65),
+        }
+    };
+
+    // Collect existing text/MText/Line markers to enforce strict 1-to-1 idempotency on re-runs
+    // even after `Scene::suggest` shifts labels away from their initial anchors to avoid collisions!
     let mut existing_texts: Vec<(String, Point3D, String)> = Vec::new();
     let mut existing_review_lines: Vec<(Point3D, Point3D)> = Vec::new();
     for e in existing_entities {
@@ -1655,27 +1672,75 @@ pub fn build_idempotent_completion_proposals(
                 position,
                 ..
             } => {
-                let s = plain_text
-                    .as_deref()
-                    .unwrap_or(content.as_str())
-                    .trim()
-                    .to_uppercase();
+                let s = normalize_vn_door_or_cad_token(
+                    plain_text.as_deref().unwrap_or(content.as_str()),
+                )
+                .trim()
+                .to_uppercase();
                 let pos = e.bounds.as_ref().map(bbox_center).unwrap_or(*position);
                 existing_texts.push((s, pos, e.layer.to_uppercase()));
             }
-            EntityGeometry::Line { start, end } if e.layer.to_uppercase().starts_with("KTS_REVIEW") => {
+            EntityGeometry::Line { start, end }
+                if e.layer.to_uppercase().starts_with("KTS_REVIEW") =>
+            {
                 existing_review_lines.push((*start, *end));
             }
             _ => {}
         }
     }
 
-    let has_existing_text_near = |needle: &str, pt: Point3D, radius: f64| -> bool {
-        let nu = needle.trim().to_uppercase();
-        existing_texts
+    let mut claimed_text_indices: HashSet<usize> = HashSet::new();
+    fn claim_existing_review_marker(
+        existing_texts: &[(String, Point3D, String)],
+        claimed: &mut HashSet<usize>,
+        marker_id: &str,
+    ) -> bool {
+        let mu = marker_id.trim().to_uppercase();
+        if let Some((idx, _)) = existing_texts.iter().enumerate().find(|(i, (txt, _, lyr))| {
+            !claimed.contains(i)
+                && (lyr.starts_with("KTS_REVIEW") || txt.starts_with("CHK "))
+                && txt.contains(&mu)
+        }) {
+            claimed.insert(idx);
+            true
+        } else {
+            false
+        }
+    }
+    fn claim_existing_completed_label(
+        existing_texts: &[(String, Point3D, String)],
+        claimed: &mut HashSet<usize>,
+        needle: &str,
+        pt: Point3D,
+        max_radius: f64,
+        expected_layer_prefix: &str,
+    ) -> bool {
+        let nu = normalize_vn_door_or_cad_token(needle).trim().to_uppercase();
+        let best = existing_texts
             .iter()
-            .any(|(txt, pos, _)| txt.contains(&nu) && distance_2d(*pos, pt) <= radius)
-    };
+            .enumerate()
+            .filter(|(i, (txt, pos, lyr))| {
+                if claimed.contains(i) {
+                    return false;
+                }
+                let d = distance_2d(*pos, pt);
+                if lyr.starts_with(expected_layer_prefix) || lyr.starts_with("KTS_COMPLETED") {
+                    (txt == &nu || txt.contains(&nu)) && d <= max_radius.max(8000.0)
+                } else {
+                    txt.contains(&nu) && d <= max_radius
+                }
+            })
+            .min_by(|(_, (_, p1, _)), (_, (_, p2, _))| {
+                distance_2d(*p1, pt).total_cmp(&distance_2d(*p2, pt))
+            })
+            .map(|(i, _)| i);
+        if let Some(idx) = best {
+            claimed.insert(idx);
+            true
+        } else {
+            false
+        }
+    }
 
     if include_review_overlay {
         // 1. Virtual closure overlay lines on `KTS_REVIEW_VIRTUAL_CLOSURE`
@@ -1720,11 +1785,15 @@ pub fn build_idempotent_completion_proposals(
                 0.5 * (mg.point_a.x + mg.point_b.x),
                 0.5 * (mg.point_a.y + mg.point_b.y) + th * 2.2,
             );
-            if has_existing_text_near(&mg.gap_id, pos, th * 6.0) {
+            if claim_existing_review_marker(
+                &existing_texts,
+                &mut claimed_text_indices,
+                &mg.gap_id,
+            ) {
                 skipped_existing.push(format!("{} (marker already exists)", mg.gap_id));
                 continue;
             }
-            let w = (tag.chars().count() as f64) * th * 0.72;
+            let est_bb = estimate_dbtext_bounds(pos, &tag);
             actions.push(ProposedCompletionAction {
                 action_id: format!("ACT-{:02}", actions.len() + 1),
                 kind: "review_marker".into(),
@@ -1732,10 +1801,7 @@ pub fn build_idempotent_completion_proposals(
                 target_layer: "KTS_REVIEW_CHECK_MARKERS".into(),
                 text_or_summary: tag,
                 position: pos,
-                estimated_bounds: BoundingBox3D {
-                    min: pos,
-                    max: Point3D::xy(pos.x + w, pos.y + th * 1.25),
-                },
+                estimated_bounds: est_bb,
                 is_review_only_overlay: true,
                 requires_architect_approval: false,
                 source_handles: vec![mg.handle_a.clone(), mg.handle_b.clone()],
@@ -1748,11 +1814,15 @@ pub fn build_idempotent_completion_proposals(
                 0.5 * (st.start.x + st.end.x) - th * 3.0,
                 0.5 * (st.start.y + st.end.y) + th * 1.6,
             );
-            if has_existing_text_near(&st.stroke_id, pos, th * 6.0) {
+            if claim_existing_review_marker(
+                &existing_texts,
+                &mut claimed_text_indices,
+                &st.stroke_id,
+            ) {
                 skipped_existing.push(format!("{} (marker already exists)", st.stroke_id));
                 continue;
             }
-            let w = (tag.chars().count() as f64) * th * 0.72;
+            let est_bb = estimate_dbtext_bounds(pos, &tag);
             actions.push(ProposedCompletionAction {
                 action_id: format!("ACT-{:02}", actions.len() + 1),
                 kind: "review_marker".into(),
@@ -1760,10 +1830,7 @@ pub fn build_idempotent_completion_proposals(
                 target_layer: "KTS_REVIEW_CHECK_MARKERS".into(),
                 text_or_summary: tag,
                 position: pos,
-                estimated_bounds: BoundingBox3D {
-                    min: pos,
-                    max: Point3D::xy(pos.x + w, pos.y + th * 1.25),
-                },
+                estimated_bounds: est_bb,
                 is_review_only_overlay: true,
                 requires_architect_approval: false,
                 source_handles: vec![st.handle.clone()],
@@ -1774,28 +1841,31 @@ pub fn build_idempotent_completion_proposals(
     // 3. Approved Room Labels (ONLY for spaces explicitly approved by architect or confirmed non-ambiguous)
     for sp in &report.spaces {
         if let Some(approved_lbl) = approved_room_labels.get(&sp.space_id) {
-            if sp.existing_name.is_some()
-                || has_existing_text_near(approved_lbl, bbox_center(&sp.bounds), th * 10.0)
-            {
+            let ctr = bbox_center(&sp.bounds);
+            let claimed = claim_existing_completed_label(
+                &existing_texts,
+                &mut claimed_text_indices,
+                approved_lbl,
+                ctr,
+                th * 15.0,
+                "KTS_COMPLETED_ROOM",
+            );
+            if sp.existing_name.is_some() || claimed {
                 skipped_existing.push(format!(
                     "{}: room label '{}' already present",
                     sp.space_id, approved_lbl
                 ));
                 continue;
             }
-            let pos = bbox_center(&sp.bounds);
-            let w = (approved_lbl.chars().count() as f64) * th * 0.75;
+            let est_bb = estimate_dbtext_bounds(ctr, approved_lbl);
             actions.push(ProposedCompletionAction {
                 action_id: format!("ACT-{:02}", actions.len() + 1),
                 kind: "room_label".into(),
                 target_id: sp.space_id.clone(),
                 target_layer: "KTS_COMPLETED_ROOM_LABELS".into(),
                 text_or_summary: approved_lbl.clone(),
-                position: pos,
-                estimated_bounds: BoundingBox3D {
-                    min: pos,
-                    max: Point3D::xy(pos.x + w, pos.y + th * 1.3),
-                },
+                position: ctr,
+                estimated_bounds: est_bb,
                 is_review_only_overlay: false,
                 requires_architect_approval: true,
                 source_handles: sp.source_handles.clone(),
@@ -1806,9 +1876,15 @@ pub fn build_idempotent_completion_proposals(
     // 4. Approved Door Marks (NEVER auto-assigns unapproved marks!)
     for op in &report.openings {
         if let Some(approved_mark) = approved_door_marks.get(&op.opening_id) {
-            if op.project_mark.is_some()
-                || has_existing_text_near(approved_mark, op.center, th * 8.0)
-            {
+            let claimed = claim_existing_completed_label(
+                &existing_texts,
+                &mut claimed_text_indices,
+                approved_mark,
+                op.center,
+                th * 15.0,
+                "KTS_COMPLETED_DOOR",
+            );
+            if op.project_mark.is_some() || claimed {
                 skipped_existing.push(format!(
                     "{}: door mark '{}' already present",
                     op.opening_id, approved_mark
@@ -1816,7 +1892,7 @@ pub fn build_idempotent_completion_proposals(
                 continue;
             }
             let pos = Point3D::xy(op.center.x + th * 1.2, op.center.y + th * 1.2);
-            let w = (approved_mark.chars().count() as f64).max(2.0) * th * 0.8;
+            let est_bb = estimate_dbtext_bounds(pos, approved_mark);
             actions.push(ProposedCompletionAction {
                 action_id: format!("ACT-{:02}", actions.len() + 1),
                 kind: "door_mark".into(),
@@ -1824,10 +1900,7 @@ pub fn build_idempotent_completion_proposals(
                 target_layer: "KTS_COMPLETED_DOOR_TAGS".into(),
                 text_or_summary: approved_mark.clone(),
                 position: pos,
-                estimated_bounds: BoundingBox3D {
-                    min: pos,
-                    max: Point3D::xy(pos.x + w, pos.y + th * 1.3),
-                },
+                estimated_bounds: est_bb,
                 is_review_only_overlay: false,
                 requires_architect_approval: true,
                 source_handles: vec![op.provenance.handle.clone()],
@@ -1838,18 +1911,24 @@ pub fn build_idempotent_completion_proposals(
     // 5. Approved Floor Levels (NEVER invented from Entity.Z!)
     for sp in &report.spaces {
         if let Some(approved_lvl) = approved_floor_levels.get(&sp.space_id) {
-            if sp.floor_level_m.is_some()
-                || has_existing_text_near(approved_lvl, bbox_center(&sp.bounds), th * 10.0)
-            {
+            let c = bbox_center(&sp.bounds);
+            let claimed = claim_existing_completed_label(
+                &existing_texts,
+                &mut claimed_text_indices,
+                approved_lvl,
+                c,
+                th * 15.0,
+                "KTS_COMPLETED_LEVEL",
+            );
+            if sp.floor_level_m.is_some() || claimed {
                 skipped_existing.push(format!(
                     "{}: floor level '{}' already present",
                     sp.space_id, approved_lvl
                 ));
                 continue;
             }
-            let c = bbox_center(&sp.bounds);
             let pos = Point3D::xy(c.x, c.y - th * 1.8);
-            let w = (approved_lvl.chars().count() as f64) * th * 0.75;
+            let est_bb = estimate_dbtext_bounds(pos, approved_lvl);
             actions.push(ProposedCompletionAction {
                 action_id: format!("ACT-{:02}", actions.len() + 1),
                 kind: "floor_level_note".into(),
@@ -1857,10 +1936,7 @@ pub fn build_idempotent_completion_proposals(
                 target_layer: "KTS_COMPLETED_LEVELS".into(),
                 text_or_summary: approved_lvl.clone(),
                 position: pos,
-                estimated_bounds: BoundingBox3D {
-                    min: pos,
-                    max: Point3D::xy(pos.x + w, pos.y + th * 1.3),
-                },
+                estimated_bounds: est_bb,
                 is_review_only_overlay: false,
                 requires_architect_approval: true,
                 source_handles: sp.source_handles.clone(),
@@ -2005,5 +2081,120 @@ mod tests {
         );
         assert_eq!(parse_floor_level_line("15500"), None);
         assert_eq!(parse_floor_level_line("TL 1/100"), None);
+    }
+
+    #[test]
+    fn idempotent_completion_ignores_kts_review_overlay_in_recognition_and_skips_shifted_labels() {
+        let mut ents = vec![
+            mk_line("2F", 0.0, 0.0, 6200.0, 0.0),
+            mk_line("30", 0.0, 0.0, 0.0, 4200.0),
+            mk_line("31", 6200.0, 0.0, 6200.0, 4200.0),
+            mk_line("32", 0.0, 4200.0, 1800.0, 4200.0),
+            mk_line("33", 1805.001, 4200.0, 6200.0, 4200.0),
+            mk_line("34", 100.0, 100.0, 100.0, 4100.0),
+            mk_line("35", 6100.0, 100.0, 6100.0, 4100.0),
+            mk_line("36", 100.0, 100.0, 3100.0, 100.0),
+            mk_line("37", 3200.0, 100.0, 6100.0, 100.0),
+            mk_line("38", 100.0, 4100.0, 3100.0, 4100.0),
+            mk_line("39", 3200.0, 4100.0, 6100.0, 4100.0),
+            mk_line("3A", 3100.0, 100.0, 3100.0, 1500.0),
+            mk_line("3B", 3200.0, 100.0, 3200.0, 1500.0),
+            mk_line("3C", 3100.0, 1500.0, 3200.0, 1500.0),
+            mk_line("3D", 3100.0, 2400.0, 3100.0, 4100.0),
+            mk_line("3E", 3200.0, 2400.0, 3200.0, 4100.0),
+            mk_line("3F", 3100.0, 2400.0, 3200.0, 2400.0),
+            mk_line("40", 4200.0, 3400.0, 5500.0, 3400.0),
+        ];
+        let opts = RecognitionOptions {
+            units: CadUnit::Millimeters,
+            subdivide_open_plan_by_columns: false,
+            ..Default::default()
+        };
+        let rep1 = recognize_plan(&ents, &ents, &opts, false, vec![]);
+        let (act1, _) = build_idempotent_completion_proposals(
+            &rep1,
+            &ents,
+            true,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            110.0,
+        );
+        assert_eq!(act1.len(), 4); // 2 virtual closure lines + MGAP-01 + STRK-01
+
+        // Simulate writing virtual closure lines + shifted text markers (shifted 1800 mm away by Scene::suggest)
+        let mut vc1 = mk_line("A1", 3100.0, 1500.0, 3100.0, 2400.0);
+        vc1.layer = "KTS_REVIEW_VIRTUAL_CLOSURE".into();
+        let mut vc2 = mk_line("A2", 3200.0, 1500.0, 3200.0, 2400.0);
+        vc2.layer = "KTS_REVIEW_VIRTUAL_CLOSURE".into();
+        let mk_txt = |h: &str, lyr: &str, x: f64, y: f64, txt: &str| -> CadEntity {
+            let g = EntityGeometry::Text {
+                content: txt.into(),
+                plain_text: Some(txt.into()),
+                position: Point3D::xy(x, y),
+                height: 110.0,
+                rotation_rad: 0.0,
+                detected_encoding: None,
+            };
+            CadEntity {
+                handle: h.into(),
+                persistent_id: None,
+                kts_object_id: None,
+                entity_type: EntityKind::Text,
+                layer: lyr.into(),
+                color_index: None,
+                linetype: None,
+                lineweight: None,
+                space: DrawingSpace::ModelSpace,
+                is_from_xref: false,
+                is_on_locked_layer: false,
+                bounds: Some(BoundingBox3D {
+                    min: Point3D::xy(x, y - 55.0),
+                    max: Point3D::xy(x + 2200.0, y + 180.0),
+                }),
+                geometry: g,
+                source_entity_handle: None,
+                parent_block_handle: None,
+                parent_block_name: None,
+                block_instance_path: vec![],
+                block_name_path: vec![],
+                block_depth: None,
+                metadata: BTreeMap::new(),
+            }
+        };
+        ents.push(vc1);
+        ents.push(vc2);
+        ents.push(mk_txt(
+            "A3",
+            "KTS_REVIEW_CHECK_MARKERS",
+            -450.0,
+            4650.0,
+            "CHK MGAP-01: khe 5.001mm",
+        ));
+        ents.push(mk_txt(
+            "A4",
+            "KTS_REVIEW_CHECK_MARKERS",
+            3600.0,
+            4650.0,
+            "CHK STRK-01: nét đơn 1300mm (chưa rõ)",
+        ));
+
+        // Re-running recognize_plan MUST still report the 900 mm rough opening & 23.69 m² space (ignoring KTS_REVIEW*),
+        // AND build_idempotent_completion_proposals MUST return 0 new actions!
+        let rep2 = recognize_plan(&ents, &ents, &opts, false, vec![]);
+        assert_eq!(rep2.openings.len(), 1);
+        assert!((rep2.spaces[0].area_m2 - 23.69).abs() < 1e-2);
+
+        let (act2, skipped2) = build_idempotent_completion_proposals(
+            &rep2,
+            &ents,
+            true,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            110.0,
+        );
+        assert!(act2.is_empty(), "expected 0 duplicate actions, got {act2:?}");
+        assert_eq!(skipped2.len(), 4);
     }
 }

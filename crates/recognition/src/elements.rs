@@ -55,7 +55,9 @@ fn is_title_or_grid_layer(layer: &str) -> bool {
 
 fn is_annotation_layer(layer: &str) -> bool {
     let u = upper_ascii(layer);
-    u.contains("GHICHU")
+    u.starts_with("KTS_COMPLETED")
+        || u.starts_with("KTS_REVIEW")
+        || u.contains("GHICHU")
         || u.contains("GHI CHU")
         || u.contains("TEXT")
         || u.contains("ANNO")

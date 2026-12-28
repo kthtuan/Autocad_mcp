@@ -3235,7 +3235,7 @@ impl AutoCadMcpService {
 
         let scale = sheet_scale.unwrap_or(100.0).max(1.0);
         let th = text_height_mm.unwrap_or((scale * 1.4).clamp(100.0, 220.0));
-        let (mut actions, skipped_existing_items) =
+        let (mut actions, mut skipped_existing_items) =
             recognition::build_idempotent_completion_proposals(
                 &rec.report,
                 &existing.entities,
@@ -3277,6 +3277,8 @@ impl AutoCadMcpService {
         let mut proposed_texts: Vec<TextSpec> = Vec::new();
         let mut obstacle_scan_complete = true;
         let mut placement_guard_out: Option<project_schema::PlacementGuardSpec> = None;
+        let mut unplaceable_indices: std::collections::HashSet<usize> =
+            std::collections::HashSet::new();
 
         if !placement_targets.is_empty() {
             let margin = Some(paper_margin_mm.unwrap_or(1.5).max(0.5));
@@ -3305,6 +3307,7 @@ impl AutoCadMcpService {
             placement_guard_out = guard.clone();
 
             for (p_idx, &a_idx) in text_action_indices.iter().enumerate() {
+                let mut placed = false;
                 if let Some(p_item) = pl.items.get(p_idx) {
                     if let (Some(p_pos), Some(p_bb)) =
                         (p_item.proposed_position, p_item.proposed_bounds)
@@ -3326,9 +3329,27 @@ impl AutoCadMcpService {
                             }),
                             placement_guard: guard.clone(),
                         });
+                        placed = true;
                     }
                 }
+                if !placed {
+                    unplaceable_indices.insert(a_idx);
+                    skipped_existing_items.push(format!(
+                        "{} ({}): no collision-free pocket inside approved_zone — expand approved_zone margin",
+                        actions[a_idx].target_id, actions[a_idx].text_or_summary
+                    ));
+                }
             }
+        }
+
+        if !unplaceable_indices.is_empty() {
+            let mut kept = Vec::with_capacity(actions.len());
+            for (idx, act) in actions.into_iter().enumerate() {
+                if !unplaceable_indices.contains(&idx) {
+                    kept.push(act);
+                }
+            }
+            actions = kept;
         }
 
         Ok(PlanDrawingCompletionResult {
