@@ -1022,12 +1022,12 @@ public static class WriteHandlers
         string token = router.GetDrawingToken(db);
 
         using (doc.LockDocument())
+        using (router.BeginDryRunReadOnly(db))
         using (var tr = db.TransactionManager.StartTransaction())
         {
             try
             {
                 var bt = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
-                var ms = (BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForWrite);
                 var tsDict = (DBDictionary)tr.GetObject(db.TableStyleDictionaryId, OpenMode.ForRead);
 
                 Table table;
@@ -1038,22 +1038,41 @@ public static class WriteHandlers
                     var rawH = ehProp.GetString()!.Trim();
                     if (!ReadHandlers.TryParseHandle(rawH, out var hv) || !db.TryGetObjectId(hv, out var oid) || oid.IsNull || oid.IsErased)
                         throw new BridgeException("HANDLE_NOT_FOUND", $"Table handle '{rawH}' was not found.", handle: rawH);
-                    if (tr.GetObject(oid, OpenMode.ForWrite, false) is not Table existing)
+                    if (tr.GetObject(oid, OpenMode.ForRead, false) is not Table existing)
                         throw new BridgeException("INVALID_PARAMETERS", $"Handle '{rawH}' is not an AcDbTable.", handle: rawH);
-                    table = existing;
-                    if (paramsElem.TryGetProperty("table_update", out var updElem) && updElem.ValueKind == JsonValueKind.Object)
+
+                    bool hasUpdate = paramsElem.TryGetProperty("table_update", out var updElem) && updElem.ValueKind == JsonValueKind.Object;
+                    bool hasTranslate = paramsElem.TryGetProperty("translate", out var trElem) && trElem.ValueKind == JsonValueKind.Object;
+
+                    if (!hasUpdate && !hasTranslate)
                     {
-                        ApplyTableSpecToEntity(db, tr, tsDict, table, updElem, isPartialUpdate: true);
+                        // Pure read-only measurement of an unmodified existing table — NEVER open ForWrite or touch ModelSpace!
+                        table = existing;
                     }
-                    if (paramsElem.TryGetProperty("translate", out var trElem) && trElem.ValueKind == JsonValueKind.Object)
+                    else
                     {
-                        var delta = ReadPointValue(trElem);
-                        table.TransformBy(Matrix3d.Displacement(new Vector3d(delta.X, delta.Y, delta.Z)));
+                        // Clone existing table into ModelSpace inside the strictly aborted transaction so the real
+                        // DWG table entity is NEVER dirtied or invalidated for deferred graphics regeneration.
+                        var ms = (BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForWrite);
+                        table = existing.Clone() as Table
+                            ?? throw new BridgeException("INVALID_GEOMETRY", $"Failed to clone AcDbTable '{rawH}' for dry-run layout measurement.");
+                        ms.AppendEntity(table);
+                        tr.AddNewlyCreatedDBObject(table, true);
+                        if (hasUpdate)
+                        {
+                            ApplyTableSpecToEntity(db, tr, tsDict, table, updElem, isPartialUpdate: true);
+                        }
+                        if (hasTranslate)
+                        {
+                            var delta = ReadPointValue(trElem);
+                            table.TransformBy(Matrix3d.Displacement(new Vector3d(delta.X, delta.Y, delta.Z)));
+                        }
+                        RebuildTableGraphics(table);
                     }
-                    RebuildTableGraphics(table);
                 }
                 else if (paramsElem.TryGetProperty("table", out var tblElem) && tblElem.ValueKind == JsonValueKind.Object)
                 {
+                    var ms = (BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForWrite);
                     table = new Table();
                     table.SetDatabaseDefaults(db);
                     ApplyTableSpecToEntity(db, tr, tsDict, table, tblElem, isPartialUpdate: false);
@@ -2535,6 +2554,7 @@ public static class WriteHandlers
         try
         {
             using (doc.LockDocument())
+            using (router.BeginDryRunReadOnly(db))
             using (var tr = db.TransactionManager.StartTransaction())
             {
                 var layoutDict = (DBDictionary)tr.GetObject(db.LayoutDictionaryId, OpenMode.ForRead);

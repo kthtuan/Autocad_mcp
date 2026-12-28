@@ -11,9 +11,11 @@ namespace KtsData.AutoCadMcp.Bridge;
 public sealed class RevisionState
 {
     private long _revision = 1;
+    private int _dryRunSuppressDepth = 0;
     public IntPtr NativeDatabasePtr { get; init; }
     public string DrawingId { get; } = Guid.NewGuid().ToString("N")[..12];
     public ulong Revision => (ulong)Volatile.Read(ref _revision);
+    public bool IsDryRunSuppressed => Volatile.Read(ref _dryRunSuppressDepth) > 0;
     public bool EventsHooked { get; set; }
     /// <summary>
     /// Strong reference to the managed Database wrapper used for event subscriptions
@@ -31,6 +33,8 @@ public sealed class RevisionState
     public ObjectId[]? LastQueryMatchedIds { get; set; }
 
     public ulong Increment() => (ulong)Interlocked.Increment(ref _revision);
+    public void EnterDryRunSuppress() => Interlocked.Increment(ref _dryRunSuppressDepth);
+    public void ExitDryRunSuppress() => Interlocked.Decrement(ref _dryRunSuppressDepth);
 }
 
 public sealed class TableCellSnapshot
@@ -212,11 +216,17 @@ public sealed class DocumentRouter : IDisposable
         }
     }
 
+    private static bool IsNonGeometryBookkeepingObject(DBObject? obj) =>
+        obj is ViewportTableRecord or ViewTableRecord or PlotSettings;
+
     private void OnDatabaseMutated(object sender, ObjectEventArgs e)
     {
         if (sender is Database db)
         {
-            GetRevisionState(db).Increment();
+            var state = GetRevisionState(db);
+            if (state.IsDryRunSuppressed) return;
+            if (IsNonGeometryBookkeepingObject(e.DBObject)) return;
+            state.Increment();
         }
     }
 
@@ -224,8 +234,40 @@ public sealed class DocumentRouter : IDisposable
     {
         if (sender is Database db)
         {
-            GetRevisionState(db).Increment();
+            var state = GetRevisionState(db);
+            if (state.IsDryRunSuppressed) return;
+            if (IsNonGeometryBookkeepingObject(e.DBObject)) return;
+            state.Increment();
         }
+    }
+
+    private sealed class DryRunSuppressScope : IDisposable
+    {
+        private readonly RevisionState _state;
+        private int _disposed;
+        public DryRunSuppressScope(RevisionState state)
+        {
+            _state = state;
+            _state.EnterDryRunSuppress();
+        }
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) == 0)
+            {
+                _state.ExitDryRunSuppress();
+            }
+        }
+    }
+
+    /// <summary>
+    /// Suppresses drawing_token revision increments during strictly read-only operations
+    /// (e.g., aborted MeasureTableLayout dry-run clones or PlotEngine PNG captures) that
+    /// never persist any change to the DWG database.
+    /// </summary>
+    public IDisposable BeginDryRunReadOnly(Database db)
+    {
+        HookDatabaseEvents(db);
+        return new DryRunSuppressScope(GetRevisionState(db));
     }
 
     public RevisionState GetRevisionState(Database db)
