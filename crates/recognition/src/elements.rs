@@ -90,6 +90,9 @@ fn is_furniture_or_fixture_layer(layer: &str) -> bool {
         || u.contains("EQUIP")
         || u.contains("TBVS")
         || u.contains("THAY")
+        || u.contains("BEP")
+        || u.contains("KITCHEN")
+        || u.contains("NTBI")
 }
 
 fn is_greenery_layer(layer: &str) -> bool {
@@ -753,8 +756,8 @@ pub fn extract_elements(
                     let min_s = w.min(h);
                     let max_s = w.max(h);
 
-                    // Collect wall segments for room flood-fill & wall takeoff
-                    if is_cut_wall_layer(&ent.layer) {
+                    // Collect wall & raw door/window frame segments for room flood-fill
+                    if is_cut_wall_layer(&ent.layer) || is_door_layer(&ent.layer) {
                         let n = vertices.len();
                         let segs = if *closed && n >= 2 {
                             n
@@ -768,6 +771,33 @@ pub fn extract_elements(
                                 Point3D::new(va.x * to_mm, va.y * to_mm, *elevation * to_mm),
                                 Point3D::new(vb.x * to_mm, vb.y * to_mm, *elevation * to_mm),
                             ));
+                        }
+                    }
+                    if is_cut_wall_layer(&ent.layer) {
+                        // Also recognize closed rectangular column polylines (150..650 mm square/rect)
+                        let aspect = if min_s > 1e-3 { max_s / min_s } else { 99.0 };
+                        if *closed
+                            && vertices.len() <= 5
+                            && (150.0..=650.0).contains(&min_s)
+                            && (150.0..=650.0).contains(&max_s)
+                            && aspect <= 2.2
+                        {
+                            col_idx += 1;
+                            out.columns.push(RecognizedColumn {
+                                column_id: format!("COL-{col_idx:02}"),
+                                center: bounds_center(&bb),
+                                bounds: bb,
+                                width_mm: w,
+                                depth_mm: h,
+                                area_m2: (w * h) / 1_000_000.0,
+                                evidence: vec![format!(
+                                    "Closed rectangular column polyline {:.0}x{:.0} mm on '{}'",
+                                    w, h, ent.layer
+                                )],
+                                provenance: make_provenance(ent, None),
+                                confidence: 0.84,
+                            });
+                            continue;
                         }
                         // Compute wall takeoff item for cut-wall polylines
                         if max_s >= 250.0 {
@@ -831,7 +861,7 @@ pub fn extract_elements(
                     }
                 }
                 EntityGeometry::Line { start, end } => {
-                    if is_cut_wall_layer(&ent.layer) {
+                    if is_cut_wall_layer(&ent.layer) || is_door_layer(&ent.layer) {
                         let a = Point3D::new(start.x * to_mm, start.y * to_mm, start.z * to_mm);
                         let b = Point3D::new(end.x * to_mm, end.y * to_mm, end.z * to_mm);
                         if distance_2d(a, b) >= 50.0 {
@@ -972,24 +1002,30 @@ fn classify_block_fixture(
     let max_s = w.max(h);
     let u = upper_ascii(block_name);
 
-    // 1. Staircase (pure geometric parallel-tread signature — works on anonymous A$C2157596E!)
+    // 1. Staircase (pure geometric parallel-tread signature — exclude furniture/sofa rug fringe!)
     if let Some((treads, step_mm)) = prof.stair_treads {
-        let mut ev = vec![format!(
-            "Geometric signature: {treads} parallel treads spaced ~{step_mm:.0} mm ({w:.0}x{h:.0} mm)"
-        )];
-        let basis = if !anon && (u.contains("THANG") || u.contains("STAIR")) {
-            ev.push(format!("Block name matches stair: '{block_name}'"));
-            "geometry_plus_name"
-        } else {
-            "geometry_signature"
-        };
-        return Some((
-            FixtureCategory::Staircase,
-            "Cầu thang bộ".into(),
-            basis.into(),
-            ev,
-            0.94,
-        ));
+        if !upper_ascii(layer).contains("FURN")
+            && !upper_ascii(layer).contains("NOI THAT")
+            && !u.contains("SOFA")
+            && !u.contains("SF")
+        {
+            let mut ev = vec![format!(
+                "Geometric signature: {treads} parallel treads spaced ~{step_mm:.0} mm ({w:.0}x{h:.0} mm)"
+            )];
+            let basis = if !anon && (u.contains("THANG") || u.contains("STAIR")) {
+                ev.push(format!("Block name matches stair: '{block_name}'"));
+                "geometry_plus_name"
+            } else {
+                "geometry_signature"
+            };
+            return Some((
+                FixtureCategory::Staircase,
+                "Cầu thang bộ".into(),
+                basis.into(),
+                ev,
+                0.94,
+            ));
+        }
     }
 
     // 2. Elevator shaft (square 1200..2500 mm shaft on cut-wall/structural layer with nested cabin)
@@ -1081,7 +1117,7 @@ fn classify_block_fixture(
         ));
     }
 
-    // 6. Sanitary WC fixtures (Toilet / Lavabo / Combined WC set — works on anonymous *U17 & *U8!)
+    // 6. Sanitary WC fixtures (Toilet / Lavabo / Shower / Combined WC set — works on anonymous *U17 & *U8!)
     let sanitary_name = !anon
         && (u.contains("WC")
             || u.contains("TOILET")
@@ -1089,9 +1125,11 @@ fn classify_block_fixture(
             || u.contains("BAN CAU")
             || u.contains("LAVABO")
             || u.contains("BASIN")
-            || u.contains("VS"));
-    let sanitary_geom = (320.0..=1150.0).contains(&max_s)
-        && (300.0..=1050.0).contains(&min_s)
+            || u.contains("VS")
+            || u.contains("VTT")
+            || u.contains("SHOWER"));
+    let sanitary_geom = (280.0..=1150.0).contains(&max_s)
+        && (260.0..=1050.0).contains(&min_s)
         && (prof.bowl_arcs_or_ellipses_90_300 >= 1
             || prof.ellipse_count >= 4
             || prof.arc_count >= 6
@@ -1099,7 +1137,9 @@ fn classify_block_fixture(
                 && prof.small_drain_circles_12_65 >= 1
                 && prof.total_children >= 6));
     if sanitary_name || (sanitary_geom && is_furniture_or_fixture_layer(layer)) {
-        let (cat, lbl) = if u.contains("LAVABO")
+        let (cat, lbl) = if u.contains("VTT") || u.contains("SHOWER") || max_s <= 400.0 {
+            (FixtureCategory::ShowerOrBathtub, "Vòi sen / Thiết bị tắm")
+        } else if u.contains("LAVABO")
             || u.contains("BASIN")
             || (max_s <= 660.0 && min_s <= 520.0 && prof.ellipse_count < 6 && prof.arc_count < 12)
         {
@@ -1140,9 +1180,14 @@ fn classify_block_fixture(
         ));
     }
 
-    // 8. Bed (1150..2350 x 1750..2450 with pillow rectangles or name)
-    if ((1150.0..=2350.0).contains(&min_s) && (1750.0..=2450.0).contains(&max_s))
-        && (prof.pillow_rect_count >= 2 || (!anon && (u.contains("GIUONG") || u.contains("BED"))))
+    // 8. Bed (1150..2350 x 1750..2450 with pillow rectangles or name — never misclassify door blocks!)
+    let is_door_named = !anon && (u.contains("CUA") || u.contains("DOOR") || u.contains("SLID") || u.contains("TRUOT"));
+    if !is_door_named
+        && (1150.0..=2350.0).contains(&min_s)
+        && (1750.0..=2450.0).contains(&max_s)
+        && (prof.pillow_rect_count >= 2
+            || (!anon && (u.contains("GIUONG") || u.contains("BED")))
+            || (is_furniture_or_fixture_layer(layer) && prof.closed_rect_count >= 2 && prof.chair_rect_count < 4 && !u.contains("BANAN") && !u.contains("SOFA")))
     {
         let basis = if !anon && (u.contains("GIUONG") || u.contains("BED")) {
             "geometry_plus_name"
@@ -1154,46 +1199,21 @@ fn classify_block_fixture(
             "Giường ngủ".into(),
             basis.into(),
             vec![format!(
-                "Bed footprint {:.0}x{:.0} mm (pillow_rects={})",
-                w, h, prof.pillow_rect_count
+                "Bed footprint {:.0}x{:.0} mm (pillow_rects={}, closed_rects={})",
+                w, h, prof.pillow_rect_count, prof.closed_rect_count
             )],
             0.91,
         ));
     }
 
-    // 9. Sofa / Lounge Set (1800..4200 x 1200..2800 seating cluster — geometry-first even when block name stripped!)
-    if (!anon && (u.contains("SALOON") || u.contains("SOFA") || u.contains("LOUNGE")))
-        || (is_furniture_or_fixture_layer(layer)
-            && (2200.0..=4200.0).contains(&max_s)
-            && (1200.0..=2800.0).contains(&min_s)
-            && ((prof.closed_rect_count >= 3 && prof.chair_rect_count < 4)
-                || (prof.line_count >= 40 && prof.arc_count >= 8)))
-    {
-        let basis = if !anon && (u.contains("SALOON") || u.contains("SOFA")) {
-            "geometry_plus_name"
-        } else {
-            "geometry_signature"
-        };
-        return Some((
-            FixtureCategory::SofaSet,
-            "Bộ Sofa phòng khách".into(),
-            basis.into(),
-            vec![format!(
-                "Lounge seating group {:.0}x{:.0} mm (lines={}, arcs={}, children={})",
-                w, h, prof.line_count, prof.arc_count, prof.total_children
-            )],
-            0.90,
-        ));
-    }
-
-    // 10. Dining Table + Chairs Set (1400..3000 x 1100..2400 with >= 4 chairs OR dense orthogonal table+chair lines)
-    if (!anon && (u.contains("BANGHE") || u.contains("BAN AN") || u.contains("DINING")))
+    // 9. Dining Table + Chairs Set (check BEFORE SofaSet so dining tables with curved chairs aren't grabbed by Sofa!)
+    if (!anon && (u.contains("BANGHE") || u.contains("BANAN") || u.contains("BAN AN") || u.contains("DINING")))
         || (is_furniture_or_fixture_layer(layer)
             && (1400.0..=3000.0).contains(&max_s)
             && (1100.0..=2400.0).contains(&min_s)
             && (prof.chair_rect_count >= 4 || (prof.line_count >= 24 && prof.arc_count <= 4)))
     {
-        let basis = if !anon && (u.contains("BANGHE") || u.contains("DINING")) {
+        let basis = if !anon && (u.contains("BANGHE") || u.contains("BANAN") || u.contains("DINING")) {
             "geometry_plus_name"
         } else {
             "geometry_signature"
@@ -1205,6 +1225,31 @@ fn classify_block_fixture(
             vec![format!(
                 "Dining table + chairs {:.0}x{:.0} mm (chair_rects={}, lines={})",
                 w, h, prof.chair_rect_count, prof.line_count
+            )],
+            0.90,
+        ));
+    }
+
+    // 10. Sofa / Lounge Set (1800..4200 x 1200..2800 seating cluster — geometry-first even when block name stripped!)
+    if (!anon && (u.contains("SALOON") || u.contains("SOFA") || u.contains("LOUNGE") || u == "SF3" || u.starts_with("SF")))
+        || (is_furniture_or_fixture_layer(layer)
+            && (2200.0..=4200.0).contains(&max_s)
+            && (1200.0..=2800.0).contains(&min_s)
+            && ((prof.closed_rect_count >= 3 && prof.chair_rect_count < 4)
+                || (prof.line_count >= 40 && prof.arc_count >= 8)))
+    {
+        let basis = if !anon && (u.contains("SALOON") || u.contains("SOFA") || u.starts_with("SF")) {
+            "geometry_plus_name"
+        } else {
+            "geometry_signature"
+        };
+        return Some((
+            FixtureCategory::SofaSet,
+            "Bộ Sofa phòng khách".into(),
+            basis.into(),
+            vec![format!(
+                "Lounge seating group {:.0}x{:.0} mm (lines={}, arcs={}, children={})",
+                w, h, prof.line_count, prof.arc_count, prof.total_children
             )],
             0.90,
         ));
