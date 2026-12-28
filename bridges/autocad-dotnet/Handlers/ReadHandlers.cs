@@ -1943,6 +1943,369 @@ public static class ReadHandlers
     internal static Point3DDto ToDto(Point3d p) => new() { X = p.X, Y = p.Y, Z = p.Z };
     internal static Point3DDto ToDto(Vector3d v) => new() { X = v.X, Y = v.Y, Z = v.Z };
 
+    /// <summary>
+    /// Complete obstacle scanner for safe placement preview (`plan_object_placement`) and in-transaction write verification.
+    /// Rejects PaperSpace explicitly with UNSUPPORTED_SPACE; never drops obstacles silently (sets complete=false on truncation/unmeasurable entities);
+    /// decomposes enclosing frame blocks/polylines so outer border edges remain hard obstacles while empty interior stays usable and inner logos/text are fully protected.
+    /// </summary>
+    public static ScanPlacementObstaclesResultDto ScanPlacementObstacles(
+        DocumentRouter router,
+        JsonElement paramsElem,
+        RequestExecutionContext ctx)
+    {
+        ctx.ThrowIfCancelledOrExpired();
+        var sw = Stopwatch.StartNew();
+        var doc = router.RequireActiveDocument();
+        var db = doc.Database;
+
+        string ownerSpace = "model_space";
+        BoundingBox3DDto? approvedZone = null;
+        BoundingBox3DDto? scanWindow = null;
+        var excludeHandles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        if (paramsElem.ValueKind == JsonValueKind.Object)
+        {
+            if (paramsElem.TryGetProperty("owner_space", out var osP) && osP.ValueKind == JsonValueKind.String)
+                ownerSpace = (osP.GetString() ?? "model_space").Trim().ToLowerInvariant();
+            if (paramsElem.TryGetProperty("approved_zone", out var azP) && azP.ValueKind == JsonValueKind.Object)
+                approvedZone = ParseBounds(azP);
+            if (paramsElem.TryGetProperty("scan_window", out var swP) && swP.ValueKind == JsonValueKind.Object)
+                scanWindow = ParseBounds(swP);
+            if (paramsElem.TryGetProperty("exclude_handles", out var exP) && exP.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var h in exP.EnumerateArray())
+                {
+                    if (h.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(h.GetString()))
+                        excludeHandles.Add(h.GetString()!.Trim());
+                }
+            }
+        }
+
+        if (!string.Equals(ownerSpace, "model_space", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new BridgeException(
+                "UNSUPPORTED_SPACE",
+                $"Placement scanning in '{ownerSpace}' is not supported yet; refusing to fall back to ModelSpace.");
+        }
+        if (approvedZone is null)
+        {
+            throw new BridgeException("INVALID_PARAMETERS", "scan_placement_obstacles requires 'approved_zone'.");
+        }
+
+        scanWindow ??= approvedZone;
+
+        ScanPlacementObstaclesResultDto result;
+        using (doc.LockDocument())
+        using (var tr = db.TransactionManager.StartTransaction())
+        {
+            result = CollectObstaclesInTransaction(db, tr, approvedZone, scanWindow, excludeHandles, ctx);
+            result.DrawingToken = router.GetDrawingToken(db);
+            tr.Commit();
+        }
+
+        sw.Stop();
+        ctx.Timings.AutocadReadMs = sw.Elapsed.TotalMilliseconds;
+        return result;
+    }
+
+    internal static ScanPlacementObstaclesResultDto CollectObstaclesInTransaction(
+        Database db,
+        Transaction tr,
+        BoundingBox3DDto approvedZone,
+        BoundingBox3DDto scanWindow,
+        HashSet<string> excludeHandles,
+        RequestExecutionContext ctx)
+    {
+        const int HardEntityCap = 250_000;
+        const int HardObstacleCap = 60_000;
+
+        var bt = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
+        var ms = (BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForRead);
+        var lt = (LayerTable)tr.GetObject(db.LayerTableId, OpenMode.ForRead);
+        var hiddenLayers = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (ObjectId lid in lt)
+        {
+            if (lid.IsErased) continue;
+            if (tr.GetObject(lid, OpenMode.ForRead, false) is LayerTableRecord ltr && (ltr.IsOff || ltr.IsFrozen))
+            {
+                hiddenLayers.Add(ltr.Name);
+            }
+        }
+
+        var obstacles = new List<PlacementObstacleDto>();
+        var expandedBlocks = new List<string>();
+        var warnings = new List<string>();
+        int totalScanned = 0;
+        int unmeasurable = 0;
+        bool complete = true;
+
+        bool EnclosesZone(BoundingBox3DDto bb) =>
+            bb.Min.X <= approvedZone.Min.X + 1e-3 &&
+            bb.Max.X >= approvedZone.Max.X - 1e-3 &&
+            bb.Min.Y <= approvedZone.Min.Y + 1e-3 &&
+            bb.Max.Y >= approvedZone.Max.Y - 1e-3;
+
+        double zoneArea = Math.Max(0.0, (approvedZone.Max.X - approvedZone.Min.X) * (approvedZone.Max.Y - approvedZone.Min.Y));
+        bool ShouldExpandBlock(BoundingBox3DDto bb)
+        {
+            if (EnclosesZone(bb)) return true;
+            if (zoneArea <= 1e-6) return false;
+            double ix = Math.Max(0.0, Math.Min(bb.Max.X, approvedZone.Max.X) - Math.Max(bb.Min.X, approvedZone.Min.X));
+            double iy = Math.Max(0.0, Math.Min(bb.Max.Y, approvedZone.Max.Y) - Math.Max(bb.Min.Y, approvedZone.Min.Y));
+            return (ix * iy) >= 0.45 * zoneArea;
+        }
+
+        void AddPolylineEdgeObstacles(Polyline pl, Matrix3d xform, string handle, string layer, string? blkName, bool fromExpanded)
+        {
+            int n = pl.NumberOfVertices;
+            if (n < 2) return;
+            int segs = pl.Closed ? n : n - 1;
+            for (int i = 0; i < segs; i++)
+            {
+                var p1 = pl.GetPoint3dAt(i).TransformBy(xform);
+                var p2 = pl.GetPoint3dAt((i + 1) % n).TransformBy(xform);
+                var ebb = new BoundingBox3DDto
+                {
+                    Min = new Point3DDto { X = Math.Min(p1.X, p2.X), Y = Math.Min(p1.Y, p2.Y), Z = Math.Min(p1.Z, p2.Z) },
+                    Max = new Point3DDto { X = Math.Max(p1.X, p2.X), Y = Math.Max(p1.Y, p2.Y), Z = Math.Max(p1.Z, p2.Z) }
+                };
+                if (Intersects2D(ebb, scanWindow))
+                {
+                    obstacles.Add(new PlacementObstacleDto
+                    {
+                        Handle = $"{handle}#edge{i}",
+                        EntityType = "polyline_edge",
+                        Layer = layer,
+                        BlockName = blkName,
+                        FromExpandedEnclosingBlock = fromExpanded,
+                        Bounds = ebb
+                    });
+                }
+            }
+        }
+
+        void ExpandEnclosingBlock(BlockReference br, Matrix3d parentTransform, int depth, string rootHandle, string rootBlkName)
+        {
+            if (depth > 4)
+            {
+                complete = false;
+                warnings.Add($"Enclosing block '{rootBlkName}' ({rootHandle}) exceeded nesting depth 4.");
+                return;
+            }
+            var combined = parentTransform * br.BlockTransform;
+            // Protect all block AttributeReferences (title block labels, project info, etc.)
+            foreach (ObjectId attId in br.AttributeCollection)
+            {
+                if (attId.IsErased) continue;
+                if (tr.GetObject(attId, OpenMode.ForRead, false) is AttributeReference att && !att.Invisible)
+                {
+                    var abb = TryGetBounds(att);
+                    if (abb is not null && Intersects2D(abb, scanWindow))
+                    {
+                        obstacles.Add(new PlacementObstacleDto
+                        {
+                            Handle = $"{rootHandle}:ATT:{att.Handle}",
+                            EntityType = "attribute",
+                            Layer = att.Layer,
+                            BlockName = rootBlkName,
+                            FromExpandedEnclosingBlock = true,
+                            Bounds = abb
+                        });
+                    }
+                }
+            }
+
+            var btrId = br.DynamicBlockTableRecord.IsValid ? br.DynamicBlockTableRecord : br.BlockTableRecord;
+            if (!btrId.IsValid) return;
+            var btr = (BlockTableRecord)tr.GetObject(btrId, OpenMode.ForRead);
+            foreach (ObjectId cid in btr)
+            {
+                ctx.ThrowIfCancelledOrExpired();
+                if (cid.IsErased) continue;
+                if (obstacles.Count >= HardObstacleCap)
+                {
+                    complete = false;
+                    warnings.Add($"Obstacle cap ({HardObstacleCap}) reached while expanding block '{rootBlkName}'.");
+                    return;
+                }
+                if (tr.GetObject(cid, OpenMode.ForRead, false) is not Entity child || !child.Visible) continue;
+                if (child is Xline or Ray) continue;
+
+                string childLayer = string.Equals(child.Layer, "0", StringComparison.OrdinalIgnoreCase) ? br.Layer : child.Layer;
+                if (child is BlockReference nestedBr && child is not Table)
+                {
+                    ExpandEnclosingBlock(nestedBr, combined, depth + 1, rootHandle, rootBlkName);
+                    continue;
+                }
+
+                if (child is Polyline cpl)
+                {
+                    // Check transformed bounds of child polyline; if it encloses the whole approvedZone, emit its border edges!
+                    var pts = new List<Point3d>(cpl.NumberOfVertices);
+                    for (int vi = 0; vi < cpl.NumberOfVertices; vi++)
+                        pts.Add(cpl.GetPoint3dAt(vi).TransformBy(combined));
+                    var cbb = BoundsFromPoints(pts);
+                    if (cbb is not null && Intersects2D(cbb, scanWindow))
+                    {
+                        if (ShouldExpandBlock(cbb))
+                            AddPolylineEdgeObstacles(cpl, combined, $"{rootHandle}:{child.Handle}", childLayer, rootBlkName, true);
+                        else
+                            obstacles.Add(new PlacementObstacleDto
+                            {
+                                Handle = $"{rootHandle}:{child.Handle}",
+                                EntityType = "polyline",
+                                Layer = childLayer,
+                                BlockName = rootBlkName,
+                                FromExpandedEnclosingBlock = true,
+                                Bounds = cbb
+                            });
+                    }
+                    continue;
+                }
+
+                // General child entity: transform clone transiently to measure exact WCS GeometricExtents
+                try
+                {
+                    using var clone = child.Clone() as Entity;
+                    if (clone is not null)
+                    {
+                        clone.TransformBy(combined);
+                        var cbb = TryGetBounds(clone);
+                        if (cbb is not null && Intersects2D(cbb, scanWindow))
+                        {
+                            obstacles.Add(new PlacementObstacleDto
+                            {
+                                Handle = $"{rootHandle}:{child.Handle}",
+                                EntityType = ClassifyEntityKindKey(child),
+                                Layer = childLayer,
+                                BlockName = rootBlkName,
+                                FromExpandedEnclosingBlock = true,
+                                Bounds = cbb
+                            });
+                        }
+                    }
+                }
+                catch
+                {
+                    unmeasurable++;
+                }
+            }
+        }
+
+        foreach (ObjectId oid in ms)
+        {
+            ctx.ThrowIfCancelledOrExpired();
+            if (oid.IsErased) continue;
+            totalScanned++;
+            if (totalScanned > HardEntityCap)
+            {
+                complete = false;
+                warnings.Add($"ModelSpace entity count exceeded hard scan cap ({HardEntityCap}); refusing incomplete placement.");
+                break;
+            }
+            if (tr.GetObject(oid, OpenMode.ForRead, false) is not Entity ent || !ent.Visible) continue;
+            if (hiddenLayers.Contains(ent.Layer)) continue;
+            if (ent is Xline or Ray) continue;
+
+            var handleStr = ent.Handle.ToString();
+            if (excludeHandles.Contains(handleStr)) continue;
+
+            var bb = TryGetBounds(ent);
+            if (bb is null)
+            {
+                // Empty text or degenerate zero-length curve outside extents — count for audit
+                if (ent is not DBText && ent is not MText)
+                {
+                    unmeasurable++;
+                }
+                continue;
+            }
+
+            if (!Intersects2D(bb, scanWindow)) continue;
+
+            if (obstacles.Count >= HardObstacleCap)
+            {
+                complete = false;
+                warnings.Add($"Obstacle count exceeded cap ({HardObstacleCap}) inside scan window; reduce approved_zone scope.");
+                break;
+            }
+
+            // Enclosing frame handling: NEVER ignore an entire BlockReference (could contain logo/titleblock!).
+            // Expand its child entities so outer border edges remain obstacles while empty interior is free and inner logos/text stay protected!
+            if (ent is BlockReference br && ent is not Table && ShouldExpandBlock(bb))
+            {
+                string bname = GetEffectiveBlockName(br, tr);
+                expandedBlocks.Add($"{handleStr} ({bname})");
+                ExpandEnclosingBlock(br, Matrix3d.Identity, 1, handleStr, bname);
+                continue;
+            }
+
+            // Enclosing standalone outer frame Polyline -> emit its border edges instead of a solid interior box!
+            if (ent is Polyline topPl && ShouldExpandBlock(bb))
+            {
+                AddPolylineEdgeObstacles(topPl, Matrix3d.Identity, handleStr, ent.Layer, null, false);
+                continue;
+            }
+
+            string? blockName = ent is BlockReference brInfo && ent is not Table ? GetEffectiveBlockName(brInfo, tr) : null;
+            obstacles.Add(new PlacementObstacleDto
+            {
+                Handle = handleStr,
+                EntityType = ClassifyEntityKindKey(ent),
+                Layer = ent.Layer,
+                BlockName = blockName,
+                FromExpandedEnclosingBlock = false,
+                Bounds = bb
+            });
+        }
+
+        if (unmeasurable > 0)
+        {
+            warnings.Add($"{unmeasurable} entity/entities inside scan window had unmeasurable GeometricExtents.");
+        }
+
+        return new ScanPlacementObstaclesResultDto
+        {
+            OwnerSpace = "model_space",
+            Units = MapUnits(db.Insunits),
+            Complete = complete,
+            TotalScannedEntities = totalScanned,
+            UnmeasurableEntityCount = unmeasurable,
+            ExpandedEnclosingBlocks = expandedBlocks,
+            Obstacles = obstacles,
+            Warnings = warnings
+        };
+    }
+
+    private static BoundingBox3DDto? ParseBounds(JsonElement elem)
+    {
+        if (!elem.TryGetProperty("min", out var minE) || !elem.TryGetProperty("max", out var maxE))
+            return null;
+        double minX = minE.GetProperty("x").GetDouble();
+        double minY = minE.GetProperty("y").GetDouble();
+        double minZ = minE.TryGetProperty("z", out var mz) && mz.ValueKind == JsonValueKind.Number ? mz.GetDouble() : 0.0;
+        double maxX = maxE.GetProperty("x").GetDouble();
+        double maxY = maxE.GetProperty("y").GetDouble();
+        double maxZ = maxE.TryGetProperty("z", out var xz) && xz.ValueKind == JsonValueKind.Number ? xz.GetDouble() : 0.0;
+        return new BoundingBox3DDto
+        {
+            Min = new Point3DDto { X = Math.Min(minX, maxX), Y = Math.Min(minY, maxY), Z = Math.Min(minZ, maxZ) },
+            Max = new Point3DDto { X = Math.Max(minX, maxX), Y = Math.Max(minY, maxY), Z = Math.Max(minZ, maxZ) }
+        };
+    }
+
+    private static string GetEffectiveBlockName(BlockReference br, Transaction tr)
+    {
+        try
+        {
+            var btrId = br.DynamicBlockTableRecord.IsValid ? br.DynamicBlockTableRecord : br.BlockTableRecord;
+            if (btrId.IsValid && tr.GetObject(btrId, OpenMode.ForRead) is BlockTableRecord btr)
+                return btr.Name;
+        }
+        catch { }
+        return br.Name;
+    }
+
     private static string ClassifyEntityKindKey(Entity ent) => ent switch
     {
         Line => "line",

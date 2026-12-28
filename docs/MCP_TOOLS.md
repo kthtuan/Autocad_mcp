@@ -1,6 +1,6 @@
 # MCP_AutoCAD v0.3.0-alpha — Tool API Reference
 
-All 37 tools are exposed by `autocad-mcp-server` over MCP `stdio` with strongly typed `schemars` JSON Schemas and structured error payloads (`ErrorCode`, `message`, optional `handle` and `layer`).
+All 38 tools are exposed by `autocad-mcp-server` over MCP `stdio` with strongly typed `schemars` JSON Schemas and structured error payloads (`ErrorCode`, `message`, optional `handle` and `layer`).
 
 ---
 
@@ -116,7 +116,7 @@ Every direct mutation tool internally runs the full `Inspect -> Validate -> Plan
 
 ### 16. `modify_entities`
 - **Parameters:** `drawing_token?`, `modifications: EntityModification[]` (1..=500), `dry_run?: boolean`, `confirm_high_risk?: boolean`
-- Supports: `layer`, `color_index`, `translate`, `rotate_z_deg`, `pivot`, `scale_factor`, `radius` (for circles), `closed` (open/close `Polyline`), `text_content` (update `DBText`/`MText` string with `AdjustAlignment`), and **in-place Polyline vertex editing** (`move_vertices`: `{ index, x, y, bulge? }[]`, or `set_vertices`: `PolylineVertex[]`) preserving exact DWG Handle, XDATA, `KTS_DATA_ID`, layer, elevation, and full vertex-level rollback. Refuses locked layers and Xrefs.
+- Supports: `layer`, `color_index`, `translate`, `rotate_z_deg`, `pivot`, `scale_factor`, `radius` (for circles), `closed` (open/close `Polyline`), `text_content` (update `DBText`/`MText` string with `AdjustAlignment`), **in-place Polyline vertex editing** (`move_vertices`, `set_vertices`), **in-place `AcDbTable` relocation & formatting updates** (`table_update`: title, headers, rows, column widths/alignments, row/text heights, table style with `RecomputeTableBlock(true)` and full cell-margin rollback), and optional transactional **`placement_guard`** (post-layout zone & zero-collision enforcement). Preserves exact DWG Handle, XDATA, and `KTS_DATA_ID`. Refuses locked layers and Xrefs.
 
 ### 17. `delete_entities`
 - **Parameters:** `drawing_token?`, `handles: string[]` (1..=500), `dry_run?: boolean`, `confirm_high_risk?: boolean`
@@ -173,19 +173,19 @@ Every direct mutation tool internally runs the full `Inspect -> Validate -> Plan
 ## E. v0.2.4 Architectural Drafting, Annotation, Layer & Capture Tools (7)
 
 ### 29. `create_texts`
-- Create 1..=500 single-line `DBText` entities reusing existing drawing `TextStyle`s (`content`, `position`, `height`, `rotation_rad`, `text_style?`, `alignment?`, `layer?`, `color_index?`) via the validated transactional pipeline with rollback.
+- Create 1..=500 single-line `DBText` entities reusing existing drawing `TextStyle`s (`content`, `position`, `height`, `rotation_rad`, `text_style?`, `alignment?`, `layer?`, `color_index?`, `placement_guard?`) via the validated transactional pipeline with rollback.
 
 ### 30. `create_mtexts`
-- Create 1..=500 multi-line `MText` entities reusing existing drawing `TextStyle`s (`content`, `position`, `height`, `width?`, `rotation_rad`, `text_style?`, `attachment?`, `layer?`, `color_index?`) with rollback.
+- Create 1..=500 multi-line `MText` entities reusing existing drawing `TextStyle`s (`content`, `position`, `height`, `width?`, `rotation_rad`, `text_style?`, `attachment?`, `layer?`, `color_index?`, `placement_guard?`) with rollback.
 
 ### 31. `create_hatches`
 - Create 1..=500 `Hatch` entities (`pattern_name`, `scale`, `angle_rad`, `outer_boundary_handles`, `island_boundary_handles?`, `associative?`, `layer?`, `color_index?`) using `HatchLoopTypes.External` + `HatchStyle.Normal` with rollback.
 
 ### 32. `create_dimensions`
-- Create 1..=500 `linear` (`RotatedDimension`) or `aligned` (`AlignedDimension`) dimensions (`dim_kind`, `point1`, `point2`, `dim_line_point`, `rotation_rad`, `dim_style?`, `text_override?`, `layer?`, `color_index?`) reusing existing drawing `DimStyle`s and deriving exact measurements directly from live geometry.
+- Create 1..=500 `linear` (`RotatedDimension`) or `aligned` (`AlignedDimension`) dimensions (`dim_kind`, `point1`, `point2`, `dim_line_point`, `rotation_rad`, `dim_style?`, `text_override?`, `layer?`, `color_index?`, `placement_guard?`) reusing existing drawing `DimStyle`s and deriving exact measurements directly from live geometry.
 
 ### 33. `insert_blocks`
-- Insert 1..=500 `BlockReference` instances from existing block definitions (`block_name`, `insertion`, `scale?`, `rotation_rad`, `attributes?`, `layer?`, `color_index?`), automatically instantiating `AttributeReference`s from `AttributeDefinition`s in the block with full rollback.
+- Insert 1..=500 `BlockReference` instances from existing block definitions (`block_name`, `insertion`, `scale?`, `rotation_rad`, `attributes?`, `layer?`, `color_index?`, `placement_guard?`), automatically instantiating `AttributeReference`s from `AttributeDefinition`s in the block with full rollback.
 
 ### 34. `manage_layers`
 - Create or modify 1..=50 named non-Xref layers (`action: "create" | "modify"`, `name`, `color_index?`, `linetype?`, `lineweight?`, `is_off?`, `is_frozen?`, `is_locked?`, `is_plottable?`) inside a rollback-capable transaction. Rejects Xref-dependent layers.
@@ -195,12 +195,17 @@ Every direct mutation tool internally runs the full `Inspect -> Validate -> Plan
 
 ---
 
-## E. Architectural Recognition & Native AutoCAD Tables (`v0.3.0-alpha`) (2)
+## F. Architectural Recognition, Verified Placement & Native AutoCAD Tables (`v0.3.0-alpha`) (3)
 
-### 36. `create_tables`
-- Create 1..=25 genuine native AutoCAD `AcDbTable` entities (`position`, optional merged `title`, `headers`, `rows`, `row_height?`, `column_width?`, `column_widths?`, `text_height?`, `table_style?`, `layer?`, `color_index?`) via the validated transactional pipeline with `inspect_entities` verification and full `rollback_operations` support.
+### 36. `plan_object_placement`
+- **Read-only, preview-first empty-zone & collision planner** for `AcDbTable` (new or existing handle relocation), `TEXT`, `MTEXT`, `DIM`, symbols/blocks, and annotations inside an explicitly authorized rectangular zone (`approved_zone`, `owner_space`, `paper_margin_mm?`, `sheet_scale?`, `clearance?`, `sheet_rotation_deg?`, `exclude_handles?`, `items[]`).
+- Measures real post-`GenerateLayout` / `RecomputeTableBlock` extents inside an aborted AutoCAD transaction (`tr.Abort()` — zero DWG mutation), scans all visible ModelSpace obstacles (expanding enclosing sheet-frame blocks & hollow frame polylines into their border edges + internal logos/titleblock/attributes while keeping locked & Xref layers protected), checks requested placement, computes the nearest verified empty location with sequential batch reservation for multi-object requests, returns `NO_SAFE_TABLE_LOCATION` when no safe space fits, rejects `PaperSpace` with `UNSUPPORTED_SPACE` (never falling back to `ModelSpace`), and returns a ready-to-use `recommended_placement_guard`.
 
-### 37. `recognize_architectural_plan`
+### 37. `create_tables`
+- **Preview-first (`dry_run` defaults to `true`)** transactional creation of 1..=25 genuine native AutoCAD `AcDbTable` entities (`position`, optional merged `title`, `headers`, `rows`, `row_height?`, `column_width?`, `column_widths?`, `column_alignments?`, `text_height?`, `table_style?`, `layer?`, `color_index?`, **`placement_guard` [MANDATORY]**).
+- Refuses any unguarded call (`INVALID_PARAMETERS`), enforces post-`GenerateLayout` + `RecomputeTableBlock(true)` zone & zero-collision verification atomically inside the AutoCAD transaction (`PLACEMENT_COLLISION` aborts cleanly leaving the DWG untouched), verifies via `inspect_entities`, and supports exact `rollback_operations`.
+
+### 38. `recognize_architectural_plan`
 - Read-only scoped architectural recognition & quantity takeoff engine (`window?`, `layers?`, `floor_label?`, `option_label?`, `blind_mode?`, `strip_block_names?`, `subdivide_open_plan_by_columns?`, `max_entities?`, `max_block_depth?`).
 - Detects walls, columns, doors/windows, fixtures/equipment (including anonymous blocks, nested blocks, and exploded polylines), room boundaries, Pass B blind nameless-room function inference (with explicit abstention `"chua_xac_dinh"` when evidence is insufficient), `needs_confirmation[]`, and `AcDbTable`-ready `autocad_tables[]` payloads without mutating the DWG.
 
@@ -217,7 +222,10 @@ Every direct mutation tool internally runs the full `Inspect -> Validate -> Plan
 | `XREF_READ_ONLY` | Target layer or entity belongs to an External Reference. |
 | `HANDLE_NOT_FOUND` | Referenced DWG handle does not exist or is erased. |
 | `INVALID_GEOMETRY` | Non-finite coordinates, zero-length line, invalid radius, or out-of-bounds value. |
-| `INVALID_PARAMETERS` | Schema/limit violation or unsupported method. |
+| `INVALID_PARAMETERS` | Schema/limit violation, unsupported method, or missing mandatory `placement_guard`. |
+| `NO_SAFE_TABLE_LOCATION` | No collision-free empty area with required clearance exists inside the authorized sheet zone. |
+| `PLACEMENT_COLLISION` | Post-layout bounds collide with an existing obstacle, leave the authorized zone, or obstacle scan was incomplete; transaction aborted atomically. |
+| `UNSUPPORTED_SPACE` | Automated placement requested in an unsupported space (e.g. `PaperSpace`); refuses to silently fall back to `ModelSpace`. |
 | `PERMISSION_DENIED` | Server or AutoCAD Bridge is in `read_only` mode, or DWG is read-only. |
 | `VERIFICATION_FAILED` | Post-commit re-inspection disagreed with expected transaction outcome. |
 | `TIMEOUT` | AutoCAD did not respond within timeout (e.g., modal dialog open). |

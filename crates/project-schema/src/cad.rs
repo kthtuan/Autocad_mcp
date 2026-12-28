@@ -516,6 +516,9 @@ pub struct TextSpec {
     pub layer: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color_index: Option<i32>,
+    /// Optional verified placement zone & clearance guard checked transactionally post-layout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement_guard: Option<PlacementGuardSpec>,
 }
 
 /// Multi-line MText attachment point.
@@ -552,6 +555,9 @@ pub struct MTextSpec {
     pub layer: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color_index: Option<i32>,
+    /// Optional verified placement zone & clearance guard checked transactionally post-layout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement_guard: Option<PlacementGuardSpec>,
 }
 
 /// Specification for creating a `Hatch` entity bound to closed boundary handles.
@@ -619,6 +625,9 @@ pub struct DimensionSpec {
     pub layer: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color_index: Option<i32>,
+    /// Optional verified placement zone & clearance guard checked transactionally post-layout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement_guard: Option<PlacementGuardSpec>,
 }
 
 /// Specification for inserting an existing block definition (`BlockReference`) with optional attributes.
@@ -636,6 +645,9 @@ pub struct BlockInsertSpec {
     pub layer: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color_index: Option<i32>,
+    /// Optional verified placement zone & clearance guard checked transactionally post-layout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement_guard: Option<PlacementGuardSpec>,
 }
 
 /// Action kind for scoped `manage_layers` operations.
@@ -708,12 +720,67 @@ pub struct EntityModification {
     /// In-place Polyline full vertex replacement (preserves Handle, XDATA, KTS_DATA_ID, and rollback).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub set_vertices: Option<Vec<PolylineVertex>>,
+    /// Optional in-place AcDbTable content/formatting update (preserves exact Handle, XDATA, and full rollback).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table_update: Option<TableContentUpdateSpec>,
+    /// Optional placement guard enforced transactionally post-transform / post-layout (required for safe relocations).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement_guard: Option<PlacementGuardSpec>,
+}
+
+/// Authorized rectangular placement zone & collision-check context applied to tables, TEXT, MTEXT, DIM,
+/// symbols/blocks, and annotations so no new or relocated object is ever placed into an unverified region.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct PlacementGuardSpec {
+    /// Explicitly authorized rectangular placement zone in WCS (or sheet-rotated frame if `sheet_rotation_deg != 0`).
+    /// NEVER inferred from drawing extents.
+    pub approved_zone: BoundingBox3D,
+    /// Required minimum clearance in drawing units (e.g. `paper_margin_mm * sheet_scale`). Must be finite and > 0.
+    pub clearance: f64,
+    /// Target owner space (defaults to ModelSpace; PaperSpace is explicitly rejected with UNSUPPORTED_SPACE until supported).
+    #[serde(default)]
+    pub owner_space: DrawingSpace,
+    /// Sheet rotation angle in degrees (CCW around origin, default 0.0) for rotated sheet layouts.
+    #[serde(default)]
+    pub sheet_rotation_deg: f64,
+    /// Optional paper-space margin in mm (metadata/audit record; `clearance` carries the converted drawing units).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paper_margin_mm: Option<f64>,
+    /// Optional sheet scale denominator (e.g. 100.0 for 1:100; metadata/audit record).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sheet_scale: Option<f64>,
+    /// Entity handles explicitly excluded from obstacle collision checks (ONLY the verified table/entity being relocated).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude_handles: Vec<String>,
+}
+
+/// In-place content/presentation update for an existing `AcDbTable` (preserves Handle & rollback snapshot).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct TableContentUpdateSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub headers: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rows: Option<Vec<Vec<String>>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row_height: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub column_width: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub column_widths: Option<Vec<f64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub column_alignments: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_height: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table_style: Option<String>,
 }
 
 /// Specification for creating a native AutoCAD `AcDbTable` entity.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct TableSpec {
-    /// Upper-left insertion point in WCS.
+    /// Upper-left insertion point in WCS (actual post-layout extents are measured via GenerateLayout, never assumed).
     pub position: Point3D,
     /// Optional merged title row text (row 0). When omitted, row 0 is the header row.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -732,6 +799,9 @@ pub struct TableSpec {
     /// Optional per-column widths in drawing units (overrides `column_width` per column).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub column_widths: Option<Vec<f64>>,
+    /// Optional per-column alignments (`"left"`, `"center"`, `"right"`) applied to data rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub column_alignments: Option<Vec<String>>,
     /// Cell text height in drawing units (default 150.0).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text_height: Option<f64>,
@@ -742,6 +812,9 @@ pub struct TableSpec {
     pub layer: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color_index: Option<i32>,
+    /// Mandatory verified placement zone & clearance context checked transactionally post-GenerateLayout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement_guard: Option<PlacementGuardSpec>,
 }
 
 /// Typed, whitelisted CAD mutation operation.

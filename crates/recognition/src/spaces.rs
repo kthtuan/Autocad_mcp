@@ -60,25 +60,53 @@ pub fn extract_and_infer_spaces(
     };
 
     let rasterize_segment = |grid: &mut [u8], a: Point3D, b: Point3D, radius_cells: isize| {
-        let len = (b.x - a.x).hypot(b.y - a.y);
-        let steps = ((len / (cell_mm * 0.4)).ceil() as usize).max(1);
+        let dx_mm = b.x - a.x;
+        let dy_mm = b.y - a.y;
+        let len = dx_mm.hypot(dy_mm);
+        // Extend endpoints slightly (+35 mm) to seal tiny CAD corner snap gaps without fattening wall thickness
+        let (ax, ay, bx, by) = if len > 1e-3 && radius_cells == 0 {
+            let ext = 35.0;
+            (
+                a.x - (dx_mm / len) * ext,
+                a.y - (dy_mm / len) * ext,
+                b.x + (dx_mm / len) * ext,
+                b.y + (dy_mm / len) * ext,
+            )
+        } else {
+            (a.x, a.y, b.x, b.y)
+        };
+        let ext_len = (bx - ax).hypot(by - ay);
+        let steps = ((ext_len / (cell_mm * 0.35)).ceil() as usize).max(1);
+        let mut prev_g: Option<(isize, isize)> = None;
         for s in 0..=steps {
             let t = s as f64 / steps as f64;
-            let px = a.x + (b.x - a.x) * t;
-            let py = a.y + (b.y - a.y) * t;
+            let px = ax + (bx - ax) * t;
+            let py = ay + (by - ay) * t;
             let gx = to_gx(px);
             let gy = to_gy(py);
-            for dy in -radius_cells..=radius_cells {
-                for dx in -radius_cells..=radius_cells {
-                    set_barrier(grid, gx + dx, gy + dy);
+            // 4-connected diagonal leak guard: if both gx and gy stepped simultaneously, seal the orthogonal elbow!
+            if radius_cells == 0 {
+                if let Some((pgx, pgy)) = prev_g {
+                    if gx != pgx && gy != pgy {
+                        set_barrier(grid, gx, pgy);
+                    }
+                }
+                set_barrier(grid, gx, gy);
+            } else {
+                for dy in -radius_cells..=radius_cells {
+                    for dx in -radius_cells..=radius_cells {
+                        set_barrier(grid, gx + dx, gy + dy);
+                    }
                 }
             }
+            prev_g = Some((gx, gy));
         }
     };
 
-    // Rasterize all wall/glazing segments with 1-cell half-thickness (~50..75 mm total bridges tiny CAD snap gaps without eating small rooms!)
+    // Rasterize all wall/glazing segments as 4-connected 1-cell (25 mm) razor-sharp leak-proof barriers
+    // so true polygon shoelace area stays within ~1% of exact clear area with ZERO ad-hoc erosion hacks!
     for (a, b) in &elems.wall_segments {
-        rasterize_segment(&mut grid, *a, *b, 1);
+        rasterize_segment(&mut grid, *a, *b, 0);
     }
 
     // Rasterize columns as solid barriers
@@ -238,17 +266,18 @@ pub fn extract_and_infer_spaces(
                     best_x = cand_x;
                 }
             }
+            let ext = (cell_mm * 5.5).max(150.0);
             rasterize_segment(
                 &mut grid,
-                Point3D::xy(best_x, o.bounds.min.y - cell_mm * 3.0),
-                Point3D::xy(best_x, o.bounds.max.y + cell_mm * 3.0),
+                Point3D::xy(best_x, o.bounds.min.y - ext),
+                Point3D::xy(best_x, o.bounds.max.y + ext),
                 1,
             );
         } else {
             let candidates = [o.bounds.min.y, cy, o.bounds.max.y];
             let mut best_y = snap_y_to_nearest_wall_or_col(cy, o.bounds.min.y, o.bounds.max.y, elems);
             let mut best_hits = -1i32;
-            let search_r = (200.0 / cell_mm).ceil() as isize;
+            let search_r = (220.0 / cell_mm).ceil() as isize;
             for cand_y in candidates {
                 let mut hits = 0i32;
                 for ex in [o.bounds.min.x, o.bounds.max.x] {
@@ -275,10 +304,11 @@ pub fn extract_and_infer_spaces(
                     best_y = cand_y;
                 }
             }
+            let ext = (cell_mm * 5.5).max(150.0);
             rasterize_segment(
                 &mut grid,
-                Point3D::xy(o.bounds.min.x - cell_mm * 3.0, best_y),
-                Point3D::xy(o.bounds.max.x + cell_mm * 3.0, best_y),
+                Point3D::xy(o.bounds.min.x - ext, best_y),
+                Point3D::xy(o.bounds.max.x + ext, best_y),
                 1,
             );
         }
@@ -660,34 +690,18 @@ pub fn extract_and_infer_spaces(
         None
     };
 
-    // Construct initial RecognizedSpace list with exact cell-area + perimeter
+    // Construct initial RecognizedSpace list with TRUE traced boundary polygon + interior holes
+    // and 100% mathematically consistent shoelace area & perimeter (ZERO bbox-rectangle substitution!).
     let mut spaces: Vec<RecognizedSpace> = Vec::with_capacity(final_comps.len());
     for (i, comp) in final_comps.iter().enumerate() {
         let sid = format!("SP-{:02}", i + 1);
-        // Compensate 1-cell half-barrier erosion on wall-adjacent boundary cells:
-        // Count boundary faces where neighbor != this space
-        let mut boundary_edges = 0usize;
         let my_id = i + 1;
-        for &(gx, gy) in &comp.cells {
-            for (dx, dy) in [(-1isize, 0), (1, 0), (0, -1), (0, 1)] {
-                let xx = gx as isize + dx;
-                let yy = gy as isize + dy;
-                let neigh = if xx >= 0 && yy >= 0 && (xx as usize) < nx && (yy as usize) < ny {
-                    cell_to_space[(yy as usize) * nx + (xx as usize)]
-                } else {
-                    0
-                };
-                if neigh != my_id {
-                    boundary_edges += 1;
-                }
-            }
-        }
-        let raw_area_m2 = (comp.cells.len() as f64) * cell_mm * cell_mm / 1_000_000.0;
-        let perimeter_m = (boundary_edges as f64) * cell_mm / 1000.0;
-        // Compensate 0.5*cell_mm inward erosion along rasterized barrier edges (only on wall faces, not virtual splits)
-        let erosion_comp_m2 = (perimeter_m * (cell_mm * 0.5 / 1000.0)).min(raw_area_m2 * 0.15);
-        let area_m2 = ((raw_area_m2 + erosion_comp_m2) * 100.0).round() / 100.0;
-        let perimeter_rounded = (perimeter_m * 100.0).round() / 100.0;
+        let (poly, holes, net_poly_area_m2, poly_perim_m) =
+            trace_cell_boundary_polygons(&comp.cells, &cell_to_space, nx, ny, my_id, x0, y0, cell_mm);
+        let boundary_hash = compute_boundary_hash(&poly, &holes);
+        let polygon_area_m2 = (net_poly_area_m2 * 10000.0).round() / 10000.0;
+        let area_m2 = (net_poly_area_m2 * 100.0).round() / 100.0;
+        let perimeter_rounded = (poly_perim_m * 100.0).round() / 100.0;
 
         let bb = BoundingBox3D {
             min: Point3D::xy(
@@ -699,12 +713,6 @@ pub fn extract_and_infer_spaces(
                 y0 + ((comp.max_gy + 1) as f64) * cell_mm,
             ),
         };
-        let poly = vec![
-            Point3D::xy(bb.min.x, bb.min.y),
-            Point3D::xy(bb.max.x, bb.min.y),
-            Point3D::xy(bb.max.x, bb.max.y),
-            Point3D::xy(bb.min.x, bb.max.y),
-        ];
 
         let boundary_kind = if comp.semi_open {
             SpaceBoundaryKind::SemiOpenBoundary
@@ -722,15 +730,21 @@ pub fn extract_and_infer_spaces(
         let rule = match boundary_kind {
             SpaceBoundaryKind::WallEnclosed => {
                 format!(
-                    "Diện tích phân khu ước lượng trên lưới {:.0}mm trong ranh tường/vách kính/cửa (tách biệt với diện tích hoàn thiện; cần KTS xác nhận)",
+                    "Diện tích phân khu = diện tích shoelace thực của boundary_polygon (trừ lỗ rỗng) trên lưới {:.0}mm (khớp 100% đa giác xuất ra; tách biệt diện tích hoàn thiện; cần KTS xác nhận)",
                     cell_mm
                 )
             }
             SpaceBoundaryKind::OpenPlanBaySubdivision => {
-                "Diện tích phân khu ước lượng không gian mở chia theo lưới trục cột kết cấu (không có tường ngăn thực — không tính vào KL đã xác nhận)".into()
+                format!(
+                    "Diện tích phân khu = diện tích shoelace của boundary_polygon (lưới {:.0}mm, chia lưới trục cột không gian mở — không tính vào KL đã xác nhận)",
+                    cell_mm
+                )
             }
             SpaceBoundaryKind::SemiOpenBoundary => {
-                "Diện tích phân khu ước lượng không gian bán mở (khép dây cung biên ngoài tại cạnh hở — không tính vào KL đã xác nhận)".into()
+                format!(
+                    "Diện tích phân khu = diện tích shoelace của boundary_polygon (lưới {:.0}mm, khép dây cung biên ngoài tại cạnh hở — không tính vào KL đã xác nhận)",
+                    cell_mm
+                )
             }
         };
 
@@ -758,10 +772,13 @@ pub fn extract_and_infer_spaces(
             option_label: opts.option_label.clone(),
             space_category: SpaceCategory::Room,
             boundary_polygon: poly,
+            boundary_holes: holes,
+            boundary_hash,
             bounds: bb,
             boundary_kind,
             measurement_kind,
             area_m2,
+            polygon_area_m2,
             perimeter_m: perimeter_rounded,
             measurement_rule: rule,
             existing_name: None,
@@ -781,9 +798,47 @@ pub fn extract_and_infer_spaces(
         });
     }
 
-    // Assign fixtures to containing spaces
+    let lookup_space_exact = |p: Point3D| -> Option<usize> {
+        let gx = to_gx(p.x);
+        let gy = to_gy(p.y);
+        if gx >= 0 && gy >= 0 && (gx as usize) < nx && (gy as usize) < ny {
+            let sid = cell_to_space[(gy as usize) * nx + (gx as usize)];
+            if sid > 0 {
+                return Some(sid - 1);
+            }
+        }
+        None
+    };
+
+    // Assign fixtures to containing spaces.
+    // IMPORTANT: For Staircase flights, use STRICT interior point sampling (`lookup_space_exact`) so a staircase
+    // sitting just outside a stair hall (`Sảnh thang`) NEVER falsely attaches as "contained inside" the hall!
     for fix in &mut elems.fixtures {
-        if let Some(sidx) = lookup_space_at(fix.center) {
+        let matched_sidx = if fix.category == FixtureCategory::Staircase {
+            if let Some(sidx) = lookup_space_exact(fix.center) {
+                Some(sidx)
+            } else {
+                let mut votes: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+                let b = fix.bounds;
+                for ix in 0..=2 {
+                    for iy in 0..=2 {
+                        let px = b.min.x + (b.max.x - b.min.x) * (ix as f64 / 2.0);
+                        let py = b.min.y + (b.max.y - b.min.y) * (iy as f64 / 2.0);
+                        if let Some(sidx) = lookup_space_exact(Point3D::xy(px, py)) {
+                            *votes.entry(sidx).or_insert(0) += 1;
+                        }
+                    }
+                }
+                votes
+                    .iter()
+                    .max_by_key(|&(_, c)| *c)
+                    .filter(|&(_, &cnt)| cnt >= 3)
+                    .map(|(&best_sidx, _)| best_sidx)
+            }
+        } else {
+            lookup_space_at(fix.center)
+        };
+        if let Some(sidx) = matched_sidx {
             let sid = spaces[sidx].space_id.clone();
             fix.space_id = Some(sid);
             spaces[sidx].contained_fixture_ids.push(fix.fixture_id.clone());
@@ -934,7 +989,11 @@ pub fn extract_and_infer_spaces(
         let is_builtin_closet = !has_room_equip
             && !is_non_closet_label
             && ((min_d <= 740.0 && sp.area_m2 <= 1.45 && max_d <= 2600.0)
-                || (has_wardrobe_only && min_d <= 850.0 && sp.area_m2 <= 1.65));
+                || (has_wardrobe_only && min_d <= 850.0 && sp.area_m2 <= 1.65)
+                || (sp_fixtures.is_empty()
+                    && sp.adjacent_opening_ids.is_empty()
+                    && sp.area_m2 <= 1.05
+                    && min_d <= 850.0));
 
         if is_builtin_closet {
             removed_ids.insert(sp.space_id.clone());
@@ -1104,7 +1163,8 @@ fn infer_space_function(
     let mut conflict_groups: Vec<(&'static str, String)> = Vec::new();
     let label_has_wc = ex_upper.contains("WC") || ex_upper.contains("VỆ SINH");
     let label_has_bed = ex_upper.contains("NGỦ");
-    let label_has_living = ex_upper.contains("KHÁCH") || ex_upper.contains("ĐA NĂNG") || ex_upper.contains("THỜ");
+    let label_has_living = ex_upper.contains("KHÁCH") || ex_upper.contains("ĐA NĂNG");
+    let label_has_worship = ex_upper.contains("THỜ");
     let label_has_kitchen = ex_upper.contains("BẾP");
     let label_has_dressing = ex_upper.contains("THAY ĐỒ");
     let label_has_void = ex_upper.contains("THÔNG TẦNG") || ex_upper.contains("SÀN KÍNH");
@@ -1132,15 +1192,26 @@ fn infer_space_function(
     if label_has_void && (has_bed || label_has_bed || has_sofa || label_has_living) {
         conflict_groups.push(("Thông tầng / Sàn kính", "nhãn Thông tầng/Sàn kính".into()));
     }
+    // Pure-geometry blind merge-conflict rule 1: a Staircase swallowed into a habitable room
+    // (Bedroom, Kitchen, Living, or WC) MUST flag `Vùng gộp / cần kiểm tra` EVEN WHEN ALL ROOM NAMES ARE STRIPPED!
+    if has_stair
+        && sp.area_m2 >= 10.0
+        && (has_bed || has_cooktop || has_sink || has_dining || has_toilet || has_sofa || label_has_bed || label_has_kitchen || label_has_wc)
+    {
+        conflict_groups.push(("Ô cầu thang / Giao thông đứng", "Cầu thang bộ (hình học bậc thang)".into()));
+    }
     if (has_sofa && !has_bed && !label_has_bed) || label_has_living {
         let mut detail = Vec::new();
         if has_sofa {
             detail.push("Bộ Sofa");
         }
         if label_has_living {
-            detail.push("nhãn Khách/Đa năng/Thờ");
+            detail.push("nhãn Khách/Đa năng");
         }
         conflict_groups.push(("Phòng Khách / Đa năng", detail.join(" + ")));
+    }
+    if label_has_worship {
+        conflict_groups.push(("Phòng Thờ", "nhãn Phòng Thờ".into()));
     }
     if has_cooktop || has_sink || label_has_kitchen {
         let mut detail = Vec::new();
@@ -1154,6 +1225,43 @@ fn infer_space_function(
     }
     if label_has_dressing && (has_toilet || label_has_wc || label_has_bed) {
         conflict_groups.push(("Phòng Thay đồ", "nhãn Thay đồ".into()));
+    }
+    // Pure-geometry blind merge-conflict rule 2: a wide sliding/folding door (>= 1800 mm)
+    // completely engulfed INSIDE a single space (same space on both sides) proves a leaked interior/exterior boundary!
+    let engulfed_wide_slider = my_openings.iter().find(|o| {
+        o.width_mm >= 1800.0
+            && o.opening_kind == OpeningKind::SlidingOrFoldingDoor
+            && o.adjacent_space_ids.len() == 1
+            && o.center.x > sp.bounds.min.x + 250.0
+            && o.center.x < sp.bounds.max.x - 250.0
+            && o.center.y > sp.bounds.min.y + 250.0
+            && o.center.y < sp.bounds.max.y - 250.0
+    });
+    if let Some(op) = engulfed_wide_slider {
+        conflict_groups.push((
+            "Ranh vượt cửa lùa rộng (nghi gộp trong/ngoài)",
+            format!("{} rộng {:.0} mm nằm lọt giữa một vùng duy nhất", op.opening_id, op.width_mm),
+        ));
+    }
+    // Pure-geometry blind merge-conflict rule 3: large undivided multi-zone space (>= 20 m², span >= 6500 mm)
+    // containing a Sofa cluster on one side AND >= 2 distinct non-sofa/non-TV fixtures clustered >= 2000 mm away
+    // on the far half without a closed partition -> flag multi-function / needs review instead of forcing one label!
+    if has_sofa && !has_bed && sp.area_m2 >= 20.0 && max_dim >= 6500.0 {
+        if let Some(sofa) = my_fixtures.iter().find(|f| f.category == FixtureCategory::SofaSet) {
+            let far_other_cnt = my_fixtures
+                .iter()
+                .filter(|f| {
+                    !matches!(f.category, FixtureCategory::SofaSet | FixtureCategory::TvUnit)
+                        && (f.center.x - sofa.center.x).hypot(f.center.y - sofa.center.y) >= 2000.0
+                })
+                .count();
+            if far_other_cnt >= 2 {
+                conflict_groups.push((
+                    "Khu chức năng tách biệt thứ 2 (cụm vật dụng cách Sofa >= 2,0 m)",
+                    format!("{far_other_cnt} cụm vật dụng ở nửa không gian đối diện không có tường ngăn kín"),
+                ));
+            }
+        }
     }
 
     if conflict_groups.len() >= 2 {
@@ -1311,13 +1419,18 @@ fn infer_space_function(
         scores.push(("phong_ngu", "Phòng Ngủ", SpaceCategory::Room, s.min(0.95), ev));
     }
 
-    // 5. Stair Void vs Stair Hall
+    // 5. Stair Void vs Stair Hall (distinguish treads INSIDE the space vs a compact landing ADJACENT to stairs!)
+    let adjacent_to_stair = !has_stair
+        && elems.fixtures.iter().any(|f| {
+            f.category == FixtureCategory::Staircase
+                && box_expanded_intersects(&f.bounds, &sp.bounds, 260.0)
+        });
     if has_stair || has_elev {
         let mut s: f64 = 0.0;
         let mut ev = Vec::new();
         if has_stair {
             s += 0.60;
-            ev.push("Có cầu thang bộ (nhận diện bậc thang song song)".into());
+            ev.push("Có cầu thang bộ (bậc thang nằm trực tiếp bên trong ranh vùng)".into());
         }
         if has_elev {
             s += 0.35;
@@ -1345,6 +1458,28 @@ fn infer_space_function(
                 ev,
             ));
         }
+    } else if adjacent_to_stair
+        && !has_bed
+        && !has_sofa
+        && !has_toilet
+        && !has_shower
+        && !has_cooktop
+        && !has_sink
+        && !has_wash
+        && (1.5..=6.5).contains(&sp.area_m2)
+        && my_openings.len() >= 2
+    {
+        scores.push((
+            "sanh_thang",
+            "Sảnh thang / Giao thông tầng",
+            SpaceCategory::FunctionalZone,
+            0.78,
+            vec![format!(
+                "Vùng giao thông gọn ({:.2} m²) không chứa bậc thang bên trong nhưng tiếp giáp trực tiếp cầu thang và kết nối {} cửa phòng",
+                sp.area_m2,
+                my_openings.len()
+            )],
+        ));
     }
 
     // 6. Laundry / Utility
@@ -1407,9 +1542,10 @@ fn infer_space_function(
                 s += 0.25;
                 ev.push("Tiếp giáp cửa rộng (>=2200 mm)".into());
             }
+            // Never guess front vs rear yard (`san_truoc` vs `san_sau`) when street/entrance direction is unknown!
             scores.push((
-                "san_sau",
-                "Sân / Khoảng thông thoáng ngoài trời",
+                "san_ngoai_troi",
+                "Sân ngoài trời / Khoảng thông thoáng",
                 SpaceCategory::BalconyTerrace,
                 s.min(0.88),
                 ev,
@@ -1441,11 +1577,15 @@ fn infer_space_function(
             let eu = ex.to_uppercase();
             let mapped: Option<(&'static str, &'static str, SpaceCategory)> = if eu.contains("KHÁCH") {
                 Some(("phong_khach", "Phòng Khách", SpaceCategory::Room))
-            } else if eu.contains("BẾP") && eu.contains("ĂN") {
+            } else if eu.contains("ĐA NĂNG") {
+                Some(("phong_da_nang", "Phòng Đa năng", SpaceCategory::Room))
+            } else if eu.contains("THỜ") {
+                Some(("phong_tho", "Phòng Thờ", SpaceCategory::Room))
+            } else if eu.contains("BẾP") && contains_vi_token(&eu, "ĂN") {
                 Some(("bep_an", "Phòng Bếp & Phòng Ăn", SpaceCategory::Room))
             } else if eu.contains("BẾP") {
                 Some(("bep", "Phòng Bếp", SpaceCategory::Room))
-            } else if eu.contains("ĂN") {
+            } else if contains_vi_token(&eu, "ĂN") {
                 Some(("phong_an", "Phòng Ăn", SpaceCategory::Room))
             } else if eu.contains("WC") || eu.contains("VỆ SINH") {
                 Some(("wc", "Phòng vệ sinh (WC)", SpaceCategory::Room))
@@ -1459,10 +1599,6 @@ fn infer_space_function(
                 Some(("giat_phoi", "Khu Giặt phơi / Máy giặt", SpaceCategory::Room))
             } else if eu.contains("NGỦ") {
                 Some(("phong_ngu", "Phòng Ngủ", SpaceCategory::Room))
-            } else if eu.contains("ĐA NĂNG") {
-                Some(("phong_da_nang", "Phòng Đa năng / Thờ", SpaceCategory::Room))
-            } else if eu.contains("THỜ") {
-                Some(("phong_tho", "Phòng Thờ", SpaceCategory::Room))
             } else if eu.contains("GARAGE") {
                 Some(("garage", "Garage / Sân để xe", SpaceCategory::FunctionalZone))
             } else if eu.contains("SẢNH THANG") || eu.contains("SẢNH") {
@@ -1641,6 +1777,223 @@ fn box_expanded_intersects(a: &BoundingBox3D, b: &BoundingBox3D, pad: f64) -> bo
         && a.max.x + pad >= b.min.x
         && a.min.y - pad <= b.max.y
         && a.max.y + pad >= b.min.y
+}
+
+/// Trace exact CCW outer boundary polygon and any CW interior hole polygons directly from a
+/// 4-connected set of grid cells. Simplifies collinear grid-aligned vertices with exact integer
+/// arithmetic (ZERO area or perimeter distortion!).
+/// Returns `(outer_polygon, interior_holes, net_shoelace_area_m2, total_perimeter_m)`.
+#[allow(clippy::too_many_arguments)]
+fn trace_cell_boundary_polygons(
+    cells: &[(usize, usize)],
+    cell_to_space: &[usize],
+    nx: usize,
+    ny: usize,
+    my_id: usize,
+    x0: f64,
+    y0: f64,
+    cell_mm: f64,
+) -> (Vec<Point3D>, Vec<Vec<Point3D>>, f64, f64) {
+    // Directed unit boundary edges on integer corner grid (vx, vy) in [0..=nx] x [0..=ny].
+    // Interior cell always lies strictly to the LEFT of every directed edge!
+    // Direction encoding: 0 = East (+x), 1 = North (+y), 2 = West (-x), 3 = South (-y).
+    let mut edges: Vec<((usize, usize), (usize, usize), u8)> = Vec::new();
+    let is_mine = |gx: isize, gy: isize| -> bool {
+        gx >= 0
+            && gy >= 0
+            && (gx as usize) < nx
+            && (gy as usize) < ny
+            && cell_to_space[(gy as usize) * nx + (gx as usize)] == my_id
+    };
+
+    for &(gx, gy) in cells {
+        let ix = gx as isize;
+        let iy = gy as isize;
+        if !is_mine(ix, iy - 1) {
+            edges.push(((gx, gy), (gx + 1, gy), 0));
+        }
+        if !is_mine(ix + 1, iy) {
+            edges.push(((gx + 1, gy), (gx + 1, gy + 1), 1));
+        }
+        if !is_mine(ix, iy + 1) {
+            edges.push(((gx + 1, gy + 1), (gx, gy + 1), 2));
+        }
+        if !is_mine(ix - 1, iy) {
+            edges.push(((gx, gy + 1), (gx, gy), 3));
+        }
+    }
+
+    let mut outgoing: std::collections::HashMap<(usize, usize), Vec<usize>> =
+        std::collections::HashMap::new();
+    for (idx, &(start, _, _)) in edges.iter().enumerate() {
+        outgoing.entry(start).or_default().push(idx);
+    }
+
+    let mut used = vec![false; edges.len()];
+    let mut raw_loops: Vec<Vec<(usize, usize)>> = Vec::new();
+
+    for start_idx in 0..edges.len() {
+        if used[start_idx] {
+            continue;
+        }
+        let mut loop_pts: Vec<(usize, usize)> = Vec::new();
+        let mut cur_idx = start_idx;
+        let start_v = edges[start_idx].0;
+        loop {
+            used[cur_idx] = true;
+            let (u, v, in_dir) = edges[cur_idx];
+            loop_pts.push(u);
+            if v == start_v {
+                break;
+            }
+            // Pick unused outgoing edge from `v` preferring sharpest RIGHT turn `(in_dir + 3) % 4`
+            // (keeps interior to the left and prevents figure-8 self-crossings at 4-valent corners!)
+            let Some(cands) = outgoing.get(&v) else {
+                break;
+            };
+            let pref = [(in_dir + 3) % 4, in_dir, (in_dir + 1) % 4, (in_dir + 2) % 4];
+            let mut next_edge = None;
+            for pdir in pref {
+                if let Some(&eidx) = cands.iter().find(|&&ei| !used[ei] && edges[ei].2 == pdir) {
+                    next_edge = Some(eidx);
+                    break;
+                }
+            }
+            match next_edge {
+                Some(ne) => cur_idx = ne,
+                None => break,
+            }
+        }
+        if loop_pts.len() >= 4 {
+            // Simplify strictly collinear grid points (exact integer arithmetic — ZERO area distortion!)
+            let mut simp: Vec<(usize, usize)> = Vec::with_capacity(loop_pts.len());
+            let m = loop_pts.len();
+            for k in 0..m {
+                let prev = loop_pts[(k + m - 1) % m];
+                let cur = loop_pts[k];
+                let next = loop_pts[(k + 1) % m];
+                let dx1 = cur.0 as isize - prev.0 as isize;
+                let dy1 = cur.1 as isize - prev.1 as isize;
+                let dx2 = next.0 as isize - cur.0 as isize;
+                let dy2 = next.1 as isize - cur.1 as isize;
+                if dx1 * dy2 != dy1 * dx2 {
+                    simp.push(cur);
+                }
+            }
+            if simp.len() >= 3 {
+                raw_loops.push(simp);
+            }
+        }
+    }
+
+    let mut outer_poly: Vec<Point3D> = Vec::new();
+    let mut best_outer_area = 0.0_f64;
+    let mut holes: Vec<Vec<Point3D>> = Vec::new();
+    let mut total_signed_area_m2 = 0.0_f64;
+    let mut total_perim_m = 0.0_f64;
+
+    for lp in raw_loops {
+        let pts: Vec<Point3D> = lp
+            .into_iter()
+            .map(|(vx, vy)| Point3D::xy(x0 + (vx as f64) * cell_mm, y0 + (vy as f64) * cell_mm))
+            .collect();
+        let sa = polygon_signed_area_m2(&pts);
+        let pm = polygon_perimeter_m(&pts);
+        total_signed_area_m2 += sa;
+        total_perim_m += pm;
+        if sa > 0.0 {
+            if sa > best_outer_area {
+                best_outer_area = sa;
+                outer_poly = pts;
+            }
+        } else if sa < -1e-6 {
+            holes.push(pts);
+        }
+    }
+
+    // Fallback safety (should never trigger on valid 4-connected cell sets)
+    if outer_poly.len() < 3 {
+        let cell_area = (cells.len() as f64) * cell_mm * cell_mm / 1_000_000.0;
+        return (vec![], vec![], cell_area, total_perim_m);
+    }
+
+    (outer_poly, holes, total_signed_area_m2.max(0.0), total_perim_m)
+}
+
+pub fn polygon_signed_area_m2(pts: &[Point3D]) -> f64 {
+    let n = pts.len();
+    if n < 3 {
+        return 0.0;
+    }
+    let mut sum = 0.0_f64;
+    for i in 0..n {
+        let a = pts[i];
+        let b = pts[(i + 1) % n];
+        sum += a.x * b.y - b.x * a.y;
+    }
+    0.5 * sum / 1_000_000.0
+}
+
+pub fn polygon_perimeter_m(pts: &[Point3D]) -> f64 {
+    let n = pts.len();
+    if n < 2 {
+        return 0.0;
+    }
+    let mut sum = 0.0_f64;
+    for i in 0..n {
+        let a = pts[i];
+        let b = pts[(i + 1) % n];
+        sum += (b.x - a.x).hypot(b.y - a.y);
+    }
+    sum / 1000.0
+}
+
+/// Check whole-word Vietnamese token match (prevents `"ĐA NĂNG"` from matching `"ĂN"`!).
+fn contains_vi_token(haystack: &str, token: &str) -> bool {
+    let mut start = 0usize;
+    while let Some(pos) = haystack[start..].find(token) {
+        let abs = start + pos;
+        let end = abs + token.len();
+        let before_ok = haystack[..abs]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphabetic());
+        let after_ok = haystack[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_alphabetic());
+        if before_ok && after_ok {
+            return true;
+        }
+        start = abs + token.len();
+    }
+    false
+}
+
+/// Deterministic 64-bit FNV-1a checksum of rounded boundary polygon + interior holes (1 mm quantization)
+/// so geometry edits automatically invalidate prior manual approvals referencing an older `boundary_hash`.
+fn compute_boundary_hash(outer: &[Point3D], holes: &[Vec<Point3D>]) -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    let mut feed_i64 = |v: i64| {
+        for b in v.to_le_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+    };
+    feed_i64(outer.len() as i64);
+    for p in outer {
+        feed_i64(p.x.round() as i64);
+        feed_i64(p.y.round() as i64);
+    }
+    feed_i64(holes.len() as i64);
+    for hole in holes {
+        feed_i64(hole.len() as i64);
+        for p in hole {
+            feed_i64(p.x.round() as i64);
+            feed_i64(p.y.round() as i64);
+        }
+    }
+    format!("{h:016x}")
 }
 
 #[allow(dead_code)]

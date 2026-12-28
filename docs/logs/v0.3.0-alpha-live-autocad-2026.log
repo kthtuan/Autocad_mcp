@@ -1,56 +1,65 @@
-# MCP_AutoCAD v0.3.0-alpha — Anonymized Live AutoCAD 2026 & Excel 16.0 Verification Log
-# Commit: 6d0c66605be9a077e1d200ac59779df04b879be981e79c2c30619bc7309a4a92 (working_tree=clean)
-# Server Binary (autocad-mcp-server.exe) SHA-256: 6223D440BD407D56D1B882C9A4DE58663D4DB9A344BB2898675771BF971A77D4
-# Bridge Binary (AutoCadMcpBridge.dll)   SHA-256: 4EACB19ECFD36740275761213ACA57B8DCCFBE7113FDCA1943DF6F94930E3DF3
-# AutoCAD Runtime: 25.1.0.0 (AutoCAD 2026, simulated=false)
-# Single-Run ID: 20261228_124703
-# Synchronized Local Bundle SHA-256: A186B4D1986FD255C33F7C833F6C56F8CBAB30BB85E469CE27D973DD205ABF5D
-# All client names, host paths, and personal identifiers removed.
+========================================================================
+MCP_AutoCAD v0.3.0-alpha.6 — Live AutoCAD 2026 & Excel 16.0 Log (Anonymized)
+========================================================================
+Timestamp        : 2026-12-28T16:41:27+07:00
+RunID            : 20261228_164127
+Commit SHA       : b4192eb2bf9c38ec642ab0dda450571a2d0268f1af8a0c9a49f557f04bb13816 (tree=clean)
+Server Binary    : autocad-mcp-server.exe (SHA-256: B1CB6E5252D12BF36CE11B1BF744D67ACC0B5C5514928FC793C29AEF89CD0F13)
+Bridge Binary    : AutoCadMcpBridge.dll   (SHA-256: 4EACB19ECFD36740275761213ACA57B8DCCFBE7113FDCA1943DF6F94930E3DF3)
+AutoCAD Runtime  : AutoCAD 2026 (25.1.0.0, simulated=false)
+Excel Runtime    : Microsoft Excel 16.0 (COM)
+Rust Workspace   : cargo test --workspace -> 61/61 PASS
+Single-Run ZIP   : 172 files in MANIFEST.json (SHA-256: 4E568C71D71AA5B0D5B2FE07CB8964EAD3D0FB228A6E71FB7642D5D12E4613BB)
 
-=== [1] RUST WORKSPACE UNIT & INTEGRATION TESTS (54/54 PASS) ===
-geometry-core unit: 20 passed | benchmarks: 1 passed | v021_precision: 4 passed
-mcp-server integration: 5 | v011: 1 | v020: 1 | v022: 3 | v024: 3 | v030: 3
-planner: 1 | recognition: 7 (incl. conflict_guard, closet_filter, wc_door_threshold) | spatial-index: 2 | validation: 3
-TOTAL: 54 passed; 0 failed
+--- [LIVE AUTOCAD 2026: 6 PLANS x 3 PASSES (A / B / B-strict) + LAYER-OFF BLINDED INPUT PNGS] ---
+[Corpus-B Floor0] A: sp=5 w=24 (11.3 ms) | B: sp=5 txt_stripped=11 | B-strict: sp=5 blk_stripped=True
+[Corpus-B Floor1] A: sp=9 w=40 (10.2 ms) | B: sp=9 txt_stripped=21 | B-strict: sp=9 blk_stripped=True
+[Corpus-B Floor2] A: sp=8 w=49 (10.9 ms) | B: sp=8 txt_stripped=17 | B-strict: sp=7 blk_stripped=True
+[Corpus-B Roof  ] A: sp=7 w=37 ( 8.8 ms) | B: sp=7 txt_stripped=15 | B-strict: sp=7 blk_stripped=True
+[Corpus-A Floor1] A: sp=6 w=17 (10.8 ms) | B: sp=6 txt_stripped=3  | B-strict: sp=6 blk_stripped=True
+[Corpus-C Floor*] A: sp=8 w=34 (16.1 ms) | B: sp=8 txt_stripped=42 | B-strict: sp=8 blk_stripped=True (UNSEEN ZERO-SHOT, data_truncated=False)
 
-=== [2] LIVE AUTOCAD 2026 SINGLE-RUN BATCH (RunID=20261228_124703, simulated=false) ===
-[Corpus-B Ground Floor] PassA: sp=5 op=6 fx=16 w=54 c=15 (11.0ms) | PassB: sp=5 blind_txt=11
-  GT-TRET-01 WC01:         SP-01 room 1.84m2 (ref 2.00, -8.0%) MATCH_1_TO_1 PassA=wc(OK) PassB=wc(OK)
-  GT-TRET-02 Rear Yard:    SP-02 balcony_terrace 5.04m2 (ref 5.26, -4.2%) MATCH_1_TO_1 PassA=san_sau(OK) PassB=san_vuon(OK)
-  GT-TRET-03+04 K+D/Hall:  SP-03 room 18.45m2 MERGE_ERROR (2 IDs, 1 group)
-  GT-TRET-05 Living:       SP-04 room 20.01m2 (ref 20.20, -0.9%) MATCH_1_TO_1 PassA=phong_khach(OK) PassB=phong_khach(OK)
-  GT-TRET-06 Garage:       SP-05 functional_zone 20.05m2 (ref 17.80, +12.6%) MATCH_1_TO_1 PassA=garage(OK) PassB=garage(OK)
-  Filtered built-in wardrobes moved to VatDung: 1
+--- [NATIVE AUTOCAD AcDbTable ROUND-TRIP VERIFICATION] ---
+create_tables (Corpus-A copy) -> handle=EB17, saved to separate copy, AutoCAD closed
+Fresh AutoCAD 2026 reopen -> inspect_entities(handles=["EB17"]) -> entity_type=table, verified_after_fresh_reopen=True
 
-[Corpus-B Level 1] PassA: sp=10 op=8 fx=21 w=60 c=8 (6.4ms) | PassB: sp=9 blind_txt=21
-  MATCH_1_TO_1 = 10/11 | MERGE = 0 | SPLIT = 0 | MISS = 1 (GT-LAU1-06 stair shaft) | EXTRA = 0
-  Room-WC separation verified:
-    GT-LAU1-03 Bed1=14.52m2 | GT-LAU1-04 WC03=1.78m2 | GT-LAU1-05 Bath03=1.04m2
-    GT-LAU1-10 Bed2=20.00m2 | GT-LAU1-08 WC02=3.03m2 | GT-LAU1-09 Bath02=1.58m2
-  Mirrored door OBB fixed: OP-02=800mm, OP-03=1003mm, OP-05=1003mm, OP-06=800mm, OP-07(45deg)=2550x472mm
-  Filtered built-in wardrobes moved to VatDung: 1
+--- [AUTOMATED AUDITS: POLYGON CONSISTENCY, P0.2 WALLS, FIXTURE BASIS] ---
+POLYGON_CONSISTENCY : 128/128 spaces checked | max_abs_diff_m2=0.00500 | interior_holes=29 | failures=0
+WALL_P02_AUDIT      : unique_direct=84 | unique_heuristic=73 | exact_duplicate_excluded=5 | overlap_conflict=39 | door_layer_walls=0 | suspicious_lt1mm_unique_pairs=0
+MEASUREMENT_KIND    : openings_direct=44 (heur=0) | cols_direct=54 (heur=0) | spaces_direct=0
+FIXTURE_BASIS       : A/B (geom+name=48, geom+layer=1, pure=63, wardrobe=9) | B-strict (geom+name=0, geom+layer=26, pure=86, wardrobe=9)
+CORPUS_A_BLIND      : SP-01 -> san_ngoai_troi (neutral exterior yard in Pass B & B-strict; 6/6 identical)
+CORPUS_A_MULTI_VERT : WALL-02(8v), WALL-10(6v), WALL-11(6v) -> footprint_area=direct_measurement, length/thickness=heuristic_estimate, height=unknown
 
-[Corpus-B Level 2] PassA: sp=8 op=8 fx=17 w=63 c=3 (11.0ms) | PassB: sp=8 blind_txt=17
-  MATCH_1_TO_1 = 6/11 (Balc-L, WC04, Bath04, WC-Spare, Laundry[mgiat fixed], Balc-R)
-  MERGE = 5 IDs / 2 groups (Bed3+Stair/Hall; Flex+Worship across 1-line glass VK5) | SPLIT = 0 | MISS = 0 | EXTRA = 0
+--- [P0.3 INDEPENDENT EVALUATION: CORPUS-B 37 PRELIM GT (36 VERIFIED LABEL + 1 UNVERIFIED GT-LAU1-01)] ---
+PASS_A        : 1-1=23 (GOOD=17, PARTIAL=5) | CORRECT=21 | ABSTAIN=2 | WRONG=0 | MERGE_FLAGGED=5/6 (total_red=5, 0 on 1-1) | MISS=1 | EXTRA=0 | mean_IoU=0.772 | MAE=0.514 m2 / MAPE=10.90% (ex-S1: 0.410 m2 / 8.10%)
+PASS_B        : 1-1=23 (GOOD=17, PARTIAL=5) | CORRECT=19 | ABSTAIN=4 | WRONG=0 | MERGE_FLAGGED=5/6 (total_red=5, 0 on 1-1) | MISS=1 | EXTRA=0 | mean_IoU=0.772 | MAE=0.514 m2 / MAPE=10.90% (ex-S1: 0.410 m2 / 8.10%)
+PASS_B_STRICT : 1-1=22 (GOOD=17, PARTIAL=4) | CORRECT=15 | ABSTAIN=7 | WRONG=0 | MERGE_FLAGGED=4/6 (total_red=4, 0 on 1-1) | MISS=1 | EXTRA=0 | mean_IoU=0.781 | MAE=0.528 m2 / MAPE=11.17% (ex-S1: 0.420 m2 / 8.25%)
 
-[Corpus-B Roof/Master Level] PassA: sp=8 op=2 fx=29 w=85 c=16 (10.4ms) | PassB: sp=8 blind_txt=15
-  MATCH_1_TO_1 = 6/9 (Balc VK6 2.56m2, Massage 3.34m2, Bath 1.21m2, WC 1.40m2 [+0.0%], Dressing 2.90m2 [stool FP fixed], Roof Garden 17.11m2)
-  MERGE = 2 IDs / 1 group (GT-THUONG-07+08 SP-07=19.67m2) -> AUTO-FLAGGED: SpaceCategory=merged_needs_review (vung_gop_can_kiem_tra)!
-  MISS = 1 (GT-THUONG-04 open Lavabo zone) | EXTRA = 1 (SP-06 0.86m2 corner K2)
-  Filtered built-in wardrobes moved to VatDung: 2 (0.95m2 each -> FIX-28, FIX-29; NOT counted as rooms!)
+--- [CORPUS-C UNSEEN ZERO-SHOT (BEFORE ANY TUNING)] ---
+data_truncated=False | 546 top / 1383 expanded | 8 enclosed spaces | B-strict geom+name=0, geom+layer=0, pure=11, wardrobe=1
+Pass A / B / B-strict consistent: 3x WC (3.09, 3.95, 3.63 m2), Stair Hall (29.24 m2), Balcony (6.76 m2); 3 unequipped rooms abstain (chua_xac_dinh) in B/B-strict.
 
-[Corpus-A Floor 1 Option 1 Regression] PassA: sp=6 op=4 fx=22 w=21 c=12 (9.0ms) | PassB: sp=6 blind_txt=3
+--- [P0.1 LIVE MICROSOFT EXCEL 16.0 COM RECALCULATION + --verify-excel RE-IMPORT AUDIT] ---
+NEGATIVE_TEST (edit ONLY Phong!G4 & K4) : S4="" | EligibleCount=0 | ConfirmedTotal=0 | Note="So dong du dieu kien = 0 (KHONG hieu la khoi luong thuc = 0 m2)"
+MCP_REIMPORT_TAMPER_AUDIT               : governance_pass=false | TAMPER_READONLY_G caught on SP-02 (row 4)
+EXCESS_DEDUCTION_CHECK (W3 L=999)       : W3="LOI: DT tru o mo vuot dien tich tuong" | WallTotal="LOI: Co dong nhap sai - chan tong"
+NEGATIVE_HEIGHT_CHECK  (W3 K=-2.0)      : W3="LOI: Chieu cao <= 0 hoac tru o mo am"
+POSITIVE_TEST (fresh Excel 16.0 reopen) : Phong Row4_NoRepl="" | PosRow6=3.14 (cnt=1, tot=3.14) | Cua Row3_BlankH="" | Row4_H2200=1.75912
+                                          Walls W1(L=0)=0.2376 | W2(L=BLANK)="" | W3(L=0.5)=0.3176 | Heuristic="" | BlockedDup="" | TotW=0.5552 (cnt=2)
+                                          Col C1=0.144 (cnt=1) | Finish F1(BlankJ)="" | F2(J=12.35)=12.35 (cnt=1)
+MCP_REIMPORT_POSITIVE_AUDIT             : governance_pass=true | accepted_approved_rows=[SP-04 row 6 = 3.14]
+ALL_P01_EXCEL_V3_ASSERTIONS             : PASS
 
-[Corpus-B 4-Floor Aggregate]
-  total_gt=37 | match_1_to_1=26 | merge_error_gt_count=9 (4 groups, 1 flagged conflict) | split_error=0 | miss_error=2 | extra_or_fp=1 | filtered_wardrobes=4
-
-=== [3] SEPARATE LIVE MICROSOFT EXCEL 16.0 (COM) ROUND-TRIP VERIFICATION ===
-EXCEL_VERSION=16.0
-INITIAL_UNTOUCHED_CONFIRMED: Phong_m2=0 | Wall_m3=0 | Col_m3=0 | FloorFinish_m2=0
-REOPEN_PHONG: Row3_EstConfirmed='' (expect '') | Row4_DirectConfirmed=3.57 (expect 3.57) | Total=3.57
-REOPEN_CUA:   Row3_BlankH='' (expect '') | Row4_H2200=1.75912 (expect 1.7591)
-REOPEN_WALLS: W1(K=0)=0.2376 (exp 0.2376) | W2(K=BLANK)='' (exp '') | W3(K=1.8)=1.008 (exp 1.008) | SubTotal_Wall_m3=1.2456
-REOPEN_COL:   C1(H=3.6)=0.144 (exp 0.144) | SubTotal_Col_m3=0.144
-REOPEN_FIN:   F1(Est/BlankI)='' (exp '') | F2(Direct I=12.35)=12.35 (exp 12.35) | SubTotal_Floor_m2=12.35
-ALL_EXCEL_ROUNDTRIP_ASSERTIONS=PASS
+--- [VERIFIED EMPTY-ZONE PLACEMENT, COLLISION GUARD & IN-PLACE EB17 RELOCATION (2026-12-28T11:01Z)] ---
+Commit SHA       : 30bd6e6b96f30afe769e95e1562bf574eba5741d0a8141ff1c127950e2f26331 (tree=clean)
+Server/Bridge    : both embedded provenance = 30bd6e6b96f30afe769e95e1562bf574eba5741d0a8141ff1c127950e2f26331 (clean)
+AutoCAD Runtime  : AutoCAD 2026 (25.1.0.0, simulated=false)
+Rust Workspace   : cargo test --workspace -> 72/72 PASS (incl. 10 placement geometry tests + end-to-end placement guard integration test)
+Live Edge Cases  : R1(old EB17 rejected, 52 collisions)=PASS | R2(empty corner/opposite hit, abort)=PASS | R3(word-wrap 11436.4mm, abort)=PASS | R4(neighbor sheet OUTSIDE_ZONE)=PASS | R5(tiny zone NO_SAFE_TABLE_LOCATION)=PASS | R6(2-table batch reservation)=PASS | R7(1:50/1:100 scale + 15deg rotation)=PASS | R8(PaperSpace UNSUPPORTED_SPACE)=PASS | R9(missing placement_guard rejected)=PASS | R10(stale drawing_token rejected)=PASS
+EB17 Relocation  : Handle=EB17 preserved | TablesInDWG=1 | ModelSpaceEntities=1942->1942 | Layer=NLM- GHICHU (ACI 7)
+Reopened Bounds  : [159778.5..169378.5, 33164.5..35142.5] (9600.0 x 1978.0 mm) | Sheet=A512 [159390.5..185632.4, 32845.0..54241.7]
+Margins (mm)     : left_border=387.99 | bottom_border=319.52 | top_to_grid=224.98 | right_to_title=225.01 (clearance=225.0 mm @ 1:75)
+Post-Reopen Check: VerifyAfterReopen=VALID | Collisions=0 | 6/6 rooms verified | Visual Full-Sheet Before/After + Close-up=PASS
+Separate Rollback: rolled_back=True | position_delta_mm=0.0 | bounds_delta_mm=0.0000 | layer_restored=True | cells_restored=True
+========================================================================

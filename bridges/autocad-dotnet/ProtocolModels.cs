@@ -598,3 +598,84 @@ public sealed class CaptureViewResultDto
     [JsonPropertyName("window")]
     public BoundingBox3DDto? Window { get; set; }
 }
+
+public sealed class MeasureTableLayoutResultDto
+{
+    [JsonPropertyName("drawing_token")]
+    public string DrawingToken { get; set; } = string.Empty;
+
+    [JsonPropertyName("position")]
+    public Point3DDto Position { get; set; } = new();
+
+    [JsonPropertyName("bounds")]
+    public BoundingBox3DDto Bounds { get; set; } = new();
+
+    [JsonPropertyName("width")]
+    public double Width { get; set; }
+
+    [JsonPropertyName("height")]
+    public double Height { get; set; }
+
+    [JsonPropertyName("num_rows")]
+    public int NumRows { get; set; }
+
+    [JsonPropertyName("num_columns")]
+    public int NumColumns { get; set; }
+
+    [JsonPropertyName("table_style")]
+    public string TableStyle { get; set; } = string.Empty;
+
+    [JsonPropertyName("units")]
+    public string Units { get; set; } = "millimeters";
+}
+
+public sealed class PlacementObstacleDto
+{
+    [JsonPropertyName("handle")]
+    public string Handle { get; set; } = string.Empty;
+
+    [JsonPropertyName("entity_type")]
+    public string EntityType { get; set; } = string.Empty;
+
+    [JsonPropertyName("layer")]
+    public string Layer { get; set; } = string.Empty;
+
+    [JsonPropertyName("block_name")]
+    public string? BlockName { get; set; }
+
+    [JsonPropertyName("from_expanded_enclosing_block")]
+    public bool FromExpandedEnclosingBlock { get; set; }
+
+    [JsonPropertyName("bounds")]
+    public BoundingBox3DDto Bounds { get; set; } = new();
+}
+
+public sealed class ScanPlacementObstaclesResultDto
+{
+    [JsonPropertyName("drawing_token")]
+    public string DrawingToken { get; set; } = string.Empty;
+
+    [JsonPropertyName("owner_space")]
+    public string OwnerSpace { get; set; } = "model_space";
+
+    [JsonPropertyName("units")]
+    public string Units { get; set; } = "millimeters";
+
+    [JsonPropertyName("complete")]
+    public bool Complete { get; set; }
+
+    [JsonPropertyName("total_scanned_entities")]
+    public int TotalScannedEntities { get; set; }
+
+    [JsonPropertyName("unmeasurable_entity_count")]
+    public int UnmeasurableEntityCount { get; set; }
+
+    [JsonPropertyName("expanded_enclosing_blocks")]
+    public List<string> ExpandedEnclosingBlocks { get; set; } = new();
+
+    [JsonPropertyName("obstacles")]
+    public List<PlacementObstacleDto> Obstacles { get; set; } = new();
+
+    [JsonPropertyName("warnings")]
+    public List<string> Warnings { get; set; } = new();
+}

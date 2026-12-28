@@ -73,16 +73,86 @@ pub fn recognize_plan(
     }
 
     if !extracted.walls.is_empty() {
+        let unique_direct_walls = extracted
+            .walls
+            .iter()
+            .filter(|w| {
+                w.overlap_status == WallOverlapStatus::Unique
+                    && w.measurement_kind == MeasurementKind::DirectMeasurement
+            })
+            .count();
         push_nc(
             "missing_parameter",
             "high",
             None,
             format!(
-                "Đã đo được chiều dài & diện tích mặt bằng của {} đoạn tường cắt, nhưng mặt bằng 2D thiếu chiều cao tường và quy tắc trừ ô mở — để trống khối tích (m³) và diện tích trát/sơn hoàn thiện.",
+                "Đã đo trực tiếp chiều dài & diện tích mặt bằng của {} đoạn tường cắt duy nhất (trên tổng {} mục tường nhận diện), nhưng mặt bằng 2D thiếu chiều cao tường và quy tắc trừ ô mở — để trống khối tích (m³) và diện tích trát/sơn hoàn thiện.",
+                unique_direct_walls,
                 extracted.walls.len()
             ),
             extracted.walls.iter().take(10).map(|w| w.provenance.handle.clone()).collect(),
         );
+    }
+
+    for w in &extracted.walls {
+        let mut handles: Vec<String> = w
+            .source_segment_refs
+            .iter()
+            .map(|r| format!("{}#seg{}", r.handle, r.segment_index))
+            .collect();
+        if handles.is_empty() {
+            handles.push(w.provenance.handle.clone());
+        }
+        handles.sort();
+        handles.dedup();
+        match w.overlap_status {
+            WallOverlapStatus::ExactDuplicateExcluded => {
+                push_nc(
+                    "duplicate_wall",
+                    "high",
+                    Some(w.wall_id.clone()),
+                    format!(
+                        "{} trùng hình học {:.1}% với {} ở cùng cao độ Z={:.0} mm — đã tự động loại khỏi tổng đo trực tiếp & khối lượng đủ điều kiện.",
+                        w.wall_id,
+                        w.overlap_ratio.unwrap_or(1.0) * 100.0,
+                        w.duplicate_of_wall_id.as_deref().unwrap_or("?"),
+                        w.elevation_mm
+                    ),
+                    handles,
+                );
+            }
+            WallOverlapStatus::OverlapConflictNeedsReview => {
+                push_nc(
+                    "wall_overlap_conflict",
+                    "high",
+                    Some(w.wall_id.clone()),
+                    format!(
+                        "{} giao chồng hình học {:.1}% với {} ở cùng cao độ Z={:.0} mm — loại khỏi tổng đủ điều kiện cho đến khi KTS xác nhận.",
+                        w.wall_id,
+                        w.overlap_ratio.unwrap_or(0.0) * 100.0,
+                        w.conflicting_wall_ids.join(", "),
+                        w.elevation_mm
+                    ),
+                    handles,
+                );
+            }
+            WallOverlapStatus::Unique => {
+                if w.attribute_measurements.footprint_area == MeasurementKind::DirectMeasurement
+                    && w.attribute_measurements.thickness == MeasurementKind::HeuristicEstimate
+                {
+                    push_nc(
+                        "non_uniform_wall_section",
+                        "medium",
+                        Some(w.wall_id.clone()),
+                        format!(
+                            "{}: đa giác tường có tiết diện không đồng đều — diện tích mặt bằng đo trực tiếp ({:.3} m²), nhưng bề dày ({:.0} mm) & chiều dài suy ngược là ước lượng, cần xác nhận trước khi tính khối tích.",
+                            w.wall_id, w.footprint_area_m2, w.thickness_mm
+                        ),
+                        handles,
+                    );
+                }
+            }
+        }
     }
 
     for sp in &spaces {
@@ -150,66 +220,127 @@ pub fn recognize_plan(
         }
     }
 
-    // Prepare native AutoCAD AcDbTable payloads directly from the same verified source dataset
-    let room_table = TakeoffTablePayload {
-        title: format!(
-            "BANG THONG KE PHONG - {} {}",
-            opts.floor_label, opts.option_label
-        )
-        .trim()
-        .to_string(),
-        headers: vec![
-            "Ma phong".into(),
-            "Ten hien co".into(),
-            "Cong nang de xuat".into(),
-            "Dien tich (m2)".into(),
-            "Chu vi (m)".into(),
-            "Trang thai".into(),
-        ],
-        rows: spaces
+    // Prepare native AutoCAD AcDbTable payloads with proper Vietnamese Unicode display strings,
+    // human-readable status labels (keeping machine codes inside `RecognizedSpace.confirmation_status`),
+    // clean numeric right-alignment, code center-alignment, and content-aware column widths!
+    let display_status_vi = |code: &str| -> String {
+        match code {
+            "đủ_bằng_chứng_sơ_bộ" => "Đủ bằng chứng sơ bộ".into(),
+            "chờ_xác_nhận" => "Chờ xác nhận".into(),
+            "vùng_gộp_cần_kiểm_tra" => "Vùng gộp / cần kiểm tra".into(),
+            "chưa_xác_định" => "Chưa xác định".into(),
+            other => other.replace('_', " "),
+        }
+    };
+    let room_title = match (opts.floor_label.trim(), opts.option_label.trim()) {
+        ("", "") => "BẢNG THỐNG KÊ PHÒNG".into(),
+        (fl, "") => format!("BẢNG THỐNG KÊ PHÒNG – {fl}"),
+        ("", opt) => format!("BẢNG THỐNG KÊ PHÒNG – {opt}"),
+        (fl, opt) => format!("BẢNG THỐNG KÊ PHÒNG – {fl} – {opt}"),
+    };
+    let room_headers = vec![
+        "Mã phòng".into(),
+        "Tên hiện có".into(),
+        "Công năng đề xuất".into(),
+        "Diện tích (m²)".into(),
+        "Chu vi (m)".into(),
+        "Trạng thái".into(),
+    ];
+    let room_rows: Vec<Vec<String>> = spaces
+        .iter()
+        .map(|s| {
+            vec![
+                s.space_id.clone(),
+                s.existing_name.clone().unwrap_or_else(|| "–".into()),
+                s.proposed_function.clone(),
+                format!("{:.2}", s.area_m2),
+                format!("{:.2}", s.perimeter_m),
+                display_status_vi(&s.confirmation_status),
+            ]
+        })
+        .collect();
+    let compute_col_widths = |headers: &[String], rows: &[Vec<String>], min_widths: &[f64]| -> Vec<f64> {
+        headers
             .iter()
-            .map(|s| {
-                vec![
-                    s.space_id.clone(),
-                    s.existing_name.clone().unwrap_or_else(|| "-".into()),
-                    s.proposed_function.clone(),
-                    format!("{:.2}", s.area_m2),
-                    format!("{:.2}", s.perimeter_m),
-                    s.confirmation_status.clone(),
-                ]
+            .enumerate()
+            .map(|(c, h)| {
+                let mut max_chars = h.chars().count();
+                for r in rows {
+                    if let Some(cell) = r.get(c) {
+                        max_chars = max_chars.max(cell.chars().count());
+                    }
+                }
+                let est = (max_chars as f64) * 145.0 + 420.0;
+                est.max(min_widths.get(c).copied().unwrap_or(1400.0)).min(4200.0)
             })
-            .collect(),
+            .collect()
+    };
+    let room_col_widths = compute_col_widths(
+        &room_headers,
+        &room_rows,
+        &[1300.0, 1800.0, 2600.0, 1700.0, 1450.0, 2500.0],
+    );
+    let room_table = TakeoffTablePayload {
+        title: room_title,
+        headers: room_headers,
+        rows: room_rows,
+        column_alignments: vec![
+            "center".into(),
+            "left".into(),
+            "left".into(),
+            "right".into(),
+            "right".into(),
+            "left".into(),
+        ],
+        recommended_column_widths: room_col_widths,
     };
 
+    let door_title = match (opts.floor_label.trim(), opts.option_label.trim()) {
+        ("", "") => "BẢNG THỐNG KÊ CỬA".into(),
+        (fl, "") => format!("BẢNG THỐNG KÊ CỬA – {fl}"),
+        ("", opt) => format!("BẢNG THỐNG KÊ CỬA – {opt}"),
+        (fl, opt) => format!("BẢNG THỐNG KÊ CỬA – {fl} – {opt}"),
+    };
+    let door_headers = vec![
+        "Mã cửa".into(),
+        "Loại cửa".into(),
+        "Rộng (mm)".into(),
+        "Block nguồn".into(),
+        "Phòng liên quan".into(),
+        "Handle".into(),
+    ];
+    let door_rows: Vec<Vec<String>> = extracted
+        .openings
+        .iter()
+        .map(|o| {
+            vec![
+                o.opening_id.clone(),
+                format!("{:?}", o.opening_kind),
+                format!("{:.0}", o.width_mm),
+                o.block_name.clone().unwrap_or_else(|| "–".into()),
+                o.adjacent_space_ids.join(", "),
+                o.provenance.handle.clone(),
+            ]
+        })
+        .collect();
+    let door_col_widths = compute_col_widths(
+        &door_headers,
+        &door_rows,
+        &[1200.0, 2200.0, 1400.0, 2000.0, 2000.0, 1400.0],
+    );
     let door_table = TakeoffTablePayload {
-        title: format!(
-            "BANG THONG KE CUA - {} {}",
-            opts.floor_label, opts.option_label
-        )
-        .trim()
-        .to_string(),
-        headers: vec![
-            "Ma cua".into(),
-            "Loai".into(),
-            "Rong (mm)".into(),
-            "Block nguon".into(),
-            "Phong lien quan".into(),
-            "Handle".into(),
+        title: door_title,
+        headers: door_headers,
+        rows: door_rows,
+        column_alignments: vec![
+            "center".into(),
+            "left".into(),
+            "right".into(),
+            "left".into(),
+            "left".into(),
+            "center".into(),
         ],
-        rows: extracted
-            .openings
-            .iter()
-            .map(|o| {
-                vec![
-                    o.opening_id.clone(),
-                    format!("{:?}", o.opening_kind),
-                    format!("{:.0}", o.width_mm),
-                    o.block_name.clone().unwrap_or_else(|| "-".into()),
-                    o.adjacent_space_ids.join(", "),
-                    o.provenance.handle.clone(),
-                ]
-            })
-            .collect(),
+        recommended_column_widths: door_col_widths,
     };
 
     RecognitionReport {
@@ -822,5 +953,530 @@ mod tests {
         areas.sort_by(|a, b| a.total_cmp(b));
         assert!((areas[0] - 4.32).abs() < 0.45, "WC area should be ~4.32 m², got {}", areas[0]);
         assert!((areas[1] - 14.88).abs() < 0.65, "Bedroom area should be ~14.88 m², got {}", areas[1]);
+    }
+
+    #[test]
+    fn exported_true_l_shaped_boundary_polygon_matches_reported_area_and_perimeter() {
+        // L-shaped room: 4000x4000 minus 1800x1800 top-right cutout -> true clear area ~12.76 m² (NOT 16.0 m² bbox!)
+        let l_wall = make_poly(
+            "WL",
+            "NETCAT",
+            &[
+                (0.0, 0.0),
+                (4000.0, 0.0),
+                (4000.0, 2200.0),
+                (2200.0, 2200.0),
+                (2200.0, 4000.0),
+                (0.0, 4000.0),
+            ],
+            true,
+        );
+        let rep = recognize_plan(&[l_wall.clone()], &[l_wall], &RecognitionOptions::default(), false, vec![]);
+        assert_eq!(rep.spaces.len(), 1);
+        let sp = &rep.spaces[0];
+        // True L-shape MUST have >= 6 vertices (never a 4-corner bounding box rectangle!)
+        assert!(
+            sp.boundary_polygon.len() >= 6,
+            "expected true L-shaped polygon (>=6 verts), got {} verts",
+            sp.boundary_polygon.len()
+        );
+        // Verify exact shoelace area consistency against reported area_m2 and polygon_area_m2!
+        let mut net_shoelace = crate::spaces::polygon_signed_area_m2(&sp.boundary_polygon);
+        for hole in &sp.boundary_holes {
+            net_shoelace += crate::spaces::polygon_signed_area_m2(hole);
+        }
+        assert!(
+            (sp.area_m2 - net_shoelace).abs() <= 0.011,
+            "reported area_m2 ({}) must match exact polygon shoelace ({})",
+            sp.area_m2,
+            net_shoelace
+        );
+        assert!(
+            (sp.polygon_area_m2 - net_shoelace).abs() <= 0.001,
+            "polygon_area_m2 ({}) must match shoelace ({})",
+            sp.polygon_area_m2,
+            net_shoelace
+        );
+        let mut total_perim = crate::spaces::polygon_perimeter_m(&sp.boundary_polygon);
+        for hole in &sp.boundary_holes {
+            total_perim += crate::spaces::polygon_perimeter_m(hole);
+        }
+        assert!(
+            (sp.perimeter_m - total_perim).abs() <= 0.02,
+            "reported perimeter_m ({}) must match polygon perimeter ({})",
+            sp.perimeter_m,
+            total_perim
+        );
+        // Must be strictly less than bounding box area (16 m²) and close to true L-shape (~12.4 m²)
+        assert!(sp.area_m2 > 11.5 && sp.area_m2 < 13.5, "got {}", sp.area_m2);
+    }
+
+    #[test]
+    fn clamped_open_wall_never_claims_direct_measurement_while_closed_wall_does() {
+        // 1. Open single cut-wall polyline (thickness clamped to 100..300 mm -> MUST be HeuristicEstimate!)
+        let open_w = make_poly("W_OPEN", "NETCAT", &[(0.0, 0.0), (3000.0, 0.0)], false);
+        // 2. Closed rectangular cut-wall strip 3000x200 mm -> analytical t=200 mm -> DirectMeasurement!
+        let closed_w = make_poly(
+            "W_CLOSED",
+            "NETCAT",
+            &[(0.0, 1000.0), (3000.0, 1000.0), (3000.0, 1200.0), (0.0, 1200.0)],
+            true,
+        );
+        let top = vec![open_w.clone(), closed_w.clone()];
+        let rep = recognize_plan(&top, &top, &RecognitionOptions::default(), false, vec![]);
+        let w_o = rep.walls.iter().find(|w| w.provenance.handle == "W_OPEN").expect("open wall");
+        let w_c = rep.walls.iter().find(|w| w.provenance.handle == "W_CLOSED").expect("closed wall");
+        assert_eq!(w_o.measurement_kind, MeasurementKind::HeuristicEstimate, "clamped open wall must NOT be DirectMeasurement");
+        assert_eq!(w_c.measurement_kind, MeasurementKind::DirectMeasurement, "closed wall polygon should be DirectMeasurement");
+    }
+
+    #[test]
+    fn blind_mode_flags_merged_kitchen_plus_staircase_without_any_room_names() {
+        // Room (6000x4000) containing BOTH geometric Cooktop (burner circles) AND geometric ModelSpace Staircase (6 parallel treads)
+        // with blind_mode=true, strip_block_names=true -> MUST flag `vung_gop_can_kiem_tra` with ZERO text!
+        let outer = make_poly(
+            "W0",
+            "NETCAT",
+            &[(0.0, 0.0), (6000.0, 0.0), (6000.0, 4000.0), (0.0, 4000.0)],
+            true,
+        );
+        let mut top = vec![outer.clone()];
+        let mut exp = vec![outer];
+        // 7 parallel staircase treads (1000 mm long, spaced 250 mm) inside right half of room
+        for i in 0..7 {
+            let y = 1000.0 + (i as f64) * 250.0;
+            let t = CadEntity {
+                handle: format!("TR{i}"),
+                persistent_id: None,
+                kts_object_id: None,
+                entity_type: EntityKind::Line,
+                layer: "NCUA".into(),
+                color_index: None,
+                linetype: None,
+                lineweight: None,
+                space: DrawingSpace::ModelSpace,
+                is_from_xref: false,
+                is_on_locked_layer: false,
+                bounds: Some(project_schema::BoundingBox3D {
+                    min: Point3D::xy(4200.0, y),
+                    max: Point3D::xy(5200.0, y),
+                }),
+                geometry: EntityGeometry::Line {
+                    start: Point3D::xy(4200.0, y),
+                    end: Point3D::xy(5200.0, y),
+                },
+                source_entity_handle: None,
+                parent_block_handle: None,
+                parent_block_name: None,
+                block_instance_path: vec![],
+                block_name_path: vec![],
+                block_depth: None,
+                metadata: BTreeMap::new(),
+            };
+            top.push(t.clone());
+            exp.push(t);
+        }
+        // Anonymous cooktop block on left half (2 burner circles r=90 mm)
+        let cooktop = CadEntity {
+            handle: "CK1".into(),
+            persistent_id: None,
+            kts_object_id: None,
+            entity_type: EntityKind::BlockReference,
+            layer: "FURNITURE".into(),
+            color_index: None,
+            linetype: None,
+            lineweight: None,
+            space: DrawingSpace::ModelSpace,
+            is_from_xref: false,
+            is_on_locked_layer: false,
+            bounds: Some(project_schema::BoundingBox3D {
+                min: Point3D::xy(600.0, 3200.0),
+                max: Point3D::xy(1350.0, 3650.0),
+            }),
+            geometry: EntityGeometry::BlockReference {
+                block_name: "*U99".into(),
+                insertion: Point3D::xy(975.0, 3425.0),
+                scale: Point3D::new(1.0, 1.0, 1.0),
+                rotation_rad: 0.0,
+                attributes: BTreeMap::new(),
+            },
+            source_entity_handle: None,
+            parent_block_handle: None,
+            parent_block_name: None,
+            block_instance_path: vec![],
+            block_name_path: vec![],
+            block_depth: None,
+            metadata: BTreeMap::new(),
+        };
+        top.push(cooktop);
+        let mut ck_frame = make_poly(
+            "CK1:P0",
+            "FURNITURE",
+            &[(600.0, 3200.0), (1350.0, 3200.0), (1350.0, 3650.0), (600.0, 3650.0)],
+            true,
+        );
+        ck_frame.parent_block_handle = Some("CK1".into());
+        ck_frame.parent_block_name = Some("*U99".into());
+        ck_frame.block_instance_path = vec!["CK1".into()];
+        ck_frame.block_name_path = vec!["*U99".into()];
+        ck_frame.block_depth = Some(1);
+        exp.push(ck_frame);
+        for (idx, cx) in [800.0_f64, 1150.0_f64].into_iter().enumerate() {
+            exp.push(CadEntity {
+                handle: format!("CK1:C{idx}"),
+                persistent_id: None,
+                kts_object_id: None,
+                entity_type: EntityKind::Circle,
+                layer: "FURNITURE".into(),
+                color_index: None,
+                linetype: None,
+                lineweight: None,
+                space: DrawingSpace::ModelSpace,
+                is_from_xref: false,
+                is_on_locked_layer: false,
+                bounds: Some(project_schema::BoundingBox3D {
+                    min: Point3D::xy(cx - 90.0, 3335.0),
+                    max: Point3D::xy(cx + 90.0, 3515.0),
+                }),
+                geometry: EntityGeometry::Circle {
+                    center: Point3D::xy(cx, 3425.0),
+                    radius: 90.0,
+                    normal: Point3D::new(0.0, 0.0, 1.0),
+                },
+                source_entity_handle: Some(format!("C{idx}")),
+                parent_block_handle: Some("CK1".into()),
+                parent_block_name: Some("*U99".into()),
+                block_instance_path: vec!["CK1".into()],
+                block_name_path: vec!["*U99".into()],
+                block_depth: Some(1),
+                metadata: BTreeMap::new(),
+            });
+        }
+        let rep = recognize_plan(
+            &top,
+            &exp,
+            &RecognitionOptions {
+                blind_mode: true,
+                strip_block_names: true,
+                ..Default::default()
+            },
+            false,
+            vec![],
+        );
+        assert_eq!(rep.spaces.len(), 1);
+        assert_eq!(
+            rep.spaces[0].space_category,
+            SpaceCategory::MergedNeedsReview,
+            "Kitchen + Staircase must trigger blind merge conflict warning without any text!"
+        );
+        assert_eq!(rep.spaces[0].proposed_function_code, "vung_gop_can_kiem_tra");
+        assert!(rep.spaces[0].existing_name.is_none());
+    }
+
+    #[test]
+    fn missing_measurement_kind_defaults_to_unknown_never_direct_measurement() {
+        let raw_wall = serde_json::json!({
+            "wall_id": "WALL-99",
+            "bounds": {"min": {"x": 0.0, "y": 0.0, "z": 0.0}, "max": {"x": 2000.0, "y": 200.0, "z": 0.0}},
+            "length_mm": 2000.0,
+            "thickness_mm": 200.0,
+            "footprint_area_m2": 0.4,
+            "evidence": [],
+            "provenance": {"handle": "H1", "layer": "NETCAT", "is_from_xref": false},
+            "confidence": 0.8
+        });
+        let w: RecognizedWall = serde_json::from_value(raw_wall).unwrap();
+        assert_eq!(w.measurement_kind, MeasurementKind::Unknown);
+
+        let raw_col = serde_json::json!({
+            "column_id": "COL-99",
+            "center": {"x": 100.0, "y": 100.0, "z": 0.0},
+            "bounds": {"min": {"x": 0.0, "y": 0.0, "z": 0.0}, "max": {"x": 200.0, "y": 200.0, "z": 0.0}},
+            "width_mm": 200.0,
+            "depth_mm": 200.0,
+            "area_m2": 0.04,
+            "evidence": [],
+            "provenance": {"handle": "C1", "layer": "COT", "is_from_xref": false},
+            "confidence": 0.8
+        });
+        let c: RecognizedColumn = serde_json::from_value(raw_col).unwrap();
+        assert_eq!(c.measurement_kind, MeasurementKind::Unknown);
+    }
+
+    #[test]
+    fn p02_wall_shapes_deduplication_door_exclusion_and_multi_floor_z() {
+        let make_poly_z = |handle: &str, layer: &str, pts: &[(f64, f64)], closed: bool, z: f64| {
+            let mut e = make_poly(handle, layer, pts, closed);
+            if let EntityGeometry::Polyline { elevation, .. } = &mut e.geometry {
+                *elevation = z;
+            }
+            e.bounds = geometry_core::compute_bounds(&e.geometry);
+            e
+        };
+        let make_line_z = |h: &str, layer: &str, x1: f64, y1: f64, x2: f64, y2: f64, z: f64| CadEntity {
+            handle: h.into(),
+            persistent_id: None,
+            kts_object_id: None,
+            entity_type: EntityKind::Line,
+            layer: layer.into(),
+            color_index: None,
+            linetype: None,
+            lineweight: None,
+            space: DrawingSpace::ModelSpace,
+            is_from_xref: false,
+            is_on_locked_layer: false,
+            bounds: Some(project_schema::BoundingBox3D {
+                min: Point3D::new(x1.min(x2), y1.min(y2), z),
+                max: Point3D::new(x1.max(x2), y1.max(y2), z),
+            }),
+            geometry: EntityGeometry::Line {
+                start: Point3D::new(x1, y1, z),
+                end: Point3D::new(x2, y2, z),
+            },
+            source_entity_handle: None,
+            parent_block_handle: None,
+            parent_block_name: None,
+            block_instance_path: vec![],
+            block_name_path: vec![],
+            block_depth: None,
+            metadata: BTreeMap::new(),
+        };
+
+        // 1. Uniform L-shaped closed wall (200 mm thick, 6 vertices) -> DirectMeasurement!
+        let l_wall = make_poly_z(
+            "WL1",
+            "NETCAT",
+            &[
+                (0.0, 0.0),
+                (3000.0, 0.0),
+                (3000.0, 200.0),
+                (200.0, 200.0),
+                (200.0, 2500.0),
+                (0.0, 2500.0),
+            ],
+            true,
+            0.0,
+        );
+        // 2. Stepped-thickness closed wall (100 mm -> 260 mm) -> footprint DirectMeasurement, thickness HeuristicEstimate!
+        let stepped_wall = make_poly_z(
+            "WS1",
+            "NETCAT",
+            &[
+                (5000.0, 0.0),
+                (7000.0, 0.0),
+                (7000.0, 260.0),
+                (6000.0, 260.0),
+                (6000.0, 100.0),
+                (5000.0, 100.0),
+            ],
+            true,
+            0.0,
+        );
+        // 3. T-shaped wall (200 mm main + 200 mm branch)
+        let t_wall = make_poly_z(
+            "WT1",
+            "NETCAT",
+            &[
+                (10000.0, 0.0),
+                (13000.0, 0.0),
+                (13000.0, 200.0),
+                (11600.0, 200.0),
+                (11600.0, 1800.0),
+                (11400.0, 1800.0),
+                (11400.0, 200.0),
+                (10000.0, 200.0),
+            ],
+            true,
+            0.0,
+        );
+        // 4. Two distinct parallel walls (1000 mm apart) -> BOTH Unique & DirectMeasurement!
+        let par_a = make_poly_z(
+            "WPA",
+            "NETCAT",
+            &[(0.0, 5000.0), (2500.0, 5000.0), (2500.0, 5200.0), (0.0, 5200.0)],
+            true,
+            0.0,
+        );
+        let par_b = make_poly_z(
+            "WPB",
+            "NETCAT",
+            &[(0.0, 6200.0), (2500.0, 6200.0), (2500.0, 6400.0), (0.0, 6400.0)],
+            true,
+            0.0,
+        );
+        // 5. Exact duplicate of par_a on SAME Z=0 -> MUST be ExactDuplicateExcluded (Unknown), NOT double-counted!
+        let par_a_dup = make_poly_z(
+            "WPA_DUP",
+            "NETCAT",
+            &[(0.0, 5000.0), (2500.0, 5000.0), (2500.0, 5200.0), (0.0, 5200.0)],
+            true,
+            0.0,
+        );
+        // 6. Identical instance of par_a on DIFFERENT floor Z=3600 -> MUST stay Unique!
+        let par_a_fl2 = make_poly_z(
+            "WPA_FL2",
+            "NETCAT",
+            &[(0.0, 5000.0), (2500.0, 5000.0), (2500.0, 5200.0), (0.0, 5200.0)],
+            true,
+            3600.0,
+        );
+        // 7. Partially overlapping walls on same Z=0 (50% collinear overlap) -> OverlapConflictNeedsReview!
+        let ov_1 = make_poly_z(
+            "WOV1",
+            "NETCAT",
+            &[(5000.0, 5000.0), (7000.0, 5000.0), (7000.0, 5200.0), (5000.0, 5200.0)],
+            true,
+            0.0,
+        );
+        let ov_2 = make_poly_z(
+            "WOV2",
+            "NETCAT",
+            &[(6000.0, 5000.0), (8000.0, 5000.0), (8000.0, 5200.0), (6000.0, 5200.0)],
+            true,
+            0.0,
+        );
+        // 8. Door leaf lines 200 mm apart on NCUA -> MUST NOT be counted as masonry walls!
+        let door_l1 = make_line_z("DL1", "NCUA", 10000.0, 5000.0, 11200.0, 5000.0, 0.0);
+        let door_l2 = make_line_z("DL2", "NCUA", 10000.0, 5200.0, 11200.0, 5200.0, 0.0);
+
+        let top = vec![
+            l_wall, stepped_wall, t_wall, par_a, par_b, par_a_dup, par_a_fl2, ov_1, ov_2, door_l1, door_l2,
+        ];
+        let rep = recognize_plan(&top, &top, &RecognitionOptions::default(), false, vec![]);
+
+        let by_h = |h: &str| rep.walls.iter().find(|w| w.provenance.handle == h);
+
+        // Door leaf lines on NCUA never produce masonry walls
+        assert!(by_h("DL1").is_none() && by_h("DL2").is_none(), "NCUA door lines must NOT create walls!");
+
+        // Uniform L-wall -> DirectMeasurement & Unique
+        let wl = by_h("WL1").unwrap();
+        assert_eq!(wl.overlap_status, WallOverlapStatus::Unique);
+        assert_eq!(wl.measurement_kind, MeasurementKind::DirectMeasurement);
+
+        // Stepped wall -> footprint DirectMeasurement, thickness HeuristicEstimate
+        let ws = by_h("WS1").unwrap();
+        assert_eq!(ws.attribute_measurements.footprint_area, MeasurementKind::DirectMeasurement);
+        assert_eq!(ws.attribute_measurements.thickness, MeasurementKind::HeuristicEstimate);
+        assert_eq!(ws.measurement_kind, MeasurementKind::HeuristicEstimate);
+
+        // T-wall exists and is Unique
+        let wt = by_h("WT1").unwrap();
+        assert_eq!(wt.overlap_status, WallOverlapStatus::Unique);
+
+        // Two distinct parallel walls BOTH Unique & DirectMeasurement
+        assert_eq!(by_h("WPA").unwrap().overlap_status, WallOverlapStatus::Unique);
+        assert_eq!(by_h("WPB").unwrap().overlap_status, WallOverlapStatus::Unique);
+
+        // Exact duplicate on same Z excluded cleanly!
+        let dup = by_h("WPA_DUP").unwrap();
+        assert_eq!(dup.overlap_status, WallOverlapStatus::ExactDuplicateExcluded);
+        assert_eq!(dup.measurement_kind, MeasurementKind::Unknown);
+        assert_eq!(dup.duplicate_of_wall_id.as_deref(), Some(by_h("WPA").unwrap().wall_id.as_str()));
+
+        // Identical wall on Z=3600 (floor 2) preserved as Unique!
+        let fl2 = by_h("WPA_FL2").unwrap();
+        assert_eq!(fl2.overlap_status, WallOverlapStatus::Unique);
+        assert_eq!(fl2.measurement_kind, MeasurementKind::DirectMeasurement);
+
+        // Partially overlapping walls flagged as OverlapConflictNeedsReview & excluded from DirectMeasurement!
+        assert_eq!(by_h("WOV1").unwrap().overlap_status, WallOverlapStatus::OverlapConflictNeedsReview);
+        assert_eq!(by_h("WOV2").unwrap().overlap_status, WallOverlapStatus::OverlapConflictNeedsReview);
+        assert_eq!(by_h("WOV1").unwrap().measurement_kind, MeasurementKind::Unknown);
+        assert!(rep.needs_confirmation.iter().any(|nc| nc.category == "duplicate_wall"));
+        assert!(rep.needs_confirmation.iter().any(|nc| nc.category == "wall_overlap_conflict"));
+    }
+
+    #[test]
+    fn room_with_standalone_interior_column_subtracts_cw_hole_accurately() {
+        // 6000 x 5000 mm room (= 30.0 m²) with a standalone 1000 x 1000 mm structural island (= 1.0 m²) in the center!
+        let outer = make_poly(
+            "W_OUT",
+            "NETCAT",
+            &[(0.0, 0.0), (6000.0, 0.0), (6000.0, 5000.0), (0.0, 5000.0)],
+            true,
+        );
+        // Standalone center column/shaft island (drawn as 4 walls enclosing 1000x1000 mm at [2500..3500, 2000..3000])
+        let island = make_poly(
+            "C_ISL",
+            "NETCAT",
+            &[
+                (2500.0, 2000.0),
+                (3500.0, 2000.0),
+                (3500.0, 3000.0),
+                (2500.0, 3000.0),
+            ],
+            true,
+        );
+        let top = vec![outer, island];
+        let rep = recognize_plan(&top, &top, &RecognitionOptions::default(), false, vec![]);
+        let main_room = rep
+            .spaces
+            .iter()
+            .max_by(|a, b| a.area_m2.total_cmp(&b.area_m2))
+            .expect("main room should exist");
+        assert_eq!(
+            main_room.boundary_holes.len(),
+            1,
+            "standalone interior island must emit exactly 1 CW boundary hole"
+        );
+        let hole_signed = crate::spaces::polygon_signed_area_m2(&main_room.boundary_holes[0]);
+        assert!(hole_signed < -0.75, "hole must have negative (CW) signed area, got {hole_signed}");
+        let outer_area = crate::spaces::polygon_signed_area_m2(&main_room.boundary_polygon);
+        let net_area = outer_area + hole_signed;
+        assert!((main_room.polygon_area_m2 - net_area).abs() < 0.01);
+        assert!(
+            main_room.area_m2 < 29.2 && main_room.area_m2 > 27.5,
+            "net room area with 1.0 m2 island subtracted should be ~28.5 m2, got {}",
+            main_room.area_m2
+        );
+        assert!(!main_room.boundary_hash.is_empty(), "boundary_hash must be populated");
+    }
+
+    #[test]
+    fn da_nang_label_never_matches_an_substring() {
+        let room = make_poly(
+            "W1",
+            "NETCAT",
+            &[(0.0, 0.0), (4000.0, 0.0), (4000.0, 3500.0), (0.0, 3500.0)],
+            true,
+        );
+        let txt = CadEntity {
+            handle: "T_DN".into(),
+            persistent_id: None,
+            kts_object_id: None,
+            entity_type: EntityKind::Text,
+            layer: "GHICHU".into(),
+            color_index: None,
+            linetype: None,
+            lineweight: None,
+            space: DrawingSpace::ModelSpace,
+            is_from_xref: false,
+            is_on_locked_layer: false,
+            bounds: Some(project_schema::BoundingBox3D {
+                min: Point3D::xy(1800.0, 1600.0),
+                max: Point3D::xy(2200.0, 1800.0),
+            }),
+            geometry: EntityGeometry::Text {
+                content: "P.ĐA NĂNG".into(),
+                plain_text: Some("P.ĐA NĂNG".into()),
+                detected_encoding: None,
+                position: Point3D::xy(2000.0, 1700.0),
+                height: 150.0,
+                rotation_rad: 0.0,
+            },
+            source_entity_handle: None,
+            parent_block_handle: None,
+            parent_block_name: None,
+            block_instance_path: vec![],
+            block_name_path: vec![],
+            block_depth: None,
+            metadata: BTreeMap::new(),
+        };
+        let top = vec![room.clone(), txt];
+        let rep = recognize_plan(&top, &[room], &RecognitionOptions::default(), false, vec![]);
+        assert_eq!(rep.spaces.len(), 1);
+        assert_eq!(rep.spaces[0].proposed_function_code, "phong_da_nang");
+        assert_ne!(rep.spaces[0].proposed_function_code, "phong_an");
     }
 }

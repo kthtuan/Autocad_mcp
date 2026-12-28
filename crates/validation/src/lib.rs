@@ -3,10 +3,10 @@
 
 use geometry_core::{distance_3d, DEFAULT_EPSILON};
 use project_schema::{
-    ArcSpec, BlockInsertSpec, CadEntity, CadOperation, CircleSpec, DimensionSpec,
+    ArcSpec, BlockInsertSpec, CadEntity, CadOperation, CircleSpec, DimensionSpec, DrawingSpace,
     EntityModification, ErrorCode, HatchSpec, LayerInfo, LayerMutationAction, LayerMutationSpec,
-    LineSpec, MTextSpec, PermissionMode, Point3D, PolylineSpec, SplineSpec, StructuredError,
-    TableSpec, TextSpec,
+    LineSpec, MTextSpec, PermissionMode, PlacementGuardSpec, Point3D, PolylineSpec, SplineSpec,
+    StructuredError, TableSpec, TextSpec,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -791,6 +791,9 @@ fn validate_text(
     }
     validate_layer_name(t.layer.as_deref(), op_idx, ctx, diags);
     validate_color_index(t.color_index, op_idx, diags);
+    if let Some(guard) = &t.placement_guard {
+        validate_placement_guard(guard, "text.placement_guard", op_idx, policy, diags);
+    }
 }
 
 fn validate_mtext(
@@ -845,6 +848,9 @@ fn validate_mtext(
     }
     validate_layer_name(t.layer.as_deref(), op_idx, ctx, diags);
     validate_color_index(t.color_index, op_idx, diags);
+    if let Some(guard) = &t.placement_guard {
+        validate_placement_guard(guard, "mtext.placement_guard", op_idx, policy, diags);
+    }
 }
 
 fn validate_hatch(
@@ -963,6 +969,9 @@ fn validate_dimension(
     }
     validate_layer_name(d.layer.as_deref(), op_idx, ctx, diags);
     validate_color_index(d.color_index, op_idx, diags);
+    if let Some(guard) = &d.placement_guard {
+        validate_placement_guard(guard, "dimension.placement_guard", op_idx, policy, diags);
+    }
 }
 
 fn validate_table(
@@ -1064,6 +1073,79 @@ fn validate_table(
     }
     validate_layer_name(t.layer.as_deref(), op_idx, ctx, diags);
     validate_color_index(t.color_index, op_idx, diags);
+    // P0 Placement Safety: NEVER allow creating an AcDbTable without an explicitly verified placement zone & clearance!
+    match &t.placement_guard {
+        Some(guard) => validate_placement_guard(guard, "table.placement_guard", op_idx, policy, diags),
+        None => {
+            diags.push(ValidationDiagnostic {
+                severity: DiagnosticSeverity::Error,
+                code: ErrorCode::InvalidParameters,
+                operation_index: op_idx,
+                message: "create_tables requires an explicit verified `placement_guard` (approved_zone + positive clearance). Run `plan_object_placement` preview first; never place tables into an unverified area.".to_string(),
+                handle: None,
+                layer: t.layer.clone(),
+            });
+        }
+    }
+}
+
+fn validate_placement_guard(
+    guard: &PlacementGuardSpec,
+    field: &str,
+    op_idx: usize,
+    policy: &ValidationPolicy,
+    diags: &mut Vec<ValidationDiagnostic>,
+) {
+    if guard.owner_space != DrawingSpace::ModelSpace {
+        diags.push(ValidationDiagnostic {
+            severity: DiagnosticSeverity::Error,
+            code: ErrorCode::UnsupportedSpace,
+            operation_index: op_idx,
+            message: format!(
+                "{field}.owner_space={:?} is not yet supported for automated placement; refusing to fall back to ModelSpace.",
+                guard.owner_space
+            ),
+            handle: None,
+            layer: None,
+        });
+    }
+    validate_point(guard.approved_zone.min, &format!("{field}.approved_zone.min"), op_idx, policy, diags);
+    validate_point(guard.approved_zone.max, &format!("{field}.approved_zone.max"), op_idx, policy, diags);
+    if !guard.clearance.is_finite() || guard.clearance <= 0.0 {
+        diags.push(ValidationDiagnostic {
+            severity: DiagnosticSeverity::Error,
+            code: ErrorCode::InvalidGeometry,
+            operation_index: op_idx,
+            message: format!("{field}.clearance ({}) must be finite and > 0.", guard.clearance),
+            handle: None,
+            layer: None,
+        });
+    }
+    if !guard.sheet_rotation_deg.is_finite() {
+        diags.push(ValidationDiagnostic {
+            severity: DiagnosticSeverity::Error,
+            code: ErrorCode::InvalidGeometry,
+            operation_index: op_idx,
+            message: format!("{field}.sheet_rotation_deg must be finite."),
+            handle: None,
+            layer: None,
+        });
+    }
+    let zw = guard.approved_zone.max.x - guard.approved_zone.min.x;
+    let zh = guard.approved_zone.max.y - guard.approved_zone.min.y;
+    if !zw.is_finite() || !zh.is_finite() || zw <= 2.0 * guard.clearance || zh <= 2.0 * guard.clearance {
+        diags.push(ValidationDiagnostic {
+            severity: DiagnosticSeverity::Error,
+            code: ErrorCode::NoSafeTableLocation,
+            operation_index: op_idx,
+            message: format!(
+                "{field}.approved_zone ({zw:.1} x {zh:.1}) is too small for positive clearance ({:.1}).",
+                guard.clearance
+            ),
+            handle: None,
+            layer: None,
+        });
+    }
 }
 
 fn validate_block_insert(
@@ -1109,6 +1191,9 @@ fn validate_block_insert(
     }
     validate_layer_name(b.layer.as_deref(), op_idx, ctx, diags);
     validate_color_index(b.color_index, op_idx, diags);
+    if let Some(guard) = &b.placement_guard {
+        validate_placement_guard(guard, "block.placement_guard", op_idx, policy, diags);
+    }
 }
 
 fn validate_layer_mutation(
@@ -1203,7 +1288,8 @@ fn validate_modification(
         || m.closed.is_some()
         || m.text_content.is_some()
         || m.move_vertices.as_ref().is_some_and(|v| !v.is_empty())
-        || m.set_vertices.is_some();
+        || m.set_vertices.is_some()
+        || m.table_update.is_some();
     if !has_any_change {
         diags.push(ValidationDiagnostic {
             severity: DiagnosticSeverity::Error,
@@ -1336,6 +1422,85 @@ fn validate_modification(
                 layer: None,
             });
         }
+    }
+    if let Some(tu) = &m.table_update {
+        if let Some(headers) = &tu.headers {
+            if headers.is_empty() || headers.len() > 32 {
+                diags.push(ValidationDiagnostic {
+                    severity: DiagnosticSeverity::Error,
+                    code: ErrorCode::InvalidParameters,
+                    operation_index: op_idx,
+                    message: format!("modify.table_update.headers must have 1..=32 columns (got {}).", headers.len()),
+                    handle: Some(m.handle.clone()),
+                    layer: None,
+                });
+            }
+        }
+        if let Some(rows) = &tu.rows {
+            if rows.len() > 500 {
+                diags.push(ValidationDiagnostic {
+                    severity: DiagnosticSeverity::Error,
+                    code: ErrorCode::InvalidParameters,
+                    operation_index: op_idx,
+                    message: format!("modify.table_update.rows exceeds limit of 500 rows (got {}).", rows.len()),
+                    handle: Some(m.handle.clone()),
+                    layer: None,
+                });
+            }
+        }
+        if let Some(rh) = tu.row_height {
+            if !rh.is_finite() || rh <= 1e-4 {
+                diags.push(ValidationDiagnostic {
+                    severity: DiagnosticSeverity::Error,
+                    code: ErrorCode::InvalidGeometry,
+                    operation_index: op_idx,
+                    message: format!("modify.table_update.row_height ({rh}) must be finite and > 0.0001."),
+                    handle: Some(m.handle.clone()),
+                    layer: None,
+                });
+            }
+        }
+        if let Some(cw) = tu.column_width {
+            if !cw.is_finite() || cw <= 1e-4 {
+                diags.push(ValidationDiagnostic {
+                    severity: DiagnosticSeverity::Error,
+                    code: ErrorCode::InvalidGeometry,
+                    operation_index: op_idx,
+                    message: format!("modify.table_update.column_width ({cw}) must be finite and > 0.0001."),
+                    handle: Some(m.handle.clone()),
+                    layer: None,
+                });
+            }
+        }
+        if let Some(cws) = &tu.column_widths {
+            for (i, &w) in cws.iter().enumerate() {
+                if !w.is_finite() || w <= 1e-4 {
+                    diags.push(ValidationDiagnostic {
+                        severity: DiagnosticSeverity::Error,
+                        code: ErrorCode::InvalidGeometry,
+                        operation_index: op_idx,
+                        message: format!("modify.table_update.column_widths[{i}] ({w}) must be finite and > 0.0001."),
+                        handle: Some(m.handle.clone()),
+                        layer: None,
+                    });
+                }
+            }
+        }
+        if let Some(th) = tu.text_height {
+            if !th.is_finite() || th <= 1e-4 {
+                diags.push(ValidationDiagnostic {
+                    severity: DiagnosticSeverity::Error,
+                    code: ErrorCode::InvalidGeometry,
+                    operation_index: op_idx,
+                    message: format!("modify.table_update.text_height ({th}) must be finite and > 0.0001."),
+                    handle: Some(m.handle.clone()),
+                    layer: None,
+                });
+            }
+        }
+    }
+    if let Some(guard) = &m.placement_guard {
+        validate_placement_guard(guard, "modify.placement_guard", op_idx, policy, diags);
     }
 }
 
@@ -1679,7 +1844,7 @@ pub fn validate_operations(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use project_schema::{DrawingSpace, EntityGeometry, EntityKind};
+    use project_schema::{EntityGeometry, EntityKind};
     use std::collections::BTreeMap;
 
     #[test]
