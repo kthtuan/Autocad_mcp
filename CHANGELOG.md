@@ -3,6 +3,25 @@
 All notable changes to `MCP_AutoCAD` will be documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [0.3.0-alpha.6] - 2026-12-28
+
+### Fixed & Added (P0.1 Takeoff Governance, P0.2 Wall Deduplication, P0.3 Strict Evaluator & Pass B-strict)
+- **P0.1 Anti-Tamper Takeoff Governance (`crates/recognition/src/model.rs`, `scripts/export_takeoff_excel.py`):**
+  - Replaced unsafe `DirectMeasurement` serde/Python defaults with `MeasurementKind::Unknown` so missing measurement fields are always blocked.
+  - Added deterministic `boundary_hash` on `RecognizedSpace` so geometry edits invalidate prior approvals.
+  - Separated immutable machine-generated Excel columns (`Nguồn đo gốc`, `Mã khóa đo & ranh`, `Trạng thái ranh gốc`, `Trạng thái trùng tường`) from manual replacement & approval fields (`Số đo thay thế đã kiểm chứng`, `Bằng chứng / Mã đường bao duyệt`, `Đơn vị`, `Người duyệt`, `Thời điểm`, `Trạng thái duyệt`, `Xác nhận tách/duyệt ranh`), preventing label edits (`G`/`K`) from legitimizing estimated or merged quantities.
+  - Replaced silent `MAX(0, ...)` clamping with explicit `"LỖI: ..."` error guards rejecting negative numbers, non-positive heights (`<= 0`), blank opening deductions, and opening deductions exceeding wall area (`L*H > I*K`), while permitting explicit `0` when zero openings exist and displaying `Số dòng đủ điều kiện` (`=COUNT(...)` / `=COUNTIFS(...)`) separately from confirmed and pending totals.
+  - Added `--verify-excel <xlsx> --source-json <json>` MCP re-import audit detecting tampered read-only columns or stale `boundary_hash`.
+- **P0.2 Wall Deduplication, Door-Layer Exclusion & Cross-Section Validation (`crates/recognition/src/elements.rs`, `model.rs`, `lib.rs`):**
+  - Excluded door/glazing layers (`NCUA` / `DOOR`) and stair treads from masonry wall takeoff while retaining shell barriers for room enclosure (`0` door-layer walls across all 6 live plans).
+  - Recorded full multi-segment provenance (`WallSegmentRef`: handle, segment index, layer, elevation, block path) and per-attribute `WallAttributeMeasurements` (`footprint_area`, `length`, `thickness`, `height`).
+  - Added 2D geometric wall-strip overlap reconciliation (`reconcile_wall_overlaps`) within matching Z elevation bands (`|dZ| <= 50 mm`), excluding exact duplicates (`ExactDuplicateExcluded`), quarantining partial/ambiguous overlaps (`OverlapConflictNeedsReview`) into `Can_XacNhan`, preserving perpendicular L/T corner junctions and stacked multi-floor instances, and eliminating all `< 1 mm` unique duplicate wall pairs (`0` remaining across all 6 live plans).
+  - Added ray-cast cross-section uniformity validation on multi-vertex closed cut-wall polylines (`> 4` vertices) so stepped/non-uniform walls keep exact `footprint_area = DirectMeasurement` while marking inferred `length`/`thickness` as `HeuristicEstimate`.
+- **Section-2 Blind & `Pass B-strict` Improvements (`crates/recognition/src/spaces.rs`, `elements.rs`):**
+  - Fixed whole-word Vietnamese token matching (`contains_vi_token`) so `"ĐA NĂNG"` never matches `"ĂN"`, separated `"THỜ"` from `"ĐA NĂNG"` in conflict detection, and added blind multi-zone dual-cluster & engulfed wide-slider leak detection (`MergedNeedsReview`).
+  - Distinguished stair flights (`o_thang`) strictly inside a space from adjacent stair halls (`sanh_thang`), returned neutral `san_ngoai_troi` for exterior yards in blind mode instead of guessing front vs rear, separated `geometry_plus_layer` from `geometry_plus_name` (`0` block-name hints in `Pass B-strict`), and filtered tiny inaccessible zero-door/zero-fixture shafts.
+- **Verification (`docs/TEST_REPORT_v0.3.0-alpha.md`, `RunID = 20261228_164127`):** `61/61` Rust tests (including L/T/stepped/duplicate/Z-floor walls and standalone interior-hole CW subtraction) + single-run live AutoCAD 2026 batch across 5 regression plans + 1 unseen zero-shot `Corpus-C` plan (`Pass A / B / B-strict`) + native `AcDbTable` (`EB17`) fresh reopen check + live Microsoft Excel 16.0 negative/positive/error-guard round-trip & `--verify-excel` audit.
+
 ## [0.3.0-alpha.1] - 2026-12-28
 
 ### Added (Architectural Recognition, Blind Inference, Native `AcDbTable` & 6-Sheet Takeoff — 37 MCP Tools Total)

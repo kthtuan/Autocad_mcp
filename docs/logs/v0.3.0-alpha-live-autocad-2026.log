@@ -1,41 +1,53 @@
-# MCP_AutoCAD v0.3.0-alpha — Anonymized Live AutoCAD 2026 & Excel 16.0 Verification Log
-# Commit: 3de78e009d67219aa7fcb8f021cdc19791a3e71380963fed899aae4a779f1bec (working_tree=clean)
-# Server Binary (autocad-mcp-server.exe) SHA-256: F2453CAEE960514A839CA559D7B2BFF936145071FAC81DD932355B7A0A2C3D25
-# Bridge Binary (AutoCadMcpBridge.dll)   SHA-256: 4EACB19ECFD36740275761213ACA57B8DCCFBE7113FDCA1943DF6F94930E3DF3
-# AutoCAD Runtime: 25.1.0.0 (AutoCAD 2026, simulated=false)
-# Single-Run ID: 20261228_152940
-# Synchronized Local ZIP SHA-256: A78CC6E9BAA866E3595B8C3A2ED6190E29A14694BCD50C68AAD1C64A31D68DE4
-# All client names, host paths, and personal identifiers removed.
+========================================================================
+MCP_AutoCAD v0.3.0-alpha.6 — Live AutoCAD 2026 & Excel 16.0 Log (Anonymized)
+========================================================================
+Timestamp        : 2026-12-28T16:41:27+07:00
+RunID            : 20261228_164127
+Commit SHA       : b4192eb2bf9c38ec642ab0dda450571a2d0268f1af8a0c9a49f557f04bb13816 (tree=clean)
+Server Binary    : autocad-mcp-server.exe (SHA-256: B1CB6E5252D12BF36CE11B1BF744D67ACC0B5C5514928FC793C29AEF89CD0F13)
+Bridge Binary    : AutoCadMcpBridge.dll   (SHA-256: 4EACB19ECFD36740275761213ACA57B8DCCFBE7113FDCA1943DF6F94930E3DF3)
+AutoCAD Runtime  : AutoCAD 2026 (25.1.0.0, simulated=false)
+Excel Runtime    : Microsoft Excel 16.0 (COM)
+Rust Workspace   : cargo test --workspace -> 61/61 PASS
+Single-Run ZIP   : 172 files in MANIFEST.json (SHA-256: 4E568C71D71AA5B0D5B2FE07CB8964EAD3D0FB228A6E71FB7642D5D12E4613BB)
 
-=== [1] RUST WORKSPACE UNIT & INTEGRATION TESTS (57/57 PASS) ===
-geometry-core unit: 20 | benchmarks: 1 | v021_precision: 4
-mcp-server integration: 5 | v011: 1 | v020: 1 | v022: 3 | v024: 3 | v030: 3
-planner: 1 | recognition: 10 (incl. true_l_shaped_polygon, clamped_open_wall_measurement_kind, blind_kitchen_stair_conflict)
-spatial-index: 2 | validation: 3
-TOTAL: 57 passed; 0 failed
+--- [LIVE AUTOCAD 2026: 6 PLANS x 3 PASSES (A / B / B-strict) + LAYER-OFF BLINDED INPUT PNGS] ---
+[Corpus-B Floor0] A: sp=5 w=24 (11.3 ms) | B: sp=5 txt_stripped=11 | B-strict: sp=5 blk_stripped=True
+[Corpus-B Floor1] A: sp=9 w=40 (10.2 ms) | B: sp=9 txt_stripped=21 | B-strict: sp=9 blk_stripped=True
+[Corpus-B Floor2] A: sp=8 w=49 (10.9 ms) | B: sp=8 txt_stripped=17 | B-strict: sp=7 blk_stripped=True
+[Corpus-B Roof  ] A: sp=7 w=37 ( 8.8 ms) | B: sp=7 txt_stripped=15 | B-strict: sp=7 blk_stripped=True
+[Corpus-A Floor1] A: sp=6 w=17 (10.8 ms) | B: sp=6 txt_stripped=3  | B-strict: sp=6 blk_stripped=True
+[Corpus-C Floor*] A: sp=8 w=34 (16.1 ms) | B: sp=8 txt_stripped=42 | B-strict: sp=8 blk_stripped=True (UNSEEN ZERO-SHOT, data_truncated=False)
 
-=== [2] LIVE AUTOCAD 2026 SINGLE-RUN BATCH (RunID=20261228_152940, simulated=false) ===
-[Corpus-B Ground Floor] PassA: sp=5 op=6 fx=16 w=54 c=15 (10.7ms) | PassB: sp=5 blind_txt=11
-[Corpus-B Level 1]      PassA: sp=9 op=8 fx=23 w=60 c=8  (10.1ms) | PassB: sp=9 blind_txt=21
-[Corpus-B Level 2]      PassA: sp=8 op=8 fx=17 w=63 c=3  (11.8ms) | PassB: sp=8 blind_txt=17
-[Corpus-B Roof/Master]  PassA: sp=8 op=2 fx=29 w=85 c=16 (8.6ms)  | PassB: sp=8 blind_txt=15
-[Corpus-A Floor 1 Opt1] PassA: sp=6 op=4 fx=22 w=21 c=12 (7.8ms)  | PassB: sp=6 blind_txt=3
+--- [NATIVE AUTOCAD AcDbTable ROUND-TRIP VERIFICATION] ---
+create_tables (Corpus-A copy) -> handle=EB17, saved to separate copy, AutoCAD closed
+Fresh AutoCAD 2026 reopen -> inspect_entities(handles=["EB17"]) -> entity_type=table, verified_after_fresh_reopen=True
 
-=== [3] POLYGON CONSISTENCY & MEASUREMENT_KIND AUDITS ===
-POLYGON_CONSISTENCY_AUDIT={"total_spaces_checked": 72, "max_abs_diff_m2": 0.005, "failures": []}
-MEASUREMENT_KIND_AUDIT={"walls_direct": 197, "walls_heuristic": 86, "openings_direct": 28, "openings_heuristic": 0, "cols_direct": 54, "cols_heuristic": 0, "spaces_direct": 0}
+--- [AUTOMATED AUDITS: POLYGON CONSISTENCY, P0.2 WALLS, FIXTURE BASIS] ---
+POLYGON_CONSISTENCY : 128/128 spaces checked | max_abs_diff_m2=0.00500 | interior_holes=29 | failures=0
+WALL_P02_AUDIT      : unique_direct=84 | unique_heuristic=73 | exact_duplicate_excluded=5 | overlap_conflict=39 | door_layer_walls=0 | suspicious_lt1mm_unique_pairs=0
+MEASUREMENT_KIND    : openings_direct=44 (heur=0) | cols_direct=54 (heur=0) | spaces_direct=0
+FIXTURE_BASIS       : A/B (geom+name=48, geom+layer=1, pure=63, wardrobe=9) | B-strict (geom+name=0, geom+layer=26, pure=86, wardrobe=9)
+CORPUS_A_BLIND      : SP-01 -> san_ngoai_troi (neutral exterior yard in Pass B & B-strict; 6/6 identical)
+CORPUS_A_MULTI_VERT : WALL-02(8v), WALL-10(6v), WALL-11(6v) -> footprint_area=direct_measurement, length/thickness=heuristic_estimate, height=unknown
 
-=== [4] INDEPENDENT GEOMETRY-ONLY 4-METRIC EVALUATION (37 GT IDs, NO SP-xx CROSS-JOIN) ===
-TOTALS_PASS_A={"total_gt": 37, "obj_match_1_to_1": 26, "obj_merge_gt_count": 6, "obj_merge_groups": 3, "obj_split_gt_count": 0, "obj_miss_gt_count": 5, "obj_extra_sp_count": 1, "boundary_iou_good_ge70": 21, "boundary_iou_partial_40_70": 4, "boundary_iou_fail_lt40_or_err": 12, "fn_correct_on_1_to_1": 23, "fn_wrong_on_1_to_1": 0, "fn_abstain_on_1_to_1": 3, "fn_conflict_flagged_on_merge_groups": 1, "category_correct_on_1_to_1": 21, "filtered_wardrobe_fixtures": 6, "mean_iou_1_to_1": 0.795, "area_mae_pct_1_to_1": 8.9}
-TOTALS_PASS_B={"total_gt": 37, "obj_match_1_to_1": 26, "obj_merge_gt_count": 6, "obj_merge_groups": 3, "obj_split_gt_count": 0, "obj_miss_gt_count": 5, "obj_extra_sp_count": 1, "boundary_iou_good_ge70": 21, "boundary_iou_partial_40_70": 4, "boundary_iou_fail_lt40_or_err": 12, "fn_correct_on_1_to_1": 20, "fn_wrong_on_1_to_1": 1, "fn_abstain_on_1_to_1": 5, "fn_conflict_flagged_on_merge_groups": 1, "category_correct_on_1_to_1": 20, "filtered_wardrobe_fixtures": 6, "mean_iou_1_to_1": 0.795, "area_mae_pct_1_to_1": 8.9}
-BLIND_MERGE_CONFLICT_ALERTS_PASS_B=3 (Ground SP-03 Kitchen+Stair, Level 2 SP-01 Bed3+Stair/Hall, Roof SP-07 MasterBed+Stair)
+--- [P0.3 INDEPENDENT EVALUATION: CORPUS-B 37 PRELIM GT (36 VERIFIED LABEL + 1 UNVERIFIED GT-LAU1-01)] ---
+PASS_A        : 1-1=23 (GOOD=17, PARTIAL=5) | CORRECT=21 | ABSTAIN=2 | WRONG=0 | MERGE_FLAGGED=5/6 (total_red=5, 0 on 1-1) | MISS=1 | EXTRA=0 | mean_IoU=0.772 | MAE=0.514 m2 / MAPE=10.90% (ex-S1: 0.410 m2 / 8.10%)
+PASS_B        : 1-1=23 (GOOD=17, PARTIAL=5) | CORRECT=19 | ABSTAIN=4 | WRONG=0 | MERGE_FLAGGED=5/6 (total_red=5, 0 on 1-1) | MISS=1 | EXTRA=0 | mean_IoU=0.772 | MAE=0.514 m2 / MAPE=10.90% (ex-S1: 0.410 m2 / 8.10%)
+PASS_B_STRICT : 1-1=22 (GOOD=17, PARTIAL=4) | CORRECT=15 | ABSTAIN=7 | WRONG=0 | MERGE_FLAGGED=4/6 (total_red=4, 0 on 1-1) | MISS=1 | EXTRA=0 | mean_IoU=0.781 | MAE=0.528 m2 / MAPE=11.17% (ex-S1: 0.420 m2 / 8.25%)
 
-=== [5] SEPARATE LIVE MICROSOFT EXCEL 16.0 (COM) ROUND-TRIP VERIFICATION ===
-EXCEL_VERSION=16.0
-INITIAL_UNTOUCHED_CONFIRMED: Phong_m2=0 | Wall_m3=0 | Col_m3=0 | FloorFinish_m2=0
-REOPEN_PHONG: Row3_EstConfirmed='' (expect '') | Row4_DirectConfirmed=18.18 (expect 18.18) | Total=18.18
-REOPEN_CUA:   Row3_BlankH='' (expect '') | Row4_H2200=1.75912 (expect 1.7591)
-REOPEN_WALLS: W1(K=0)=0.2376 (exp 0.2376) | W2(K=BLANK)='' (exp '') | W3(K=1.8)=0.0576 (exp 0.0576) | W_Heuristic(H=3.6,K=0,Confirmed)='' (exp '') | SubTotal_Wall_m3=0.2952
-REOPEN_COL:   C1(H=3.6)=0.144 (exp 0.144) | SubTotal_Col_m3=0.144
-REOPEN_FIN:   F1(Est/BlankI)='' (exp '') | F2(Direct I=12.35)=12.35 (exp 12.35) | SubTotal_Floor_m2=12.35
-ALL_EXCEL_ROUNDTRIP_ASSERTIONS=PASS
+--- [CORPUS-C UNSEEN ZERO-SHOT (BEFORE ANY TUNING)] ---
+data_truncated=False | 546 top / 1383 expanded | 8 enclosed spaces | B-strict geom+name=0, geom+layer=0, pure=11, wardrobe=1
+Pass A / B / B-strict consistent: 3x WC (3.09, 3.95, 3.63 m2), Stair Hall (29.24 m2), Balcony (6.76 m2); 3 unequipped rooms abstain (chua_xac_dinh) in B/B-strict.
+
+--- [P0.1 LIVE MICROSOFT EXCEL 16.0 COM RECALCULATION + --verify-excel RE-IMPORT AUDIT] ---
+NEGATIVE_TEST (edit ONLY Phong!G4 & K4) : S4="" | EligibleCount=0 | ConfirmedTotal=0 | Note="So dong du dieu kien = 0 (KHONG hieu la khoi luong thuc = 0 m2)"
+MCP_REIMPORT_TAMPER_AUDIT               : governance_pass=false | TAMPER_READONLY_G caught on SP-02 (row 4)
+EXCESS_DEDUCTION_CHECK (W3 L=999)       : W3="LOI: DT tru o mo vuot dien tich tuong" | WallTotal="LOI: Co dong nhap sai - chan tong"
+NEGATIVE_HEIGHT_CHECK  (W3 K=-2.0)      : W3="LOI: Chieu cao <= 0 hoac tru o mo am"
+POSITIVE_TEST (fresh Excel 16.0 reopen) : Phong Row4_NoRepl="" | PosRow6=3.14 (cnt=1, tot=3.14) | Cua Row3_BlankH="" | Row4_H2200=1.75912
+                                          Walls W1(L=0)=0.2376 | W2(L=BLANK)="" | W3(L=0.5)=0.3176 | Heuristic="" | BlockedDup="" | TotW=0.5552 (cnt=2)
+                                          Col C1=0.144 (cnt=1) | Finish F1(BlankJ)="" | F2(J=12.35)=12.35 (cnt=1)
+MCP_REIMPORT_POSITIVE_AUDIT             : governance_pass=true | accepted_approved_rows=[SP-04 row 6 = 3.14]
+ALL_P01_EXCEL_V3_ASSERTIONS             : PASS
+========================================================================
