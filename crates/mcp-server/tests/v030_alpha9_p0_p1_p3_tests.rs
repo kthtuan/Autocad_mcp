@@ -219,6 +219,7 @@ async fn p0_stable_target_id_enforcement_verified_schedule_and_mleader_fallback_
             Some(250.0),
             Some(1.0),
             Some(100.0),
+            true,
         )
         .await
         .expect_err("bare SP-01 approval must be rejected");
@@ -258,6 +259,7 @@ async fn p0_stable_target_id_enforcement_verified_schedule_and_mleader_fallback_
             Some(250.0),
             Some(1.0),
             Some(100.0),
+            true,
         )
         .await
         .expect_err("stale StableTargetId revision must be rejected");
@@ -289,6 +291,7 @@ async fn p0_stable_target_id_enforcement_verified_schedule_and_mleader_fallback_
             Some(260.0),
             Some(1.0),
             Some(100.0),
+            true,
         )
         .await
         .expect("valid StableTargetIds completion plan must succeed");

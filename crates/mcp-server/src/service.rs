@@ -3303,6 +3303,7 @@ impl AutoCadMcpService {
         text_height_mm: Option<f64>,
         paper_margin_mm: Option<f64>,
         sheet_scale: Option<f64>,
+        subdivide_open_plan_by_columns: bool,
     ) -> Result<PlanDrawingCompletionResult, StructuredError> {
         // P0.1 Strict Governance: NEVER accept ephemeral `OP-xx` / `SP-xx` maps as the sole approval key!
         if (!approved_room_labels.is_empty()
@@ -3325,7 +3326,7 @@ impl AutoCadMcpService {
                 option_label.clone(),
                 false,
                 false,
-                true,
+                subdivide_open_plan_by_columns,
                 20000,
                 Some(3),
             )

@@ -330,6 +330,9 @@ pub struct PlanDrawingCompletionArgs {
     pub paper_margin_mm: Option<f64>,
     #[serde(default)]
     pub sheet_scale: Option<f64>,
+    /// Must match the `subdivide_open_plan_by_columns` setting used when `StableTargetId` was recognized (default `true`).
+    #[serde(default = "default_true_mcp")]
+    pub subdivide_open_plan_by_columns: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1309,6 +1312,7 @@ impl AutoCadMcpServer {
                 args.text_height_mm,
                 args.paper_margin_mm,
                 args.sheet_scale,
+                args.subdivide_open_plan_by_columns,
             )
             .await
             .map(Json)
