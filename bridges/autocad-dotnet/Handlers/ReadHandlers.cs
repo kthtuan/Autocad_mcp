@@ -2147,7 +2147,7 @@ public static class ReadHandlers
                     var cbb = BoundsFromPoints(pts);
                     if (cbb is not null && Intersects2D(cbb, scanWindow))
                     {
-                        if (EnclosesZone(cbb))
+                        if (ShouldExpandBlock(cbb))
                             AddPolylineEdgeObstacles(cpl, combined, $"{rootHandle}:{child.Handle}", childLayer, rootBlkName, true);
                         else
                             obstacles.Add(new PlacementObstacleDto
@@ -2241,7 +2241,7 @@ public static class ReadHandlers
             }
 
             // Enclosing standalone outer frame Polyline -> emit its border edges instead of a solid interior box!
-            if (ent is Polyline topPl && EnclosesZone(bb))
+            if (ent is Polyline topPl && ShouldExpandBlock(bb))
             {
                 AddPolylineEdgeObstacles(topPl, Matrix3d.Identity, handleStr, ent.Layer, null, false);
                 continue;

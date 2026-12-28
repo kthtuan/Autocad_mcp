@@ -2021,11 +2021,57 @@ impl AutoCadMcpService {
             }
         }
 
-        // Compute generous WCS scan window covering approved_zone + clearance + margin
+        // 1. Measure all requested items first via dry-run GenerateLayout (zero DWG writes)
+        //    so scan_window covers BOTH approved_zone AND any requested position outside the zone
+        //    (allowing full collision diagnostics for misplaced existing objects like EB17).
+        let mut measured_items: Vec<(Point3D, BoundingBox3D, Option<MeasureTableLayoutResult>)> =
+            Vec::with_capacity(items.len());
+        for (idx, item) in items.iter().enumerate() {
+            let measured = if let Some(h) = &item.existing_table_handle {
+                let (m, _): (MeasureTableLayoutResult, _) = self
+                    .bridge_call_timed(
+                        "measure_table_layout",
+                        serde_json::json!({
+                            "existing_handle": h,
+                            "table_update": item.table_update,
+                            "translate": item.translate,
+                        }),
+                        None,
+                    )
+                    .await?;
+                (m.position, m.bounds, Some(m))
+            } else if let Some(tbl) = &item.table {
+                let (m, _): (MeasureTableLayoutResult, _) = self
+                    .bridge_call_timed(
+                        "measure_table_layout",
+                        serde_json::json!({
+                            "table": tbl,
+                        }),
+                        None,
+                    )
+                    .await?;
+                (m.position, m.bounds, Some(m))
+            } else if let Some(fb) = item.footprint_bounds {
+                let pos = item
+                    .requested_position
+                    .unwrap_or(Point3D::new(fb.min.x, fb.max.y, fb.min.z));
+                (pos, fb, None)
+            } else {
+                return Err(StructuredError::new(
+                    ErrorCode::InvalidParameters,
+                    format!(
+                        "items[{idx}] must supply `table`, `existing_table_handle`, or `footprint_bounds`."
+                    ),
+                ));
+            };
+            measured_items.push(measured);
+        }
+
+        // Compute generous WCS scan window covering approved_zone + clearance + margin + requested footprints
         let pad = eff_clearance + 150.0;
         let zone_w = (approved_zone.max.x - approved_zone.min.x).abs();
         let zone_h = (approved_zone.max.y - approved_zone.min.y).abs();
-        let scan_window = if sheet_rotation_deg.abs() < 1e-9 {
+        let mut scan_window = if sheet_rotation_deg.abs() < 1e-9 {
             BoundingBox3D {
                 min: Point3D::new(approved_zone.min.x - pad, approved_zone.min.y - pad, -1e9),
                 max: Point3D::new(approved_zone.max.x + pad, approved_zone.max.y + pad, 1e9),
@@ -2046,12 +2092,26 @@ impl AutoCadMcpService {
                 })
                 .collect();
             BoundingBox3D::from_points(&w_pts).unwrap_or(BoundingBox3D {
-                min: Point3D::new(approved_zone.min.x - zone_w - pad, approved_zone.min.y - zone_h - pad, -1e9),
-                max: Point3D::new(approved_zone.max.x + zone_w + pad, approved_zone.max.y + zone_h + pad, 1e9),
+                min: Point3D::new(
+                    approved_zone.min.x - zone_w - pad,
+                    approved_zone.min.y - zone_h - pad,
+                    -1e9,
+                ),
+                max: Point3D::new(
+                    approved_zone.max.x + zone_w + pad,
+                    approved_zone.max.y + zone_h + pad,
+                    1e9,
+                ),
             })
         };
+        for (_, mb, _) in &measured_items {
+            scan_window.min.x = scan_window.min.x.min(mb.min.x - pad);
+            scan_window.min.y = scan_window.min.y.min(mb.min.y - pad);
+            scan_window.max.x = scan_window.max.x.max(mb.max.x + pad);
+            scan_window.max.y = scan_window.max.y.max(mb.max.y + pad);
+        }
 
-        // 1. Complete obstacle scan on the active sheet
+        // 2. Complete obstacle scan covering the active sheet and all requested footprints
         let (scan, _): (ScanPlacementObstaclesResult, _) = self
             .bridge_call_timed(
                 "scan_placement_obstacles",
@@ -2090,42 +2150,10 @@ impl AutoCadMcpService {
 
         let mut planned_items = Vec::with_capacity(items.len());
 
-        // 2. Measure and plan each item sequentially, reserving approved placements in the batch!
-        for (idx, item) in items.iter().enumerate() {
-            let (measured_pos, measured_bounds, measured_meta) = if let Some(h) = &item.existing_table_handle {
-                let (m, _): (MeasureTableLayoutResult, _) = self
-                    .bridge_call_timed(
-                        "measure_table_layout",
-                        serde_json::json!({
-                            "existing_handle": h,
-                            "table_update": item.table_update,
-                            "translate": item.translate,
-                        }),
-                        None,
-                    )
-                    .await?;
-                (m.position, m.bounds, Some(m))
-            } else if let Some(tbl) = &item.table {
-                let (m, _): (MeasureTableLayoutResult, _) = self
-                    .bridge_call_timed(
-                        "measure_table_layout",
-                        serde_json::json!({
-                            "table": tbl,
-                        }),
-                        None,
-                    )
-                    .await?;
-                (m.position, m.bounds, Some(m))
-            } else if let Some(fb) = item.footprint_bounds {
-                let pos = item.requested_position.unwrap_or(Point3D::new(fb.min.x, fb.max.y, fb.min.z));
-                (pos, fb, None)
-            } else {
-                return Err(StructuredError::new(
-                    ErrorCode::InvalidParameters,
-                    format!("items[{idx}] must supply `table`, `existing_table_handle`, or `footprint_bounds`."),
-                ));
-            };
-
+        // 3. Validate and plan each item sequentially, reserving approved placements in the batch!
+        for (idx, (item, (measured_pos, measured_bounds, measured_meta))) in
+            items.iter().zip(measured_items.into_iter()).enumerate()
+        {
             let req_sheet_rect = geometry_core::world_rect_to_sheet_rect(
                 geometry_core::Rect::from_bbox_2d(&measured_bounds),
                 sheet_rotation_deg,
