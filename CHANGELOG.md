@@ -3,6 +3,21 @@
 All notable changes to `MCP_AutoCAD` will be documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [0.3.0-alpha.8] - 2026-12-28
+
+### Fixed & Added (Parallel `Skill_autocad` Co-Development, L01–L04 Architectural Intelligence, Bare `.dxf` `capture_view` & Idempotent `plan_drawing_completion` — 39 MCP Tools)
+- **Bare `.dxf` `capture_view` Fix (`bridges/autocad-dotnet/Handlers/WriteHandlers.cs`):**
+  - Fixed `[InternalError] eInvalidInput` when plotting bare `.dxf` `Model` layouts whose saved plot device is `"None"` by falling back to a clean `PlotSettings(layout.ModelType)`, computing padded WCS extents via `db.UpdateExt(false)`, and applying `SetPlotWindowArea` + `SetPlotType(Window)` prior to `SetStdScaleType(ScaleToFit)` + `SetPlotCentered(true)`. Verified live on `L01` `.dxf` in AutoCAD 2026.
+- **Dangling Endpoint Provenance (`crates/geometry-core/src/topology.rs`):**
+  - Added `dangling_endpoints: Vec<DanglingEndpoint>` (`handle`, `layer`, `point`) to `analyze_geometry_quality` so open wall breaks and free stroke ends return exact entity provenance.
+- **L01 Rough Linework, L02 Door Reconciliation, L03 Room Audit & L04 Floor Level Audit (`crates/recognition/src/rough_doors_levels.rs`, `model.rs`, `elements.rs`, `lib.rs`):**
+  - **L01:** Added `micro_gaps[]` (`5.001 mm` single-face break with opposite continuous face detection & competing interpretations), paired-break rough opening candidates (`900.0 mm` with jamb caps, `mark_status = "unknown_width_only"` without fabricating `D1`), `unclassified_strokes[]` (`1300.0 mm` free-end single stroke), 1D raster-hole removal + exact orthogonal wall-face polygon snapping (`23.69 m²`, `26.20 m`), mutually exclusive `virtual_closure_scenarios[]` (`12.00 + 11.60 m²` vs `23.69 m²`, `approved_for_boq = false`), and strict exclusion of `KTS_REVIEW*` diagnostic overlay layers from physical recognition.
+  - **L02:** Added short VNI prefix decoding (`Ñ4 -> Đ4`, `Ñn -> Đn`, `Ñv -> Đv`), `D` vs `Đ`-preserving `door_tags[]` (`Đ*`, `D*`, `VK*`, `WS*`, `W*`, `CĐ*`, `CS*`, `CL*`, `S*`, `Dw`, `WvH`), instance-vs-type separation (`OP-xx` vs `project_mark`), cross-instance width-conflict detection, and `AcDbTable` door schedule reconciliation.
+  - **L03 & L04:** Stripped standalone door tags and level lines from `RecognizedSpace.existing_name`, added `room_label_audit`, and added `floor_levels[]` + `floor_level_audit` (`finished_floor` `NT`/`FFL` vs `structural_slab` `KC`/`SSL` vs `unspecified_surface`, strictly enforcing `entity_z_used_as_floor_level = false`).
+- **Guarded Idempotent Completion Tool #39 (`plan_drawing_completion` in `crates/mcp-server`):**
+  - Preview-first planner for `KTS_REVIEW_*` overlays and architect-approved `KTS_COMPLETED_*` room/door/level annotations with conservative Vietnamese `DBText` bounds, concentric local-neighborhood placement (`±1.8 m -> ±4.2 m -> ±7.5 m`), `placement_guard`, and 1-to-1 idempotency (`idempotent_no_new_items = true`, `0` duplicates on re-run).
+- **Verification (`docs/TEST_REPORT_v0.3.0-alpha.md`, commit `0c41c1f` `tree=clean`, `80/80` Rust tests):** Live AutoCAD 2026 verification across `L01`, stratified `0% / 30% / 70% / 100%` progressive masking on 5 views across `Corpus-C`, `Corpus-B`, and `Corpus-A`, guarded completion + idempotency + fresh reopen + rollback, and two isolated same-model `Skill OFF` vs `Skill ON` live experiments.
+
 ## [0.3.0-alpha.6] - 2026-12-28
 
 ### Fixed & Added (Verified Empty-Zone Placement Engine, Universal Collision Guard & In-Place `AcDbTable` Relocation)
