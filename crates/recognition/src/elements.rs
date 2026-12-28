@@ -1,6 +1,7 @@
 use crate::model::{
     FixtureCategory, MeasurementKind, OpeningKind, ProvenanceRef, RecognitionOptions,
     RecognizedColumn, RecognizedFixture, RecognizedOpening, RecognizedWall,
+    WallAttributeMeasurements, WallOverlapStatus, WallSegmentRef,
 };
 use geometry_core::{arc_sweep_angle, compute_bounds, distance_2d, entity_area};
 use project_schema::{BoundingBox3D, CadEntity, EntityGeometry, Point3D};
@@ -1173,26 +1174,86 @@ pub fn extract_elements(
                     }
                     if is_cut_wall_layer(&ent.layer) {
                         // Compute wall takeoff item using TRUE centerline/segment length (not diagonal AABB!)
-                        // STRICT MeasurementKind: open polylines or clamped wall thickness MUST be `HeuristicEstimate`, NEVER `DirectMeasurement`!
+                        // STRICT P0.1 / P0.2 MeasurementKind & per-attribute provenance:
+                        // - Open polylines or clamped thickness MUST be `HeuristicEstimate`, NEVER `DirectMeasurement`!
+                        // - Multi-vertex closed polylines (>4 cleaned vertices) undergo ray-cast cross-section uniformity check
+                        //   so stepped-thickness or T-junction polylines keep exact `footprint_area = DirectMeasurement`
+                        //   while honestly downgrading inferred `thickness`/`length` to `HeuristicEstimate`!
+                        let elev_mm = *elevation * to_mm;
+                        let raw_pts: Vec<Point3D> = vertices
+                            .iter()
+                            .map(|v| Point3D::new(v.x * to_mm, v.y * to_mm, elev_mm))
+                            .collect();
+                        let cleaned_pts = simplify_wall_polygon_pts(&raw_pts, *closed);
                         let perim_mm = polyline_true_length_mm(vertices, *closed, to_mm);
                         let area_m2 = entity_area(&ent.geometry)
                             .map(|a| a * to_mm * to_mm / 1_000_000.0)
                             .unwrap_or(0.0);
-                        let (true_len_mm, thick_mm, wall_meas, mut wall_unc) = if *closed && perim_mm >= 500.0 {
+                        let n_segs = if *closed && vertices.len() >= 2 {
+                            vertices.len()
+                        } else {
+                            vertices.len().saturating_sub(1)
+                        };
+                        let seg_refs: Vec<WallSegmentRef> = (0..n_segs)
+                            .map(|si| WallSegmentRef {
+                                handle: ent.handle.clone(),
+                                segment_index: si,
+                                layer: ent.layer.clone(),
+                                elevation_mm: elev_mm,
+                                block_instance_path: ent.block_instance_path.clone(),
+                            })
+                            .collect();
+
+                        let (true_len_mm, thick_mm, wall_meas, attr_meas, fp_poly, mut wall_unc) = if *closed && perim_mm >= 500.0 {
                             let area_mm2 = area_m2 * 1_000_000.0;
                             let disc = (perim_mm * perim_mm - 16.0 * area_mm2).max(0.0);
                             let est_t = 0.25 * (perim_mm - disc.sqrt());
                             if area_m2 > 0.005 && (80.0..=450.0).contains(&est_t) {
                                 let l = (0.5 * perim_mm - est_t).max(true_long);
-                                (
-                                    l,
-                                    est_t,
-                                    MeasurementKind::DirectMeasurement,
-                                    vec![
-                                        "Thiếu chiều cao tường & quy tắc trừ ô mở — chưa đủ dữ liệu tính khối tích (m³)."
-                                            .into(),
-                                    ],
-                                )
+                                // Multi-vertex closed polygon cross-section validation (L/T/U/stepped walls)
+                                let section_check = if cleaned_pts.len() > 4 {
+                                    validate_closed_wall_cross_section(&cleaned_pts, est_t)
+                                } else {
+                                    CrossSectionCheck::Uniform
+                                };
+                                match section_check {
+                                    CrossSectionCheck::Uniform => (
+                                        l,
+                                        est_t,
+                                        MeasurementKind::DirectMeasurement,
+                                        WallAttributeMeasurements {
+                                            footprint_area: MeasurementKind::DirectMeasurement,
+                                            length: MeasurementKind::DirectMeasurement,
+                                            thickness: MeasurementKind::DirectMeasurement,
+                                            height: MeasurementKind::Unknown,
+                                        },
+                                        cleaned_pts.clone(),
+                                        vec![
+                                            "Thiếu chiều cao tường & quy tắc trừ ô mở — chưa đủ dữ liệu tính khối tích (m³)."
+                                                .into(),
+                                        ],
+                                    ),
+                                    CrossSectionCheck::NonUniform { min_w, max_w } => (
+                                        l,
+                                        est_t,
+                                        MeasurementKind::HeuristicEstimate,
+                                        WallAttributeMeasurements {
+                                            footprint_area: MeasurementKind::DirectMeasurement,
+                                            length: MeasurementKind::HeuristicEstimate,
+                                            thickness: MeasurementKind::HeuristicEstimate,
+                                            height: MeasurementKind::Unknown,
+                                        },
+                                        cleaned_pts.clone(),
+                                        vec![
+                                            format!(
+                                                "Đa giác tường nhiều cạnh ({} đỉnh) có tiết diện thay đổi / nhánh chữ T (bề dày cục bộ {:.0}–{:.0} mm): diện tích mặt bằng đo trực tiếp nhưng bề dày & chiều dài suy ngược là ước lượng — cần xác nhận.",
+                                                cleaned_pts.len(), min_w, max_w
+                                            ),
+                                            "Thiếu chiều cao tường & quy tắc trừ ô mở — chưa đủ dữ liệu tính khối tích (m³)."
+                                                .into(),
+                                        ],
+                                    ),
+                                }
                             } else {
                                 let t = true_short.clamp(100.0, 300.0);
                                 let l = (0.5 * perim_mm - t).max(true_long);
@@ -1200,6 +1261,17 @@ pub fn extract_elements(
                                     l,
                                     t,
                                     MeasurementKind::HeuristicEstimate,
+                                    WallAttributeMeasurements {
+                                        footprint_area: if area_m2 > 0.005 {
+                                            MeasurementKind::DirectMeasurement
+                                        } else {
+                                            MeasurementKind::HeuristicEstimate
+                                        },
+                                        length: MeasurementKind::HeuristicEstimate,
+                                        thickness: MeasurementKind::HeuristicEstimate,
+                                        height: MeasurementKind::Unknown,
+                                    },
+                                    cleaned_pts.clone(),
                                     vec![
                                         "Bề dày tường phải giới hạn ngưỡng (clamp 100–300 mm) do đa giác không đều — không gắn Đo trực tiếp."
                                             .into(),
@@ -1210,12 +1282,20 @@ pub fn extract_elements(
                             }
                         } else {
                             let t = true_short.clamp(100.0, 300.0);
+                            let strip_poly = make_open_wall_strip_polygon(&raw_pts, t);
                             (
                                 perim_mm.max(true_long),
                                 t,
                                 MeasurementKind::HeuristicEstimate,
+                                WallAttributeMeasurements {
+                                    footprint_area: MeasurementKind::HeuristicEstimate,
+                                    length: MeasurementKind::DirectMeasurement,
+                                    thickness: MeasurementKind::HeuristicEstimate,
+                                    height: MeasurementKind::Unknown,
+                                },
+                                strip_poly,
                                 vec![
-                                    "Polyline tường hở (closed=false): bề dày suy đoán/giới hạn ngưỡng (100–300 mm) và diện tích mặt bằng ước lượng — không gắn Đo trực tiếp."
+                                    "Polyline tường hở (closed=false): chiều dài tâm đo trực tiếp nhưng bề dày suy đoán/giới hạn ngưỡng (100–300 mm) và diện tích mặt bằng ước lượng — không gắn Đo trực tiếp."
                                         .into(),
                                     "Thiếu chiều cao tường & quy tắc trừ ô mở — chưa đủ dữ liệu tính khối tích (m³)."
                                         .into(),
@@ -1227,6 +1307,8 @@ pub fn extract_elements(
                             out.walls.push(RecognizedWall {
                                 wall_id: format!("WALL-{wall_idx:02}"),
                                 bounds: bb,
+                                elevation_mm: elev_mm,
+                                footprint_polygon: fp_poly,
                                 length_mm: true_len_mm,
                                 thickness_mm: thick_mm,
                                 footprint_area_m2: if *closed && area_m2 > 0.005 {
@@ -1235,13 +1317,19 @@ pub fn extract_elements(
                                     (true_len_mm * thick_mm) / 1_000_000.0
                                 },
                                 measurement_kind: wall_meas,
+                                attribute_measurements: attr_meas,
+                                overlap_status: WallOverlapStatus::Unique,
+                                duplicate_of_wall_id: None,
+                                conflicting_wall_ids: vec![],
+                                overlap_ratio: None,
                                 height_mm: None,
                                 volume_m3: None,
                                 evidence: vec![format!(
-                                    "Cut-wall polyline on '{}' (len={:.0} mm, thick={:.0} mm, closed={}, meas={:?}, verts={})",
-                                    ent.layer, true_len_mm, thick_mm, closed, wall_meas, vertices.len()
+                                    "Cut-wall polyline on '{}' (len={:.0} mm, thick={:.0} mm, closed={}, meas={:?}, verts={}, cleaned_verts={})",
+                                    ent.layer, true_len_mm, thick_mm, closed, wall_meas, vertices.len(), cleaned_pts.len()
                                 )],
                                 provenance: make_provenance(ent, None),
+                                source_segment_refs: seg_refs,
                                 confidence: if wall_meas == MeasurementKind::DirectMeasurement { 0.88 } else { 0.72 },
                                 uncertainties: {
                                     wall_unc.shrink_to_fit();
@@ -1289,7 +1377,7 @@ pub fn extract_elements(
     }
 
     // Universal Layer-Independent Pass:
-    // 1) Parallel wall-line pairs (85..360 mm gap, any angle, any non-overlay layer)
+    // 1) Parallel wall-line pairs (85..360 mm gap, any angle, any non-overlay / non-door / non-stair-tread layer)
     // 2) Concentric double-rectangle glazing/window frames (25..125 mm outer + inner glass pane, any layer)
     // 3) ModelSpace exploded staircase flights (6+ parallel treads spaced 200..350 mm)
     extract_layer_independent_structure(
@@ -1303,6 +1391,12 @@ pub fn extract_elements(
         &mut fix_idx,
         &mut out,
     );
+
+    // P0.2 Geometric Wall Strip Overlap & Duplicate Reconciliation:
+    // Compares exact 2D footprint polygons within the same elevation band (|dZ| <= 50 mm),
+    // deduplicates accidental double-drawn walls, and flags ambiguous overlaps for architect review
+    // while keeping perpendicular L/T wall corner junctions and multi-floor Z-stacked instances intact!
+    reconcile_wall_overlaps(&mut out.walls);
 
     // Post-pass: refine exploded furniture polylines using spatial proximity to geometric anchors
     // (e.g., an L-shaped/long counter polyline adjacent to a Cooktop/KitchenSink is a KitchenCounter!)
@@ -1999,7 +2093,10 @@ fn extract_layer_independent_structure(
     }
     struct SegItem {
         handle: String,
+        seg_index: usize,
         layer: String,
+        elevation_mm: f64,
+        block_instance_path: Vec<String>,
         a: Point3D,
         b: Point3D,
         len: f64,
@@ -2007,6 +2104,8 @@ fn extract_layer_independent_structure(
         ux: f64,
         uy: f64,
         from_cut_layer: bool,
+        from_door_layer: bool,
+        is_stair_tread: bool,
         from_small_closed_box: bool,
         is_from_xref: bool,
     }
@@ -2033,6 +2132,8 @@ fn extract_layer_independent_structure(
         }
 
         let from_cut = is_cut_wall_layer(&ent.layer);
+        let from_door = is_door_layer(&ent.layer);
+        let is_stair_tread = stair_tread_handles.contains(&ent.handle.to_uppercase());
         match &ent.geometry {
             EntityGeometry::Line { start, end } => {
                 let a = Point3D::new(start.x * to_mm, start.y * to_mm, start.z * to_mm);
@@ -2048,7 +2149,10 @@ fn extract_layer_independent_structure(
                     }
                     segs.push(SegItem {
                         handle: ent.handle.clone(),
+                        seg_index: 0,
                         layer: ent.layer.clone(),
+                        elevation_mm: 0.5 * (a.z + b.z),
+                        block_instance_path: ent.block_instance_path.clone(),
                         a,
                         b,
                         len,
@@ -2056,6 +2160,8 @@ fn extract_layer_independent_structure(
                         ux: ang.cos(),
                         uy: ang.sin(),
                         from_cut_layer: from_cut,
+                        from_door_layer: from_door,
+                        is_stair_tread,
                         from_small_closed_box: false,
                         is_from_xref: ent.is_from_xref,
                     });
@@ -2066,6 +2172,7 @@ fn extract_layer_independent_structure(
                 closed,
                 elevation,
             } => {
+                let elev_mm = *elevation * to_mm;
                 let obb = measure_oriented_box(&[ent], &bb, 0.0, to_mm);
                 if *closed && vertices.len() <= 5 && obb.short_mm <= 130.0 && obb.long_mm >= 160.0 {
                     thin_rects.push(ThinRect {
@@ -2088,8 +2195,8 @@ fn extract_layer_independent_structure(
                 for i in 0..sc {
                     let va = &vertices[i];
                     let vb = &vertices[(i + 1) % n];
-                    let a = Point3D::new(va.x * to_mm, va.y * to_mm, *elevation * to_mm);
-                    let b = Point3D::new(vb.x * to_mm, vb.y * to_mm, *elevation * to_mm);
+                    let a = Point3D::new(va.x * to_mm, va.y * to_mm, elev_mm);
+                    let b = Point3D::new(vb.x * to_mm, vb.y * to_mm, elev_mm);
                     let len = distance_2d(a, b);
                     if len >= 220.0 {
                         let mut ang = (b.y - a.y).atan2(b.x - a.x);
@@ -2101,7 +2208,10 @@ fn extract_layer_independent_structure(
                         }
                         segs.push(SegItem {
                             handle: ent.handle.clone(),
+                            seg_index: i,
                             layer: ent.layer.clone(),
+                            elevation_mm: elev_mm,
+                            block_instance_path: ent.block_instance_path.clone(),
                             a,
                             b,
                             len,
@@ -2109,6 +2219,8 @@ fn extract_layer_independent_structure(
                             ux: ang.cos(),
                             uy: ang.sin(),
                             from_cut_layer: from_cut,
+                            from_door_layer: from_door,
+                            is_stair_tread,
                             from_small_closed_box: is_small_box,
                             is_from_xref: ent.is_from_xref,
                         });
@@ -2198,24 +2310,49 @@ fn extract_layer_independent_structure(
         }
     }
 
-    // 2. Layer-Independent Parallel Wall-Line Pairs (gap 85..360 mm, overlap >= 220 mm, ANY angle & ANY layer!)
-    let mut existing_wall_handles: std::collections::HashSet<String> = out
+    // 2. Layer-Independent Parallel Wall-Line Pairs (gap 85..360 mm, overlap >= 220 mm, ANY angle & ANY non-door/non-stair layer!)
+    // P0.2 Hardening:
+    // - NEVER pair door/window/glazing layers (`NCUA`, `DOOR`, etc.) or exploded stair treads as masonry walls!
+    // - NEVER self-pair segments from the SAME entity handle (`s1.handle == s2.handle`)!
+    // - Require matching Z elevation (`|z1 - z2| <= 50 mm`) so multi-floor stacked walls stay independent!
+    // - Use greedy best-match per segment interval (smallest gap, largest overlap) so one face edge NEVER spawns combinatorial N×M duplicate walls!
+    let existing_wall_handles: std::collections::HashSet<String> = out
         .walls
         .iter()
         .map(|w| w.provenance.handle.to_uppercase())
         .collect();
+    struct PairCand {
+        i: usize,
+        j: usize,
+        gap: f64,
+        overlap: f64,
+        ov_min: f64,
+        ov_max: f64,
+        c1: Point3D,
+        c2: Point3D,
+        quad: Vec<Point3D>,
+    }
+    let mut pair_cands: Vec<PairCand> = Vec::new();
     let n_segs = segs.len().min(600);
     for i in 0..n_segs {
-        if segs[i].from_small_closed_box {
+        let s1 = &segs[i];
+        if s1.from_small_closed_box || s1.from_door_layer || s1.is_stair_tread {
             continue;
         }
-        let s1 = &segs[i];
         for j in (i + 1)..n_segs {
-            if segs[j].from_small_closed_box {
+            let s2 = &segs[j];
+            if s2.from_small_closed_box || s2.from_door_layer || s2.is_stair_tread {
                 continue;
             }
-            let s2 = &segs[j];
             if s1.from_cut_layer && s2.from_cut_layer {
+                continue;
+            }
+            // Prevent open/multi-segment polyline self-pairing (closed cut walls are already extracted above)
+            if s1.handle.eq_ignore_ascii_case(&s2.handle) {
+                continue;
+            }
+            // Keep stacked floors/levels separate
+            if (s1.elevation_mm - s2.elevation_mm).abs() > 50.0 {
                 continue;
             }
             if (s1.angle - s2.angle).sin().abs() > 0.055 {
@@ -2226,7 +2363,8 @@ fn extract_layer_independent_structure(
             let v1 = s1.a.x * nx + s1.a.y * ny;
             let v2a = s2.a.x * nx + s2.a.y * ny;
             let v2b = s2.b.x * nx + s2.b.y * ny;
-            let gap = (0.5 * (v2a + v2b) - v1).abs();
+            let v2 = 0.5 * (v2a + v2b);
+            let gap = (v2 - v1).abs();
             if !(85.0..=360.0).contains(&gap) {
                 continue;
             }
@@ -2242,49 +2380,123 @@ fn extract_layer_independent_structure(
             if overlap < 220.0 {
                 continue;
             }
-            let mid_v = 0.5 * (v1 + 0.5 * (v2a + v2b));
-            let c1 = Point3D::xy(ov_min * s1.ux + mid_v * nx, ov_min * s1.uy + mid_v * ny);
-            let c2 = Point3D::xy(ov_max * s1.ux + mid_v * nx, ov_max * s1.uy + mid_v * ny);
-            out.wall_segments.push((s1.a, s1.b));
-            out.wall_segments.push((s2.a, s2.b));
-            out.wall_segments.push((c1, c2));
+            let mid_v = 0.5 * (v1 + v2);
+            let z = 0.5 * (s1.elevation_mm + s2.elevation_mm);
+            let c1 = Point3D::new(ov_min * s1.ux + mid_v * nx, ov_min * s1.uy + mid_v * ny, z);
+            let c2 = Point3D::new(ov_max * s1.ux + mid_v * nx, ov_max * s1.uy + mid_v * ny, z);
+            let (v_lo, v_hi) = if v1 <= v2 { (v1, v2) } else { (v2, v1) };
+            let quad = vec![
+                Point3D::new(ov_min * s1.ux + v_lo * nx, ov_min * s1.uy + v_lo * ny, z),
+                Point3D::new(ov_max * s1.ux + v_lo * nx, ov_max * s1.uy + v_lo * ny, z),
+                Point3D::new(ov_max * s1.ux + v_hi * nx, ov_max * s1.uy + v_hi * ny, z),
+                Point3D::new(ov_min * s1.ux + v_hi * nx, ov_min * s1.uy + v_hi * ny, z),
+            ];
+            pair_cands.push(PairCand {
+                i,
+                j,
+                gap,
+                overlap,
+                ov_min,
+                ov_max,
+                c1,
+                c2,
+                quad,
+            });
+        }
+    }
 
-            let h_key = format!("{}+{}", s1.handle.to_uppercase(), s2.handle.to_uppercase());
-            if !existing_wall_handles.contains(&s1.handle.to_uppercase())
-                && !existing_wall_handles.contains(&s2.handle.to_uppercase())
-                && existing_wall_handles.insert(h_key)
-                && overlap >= 350.0
-            {
-                *wall_idx += 1;
-                let wbb = BoundingBox3D::from_points(&[s1.a, s1.b, s2.a, s2.b]).unwrap();
-                out.walls.push(RecognizedWall {
-                    wall_id: format!("WALL-{:02}", *wall_idx),
-                    bounds: wbb,
-                    length_mm: overlap,
-                    thickness_mm: gap,
-                    footprint_area_m2: (overlap * gap) / 1_000_000.0,
-                    measurement_kind: MeasurementKind::DirectMeasurement,
-                    height_mm: None,
-                    volume_m3: None,
-                    evidence: vec![format!(
-                        "Layer-independent parallel wall pair ({}, {} on '{}','{}'): true_len={:.0} mm, thick={:.0} mm",
-                        s1.handle, s2.handle, s1.layer, s2.layer, overlap, gap
-                    )],
-                    provenance: ProvenanceRef {
+    // Prefer tighter wall thickness and longer overlap so the true nearest opposite face wins first
+    pair_cands.sort_by(|a, b| {
+        a.gap
+            .total_cmp(&b.gap)
+            .then_with(|| b.overlap.total_cmp(&a.overlap))
+    });
+    let mut used_intervals: Vec<Vec<(f64, f64)>> = vec![Vec::new(); n_segs];
+    let interval_already_paired = |used: &[(f64, f64)], a: f64, b: f64| -> bool {
+        let len = (b - a).max(1.0);
+        used.iter().any(|&(ua, ub)| {
+            let ov = b.min(ub) - a.max(ua);
+            ov >= 0.45 * len
+        })
+    };
+
+    for cand in pair_cands {
+        let s1 = &segs[cand.i];
+        let s2 = &segs[cand.j];
+        if interval_already_paired(&used_intervals[cand.i], cand.ov_min, cand.ov_max)
+            || interval_already_paired(&used_intervals[cand.j], cand.ov_min, cand.ov_max)
+        {
+            continue;
+        }
+        used_intervals[cand.i].push((cand.ov_min, cand.ov_max));
+        used_intervals[cand.j].push((cand.ov_min, cand.ov_max));
+
+        out.wall_segments.push((s1.a, s1.b));
+        out.wall_segments.push((s2.a, s2.b));
+        out.wall_segments.push((cand.c1, cand.c2));
+
+        if !existing_wall_handles.contains(&s1.handle.to_uppercase())
+            && !existing_wall_handles.contains(&s2.handle.to_uppercase())
+            && cand.overlap >= 350.0
+        {
+            *wall_idx += 1;
+            let wbb = BoundingBox3D::from_points(&cand.quad).unwrap();
+            let elev = 0.5 * (s1.elevation_mm + s2.elevation_mm);
+            out.walls.push(RecognizedWall {
+                wall_id: format!("WALL-{:02}", *wall_idx),
+                bounds: wbb,
+                elevation_mm: elev,
+                footprint_polygon: cand.quad,
+                length_mm: cand.overlap,
+                thickness_mm: cand.gap,
+                footprint_area_m2: (cand.overlap * cand.gap) / 1_000_000.0,
+                measurement_kind: MeasurementKind::DirectMeasurement,
+                attribute_measurements: WallAttributeMeasurements {
+                    footprint_area: MeasurementKind::DirectMeasurement,
+                    length: MeasurementKind::DirectMeasurement,
+                    thickness: MeasurementKind::DirectMeasurement,
+                    height: MeasurementKind::Unknown,
+                },
+                overlap_status: WallOverlapStatus::Unique,
+                duplicate_of_wall_id: None,
+                conflicting_wall_ids: vec![],
+                overlap_ratio: None,
+                height_mm: None,
+                volume_m3: None,
+                evidence: vec![format!(
+                    "Layer-independent parallel wall pair ({}#seg{}, {}#seg{} on '{}','{}'): true_len={:.0} mm, thick={:.0} mm",
+                    s1.handle, s1.seg_index, s2.handle, s2.seg_index, s1.layer, s2.layer, cand.overlap, cand.gap
+                )],
+                provenance: ProvenanceRef {
+                    handle: s1.handle.clone(),
+                    source_entity_handle: Some(s2.handle.clone()),
+                    block_name: None,
+                    block_instance_path: s1.block_instance_path.clone(),
+                    layer: s1.layer.clone(),
+                    is_from_xref: s1.is_from_xref,
+                },
+                source_segment_refs: vec![
+                    WallSegmentRef {
                         handle: s1.handle.clone(),
-                        source_entity_handle: Some(s2.handle.clone()),
-                        block_name: None,
-                        block_instance_path: vec![],
+                        segment_index: s1.seg_index,
                         layer: s1.layer.clone(),
-                        is_from_xref: s1.is_from_xref,
+                        elevation_mm: s1.elevation_mm,
+                        block_instance_path: s1.block_instance_path.clone(),
                     },
-                    confidence: 0.80,
-                    uncertainties: vec![
-                        "Tường phát hiện độc lập tên layer (cặp nét song song) — cần xác nhận ranh, chiều cao & trừ ô mở."
-                            .into(),
-                    ],
-                });
-            }
+                    WallSegmentRef {
+                        handle: s2.handle.clone(),
+                        segment_index: s2.seg_index,
+                        layer: s2.layer.clone(),
+                        elevation_mm: s2.elevation_mm,
+                        block_instance_path: s2.block_instance_path.clone(),
+                    },
+                ],
+                confidence: 0.80,
+                uncertainties: vec![
+                    "Tường phát hiện độc lập tên layer (cặp nét song song) — cần xác nhận ranh, chiều cao & trừ ô mở."
+                        .into(),
+                ],
+            });
         }
     }
 
@@ -2577,4 +2789,362 @@ pub fn box_to_box_dist_2d(a: &BoundingBox3D, b: &BoundingBox3D) -> f64 {
         0.0
     };
     dx.hypot(dy)
+}
+
+enum CrossSectionCheck {
+    Uniform,
+    NonUniform { min_w: f64, max_w: f64 },
+}
+
+/// Remove consecutive duplicate and collinear vertices from a wall polygon (in mm).
+fn simplify_wall_polygon_pts(pts: &[Point3D], closed: bool) -> Vec<Point3D> {
+    let mut dedup: Vec<Point3D> = Vec::with_capacity(pts.len());
+    for &p in pts {
+        if dedup.last().is_none_or(|&prev| distance_2d(prev, p) > 1.0) {
+            dedup.push(p);
+        }
+    }
+    if closed && dedup.len() > 2 && distance_2d(dedup[0], *dedup.last().unwrap()) <= 1.0 {
+        dedup.pop();
+    }
+    if dedup.len() <= 3 || !closed {
+        return dedup;
+    }
+    let mut out: Vec<Point3D> = Vec::with_capacity(dedup.len());
+    let n = dedup.len();
+    for i in 0..n {
+        let prev = dedup[(i + n - 1) % n];
+        let curr = dedup[i];
+        let next = dedup[(i + 1) % n];
+        let v1x = curr.x - prev.x;
+        let v1y = curr.y - prev.y;
+        let v2x = next.x - curr.x;
+        let v2y = next.y - curr.y;
+        let l1 = v1x.hypot(v1y);
+        let l2 = v2x.hypot(v2y);
+        if l1 > 1e-3 && l2 > 1e-3 {
+            let cross = (v1x * v2y - v1y * v2x).abs() / (l1 * l2);
+            let dot = (v1x * v2x + v1y * v2y) / (l1 * l2);
+            if cross < 0.015 && dot > 0.0 {
+                continue; // Collinear continuation vertex
+            }
+        }
+        out.push(curr);
+    }
+    out
+}
+
+fn polygon_signed_area_2d(poly: &[Point3D]) -> f64 {
+    if poly.len() < 3 {
+        return 0.0;
+    }
+    let mut sum = 0.0;
+    let n = poly.len();
+    for i in 0..n {
+        let a = poly[i];
+        let b = poly[(i + 1) % n];
+        sum += a.x * b.y - b.x * a.y;
+    }
+    0.5 * sum
+}
+
+/// Ray-cast cross-section uniformity check for multi-vertex (>4) closed wall polygons
+/// (L-walls, T-walls, U-walls, stepped-thickness walls).
+/// Measures the inward perpendicular thickness from the midpoint of each major edge (>= 220 mm).
+fn validate_closed_wall_cross_section(poly: &[Point3D], est_t: f64) -> CrossSectionCheck {
+    let n = poly.len();
+    if n <= 4 {
+        return CrossSectionCheck::Uniform;
+    }
+    let ccw = polygon_signed_area_2d(poly) >= 0.0;
+    let mut widths: Vec<f64> = Vec::new();
+
+    for i in 0..n {
+        let a = poly[i];
+        let b = poly[(i + 1) % n];
+        let dx = b.x - a.x;
+        let dy = b.y - a.y;
+        let len = dx.hypot(dy);
+        if len < 220.0 {
+            continue;
+        }
+        // Inward normal for CCW polygon is (-dy/len, dx/len); negate if CW
+        let sign = if ccw { 1.0 } else { -1.0 };
+        let nx = sign * (-dy / len);
+        let ny = sign * (dx / len);
+
+        // Sample 3 interior points along the edge (t = 0.25, 0.5, 0.75) to avoid corner bevel artifacts
+        for frac in [0.25, 0.50, 0.75] {
+            let ox = a.x + dx * frac;
+            let oy = a.y + dy * frac;
+            let mut min_hit = f64::INFINITY;
+            for j in 0..n {
+                if j == i {
+                    continue;
+                }
+                let p = poly[j];
+                let q = poly[(j + 1) % n];
+                let ex = q.x - p.x;
+                let ey = q.y - p.y;
+                // Ray O + t*N intersects segment P + u*E
+                let denom = nx * ey - ny * ex;
+                if denom.abs() < 1e-9 {
+                    continue;
+                }
+                let rx = p.x - ox;
+                let ry = p.y - oy;
+                let t = (rx * ey - ry * ex) / denom;
+                let u = (rx * ny - ry * nx) / denom;
+                if t > 5.0 && (0.0..=1.0).contains(&u) && t < min_hit {
+                    min_hit = t;
+                }
+            }
+            if min_hit.is_finite() && min_hit <= 800.0 {
+                widths.push(min_hit);
+            }
+        }
+    }
+
+    if widths.len() < 3 {
+        return CrossSectionCheck::Uniform;
+    }
+    widths.sort_by(|a, b| a.total_cmp(b));
+    // Discard top/bottom 10% outliers (e.g. a ray shooting down the leg of an L-wall from a corner cap)
+    let lo_idx = (widths.len() / 10).min(widths.len() - 1);
+    let hi_idx = (widths.len() - 1).saturating_sub(widths.len() / 10).max(lo_idx);
+    let min_w = widths[lo_idx];
+    let max_w = widths[hi_idx];
+    let ratio = if min_w > 1.0 { max_w / min_w } else { 99.0 };
+    let matches_est = (min_w - est_t).abs() <= (est_t * 0.28).max(30.0)
+        && (max_w - est_t).abs() <= (est_t * 0.28).max(30.0);
+
+    if ratio <= 1.28 && matches_est {
+        CrossSectionCheck::Uniform
+    } else {
+        CrossSectionCheck::NonUniform { min_w, max_w }
+    }
+}
+
+/// Build an approximate 4-corner strip polygon around an open wall polyline (for geometric overlap checking).
+fn make_open_wall_strip_polygon(pts: &[Point3D], thickness_mm: f64) -> Vec<Point3D> {
+    if pts.len() < 2 {
+        return vec![];
+    }
+    let a = pts[0];
+    let b = *pts.last().unwrap();
+    let dx = b.x - a.x;
+    let dy = b.y - a.y;
+    let len = dx.hypot(dy);
+    if len < 1.0 {
+        return vec![];
+    }
+    let half = 0.5 * thickness_mm;
+    let nx = -dy / len * half;
+    let ny = dx / len * half;
+    vec![
+        Point3D::new(a.x - nx, a.y - ny, a.z),
+        Point3D::new(b.x - nx, b.y - ny, b.z),
+        Point3D::new(b.x + nx, b.y + ny, b.z),
+        Point3D::new(a.x + nx, a.y + ny, a.z),
+    ]
+}
+
+fn point_in_polygon_2d(px: f64, py: f64, poly: &[Point3D]) -> bool {
+    let n = poly.len();
+    if n < 3 {
+        return false;
+    }
+    let mut inside = false;
+    let mut j = n - 1;
+    for i in 0..n {
+        let xi = poly[i].x;
+        let yi = poly[i].y;
+        let xj = poly[j].x;
+        let yj = poly[j].y;
+        let intersect = ((yi > py) != (yj > py))
+            && (px < (xj - xi) * (py - yi) / (yj - yi + 1e-12) + xi);
+        if intersect {
+            inside = !inside;
+        }
+        j = i;
+    }
+    inside
+}
+
+/// High-precision 2D polygon intersection area (mm²) supporting arbitrary convex AND concave L/T wall footprints.
+/// Uses adaptive fine grid sampling over ONLY the intersection AABB (typically 10..20 mm step, <= 40,000 samples).
+fn polygon_intersection_area_mm2(
+    poly_a: &[Point3D],
+    bb_a: &BoundingBox3D,
+    poly_b: &[Point3D],
+    bb_b: &BoundingBox3D,
+) -> f64 {
+    if poly_a.len() < 3 || poly_b.len() < 3 {
+        return 0.0;
+    }
+    let min_x = bb_a.min.x.max(bb_b.min.x);
+    let max_x = bb_a.max.x.min(bb_b.max.x);
+    let min_y = bb_a.min.y.max(bb_b.min.y);
+    let max_y = bb_a.max.y.min(bb_b.max.y);
+    if max_x <= min_x || max_y <= min_y {
+        return 0.0;
+    }
+    let w = max_x - min_x;
+    let h = max_y - min_y;
+    let step = ((w * h / 25_000.0).sqrt()).clamp(8.0, 35.0);
+    let nx = ((w / step).ceil() as usize).clamp(1, 250);
+    let ny = ((h / step).ceil() as usize).clamp(1, 250);
+    let dx = w / (nx as f64);
+    let dy = h / (ny as f64);
+    let mut hits = 0usize;
+    for iy in 0..ny {
+        let py = min_y + (iy as f64 + 0.5) * dy;
+        for ix in 0..nx {
+            let px = min_x + (ix as f64 + 0.5) * dx;
+            if point_in_polygon_2d(px, py, poly_a) && point_in_polygon_2d(px, py, poly_b) {
+                hits += 1;
+            }
+        }
+    }
+    (hits as f64) * dx * dy
+}
+
+fn wall_principal_axis_2d(w: &RecognizedWall) -> Option<(f64, f64)> {
+    // Dominant edge direction from footprint polygon (for distinguishing collinear vs perpendicular junction)
+    let mut best_len = 0.0;
+    let mut best_dir = None;
+    let n = w.footprint_polygon.len();
+    for i in 0..n {
+        let a = w.footprint_polygon[i];
+        let b = w.footprint_polygon[(i + 1) % n];
+        let dx = b.x - a.x;
+        let dy = b.y - a.y;
+        let l = dx.hypot(dy);
+        if l > best_len {
+            best_len = l;
+            best_dir = Some((dx / l, dy / l));
+        }
+    }
+    best_dir
+}
+
+/// P0.2 Geometric Wall Strip Overlap & Duplicate Reconciliation:
+/// - Compares exact 2D wall footprint polygons in the same Z elevation band (`|dZ| <= 50 mm`).
+/// - Deduplicates exact/near-exact duplicate walls (`ratio >= 0.72` & similar area) so no physical wall is double-counted.
+/// - Flags unresolved partial/collinear overlaps (`ratio >= 0.22`, excluding normal perpendicular corner junctions)
+///   as `OverlapConflictNeedsReview` and excludes them from `DirectMeasurement` / eligible totals.
+/// - Preserves stacked identical wall instances on different floors (`|dZ| > 50 mm`).
+fn reconcile_wall_overlaps(walls: &mut [RecognizedWall]) {
+    let n = walls.len();
+    if n < 2 {
+        return;
+    }
+
+    // Track actions to apply after pairwise scan
+    let mut exact_dup_of: Vec<Option<(String, f64)>> = vec![None; n];
+    let mut conflict_with: Vec<Vec<(String, f64)>> = vec![Vec::new(); n];
+
+    let wall_priority = |w: &RecognizedWall| -> (u8, i64) {
+        let mk_rank = match w.measurement_kind {
+            MeasurementKind::DirectMeasurement => 2,
+            MeasurementKind::HeuristicEstimate => 1,
+            _ => 0,
+        };
+        let conf_i = (w.confidence * 1000.0).round() as i64;
+        (mk_rank, conf_i)
+    };
+
+    for i in 0..n {
+        if exact_dup_of[i].is_some() {
+            continue;
+        }
+        for j in (i + 1)..n {
+            if exact_dup_of[j].is_some() {
+                continue;
+            }
+            // Different Z floor/elevation -> independent physical walls, NEVER conflate!
+            if (walls[i].elevation_mm - walls[j].elevation_mm).abs() > 50.0 {
+                continue;
+            }
+            // Different nested block/Xref instance path -> check carefully; same physical XY on same Z still flagged
+            if !walls[i].bounds.intersects_2d(&walls[j].bounds) {
+                continue;
+            }
+            let inter_mm2 = polygon_intersection_area_mm2(
+                &walls[i].footprint_polygon,
+                &walls[i].bounds,
+                &walls[j].footprint_polygon,
+                &walls[j].bounds,
+            );
+            if inter_mm2 < 2_500.0 {
+                continue; // < 50x50 mm grazing touch
+            }
+            let area_i_mm2 = (walls[i].footprint_area_m2 * 1_000_000.0).max(1.0);
+            let area_j_mm2 = (walls[j].footprint_area_m2 * 1_000_000.0).max(1.0);
+            let min_a = area_i_mm2.min(area_j_mm2);
+            let max_a = area_i_mm2.max(area_j_mm2);
+            let ratio = (inter_mm2 / min_a).min(1.0);
+            let area_diff_ratio = (area_i_mm2 - area_j_mm2).abs() / max_a;
+
+            // Check whether the two walls are approximately perpendicular (normal L/T corner junction!)
+            let is_perpendicular_junction = if let (Some(di), Some(dj)) =
+                (wall_principal_axis_2d(&walls[i]), wall_principal_axis_2d(&walls[j]))
+            {
+                let cos_ang = (di.0 * dj.0 + di.1 * dj.1).abs();
+                let corner_area = walls[i].thickness_mm * walls[j].thickness_mm;
+                cos_ang < 0.25 && inter_mm2 <= corner_area * 1.45
+            } else {
+                false
+            };
+            if is_perpendicular_junction {
+                continue;
+            }
+
+            if ratio >= 0.72 && area_diff_ratio <= 0.25 {
+                // Exact / near-exact duplicate physical wall on same Z -> keep canonical winner, exclude duplicate!
+                let (winner, loser) = if wall_priority(&walls[i]) >= wall_priority(&walls[j]) {
+                    (i, j)
+                } else {
+                    (j, i)
+                };
+                exact_dup_of[loser] = Some((walls[winner].wall_id.clone(), ratio));
+                if loser == i {
+                    break;
+                }
+            } else if ratio >= 0.22 {
+                // Partial / nested overlap conflict -> flag for review & block from confirmed totals!
+                conflict_with[i].push((walls[j].wall_id.clone(), ratio));
+                conflict_with[j].push((walls[i].wall_id.clone(), ratio));
+            }
+        }
+    }
+
+    for i in 0..n {
+        if let Some((canon_id, ratio)) = &exact_dup_of[i] {
+            walls[i].overlap_status = WallOverlapStatus::ExactDuplicateExcluded;
+            walls[i].duplicate_of_wall_id = Some(canon_id.clone());
+            walls[i].overlap_ratio = Some((*ratio * 1000.0).round() / 1000.0);
+            walls[i].measurement_kind = MeasurementKind::Unknown;
+            walls[i].uncertainties.push(format!(
+                "TRÙNG HÌNH HỌC ({:.1}% diện tích dải tường giao với {} ở cùng cao độ Z={:.0} mm) — đã loại trừ khỏi tổng đo trực tiếp và khối lượng đủ điều kiện để chống bóc trùng.",
+                ratio * 100.0, canon_id, walls[i].elevation_mm
+            ));
+        } else if !conflict_with[i].is_empty() {
+            let max_r = conflict_with[i]
+                .iter()
+                .map(|(_, r)| *r)
+                .fold(0.0f64, f64::max);
+            let ids: Vec<String> = conflict_with[i].iter().map(|(id, _)| id.clone()).collect();
+            walls[i].overlap_status = WallOverlapStatus::OverlapConflictNeedsReview;
+            walls[i].conflicting_wall_ids = ids.clone();
+            walls[i].overlap_ratio = Some((max_r * 1000.0).round() / 1000.0);
+            walls[i].measurement_kind = MeasurementKind::Unknown;
+            walls[i].uncertainties.push(format!(
+                "XUNG ĐỘT GIAO DẢI TƯỜNG ({:.1}% giao hình học với {} ở cùng cao độ Z={:.0} mm) — đưa vào Can_XacNhan và loại trừ khỏi tổng đủ điều kiện cho đến khi KTS tách rõ.",
+                max_r * 100.0,
+                ids.join(", "),
+                walls[i].elevation_mm
+            ));
+        }
+    }
 }

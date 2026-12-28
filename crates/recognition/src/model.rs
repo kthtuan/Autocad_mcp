@@ -79,26 +79,78 @@ pub struct BlindFilterStats {
 
 /// Explicit distinction between directly measured CAD vector quantities and inferred/clamped/grid estimates.
 /// Any quantity relying on heuristic clamping, fallback bounds, or missing 2D dimensions MUST NOT use `DirectMeasurement`.
+/// Missing fields in deserialized payloads MUST default to `Unknown` (never silently `DirectMeasurement`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum MeasurementKind {
     /// Measured directly from exact CAD vector vertices/primitives without clamping, AABB fallback, or assumption.
     DirectMeasurement,
     /// Inferred or clamped using a heuristic rule (e.g. open wall polyline thickness clamped to 100..300 mm,
-    /// AABB fallback without expanded children, or arc-radius width substitution) — NEVER eligible as DirectMeasurement.
+    /// non-uniform stepped cross-section, AABB fallback without expanded children, or arc-radius width substitution) — NEVER eligible as DirectMeasurement.
     HeuristicEstimate,
     /// Estimated via 2D rasterized flood-fill grid (e.g. 25 mm resolution) — NEVER DirectMeasurement.
     GridEstimate,
     /// Estimated across an open-plan virtual line or semi-open exterior boundary — NEVER DirectMeasurement.
     OpenBoundaryEstimate,
+    /// Source measurement kind is missing, unverified, or excluded due to conflict/duplication — NEVER eligible for confirmed totals.
+    Unknown,
 }
 
-fn default_direct_measurement() -> MeasurementKind {
-    MeasurementKind::DirectMeasurement
+fn default_unknown_measurement() -> MeasurementKind {
+    MeasurementKind::Unknown
 }
 
 fn default_grid_estimate() -> MeasurementKind {
     MeasurementKind::GridEstimate
+}
+
+/// Traceable reference to an exact geometric edge/segment contributing to a recognized wall.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct WallSegmentRef {
+    pub handle: String,
+    pub segment_index: usize,
+    pub layer: String,
+    #[serde(default)]
+    pub elevation_mm: f64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub block_instance_path: Vec<String>,
+}
+
+/// Per-attribute measurement provenance for walls so footprint area, length, thickness, and height are never conflated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WallAttributeMeasurements {
+    #[serde(default = "default_unknown_measurement")]
+    pub footprint_area: MeasurementKind,
+    #[serde(default = "default_unknown_measurement")]
+    pub length: MeasurementKind,
+    #[serde(default = "default_unknown_measurement")]
+    pub thickness: MeasurementKind,
+    #[serde(default = "default_unknown_measurement")]
+    pub height: MeasurementKind,
+}
+
+impl Default for WallAttributeMeasurements {
+    fn default() -> Self {
+        Self {
+            footprint_area: MeasurementKind::Unknown,
+            length: MeasurementKind::Unknown,
+            thickness: MeasurementKind::Unknown,
+            height: MeasurementKind::Unknown,
+        }
+    }
+}
+
+/// Geometric overlap / deduplication status for a wall segment within its scope & elevation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WallOverlapStatus {
+    Unique,
+    ExactDuplicateExcluded,
+    OverlapConflictNeedsReview,
+}
+
+fn default_wall_overlap_unique() -> WallOverlapStatus {
+    WallOverlapStatus::Unique
 }
 
 /// Architectural taxonomy separating enclosed rooms from functional zones, balconies, stair voids,
@@ -127,7 +179,7 @@ pub struct RecognizedColumn {
     pub width_mm: f64,
     pub depth_mm: f64,
     pub area_m2: f64,
-    #[serde(default = "default_direct_measurement")]
+    #[serde(default = "default_unknown_measurement")]
     pub measurement_kind: MeasurementKind,
     pub evidence: Vec<String>,
     pub provenance: ProvenanceRef,
@@ -140,17 +192,36 @@ pub struct RecognizedColumn {
 pub struct RecognizedWall {
     pub wall_id: String,
     pub bounds: BoundingBox3D,
+    /// Elevation (Z coordinate in mm) used to distinguish stacked floors/levels cleanly.
+    #[serde(default)]
+    pub elevation_mm: f64,
+    /// Exact 2D wall strip footprint polygon in WCS (mm) for overlap detection & geometric verification.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub footprint_polygon: Vec<Point3D>,
     pub length_mm: f64,
     pub thickness_mm: f64,
     pub footprint_area_m2: f64,
-    #[serde(default = "default_direct_measurement")]
+    #[serde(default = "default_unknown_measurement")]
     pub measurement_kind: MeasurementKind,
+    #[serde(default)]
+    pub attribute_measurements: WallAttributeMeasurements,
+    #[serde(default = "default_wall_overlap_unique")]
+    pub overlap_status: WallOverlapStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duplicate_of_wall_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conflicting_wall_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overlap_ratio: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub height_mm: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub volume_m3: Option<f64>,
     pub evidence: Vec<String>,
     pub provenance: ProvenanceRef,
+    /// All contributing CAD segment handles & segment indices (never truncated to a single handle).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_segment_refs: Vec<WallSegmentRef>,
     pub confidence: f64,
     #[serde(default)]
     pub uncertainties: Vec<String>,
@@ -176,7 +247,7 @@ pub struct RecognizedOpening {
     pub bounds: BoundingBox3D,
     pub width_mm: f64,
     pub depth_mm: f64,
-    #[serde(default = "default_direct_measurement")]
+    #[serde(default = "default_unknown_measurement")]
     pub measurement_kind: MeasurementKind,
     /// Exact oriented closure centerline `(p1, p2)` in WCS (mm) derived from true geometry/OBB,
     /// allowing rotated openings (e.g. 45° sliding doors) to seal room shells accurately.
@@ -264,6 +335,9 @@ pub struct RecognizedSpace {
     /// Any interior hole polygons (e.g. isolated column/wall islands inside the space) in CW order (WCS mm).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub boundary_holes: Vec<Vec<Point3D>>,
+    /// Deterministic checksum of `boundary_polygon` + `boundary_holes` so geometry edits invalidate stale approvals.
+    #[serde(default)]
+    pub boundary_hash: String,
     pub bounds: BoundingBox3D,
     pub boundary_kind: SpaceBoundaryKind,
     #[serde(default = "default_grid_estimate")]

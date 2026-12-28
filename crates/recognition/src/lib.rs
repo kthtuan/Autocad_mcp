@@ -73,16 +73,86 @@ pub fn recognize_plan(
     }
 
     if !extracted.walls.is_empty() {
+        let unique_direct_walls = extracted
+            .walls
+            .iter()
+            .filter(|w| {
+                w.overlap_status == WallOverlapStatus::Unique
+                    && w.measurement_kind == MeasurementKind::DirectMeasurement
+            })
+            .count();
         push_nc(
             "missing_parameter",
             "high",
             None,
             format!(
-                "Đã đo được chiều dài & diện tích mặt bằng của {} đoạn tường cắt, nhưng mặt bằng 2D thiếu chiều cao tường và quy tắc trừ ô mở — để trống khối tích (m³) và diện tích trát/sơn hoàn thiện.",
+                "Đã đo trực tiếp chiều dài & diện tích mặt bằng của {} đoạn tường cắt duy nhất (trên tổng {} mục tường nhận diện), nhưng mặt bằng 2D thiếu chiều cao tường và quy tắc trừ ô mở — để trống khối tích (m³) và diện tích trát/sơn hoàn thiện.",
+                unique_direct_walls,
                 extracted.walls.len()
             ),
             extracted.walls.iter().take(10).map(|w| w.provenance.handle.clone()).collect(),
         );
+    }
+
+    for w in &extracted.walls {
+        let mut handles: Vec<String> = w
+            .source_segment_refs
+            .iter()
+            .map(|r| format!("{}#seg{}", r.handle, r.segment_index))
+            .collect();
+        if handles.is_empty() {
+            handles.push(w.provenance.handle.clone());
+        }
+        handles.sort();
+        handles.dedup();
+        match w.overlap_status {
+            WallOverlapStatus::ExactDuplicateExcluded => {
+                push_nc(
+                    "duplicate_wall",
+                    "high",
+                    Some(w.wall_id.clone()),
+                    format!(
+                        "{} trùng hình học {:.1}% với {} ở cùng cao độ Z={:.0} mm — đã tự động loại khỏi tổng đo trực tiếp & khối lượng đủ điều kiện.",
+                        w.wall_id,
+                        w.overlap_ratio.unwrap_or(1.0) * 100.0,
+                        w.duplicate_of_wall_id.as_deref().unwrap_or("?"),
+                        w.elevation_mm
+                    ),
+                    handles,
+                );
+            }
+            WallOverlapStatus::OverlapConflictNeedsReview => {
+                push_nc(
+                    "wall_overlap_conflict",
+                    "high",
+                    Some(w.wall_id.clone()),
+                    format!(
+                        "{} giao chồng hình học {:.1}% với {} ở cùng cao độ Z={:.0} mm — loại khỏi tổng đủ điều kiện cho đến khi KTS xác nhận.",
+                        w.wall_id,
+                        w.overlap_ratio.unwrap_or(0.0) * 100.0,
+                        w.conflicting_wall_ids.join(", "),
+                        w.elevation_mm
+                    ),
+                    handles,
+                );
+            }
+            WallOverlapStatus::Unique => {
+                if w.attribute_measurements.footprint_area == MeasurementKind::DirectMeasurement
+                    && w.attribute_measurements.thickness == MeasurementKind::HeuristicEstimate
+                {
+                    push_nc(
+                        "non_uniform_wall_section",
+                        "medium",
+                        Some(w.wall_id.clone()),
+                        format!(
+                            "{}: đa giác tường có tiết diện không đồng đều — diện tích mặt bằng đo trực tiếp ({:.3} m²), nhưng bề dày ({:.0} mm) & chiều dài suy ngược là ước lượng, cần xác nhận trước khi tính khối tích.",
+                            w.wall_id, w.footprint_area_m2, w.thickness_mm
+                        ),
+                        handles,
+                    );
+                }
+            }
+        }
     }
 
     for sp in &spaces {
@@ -1040,5 +1110,312 @@ mod tests {
         );
         assert_eq!(rep.spaces[0].proposed_function_code, "vung_gop_can_kiem_tra");
         assert!(rep.spaces[0].existing_name.is_none());
+    }
+
+    #[test]
+    fn missing_measurement_kind_defaults_to_unknown_never_direct_measurement() {
+        let raw_wall = serde_json::json!({
+            "wall_id": "WALL-99",
+            "bounds": {"min": {"x": 0.0, "y": 0.0, "z": 0.0}, "max": {"x": 2000.0, "y": 200.0, "z": 0.0}},
+            "length_mm": 2000.0,
+            "thickness_mm": 200.0,
+            "footprint_area_m2": 0.4,
+            "evidence": [],
+            "provenance": {"handle": "H1", "layer": "NETCAT", "is_from_xref": false},
+            "confidence": 0.8
+        });
+        let w: RecognizedWall = serde_json::from_value(raw_wall).unwrap();
+        assert_eq!(w.measurement_kind, MeasurementKind::Unknown);
+
+        let raw_col = serde_json::json!({
+            "column_id": "COL-99",
+            "center": {"x": 100.0, "y": 100.0, "z": 0.0},
+            "bounds": {"min": {"x": 0.0, "y": 0.0, "z": 0.0}, "max": {"x": 200.0, "y": 200.0, "z": 0.0}},
+            "width_mm": 200.0,
+            "depth_mm": 200.0,
+            "area_m2": 0.04,
+            "evidence": [],
+            "provenance": {"handle": "C1", "layer": "COT", "is_from_xref": false},
+            "confidence": 0.8
+        });
+        let c: RecognizedColumn = serde_json::from_value(raw_col).unwrap();
+        assert_eq!(c.measurement_kind, MeasurementKind::Unknown);
+    }
+
+    #[test]
+    fn p02_wall_shapes_deduplication_door_exclusion_and_multi_floor_z() {
+        let make_poly_z = |handle: &str, layer: &str, pts: &[(f64, f64)], closed: bool, z: f64| {
+            let mut e = make_poly(handle, layer, pts, closed);
+            if let EntityGeometry::Polyline { elevation, .. } = &mut e.geometry {
+                *elevation = z;
+            }
+            e.bounds = geometry_core::compute_bounds(&e.geometry);
+            e
+        };
+        let make_line_z = |h: &str, layer: &str, x1: f64, y1: f64, x2: f64, y2: f64, z: f64| CadEntity {
+            handle: h.into(),
+            persistent_id: None,
+            kts_object_id: None,
+            entity_type: EntityKind::Line,
+            layer: layer.into(),
+            color_index: None,
+            linetype: None,
+            lineweight: None,
+            space: DrawingSpace::ModelSpace,
+            is_from_xref: false,
+            is_on_locked_layer: false,
+            bounds: Some(project_schema::BoundingBox3D {
+                min: Point3D::new(x1.min(x2), y1.min(y2), z),
+                max: Point3D::new(x1.max(x2), y1.max(y2), z),
+            }),
+            geometry: EntityGeometry::Line {
+                start: Point3D::new(x1, y1, z),
+                end: Point3D::new(x2, y2, z),
+            },
+            source_entity_handle: None,
+            parent_block_handle: None,
+            parent_block_name: None,
+            block_instance_path: vec![],
+            block_name_path: vec![],
+            block_depth: None,
+            metadata: BTreeMap::new(),
+        };
+
+        // 1. Uniform L-shaped closed wall (200 mm thick, 6 vertices) -> DirectMeasurement!
+        let l_wall = make_poly_z(
+            "WL1",
+            "NETCAT",
+            &[
+                (0.0, 0.0),
+                (3000.0, 0.0),
+                (3000.0, 200.0),
+                (200.0, 200.0),
+                (200.0, 2500.0),
+                (0.0, 2500.0),
+            ],
+            true,
+            0.0,
+        );
+        // 2. Stepped-thickness closed wall (100 mm -> 260 mm) -> footprint DirectMeasurement, thickness HeuristicEstimate!
+        let stepped_wall = make_poly_z(
+            "WS1",
+            "NETCAT",
+            &[
+                (5000.0, 0.0),
+                (7000.0, 0.0),
+                (7000.0, 260.0),
+                (6000.0, 260.0),
+                (6000.0, 100.0),
+                (5000.0, 100.0),
+            ],
+            true,
+            0.0,
+        );
+        // 3. T-shaped wall (200 mm main + 200 mm branch)
+        let t_wall = make_poly_z(
+            "WT1",
+            "NETCAT",
+            &[
+                (10000.0, 0.0),
+                (13000.0, 0.0),
+                (13000.0, 200.0),
+                (11600.0, 200.0),
+                (11600.0, 1800.0),
+                (11400.0, 1800.0),
+                (11400.0, 200.0),
+                (10000.0, 200.0),
+            ],
+            true,
+            0.0,
+        );
+        // 4. Two distinct parallel walls (1000 mm apart) -> BOTH Unique & DirectMeasurement!
+        let par_a = make_poly_z(
+            "WPA",
+            "NETCAT",
+            &[(0.0, 5000.0), (2500.0, 5000.0), (2500.0, 5200.0), (0.0, 5200.0)],
+            true,
+            0.0,
+        );
+        let par_b = make_poly_z(
+            "WPB",
+            "NETCAT",
+            &[(0.0, 6200.0), (2500.0, 6200.0), (2500.0, 6400.0), (0.0, 6400.0)],
+            true,
+            0.0,
+        );
+        // 5. Exact duplicate of par_a on SAME Z=0 -> MUST be ExactDuplicateExcluded (Unknown), NOT double-counted!
+        let par_a_dup = make_poly_z(
+            "WPA_DUP",
+            "NETCAT",
+            &[(0.0, 5000.0), (2500.0, 5000.0), (2500.0, 5200.0), (0.0, 5200.0)],
+            true,
+            0.0,
+        );
+        // 6. Identical instance of par_a on DIFFERENT floor Z=3600 -> MUST stay Unique!
+        let par_a_fl2 = make_poly_z(
+            "WPA_FL2",
+            "NETCAT",
+            &[(0.0, 5000.0), (2500.0, 5000.0), (2500.0, 5200.0), (0.0, 5200.0)],
+            true,
+            3600.0,
+        );
+        // 7. Partially overlapping walls on same Z=0 (50% collinear overlap) -> OverlapConflictNeedsReview!
+        let ov_1 = make_poly_z(
+            "WOV1",
+            "NETCAT",
+            &[(5000.0, 5000.0), (7000.0, 5000.0), (7000.0, 5200.0), (5000.0, 5200.0)],
+            true,
+            0.0,
+        );
+        let ov_2 = make_poly_z(
+            "WOV2",
+            "NETCAT",
+            &[(6000.0, 5000.0), (8000.0, 5000.0), (8000.0, 5200.0), (6000.0, 5200.0)],
+            true,
+            0.0,
+        );
+        // 8. Door leaf lines 200 mm apart on NCUA -> MUST NOT be counted as masonry walls!
+        let door_l1 = make_line_z("DL1", "NCUA", 10000.0, 5000.0, 11200.0, 5000.0, 0.0);
+        let door_l2 = make_line_z("DL2", "NCUA", 10000.0, 5200.0, 11200.0, 5200.0, 0.0);
+
+        let top = vec![
+            l_wall, stepped_wall, t_wall, par_a, par_b, par_a_dup, par_a_fl2, ov_1, ov_2, door_l1, door_l2,
+        ];
+        let rep = recognize_plan(&top, &top, &RecognitionOptions::default(), false, vec![]);
+
+        let by_h = |h: &str| rep.walls.iter().find(|w| w.provenance.handle == h);
+
+        // Door leaf lines on NCUA never produce masonry walls
+        assert!(by_h("DL1").is_none() && by_h("DL2").is_none(), "NCUA door lines must NOT create walls!");
+
+        // Uniform L-wall -> DirectMeasurement & Unique
+        let wl = by_h("WL1").unwrap();
+        assert_eq!(wl.overlap_status, WallOverlapStatus::Unique);
+        assert_eq!(wl.measurement_kind, MeasurementKind::DirectMeasurement);
+
+        // Stepped wall -> footprint DirectMeasurement, thickness HeuristicEstimate
+        let ws = by_h("WS1").unwrap();
+        assert_eq!(ws.attribute_measurements.footprint_area, MeasurementKind::DirectMeasurement);
+        assert_eq!(ws.attribute_measurements.thickness, MeasurementKind::HeuristicEstimate);
+        assert_eq!(ws.measurement_kind, MeasurementKind::HeuristicEstimate);
+
+        // T-wall exists and is Unique
+        let wt = by_h("WT1").unwrap();
+        assert_eq!(wt.overlap_status, WallOverlapStatus::Unique);
+
+        // Two distinct parallel walls BOTH Unique & DirectMeasurement
+        assert_eq!(by_h("WPA").unwrap().overlap_status, WallOverlapStatus::Unique);
+        assert_eq!(by_h("WPB").unwrap().overlap_status, WallOverlapStatus::Unique);
+
+        // Exact duplicate on same Z excluded cleanly!
+        let dup = by_h("WPA_DUP").unwrap();
+        assert_eq!(dup.overlap_status, WallOverlapStatus::ExactDuplicateExcluded);
+        assert_eq!(dup.measurement_kind, MeasurementKind::Unknown);
+        assert_eq!(dup.duplicate_of_wall_id.as_deref(), Some(by_h("WPA").unwrap().wall_id.as_str()));
+
+        // Identical wall on Z=3600 (floor 2) preserved as Unique!
+        let fl2 = by_h("WPA_FL2").unwrap();
+        assert_eq!(fl2.overlap_status, WallOverlapStatus::Unique);
+        assert_eq!(fl2.measurement_kind, MeasurementKind::DirectMeasurement);
+
+        // Partially overlapping walls flagged as OverlapConflictNeedsReview & excluded from DirectMeasurement!
+        assert_eq!(by_h("WOV1").unwrap().overlap_status, WallOverlapStatus::OverlapConflictNeedsReview);
+        assert_eq!(by_h("WOV2").unwrap().overlap_status, WallOverlapStatus::OverlapConflictNeedsReview);
+        assert_eq!(by_h("WOV1").unwrap().measurement_kind, MeasurementKind::Unknown);
+        assert!(rep.needs_confirmation.iter().any(|nc| nc.category == "duplicate_wall"));
+        assert!(rep.needs_confirmation.iter().any(|nc| nc.category == "wall_overlap_conflict"));
+    }
+
+    #[test]
+    fn room_with_standalone_interior_column_subtracts_cw_hole_accurately() {
+        // 6000 x 5000 mm room (= 30.0 m²) with a standalone 1000 x 1000 mm structural island (= 1.0 m²) in the center!
+        let outer = make_poly(
+            "W_OUT",
+            "NETCAT",
+            &[(0.0, 0.0), (6000.0, 0.0), (6000.0, 5000.0), (0.0, 5000.0)],
+            true,
+        );
+        // Standalone center column/shaft island (drawn as 4 walls enclosing 1000x1000 mm at [2500..3500, 2000..3000])
+        let island = make_poly(
+            "C_ISL",
+            "NETCAT",
+            &[
+                (2500.0, 2000.0),
+                (3500.0, 2000.0),
+                (3500.0, 3000.0),
+                (2500.0, 3000.0),
+            ],
+            true,
+        );
+        let top = vec![outer, island];
+        let rep = recognize_plan(&top, &top, &RecognitionOptions::default(), false, vec![]);
+        let main_room = rep
+            .spaces
+            .iter()
+            .max_by(|a, b| a.area_m2.total_cmp(&b.area_m2))
+            .expect("main room should exist");
+        assert_eq!(
+            main_room.boundary_holes.len(),
+            1,
+            "standalone interior island must emit exactly 1 CW boundary hole"
+        );
+        let hole_signed = crate::spaces::polygon_signed_area_m2(&main_room.boundary_holes[0]);
+        assert!(hole_signed < -0.75, "hole must have negative (CW) signed area, got {hole_signed}");
+        let outer_area = crate::spaces::polygon_signed_area_m2(&main_room.boundary_polygon);
+        let net_area = outer_area + hole_signed;
+        assert!((main_room.polygon_area_m2 - net_area).abs() < 0.01);
+        assert!(
+            main_room.area_m2 < 29.2 && main_room.area_m2 > 27.5,
+            "net room area with 1.0 m2 island subtracted should be ~28.5 m2, got {}",
+            main_room.area_m2
+        );
+        assert!(!main_room.boundary_hash.is_empty(), "boundary_hash must be populated");
+    }
+
+    #[test]
+    fn da_nang_label_never_matches_an_substring() {
+        let room = make_poly(
+            "W1",
+            "NETCAT",
+            &[(0.0, 0.0), (4000.0, 0.0), (4000.0, 3500.0), (0.0, 3500.0)],
+            true,
+        );
+        let txt = CadEntity {
+            handle: "T_DN".into(),
+            persistent_id: None,
+            kts_object_id: None,
+            entity_type: EntityKind::Text,
+            layer: "GHICHU".into(),
+            color_index: None,
+            linetype: None,
+            lineweight: None,
+            space: DrawingSpace::ModelSpace,
+            is_from_xref: false,
+            is_on_locked_layer: false,
+            bounds: Some(project_schema::BoundingBox3D {
+                min: Point3D::xy(1800.0, 1600.0),
+                max: Point3D::xy(2200.0, 1800.0),
+            }),
+            geometry: EntityGeometry::Text {
+                content: "P.ĐA NĂNG".into(),
+                plain_text: Some("P.ĐA NĂNG".into()),
+                detected_encoding: None,
+                position: Point3D::xy(2000.0, 1700.0),
+                height: 150.0,
+                rotation_rad: 0.0,
+            },
+            source_entity_handle: None,
+            parent_block_handle: None,
+            parent_block_name: None,
+            block_instance_path: vec![],
+            block_name_path: vec![],
+            block_depth: None,
+            metadata: BTreeMap::new(),
+        };
+        let top = vec![room.clone(), txt];
+        let rep = recognize_plan(&top, &[room], &RecognitionOptions::default(), false, vec![]);
+        assert_eq!(rep.spaces.len(), 1);
+        assert_eq!(rep.spaces[0].proposed_function_code, "phong_da_nang");
+        assert_ne!(rep.spaces[0].proposed_function_code, "phong_an");
     }
 }
