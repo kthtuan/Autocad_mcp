@@ -51,12 +51,13 @@ POSITIVE_TEST (fresh Excel 16.0 reopen) : Phong Row4_NoRepl="" | PosRow6=3.14 (c
 MCP_REIMPORT_POSITIVE_AUDIT             : governance_pass=true | accepted_approved_rows=[SP-04 row 6 = 3.14]
 ALL_P01_EXCEL_V3_ASSERTIONS             : PASS
 
---- [VERIFIED EMPTY-ZONE PLACEMENT, COLLISION GUARD & IN-PLACE EB17 RELOCATION (2026-12-28T11:01Z)] ---
-Commit SHA       : 30bd6e6b96f30afe769e95e1562bf574eba5741d0a8141ff1c127950e2f26331 (tree=clean)
-Server/Bridge    : both embedded provenance = 30bd6e6b96f30afe769e95e1562bf574eba5741d0a8141ff1c127950e2f26331 (clean)
+--- [VERIFIED EMPTY-ZONE PLACEMENT, P0 SAFETY CONTROLS, P1 SHEET LAYOUT & EB17 FIX (2026-12-28T11:51Z)] ---
+Commit SHA       : c92605e1b8fecfb00f84568f09e725b2815243e034c73ea1434cd025a90b89a4 (tree=clean)
+Server/Bridge    : both embedded provenance = c92605e1b8fecfb00f84568f09e725b2815243e034c73ea1434cd025a90b89a4 (clean)
 AutoCAD Runtime  : AutoCAD 2026 (25.1.0.0, simulated=false)
-Rust Workspace   : cargo test --workspace -> 72/72 PASS (incl. 10 placement geometry tests + end-to-end placement guard integration test)
-Live Edge Cases  : R1(old EB17 rejected, 52 collisions)=PASS | R2(empty corner/opposite hit, abort)=PASS | R3(word-wrap 11436.4mm, abort)=PASS | R4(neighbor sheet OUTSIDE_ZONE)=PASS | R5(tiny zone NO_SAFE_TABLE_LOCATION)=PASS | R6(2-table batch reservation)=PASS | R7(1:50/1:100 scale + 15deg rotation)=PASS | R8(PaperSpace UNSUPPORTED_SPACE)=PASS | R9(missing placement_guard rejected)=PASS | R10(stale drawing_token rejected)=PASS
+Rust Workspace   : cargo test --workspace -> 74/74 PASS (incl. 10 placement geometry tests, P1 dual-floor layout test, P0.1/P0.2/P0.3 fail-closed & multi-zone preview tests)
+Live Edge Cases  : R1(old EB17 rejected, 52 collisions)=PASS | R2(empty corner/opposite hit, abort)=PASS | R3(word-wrap 11436.4mm, abort)=PASS | R4(neighbor sheet OUTSIDE_ZONE)=PASS | R5(tiny zone NO_SAFE_TABLE_LOCATION)=PASS | R6(2-table batch reservation)=PASS | R7(1:50/1:100 scale + 15deg rotation)=PASS | R8(PaperSpace UNSUPPORTED_SPACE)=PASS | R9(missing placement_guard rejected)=PASS | R10(stale drawing_token rejected)=PASS | R11(P0.1 unguarded table modify rejected)=PASS | R12(P0.2 spoofed exclude_handles A88D rejected)=PASS | R13(P0.3 complete=True, unmeasurable=0 via conservative BlockRef child measurement)=PASS | R14(P1 2 plans detected, confusion alert=True, recommend_dedicated=True, 3 candidate_zones previewed)=PASS
+P1 Layout Audit  : detected=[VIEW-01 Floor1, VIEW-02 Floor2] | matched=VIEW-01 | in_sheet_bottom_left=(assoc=ambiguous_near_other_plan, dist_src=10147.9mm, dist_other=225.0mm, score=69/100, rec_dedicated=True) | near_floor1_top=(NO_SAFE_TABLE_LOCATION) | dedicated_schedule_sheet=(SAFE, score=90/100, rec_dedicated=False)
 EB17 Relocation  : Handle=EB17 preserved | TablesInDWG=1 | ModelSpaceEntities=1942->1942 | Layer=NLM- GHICHU (ACI 7)
 Reopened Bounds  : [159778.5..169378.5, 33164.5..35142.5] (9600.0 x 1978.0 mm) | Sheet=A512 [159390.5..185632.4, 32845.0..54241.7]
 Margins (mm)     : left_border=387.99 | bottom_border=319.52 | top_to_grid=224.98 | right_to_title=225.01 (clearance=225.0 mm @ 1:75)

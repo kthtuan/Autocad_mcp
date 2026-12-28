@@ -650,6 +650,27 @@ public sealed class PlacementObstacleDto
     public BoundingBox3DDto Bounds { get; set; } = new();
 }
 
+public sealed class UnmeasurableEntityDto
+{
+    [JsonPropertyName("handle")]
+    public string Handle { get; set; } = string.Empty;
+
+    [JsonPropertyName("entity_type")]
+    public string EntityType { get; set; } = string.Empty;
+
+    [JsonPropertyName("layer")]
+    public string Layer { get; set; } = string.Empty;
+
+    [JsonPropertyName("block_name")]
+    public string? BlockName { get; set; }
+
+    [JsonPropertyName("reason")]
+    public string Reason { get; set; } = string.Empty;
+
+    [JsonPropertyName("potentially_affects_zone")]
+    public bool PotentiallyAffectsZone { get; set; } = true;
+}
+
 public sealed class ScanPlacementObstaclesResultDto
 {
     [JsonPropertyName("drawing_token")]
@@ -669,6 +690,9 @@ public sealed class ScanPlacementObstaclesResultDto
 
     [JsonPropertyName("unmeasurable_entity_count")]
     public int UnmeasurableEntityCount { get; set; }
+
+    [JsonPropertyName("unmeasurable_entities")]
+    public List<UnmeasurableEntityDto> UnmeasurableEntities { get; set; } = new();
 
     [JsonPropertyName("expanded_enclosing_blocks")]
     public List<string> ExpandedEnclosingBlocks { get; set; } = new();

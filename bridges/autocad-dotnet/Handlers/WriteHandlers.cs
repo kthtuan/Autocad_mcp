@@ -1354,7 +1354,8 @@ public static class WriteHandlers
         Transaction tr,
         Entity placedEnt,
         JsonElement guardElem,
-        RequestExecutionContext ctx)
+        RequestExecutionContext ctx,
+        HashSet<string>? verifiedRelocatingHandles = null)
     {
         string ownerSpace = (ReadOptionalString(guardElem, "owner_space") ?? "model_space").Trim().ToLowerInvariant();
         if (!string.Equals(ownerSpace, "model_space", StringComparison.OrdinalIgnoreCase))
@@ -1383,13 +1384,25 @@ public static class WriteHandlers
         double rotDeg = guardElem.TryGetProperty("sheet_rotation_deg", out var rP) && rP.ValueKind == JsonValueKind.Number
             ? rP.GetDouble() : 0.0;
 
-        var exclude = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { placedEnt.Handle.ToString() };
+        string selfHandle = placedEnt.Handle.ToString();
+        var exclude = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { selfHandle };
         if (guardElem.TryGetProperty("exclude_handles", out var exArr) && exArr.ValueKind == JsonValueKind.Array)
         {
             foreach (var h in exArr.EnumerateArray())
             {
-                if (h.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(h.GetString()))
-                    exclude.Add(h.GetString()!.Trim());
+                if (h.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(h.GetString())) continue;
+                var eh = h.GetString()!.Trim();
+                // P0.2 Strict exclude_handles Governance: NEVER allow arbitrary obstacle handles to bypass collision detection!
+                bool allowed = string.Equals(eh, selfHandle, StringComparison.OrdinalIgnoreCase)
+                    || (verifiedRelocatingHandles is not null && verifiedRelocatingHandles.Contains(eh));
+                if (!allowed)
+                {
+                    throw new BridgeException(
+                        "INVALID_PARAMETERS",
+                        $"P0.2: Handle '{eh}' in placement_guard.exclude_handles is not a verified entity actively being relocated in this transaction. Transaction aborted.",
+                        handle: eh);
+                }
+                exclude.Add(eh);
             }
         }
 
@@ -1807,6 +1820,23 @@ public static class WriteHandlers
         if (!opElem.TryGetProperty("modifications", out var arr) || arr.ValueKind != JsonValueKind.Array)
             throw new BridgeException("INVALID_PARAMETERS", "modify_entities missing 'modifications' array.");
 
+        // P0.2: Collect verified relocating handles from this batch (only entities actually targeted by this modify_entities batch may be excluded)
+        var verifiedBatchHandles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var preItem in arr.EnumerateArray())
+        {
+            if (preItem.TryGetProperty("handle", out var hPre) && hPre.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(hPre.GetString()))
+            {
+                var hClean = hPre.GetString()!.Trim();
+                bool isMovingOrResizing =
+                    (preItem.TryGetProperty("translate", out var tp) && tp.ValueKind == JsonValueKind.Object) ||
+                    (preItem.TryGetProperty("rotate_z_deg", out var rp) && rp.ValueKind == JsonValueKind.Number) ||
+                    (preItem.TryGetProperty("scale_factor", out var sp) && sp.ValueKind == JsonValueKind.Number) ||
+                    (preItem.TryGetProperty("table_update", out var up) && up.ValueKind == JsonValueKind.Object);
+                if (isMovingOrResizing)
+                    verifiedBatchHandles.Add(hClean);
+            }
+        }
+
         foreach (var item in arr.EnumerateArray())
         {
             ctx.ThrowIfCancelledOrExpired();
@@ -1814,6 +1844,22 @@ public static class WriteHandlers
                 ?? throw new BridgeException("INVALID_PARAMETERS", "Modification missing handle.");
 
             var ent = ResolveMutableEntity(db, tr, rawHandle);
+
+            bool hasTranslate = item.TryGetProperty("translate", out var tElemCheck) && tElemCheck.ValueKind == JsonValueKind.Object;
+            bool hasRotate = item.TryGetProperty("rotate_z_deg", out var rPropCheck) && rPropCheck.ValueKind == JsonValueKind.Number;
+            bool hasScale = item.TryGetProperty("scale_factor", out var sPropCheck) && sPropCheck.ValueKind == JsonValueKind.Number;
+            bool hasTableUpdate = item.TryGetProperty("table_update", out var tblUpdCheck) && tblUpdCheck.ValueKind == JsonValueKind.Object;
+            bool hasPlacementGuard = item.TryGetProperty("placement_guard", out var modGuard) && modGuard.ValueKind == JsonValueKind.Object;
+
+            // P0.1: Moving, resizing, rotating, or updating content of an AcDbTable can change its bounding box -> placement_guard is MANDATORY!
+            if (ent is Table && (hasTranslate || hasRotate || hasScale || hasTableUpdate) && !hasPlacementGuard)
+            {
+                throw new BridgeException(
+                    "INVALID_PARAMETERS",
+                    $"P0.1: Modifying table '{rawHandle}' (move/resize/rotate/table_update) can change its bounds and requires a verified 'placement_guard'. Run plan_object_placement preview first.",
+                    handle: rawHandle);
+            }
+
             snapshots.Add(CaptureEntitySnapshot(ent));
 
             var targetLayer = EnsureWritableLayer(db, tr, ReadOptionalString(item, "layer"));
@@ -1933,9 +1979,9 @@ public static class WriteHandlers
                 RebuildTableGraphics(movedTable);
             }
 
-            if (item.TryGetProperty("placement_guard", out var modGuard) && modGuard.ValueKind == JsonValueKind.Object)
+            if (hasPlacementGuard)
             {
-                EnforcePlacementGuardInTransaction(db, tr, ent, modGuard, ctx);
+                EnforcePlacementGuardInTransaction(db, tr, ent, modGuard, ctx, verifiedBatchHandles);
             }
 
             var h = ent.Handle.ToString();

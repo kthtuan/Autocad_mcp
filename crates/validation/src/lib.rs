@@ -792,7 +792,7 @@ fn validate_text(
     validate_layer_name(t.layer.as_deref(), op_idx, ctx, diags);
     validate_color_index(t.color_index, op_idx, diags);
     if let Some(guard) = &t.placement_guard {
-        validate_placement_guard(guard, "text.placement_guard", op_idx, policy, diags);
+        validate_placement_guard(guard, "text.placement_guard", op_idx, policy, None, diags);
     }
 }
 
@@ -849,7 +849,7 @@ fn validate_mtext(
     validate_layer_name(t.layer.as_deref(), op_idx, ctx, diags);
     validate_color_index(t.color_index, op_idx, diags);
     if let Some(guard) = &t.placement_guard {
-        validate_placement_guard(guard, "mtext.placement_guard", op_idx, policy, diags);
+        validate_placement_guard(guard, "mtext.placement_guard", op_idx, policy, None, diags);
     }
 }
 
@@ -970,7 +970,7 @@ fn validate_dimension(
     validate_layer_name(d.layer.as_deref(), op_idx, ctx, diags);
     validate_color_index(d.color_index, op_idx, diags);
     if let Some(guard) = &d.placement_guard {
-        validate_placement_guard(guard, "dimension.placement_guard", op_idx, policy, diags);
+        validate_placement_guard(guard, "dimension.placement_guard", op_idx, policy, None, diags);
     }
 }
 
@@ -1075,7 +1075,7 @@ fn validate_table(
     validate_color_index(t.color_index, op_idx, diags);
     // P0 Placement Safety: NEVER allow creating an AcDbTable without an explicitly verified placement zone & clearance!
     match &t.placement_guard {
-        Some(guard) => validate_placement_guard(guard, "table.placement_guard", op_idx, policy, diags),
+        Some(guard) => validate_placement_guard(guard, "table.placement_guard", op_idx, policy, None, diags),
         None => {
             diags.push(ValidationDiagnostic {
                 severity: DiagnosticSeverity::Error,
@@ -1094,6 +1094,7 @@ fn validate_placement_guard(
     field: &str,
     op_idx: usize,
     policy: &ValidationPolicy,
+    allowed_exclude_handles: Option<&HashSet<String>>,
     diags: &mut Vec<ValidationDiagnostic>,
 ) {
     if guard.owner_space != DrawingSpace::ModelSpace {
@@ -1108,6 +1109,28 @@ fn validate_placement_guard(
             handle: None,
             layer: None,
         });
+    }
+    // P0.2 Strict exclude_handles Governance:
+    // - On object creation (`allowed_exclude_handles == None`), NO external handle may be excluded.
+    // - On modification (`allowed_exclude_handles == Some(set)`), ONLY handles verified as actively relocating in this batch may be excluded.
+    for eh in &guard.exclude_handles {
+        let trimmed = eh.trim();
+        let permitted = match allowed_exclude_handles {
+            Some(set) => set.contains(&trimmed.to_uppercase()),
+            None => false,
+        };
+        if !permitted {
+            diags.push(ValidationDiagnostic {
+                severity: DiagnosticSeverity::Error,
+                code: ErrorCode::InvalidParameters,
+                operation_index: op_idx,
+                message: format!(
+                    "P0.2: '{trimmed}' in {field}.exclude_handles is not a verified entity actively being relocated in this operation."
+                ),
+                handle: Some(trimmed.to_string()),
+                layer: None,
+            });
+        }
     }
     validate_point(guard.approved_zone.min, &format!("{field}.approved_zone.min"), op_idx, policy, diags);
     validate_point(guard.approved_zone.max, &format!("{field}.approved_zone.max"), op_idx, policy, diags);
@@ -1192,7 +1215,7 @@ fn validate_block_insert(
     validate_layer_name(b.layer.as_deref(), op_idx, ctx, diags);
     validate_color_index(b.color_index, op_idx, diags);
     if let Some(guard) = &b.placement_guard {
-        validate_placement_guard(guard, "block.placement_guard", op_idx, policy, diags);
+        validate_placement_guard(guard, "block.placement_guard", op_idx, policy, None, diags);
     }
 }
 
@@ -1270,6 +1293,7 @@ fn validate_modification(
     op_idx: usize,
     policy: &ValidationPolicy,
     ctx: Option<&LiveValidationContext>,
+    verified_relocating_handles: &HashSet<String>,
     diags: &mut Vec<ValidationDiagnostic>,
 ) {
     if !validate_handle_format(&m.handle, op_idx, diags) {
@@ -1499,8 +1523,37 @@ fn validate_modification(
             }
         }
     }
+    // P0.1: Mandatory placement_guard whenever modifying a Table in a way that can change its bounding box
+    let is_known_table = ctx.is_some_and(|live| {
+        live.target_entities
+            .get(&m.handle.to_uppercase())
+            .is_some_and(|e| e.entity_type == project_schema::EntityKind::Table)
+    });
+    let table_bounds_may_change = m.table_update.is_some()
+        || (is_known_table
+            && (m.translate.is_some() || m.rotate_z_deg.is_some() || m.scale_factor.is_some()));
+    if table_bounds_may_change && m.placement_guard.is_none() {
+        diags.push(ValidationDiagnostic {
+            severity: DiagnosticSeverity::Error,
+            code: ErrorCode::InvalidParameters,
+            operation_index: op_idx,
+            message: format!(
+                "P0.1: Modifying table '{}' (move/resize/rotate/table_update) can change its bounds and requires a verified `placement_guard`. Run `plan_object_placement` preview first.",
+                m.handle
+            ),
+            handle: Some(m.handle.clone()),
+            layer: None,
+        });
+    }
     if let Some(guard) = &m.placement_guard {
-        validate_placement_guard(guard, "modify.placement_guard", op_idx, policy, diags);
+        validate_placement_guard(
+            guard,
+            "modify.placement_guard",
+            op_idx,
+            policy,
+            Some(verified_relocating_handles),
+            diags,
+        );
     }
 }
 
@@ -1797,8 +1850,25 @@ pub fn validate_operations(
                         layer: None,
                     });
                 }
+                let verified_relocating_handles: HashSet<String> = modifications
+                    .iter()
+                    .filter(|m| {
+                        m.translate.is_some()
+                            || m.rotate_z_deg.is_some()
+                            || m.scale_factor.is_some()
+                            || m.table_update.is_some()
+                    })
+                    .map(|m| m.handle.trim().to_uppercase())
+                    .collect();
                 for m in modifications {
-                    validate_modification(m, op_idx, policy, ctx, &mut diags);
+                    validate_modification(
+                        m,
+                        op_idx,
+                        policy,
+                        ctx,
+                        &verified_relocating_handles,
+                        &mut diags,
+                    );
                 }
             }
             CadOperation::DeleteEntities { handles } => {

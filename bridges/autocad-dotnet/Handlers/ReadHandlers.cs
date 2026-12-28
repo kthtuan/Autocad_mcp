@@ -2033,11 +2033,180 @@ public static class ReadHandlers
         }
 
         var obstacles = new List<PlacementObstacleDto>();
+        var unmeasurableEntities = new List<UnmeasurableEntityDto>();
         var expandedBlocks = new List<string>();
         var warnings = new List<string>();
         int totalScanned = 0;
         int unmeasurable = 0;
         bool complete = true;
+
+        bool IsZeroInkNonRenderingEntity(Entity e, bool insideBlockDef)
+        {
+            if (insideBlockDef && e is AttributeDefinition) return true; // template only; rendered instances are AttributeReferences
+            if (e is DBText dbt && string.IsNullOrWhiteSpace(dbt.TextString)) return true;
+            if (e is MText mt && string.IsNullOrWhiteSpace(mt.Text)) return true;
+            if (e is BlockReference brEmpty && e is not Table)
+            {
+                bool hasVisibleAtt = false;
+                foreach (ObjectId aid in brEmpty.AttributeCollection)
+                {
+                    if (!aid.IsErased && tr.GetObject(aid, OpenMode.ForRead, false) is AttributeReference ar && !ar.Invisible && !string.IsNullOrWhiteSpace(ar.TextString))
+                    {
+                        hasVisibleAtt = true;
+                        break;
+                    }
+                }
+                if (!hasVisibleAtt)
+                {
+                    var bid = brEmpty.DynamicBlockTableRecord.IsValid ? brEmpty.DynamicBlockTableRecord : brEmpty.BlockTableRecord;
+                    if (bid.IsValid && tr.GetObject(bid, OpenMode.ForRead) is BlockTableRecord btrEmpty)
+                    {
+                        bool anyVisible = false;
+                        foreach (ObjectId cid in btrEmpty)
+                        {
+                            if (!cid.IsErased && tr.GetObject(cid, OpenMode.ForRead, false) is Entity ce && ce.Visible && ce is not AttributeDefinition)
+                            {
+                                anyVisible = true;
+                                break;
+                            }
+                        }
+                        if (!anyVisible) return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        BoundingBox3DDto? TryMeasureChildConservative(Entity child, Matrix3d xform, out string? failReason)
+        {
+            failReason = null;
+            try
+            {
+                using var clone = child.Clone() as Entity;
+                if (clone is not null)
+                {
+                    clone.TransformBy(xform);
+                    var bbExact = TryGetBounds(clone);
+                    if (bbExact is not null) return bbExact;
+                }
+            }
+            catch
+            {
+                // Fallback below: non-uniformly scaled blocks can reject TransformBy on Arc/Circle/Hatch;
+                // transform the 8 corners of the local GeometricExtents conservatively so we NEVER drop the obstacle!
+            }
+
+            try
+            {
+                var localBb = TryGetBounds(child);
+                if (localBb is not null)
+                {
+                    var corners = new[]
+                    {
+                        new Point3d(localBb.Min.X, localBb.Min.Y, localBb.Min.Z).TransformBy(xform),
+                        new Point3d(localBb.Max.X, localBb.Min.Y, localBb.Min.Z).TransformBy(xform),
+                        new Point3d(localBb.Max.X, localBb.Max.Y, localBb.Min.Z).TransformBy(xform),
+                        new Point3d(localBb.Min.X, localBb.Max.Y, localBb.Min.Z).TransformBy(xform),
+                        new Point3d(localBb.Min.X, localBb.Min.Y, localBb.Max.Z).TransformBy(xform),
+                        new Point3d(localBb.Max.X, localBb.Min.Y, localBb.Max.Z).TransformBy(xform),
+                        new Point3d(localBb.Max.X, localBb.Max.Y, localBb.Max.Z).TransformBy(xform),
+                        new Point3d(localBb.Min.X, localBb.Max.Y, localBb.Max.Z).TransformBy(xform),
+                    };
+                    var cons = BoundsFromPoints(corners);
+                    if (cons is not null) return cons;
+                }
+                failReason = "GeometricExtents unavailable for child entity";
+            }
+            catch (Exception ex)
+            {
+                failReason = ex.Message;
+            }
+            return null;
+        }
+
+        BoundingBox3DDto? TryMeasureBlockConservative(BlockReference brObj, Matrix3d parentXform, int depth, out string? failReason)
+        {
+            failReason = null;
+            if (depth > 4)
+            {
+                failReason = "Block nesting depth exceeded 4 during conservative bounds measurement";
+                return null;
+            }
+            var combined = parentXform * brObj.BlockTransform;
+            var allPts = new List<Point3d>();
+
+            foreach (ObjectId attId in brObj.AttributeCollection)
+            {
+                if (attId.IsErased) continue;
+                if (tr.GetObject(attId, OpenMode.ForRead, false) is AttributeReference att && !att.Invisible && !string.IsNullOrWhiteSpace(att.TextString))
+                {
+                    var abb = TryGetBounds(att);
+                    if (abb is not null)
+                    {
+                        allPts.Add(new Point3d(abb.Min.X, abb.Min.Y, abb.Min.Z));
+                        allPts.Add(new Point3d(abb.Max.X, abb.Max.Y, abb.Max.Z));
+                    }
+                }
+            }
+
+            var btrId = brObj.DynamicBlockTableRecord.IsValid ? brObj.DynamicBlockTableRecord : brObj.BlockTableRecord;
+            if (!btrId.IsValid)
+            {
+                failReason = "BlockReference has invalid BlockTableRecord";
+                return null;
+            }
+            var btr = (BlockTableRecord)tr.GetObject(btrId, OpenMode.ForRead);
+            foreach (ObjectId cid in btr)
+            {
+                if (cid.IsErased) continue;
+                if (tr.GetObject(cid, OpenMode.ForRead, false) is not Entity child || !child.Visible) continue;
+                if (child is Xline or Ray) continue;
+                if (IsZeroInkNonRenderingEntity(child, insideBlockDef: true)) continue;
+
+                string childLayer = string.Equals(child.Layer, "0", StringComparison.OrdinalIgnoreCase) ? brObj.Layer : child.Layer;
+                if (hiddenLayers.Contains(childLayer)) continue;
+
+                BoundingBox3DDto? cbb;
+                if (child is BlockReference nestedBr && child is not Table)
+                {
+                    cbb = TryMeasureBlockConservative(nestedBr, combined, depth + 1, out var nf);
+                    if (cbb is null) { failReason = nf ?? "Nested block bounds unavailable"; return null; }
+                }
+                else
+                {
+                    cbb = TryMeasureChildConservative(child, combined, out var cf);
+                    if (cbb is null) { failReason = cf ?? $"Child '{child.Handle}' ({ClassifyEntityKindKey(child)}) bounds unavailable"; return null; }
+                }
+                allPts.Add(new Point3d(cbb.Min.X, cbb.Min.Y, cbb.Min.Z));
+                allPts.Add(new Point3d(cbb.Max.X, cbb.Max.Y, cbb.Max.Z));
+            }
+
+            if (allPts.Count == 0)
+            {
+                failReason = "BlockReference contains no measurable visible children";
+                return null;
+            }
+            return BoundsFromPoints(allPts);
+        }
+
+        void RecordUnmeasurableBlocking(string hStr, Entity entObj, string layerName, string? blkName, string reason)
+        {
+            unmeasurable++;
+            // P0.3 Fail-Closed: ANY potentially-affecting visible entity with unknown geometric bounds MUST mark scan incomplete & block writes!
+            complete = false;
+            if (unmeasurableEntities.Count < 64)
+            {
+                unmeasurableEntities.Add(new UnmeasurableEntityDto
+                {
+                    Handle = hStr,
+                    EntityType = ClassifyEntityKindKey(entObj),
+                    Layer = layerName,
+                    BlockName = blkName,
+                    Reason = reason,
+                    PotentiallyAffectsZone = true
+                });
+            }
+        }
 
         bool EnclosesZone(BoundingBox3DDto bb) =>
             bb.Min.X <= approvedZone.Min.X + 1e-3 &&
@@ -2130,8 +2299,10 @@ public static class ReadHandlers
                 }
                 if (tr.GetObject(cid, OpenMode.ForRead, false) is not Entity child || !child.Visible) continue;
                 if (child is Xline or Ray) continue;
+                if (IsZeroInkNonRenderingEntity(child, insideBlockDef: true)) continue;
 
                 string childLayer = string.Equals(child.Layer, "0", StringComparison.OrdinalIgnoreCase) ? br.Layer : child.Layer;
+                if (hiddenLayers.Contains(childLayer)) continue;
                 if (child is BlockReference nestedBr && child is not Table)
                 {
                     ExpandEnclosingBlock(nestedBr, combined, depth + 1, rootHandle, rootBlkName);
@@ -2163,31 +2334,29 @@ public static class ReadHandlers
                     continue;
                 }
 
-                // General child entity: transform clone transiently to measure exact WCS GeometricExtents
-                try
+                // General child entity: measure exact transformed clone or conservative 8-corner fallback;
+                // if STILL unmeasurable, fail closed (complete=false) so placement cannot ignore a hidden obstacle!
+                var cbbMeasured = TryMeasureChildConservative(child, combined, out var childFailReason);
+                if (cbbMeasured is null)
                 {
-                    using var clone = child.Clone() as Entity;
-                    if (clone is not null)
-                    {
-                        clone.TransformBy(combined);
-                        var cbb = TryGetBounds(clone);
-                        if (cbb is not null && Intersects2D(cbb, scanWindow))
-                        {
-                            obstacles.Add(new PlacementObstacleDto
-                            {
-                                Handle = $"{rootHandle}:{child.Handle}",
-                                EntityType = ClassifyEntityKindKey(child),
-                                Layer = childLayer,
-                                BlockName = rootBlkName,
-                                FromExpandedEnclosingBlock = true,
-                                Bounds = cbb
-                            });
-                        }
-                    }
+                    RecordUnmeasurableBlocking(
+                        $"{rootHandle}:{child.Handle}",
+                        child,
+                        childLayer,
+                        rootBlkName,
+                        childFailReason ?? "Child entity GeometricExtents unavailable");
                 }
-                catch
+                else if (Intersects2D(cbbMeasured, scanWindow))
                 {
-                    unmeasurable++;
+                    obstacles.Add(new PlacementObstacleDto
+                    {
+                        Handle = $"{rootHandle}:{child.Handle}",
+                        EntityType = ClassifyEntityKindKey(child),
+                        Layer = childLayer,
+                        BlockName = rootBlkName,
+                        FromExpandedEnclosingBlock = true,
+                        Bounds = cbbMeasured
+                    });
                 }
             }
         }
@@ -2209,15 +2378,34 @@ public static class ReadHandlers
 
             var handleStr = ent.Handle.ToString();
             if (excludeHandles.Contains(handleStr)) continue;
+            if (IsZeroInkNonRenderingEntity(ent, insideBlockDef: false)) continue;
 
             var bb = TryGetBounds(ent);
-            if (bb is null)
+            if (bb is null && ent is BlockReference brFallback && ent is not Table)
             {
-                // Empty text or degenerate zero-length curve outside extents — count for audit
-                if (ent is not DBText && ent is not MText)
+                // AutoCAD br.GeometricExtents frequently throws on mirrored/non-uniformly scaled blocks (e.g., fixture blocks).
+                // Recursively compute conservative WCS bounds from all visible children so real blocks are NEVER dropped!
+                bb = TryMeasureBlockConservative(brFallback, Matrix3d.Identity, 1, out var brReason);
+                if (bb is null)
                 {
-                    unmeasurable++;
+                    RecordUnmeasurableBlocking(
+                        handleStr,
+                        ent,
+                        ent.Layer,
+                        GetEffectiveBlockName(brFallback, tr),
+                        brReason ?? "BlockReference children bounds unavailable");
+                    continue;
                 }
+            }
+            else if (bb is null)
+            {
+                // P0.3 Fail-Closed: visible non-empty entity with unknown geometric bounds could overlap the target sheet!
+                RecordUnmeasurableBlocking(
+                    handleStr,
+                    ent,
+                    ent.Layer,
+                    null,
+                    "Top-level visible entity GeometricExtents unavailable");
                 continue;
             }
 
@@ -2261,7 +2449,8 @@ public static class ReadHandlers
 
         if (unmeasurable > 0)
         {
-            warnings.Add($"{unmeasurable} entity/entities inside scan window had unmeasurable GeometricExtents.");
+            var sample = string.Join(", ", unmeasurableEntities.Take(5).Select(u => $"{u.Handle}({u.EntityType}/{u.Layer})"));
+            warnings.Add($"FAIL-CLOSED: {unmeasurable} potentially-affecting entity/entities had unmeasurable GeometricExtents [{sample}]; placement writes blocked.");
         }
 
         return new ScanPlacementObstaclesResultDto
@@ -2271,6 +2460,7 @@ public static class ReadHandlers
             Complete = complete,
             TotalScannedEntities = totalScanned,
             UnmeasurableEntityCount = unmeasurable,
+            UnmeasurableEntities = unmeasurableEntities,
             ExpandedEnclosingBlocks = expandedBlocks,
             Obstacles = obstacles,
             Warnings = warnings

@@ -355,6 +355,7 @@ async fn placement_guard_rejects_unverified_tables_paperspace_and_collisions() {
                 label: Some("ps_table".into()),
                 table: Some(table_no_guard.clone()),
                 existing_table_handle: None,
+                relocating_handle: None,
                 table_update: None,
                 translate: None,
                 footprint_bounds: None,
@@ -402,6 +403,7 @@ async fn placement_guard_rejects_unverified_tables_paperspace_and_collisions() {
                 label: Some("room_table".into()),
                 table: Some(colliding_req.clone()),
                 existing_table_handle: None,
+                relocating_handle: None,
                 table_update: None,
                 translate: None,
                 footprint_bounds: None,
@@ -459,6 +461,7 @@ async fn placement_guard_rejects_unverified_tables_paperspace_and_collisions() {
                 label: Some("too_big".into()),
                 table: Some(table_no_guard.clone()),
                 existing_table_handle: None,
+                relocating_handle: None,
                 table_update: None,
                 translate: None,
                 footprint_bounds: None,
@@ -488,6 +491,7 @@ async fn placement_guard_rejects_unverified_tables_paperspace_and_collisions() {
                     label: Some("t1".into()),
                     table: Some(table_no_guard.clone()),
                     existing_table_handle: None,
+                    relocating_handle: None,
                     table_update: None,
                     translate: None,
                     footprint_bounds: None,
@@ -497,6 +501,7 @@ async fn placement_guard_rejects_unverified_tables_paperspace_and_collisions() {
                     label: Some("t2".into()),
                     table: Some(table_no_guard.clone()),
                     existing_table_handle: None,
+                    relocating_handle: None,
                     table_update: None,
                     translate: None,
                     footprint_bounds: None,
@@ -634,4 +639,290 @@ async fn placement_guard_rejects_unverified_tables_paperspace_and_collisions() {
         .await
         .expect_err("stale drawing_token must be rejected");
     assert_eq!(stale_err.code, ErrorCode::DrawingTokenMismatch);
+}
+
+#[tokio::test]
+async fn p0_and_p1_table_modify_guard_exclude_handles_unmeasurable_failclosed_and_layout_preview() {
+    let bridge = Arc::new(MockAutoCadBridge::new());
+    let svc = AutoCadMcpService::new(bridge.clone(), ValidationPolicy::default());
+
+    let zone = BoundingBox3D {
+        min: Point3D::xy(20000.0, 20000.0),
+        max: Point3D::xy(46000.0, 42000.0),
+    };
+    let safe_guard = PlacementGuardSpec {
+        approved_zone: zone,
+        clearance: 300.0,
+        owner_space: DrawingSpace::ModelSpace,
+        sheet_rotation_deg: 0.0,
+        paper_margin_mm: Some(3.0),
+        sheet_scale: Some(100.0),
+        exclude_handles: vec![],
+    };
+
+    // Create an obstacle line + a valid initial table
+    let obs_res = match svc
+        .create_lines(
+            None,
+            vec![project_schema::LineSpec {
+                start: Point3D::xy(21000.0, 38000.0),
+                end: Point3D::xy(44000.0, 38000.0),
+                layer: Some("A-WALL".into()),
+                color_index: None,
+            }],
+            false,
+            false,
+        )
+        .await
+        .unwrap()
+    {
+        DirectMutationOutcome::Executed { report } => report,
+        other => panic!("expected Executed, got {other:?}"),
+    };
+    let obs_handle = obs_res.created_handles[0].clone();
+
+    let tbl_res = match svc
+        .create_tables(
+            None,
+            vec![TableSpec {
+                position: Point3D::xy(21000.0, 24000.0),
+                title: Some("BẢNG THỐNG KÊ PHÒNG – Tầng 1 – Phương án 1".into()),
+                headers: vec!["Mã phòng".into(), "Diện tích (m²)".into()],
+                rows: vec![vec!["SP-01".into(), "15.00".into()]],
+                row_height: Some(300.0),
+                column_width: Some(1500.0),
+                column_widths: None,
+                column_alignments: None,
+                text_height: Some(150.0),
+                table_style: None,
+                layer: Some("A-ANNO".into()),
+                color_index: None,
+                placement_guard: Some(safe_guard.clone()),
+            }],
+            false,
+            false,
+        )
+        .await
+        .unwrap()
+    {
+        DirectMutationOutcome::Executed { report } => report,
+        other => panic!("expected Executed, got {other:?}"),
+    };
+    let tbl_handle = tbl_res.created_handles[0].clone();
+
+    // P0.1: Moving or updating a table WITHOUT placement_guard MUST be rejected!
+    let unguarded_move = svc
+        .modify_entities(
+            None,
+            vec![EntityModification {
+                handle: tbl_handle.clone(),
+                layer: None,
+                color_index: None,
+                translate: Some(Point3D::xy(500.0, 0.0)),
+                rotate_z_deg: None,
+                scale_factor: None,
+                pivot: None,
+                radius: None,
+                closed: None,
+                text_content: None,
+                move_vertices: None,
+                set_vertices: None,
+                table_update: None,
+                placement_guard: None,
+            }],
+            false,
+            false,
+        )
+        .await
+        .expect("validation rejects unguarded table move cleanly");
+    match unguarded_move {
+        DirectMutationOutcome::DryRun { plan } => {
+            assert!(!plan.validation.valid);
+            assert!(plan
+                .validation
+                .diagnostics
+                .iter()
+                .any(|d| d.code == ErrorCode::InvalidParameters && d.message.contains("P0.1")));
+        }
+        other => panic!("expected rejected DryRun plan for unguarded table move, got {other:?}"),
+    }
+
+    // P0.2: Arbitrary obstacle handle in exclude_handles MUST be rejected on BOTH plan_object_placement AND create_tables / modify_entities!
+    let bad_plan_err = svc
+        .plan_object_placement(
+            zone,
+            vec![PlacementTargetSpec {
+                label: Some("spoof_exclude".into()),
+                table: None,
+                existing_table_handle: Some(tbl_handle.clone()),
+                relocating_handle: None,
+                table_update: None,
+                translate: None,
+                footprint_bounds: None,
+                requested_position: None,
+            }],
+            Some(3.0),
+            Some(100.0),
+            Some(300.0),
+            0.0,
+            DrawingSpace::ModelSpace,
+            vec![obs_handle.clone()],
+        )
+        .await
+        .expect_err("P0.2 must reject unverified obstacle handle in exclude_handles");
+    assert_eq!(bad_plan_err.code, ErrorCode::InvalidParameters);
+
+    let mut spoof_guard = safe_guard.clone();
+    spoof_guard.exclude_handles = vec![obs_handle.clone()];
+    let bad_mod = svc
+        .modify_entities(
+            None,
+            vec![EntityModification {
+                handle: tbl_handle.clone(),
+                layer: None,
+                color_index: None,
+                translate: Some(Point3D::xy(200.0, 0.0)),
+                rotate_z_deg: None,
+                scale_factor: None,
+                pivot: None,
+                radius: None,
+                closed: None,
+                text_content: None,
+                move_vertices: None,
+                set_vertices: None,
+                table_update: None,
+                placement_guard: Some(spoof_guard),
+            }],
+            false,
+            false,
+        )
+        .await
+        .expect("validation rejects spoofed exclude_handles");
+    match bad_mod {
+        DirectMutationOutcome::DryRun { plan } => {
+            assert!(!plan.validation.valid);
+            assert!(plan
+                .validation
+                .diagnostics
+                .iter()
+                .any(|d| d.code == ErrorCode::InvalidParameters && d.message.contains("P0.2")));
+        }
+        other => panic!("expected rejected DryRun for P0.2 spoofed exclude_handles, got {other:?}"),
+    }
+
+    // P1: Architect candidate_zones side-by-side preview (in-sheet zone vs dedicated schedule sheet)
+    let dedicated_zone = BoundingBox3D {
+        min: Point3D::xy(60000.0, 20000.0),
+        max: Point3D::xy(86000.0, 42000.0),
+    };
+    let p1_preview = svc
+        .plan_object_placement_with_layout(
+            zone,
+            vec![PlacementTargetSpec {
+                label: Some("floor1_sched".into()),
+                table: None,
+                existing_table_handle: Some(tbl_handle.clone()),
+                relocating_handle: None,
+                table_update: None,
+                translate: None,
+                footprint_bounds: None,
+                requested_position: None,
+            }],
+            Some(3.0),
+            Some(100.0),
+            Some(300.0),
+            0.0,
+            DrawingSpace::ModelSpace,
+            vec![tbl_handle.clone()],
+            Some("Tầng 1".into()),
+            Some("Phương án 1".into()),
+            vec![
+                recognition::NamedPlacementZone {
+                    zone_id: "in_sheet".into(),
+                    label: "Trong tờ hiện tại".into(),
+                    bounds: zone,
+                    is_dedicated_sheet: false,
+                },
+                recognition::NamedPlacementZone {
+                    zone_id: "dedicated_sheet".into(),
+                    label: "Tờ thống kê riêng".into(),
+                    bounds: dedicated_zone,
+                    is_dedicated_sheet: true,
+                },
+            ],
+            Some("dedicated_sheet".into()),
+        )
+        .await
+        .expect("P1 multi-zone preview succeeds");
+    assert_eq!(p1_preview.candidate_zone_previews.len(), 2);
+    assert_eq!(
+        p1_preview.selected_zone_id.as_deref(),
+        Some("dedicated_sheet")
+    );
+    assert!(p1_preview.candidate_zone_previews[1].feasible);
+    assert_eq!(
+        p1_preview.candidate_zone_previews[1]
+            .architectural_evaluation
+            .plan_association
+            .status,
+        "dedicated_schedule_sheet"
+    );
+
+    // P0.3: Inject a visible entity with unmeasurable bounds -> MUST fail closed (complete=false)
+    //       in BOTH plan_object_placement AND create_tables!
+    bridge.inject_unmeasurable_entity("E999", "A-OLE");
+    let unm_preview = svc
+        .plan_object_placement(
+            zone,
+            vec![PlacementTargetSpec {
+                label: Some("blocked_by_unmeasurable".into()),
+                table: None,
+                existing_table_handle: Some(tbl_handle.clone()),
+                relocating_handle: None,
+                table_update: None,
+                translate: None,
+                footprint_bounds: None,
+                requested_position: None,
+            }],
+            Some(3.0),
+            Some(100.0),
+            Some(300.0),
+            0.0,
+            DrawingSpace::ModelSpace,
+            vec![],
+        )
+        .await
+        .expect("preview returns fail-closed INCOMPLETE_SCAN");
+    assert!(!unm_preview.obstacle_scan_complete);
+    assert_eq!(unm_preview.unmeasurable_entity_count, 1);
+    assert_eq!(
+        unm_preview.items[0].rejection_code.as_deref(),
+        Some("INCOMPLETE_SCAN")
+    );
+    assert!(unm_preview.items[0].proposed_position.is_none());
+
+    let unm_write_err = svc
+        .create_tables(
+            None,
+            vec![TableSpec {
+                position: Point3D::xy(26000.0, 26000.0),
+                title: Some("SHOULD BLOCK".into()),
+                headers: vec!["A".into()],
+                rows: vec![vec!["1".into()]],
+                row_height: Some(300.0),
+                column_width: Some(1200.0),
+                column_widths: None,
+                column_alignments: None,
+                text_height: Some(150.0),
+                table_style: None,
+                layer: Some("0".into()),
+                color_index: None,
+                placement_guard: Some(safe_guard),
+            }],
+            false,
+            false,
+        )
+        .await
+        .expect_err("P0.3 must block write when unmeasurable potentially-affecting entity exists");
+    assert_eq!(unm_write_err.code, ErrorCode::PlacementCollision);
 }

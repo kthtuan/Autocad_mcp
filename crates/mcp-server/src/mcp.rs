@@ -439,9 +439,21 @@ pub struct PlanObjectPlacementArgs {
     /// Target owner space (defaults to ModelSpace; PaperSpace returns UNSUPPORTED_SPACE rather than falling back).
     #[serde(default)]
     pub owner_space: project_schema::DrawingSpace,
-    /// Optional extra handles to exclude from obstacles (ONLY verified objects being relocated).
+    /// Optional extra handles to exclude from obstacles (ONLY verified objects declared as relocating in `items`).
     #[serde(default)]
     pub exclude_handles: Vec<String>,
+    /// Optional target floor label (e.g. `"Tầng 1"`) for plan-to-schedule association; auto-inferred from table title when omitted.
+    #[serde(default)]
+    pub target_floor: Option<String>,
+    /// Optional target option label (e.g. `"Phương án 1"`) for plan-to-schedule association.
+    #[serde(default)]
+    pub target_option: Option<String>,
+    /// Optional architect-selectable candidate placement zones (in-sheet pockets and/or a dedicated schedule sheet) for side-by-side preview.
+    #[serde(default)]
+    pub candidate_zones: Vec<recognition::NamedPlacementZone>,
+    /// Optional zone_id chosen by the architect from `candidate_zones` to bind `recommended_placement_guard`.
+    #[serde(default)]
+    pub preferred_zone_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1131,14 +1143,14 @@ impl AutoCadMcpServer {
 
     #[tool(
         name = "plan_object_placement",
-        description = "Read-only preview-first empty-zone & collision planner for CAD tables, existing table relocations, TEXT, MTEXT, DIM, symbols/blocks, and annotations. Measures real post-GenerateLayout table extents in an aborted transaction, scans complete sheet obstacles (protecting logos/titleblocks/grids/DIMs), checks clearance, reserves batch slots, and returns exact collisions or nearest safe location (or NO_SAFE_TABLE_LOCATION) without mutating the DWG."
+        description = "Read-only preview-first empty-zone, collision, and architectural sheet layout planner for CAD tables, existing table relocations, TEXT, MTEXT, DIM, symbols/blocks, and annotations. Enforces strict verified exclude_handles, fails closed on unmeasurable entities, recognizes floor plans/titles/scales on the sheet, prioritizes proximity to the matching floor plan, evaluates alignment/whitespace/reading order/text scale/balance, recommends a dedicated schedule sheet when needed, and previews architect-selectable candidate_zones without mutating the DWG."
     )]
     async fn plan_object_placement(
         &self,
         Parameters(args): Parameters<PlanObjectPlacementArgs>,
     ) -> Result<Json<crate::service::PlanObjectPlacementResult>, ErrorData> {
         self.service
-            .plan_object_placement(
+            .plan_object_placement_with_layout(
                 args.approved_zone,
                 args.items,
                 args.paper_margin_mm,
@@ -1147,6 +1159,10 @@ impl AutoCadMcpServer {
                 args.sheet_rotation_deg,
                 args.owner_space,
                 args.exclude_handles,
+                args.target_floor,
+                args.target_option,
+                args.candidate_zones,
+                args.preferred_zone_id,
             )
             .await
             .map(Json)
