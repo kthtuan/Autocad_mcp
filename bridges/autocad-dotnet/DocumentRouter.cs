@@ -62,6 +62,8 @@ public sealed class EntitySnapshot
     public bool TableTitleMerged { get; init; }
     public List<double>? TableRowHeights { get; init; }
     public List<double>? TableColWidths { get; init; }
+    public double? TableHorzCellMargin { get; init; }
+    public double? TableVertCellMargin { get; init; }
     public List<List<TableCellSnapshot>>? TableCells { get; init; }
 }
 

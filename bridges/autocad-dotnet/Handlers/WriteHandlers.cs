@@ -1253,6 +1253,22 @@ public static class WriteHandlers
                     table.Columns[c].Width = w;
                 }
 
+                // Set clean horizontal & vertical cell margins proportional to text height (prevents text touching grid borders on mm drawings with inch-default TableStyle)
+                try
+                {
+                    double hCellMargin = Math.Max(textHeight * 0.55, 50.0);
+                    double vCellMargin = Math.Max(textHeight * 0.25, 22.0);
+                    for (int r = 0; r < totalRows; r++)
+                    {
+                        for (int c = 0; c < totalCols; c++)
+                        {
+                            table.Cells[r, c].Borders.Horizontal.Margin = hCellMargin;
+                            table.Cells[r, c].Borders.Vertical.Margin = vCellMargin;
+                        }
+                    }
+                }
+                catch { }
+
                 int rowOffset = 0;
                 if (hasTitle)
                 {
@@ -2139,6 +2155,18 @@ public static class WriteHandlers
             cells.Add(rowList);
         }
 
+        double? origHCellMargin = null;
+        double? origVCellMargin = null;
+        if (nr > 0 && nc > 0)
+        {
+            try
+            {
+                origHCellMargin = tb.Cells[0, 0].Borders.Horizontal.Margin;
+                origVCellMargin = tb.Cells[0, 0].Borders.Vertical.Margin;
+            }
+            catch { }
+        }
+
         return new EntitySnapshot
         {
             Handle = tb.Handle.ToString(),
@@ -2152,6 +2180,8 @@ public static class WriteHandlers
             TableTitleMerged = titleMerged,
             TableRowHeights = rowHeights,
             TableColWidths = colWidths,
+            TableHorzCellMargin = origHCellMargin,
+            TableVertCellMargin = origVCellMargin,
             TableCells = cells
         };
     }
@@ -2212,6 +2242,23 @@ public static class WriteHandlers
                 {
                     if (snap.TableStyleId.HasValue && !snap.TableStyleId.Value.IsNull && !snap.TableStyleId.Value.IsErased)
                         tb.TableStyle = snap.TableStyleId.Value;
+                    if (snap.TableHorzCellMargin.HasValue || snap.TableVertCellMargin.HasValue)
+                    {
+                        try
+                        {
+                            for (int r = 0; r < tb.Rows.Count; r++)
+                            {
+                                for (int c = 0; c < tb.Columns.Count; c++)
+                                {
+                                    if (snap.TableHorzCellMargin.HasValue)
+                                        tb.Cells[r, c].Borders.Horizontal.Margin = snap.TableHorzCellMargin.Value;
+                                    if (snap.TableVertCellMargin.HasValue)
+                                        tb.Cells[r, c].Borders.Vertical.Margin = snap.TableVertCellMargin.Value;
+                                }
+                            }
+                        }
+                        catch { }
+                    }
                     if (snap.TableNumRows > 0 && snap.TableNumCols > 0)
                     {
                         if (tb.Rows.Count > 0 && tb.Columns.Count > 1)
