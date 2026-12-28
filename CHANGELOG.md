@@ -3,6 +3,25 @@
 All notable changes to `MCP_AutoCAD` will be documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [0.3.0-alpha.9] - 2026-12-29
+
+### Fixed & Added (P0 6-Issue Review Fixes, P1 7-Stage Full-Dossier Search, P2 7-Field Skill Reasoning, P3 `L05–L12` Rough Suite & P4 3-Mode + Sealed `Corpus-D` Evaluation — 41 MCP Tools)
+- **P0 — Stable Target Identity, Opening Taxonomy, Schedule Integrity & Native `MLeader` Callouts (`crates/project-schema`, `crates/recognition`, `crates/mcp-server`, `bridges/autocad-dotnet`, `scripts/export_takeoff_excel.py`):**
+  - Added deterministic `StableTargetId` (`drawing_id`, `drawing_revision`, `entity_handle`, `block_instance_path`, optional `boundary_hash`, `display_ref`) across recognized entities; `plan_drawing_completion` strictly requires `approved_targets[]` and rejects bare `OP-xx`/`SP-xx` ephemeral keys (`INVALID_PARAMETERS`) or stale revisions/hashes (`DRAWING_TOKEN_MISMATCH`).
+  - Enforced original `project_mark`-only output in both AutoCAD `"BẢNG THỐNG KÊ CỬA"` (`autocad_tables[]`) and Excel `Cua` sheet (`"Chưa có mã (chờ KTS)"` when untagged; `0` ephemeral `OP-xx` codes in Column 0).
+  - Separated `OpeningRole` into `door`, `glazing_partition`, `window`, and `rough_opening_candidate`, parking non-opening voids in `rejected_false_gaps[]`; recovered mis-layered opening blocks (`KX- NET TUONG`/`0` inserts with `CUA DI` children) and alphanumeric tags on `KICHTHUOC` (`WS1`).
+  - Added room-polygon containment verification (`rect_inside_space_polygon`) in `plan_drawing_completion` and native AutoCAD **`MLeader`** tool **#40 `create_mleaders`** (with `SetDogleg`, `text_anchor_side`, vertical `GeometricExtents` auto-centering, `placement_guard` on landing text box, idempotency, reopen verification, and exact rollback).
+  - Reconciled real origin of `CD-01…CD-04` across `Corpus-A`, `Corpus-B`, `Corpus-C`, and `Corpus-D` via `door_schedule_origin_audit`, confirming `CD-01…CD-04` was an illustrative spec example not present in any of the 4 real architectural projects.
+- **P1 — 7-Stage Full-Dossier Search Tool #41 (`search_project_dossier`, `crates/recognition/src/dossier.rs`, `bridges/autocad-dotnet/Handlers/ReadHandlers.cs`):**
+  - Scans all sheets/frames in the active DWG plus optional read-only sibling `.dwg` files (`ReadDwgFile` side-database, preserving source SHA-256 unchanged) in strict 7-stage order: (1) Current entity → (2) Same-plan peers → (3) Other floors same project → (4) Door schedule tables (`AcDbTable` + exploded `LINE+TEXT`) → (5) Door construction details → (6) Elevations & sections → (7) General project notes & conventions. Concludes `UNKNOWN` only after all 7 stages are audited.
+- **P2 — Co-Developed `Skill_autocad` Structured 7-Field Reasoning (Draft PR #1, `9393645`, `37/37` tests, exact `6` read-only tools):**
+  - Added `full_dossier_search` and `structured_reasoning` guide topics, mandatory 7-stage `dossier_search_audit` gate blocking premature `UNKNOWN`, and mandatory 7-field `structured_reasoning` schema (`observed_data`, `supporting_evidence`, `contradicting_evidence`, `competing_interpretations`, `next_info_to_search`, `conclusion_and_confidence`, `implementation_conditions`).
+- **P3 — Extended Rough-Plan Suite (`L05–L12`, Live AutoCAD 2026):**
+  - Added single-line schematic wall detection (`L05`, `thickness_mm = null`, `HeuristicEstimate`), exploded `LINE+ARC` swing-door detection (`L06`/`L12`), oblique wall face pairing & 42 mm RDP polygon simplification (`L07`), curved `ARC`/bulge wall room tracing (`L08`), empty townhouse abstention (`L09`), exploded geometry furniture/sanitary detection (`L10`), missing-info abstention (`L11`), and multi-sheet 7-stage dossier recovery (`L12`).
+- **P4 — Independent 3-Mode Evaluation (`Corpus-C` 70% Masked & Sealed Zero-Shot Holdout `Corpus-D`):**
+  - Evaluated `AI + MCP` vs `AI + MCP + Skill` vs `AI + MCP + Skill + Full Dossier` on frozen binaries (`4826228` / `9393645`) over live AutoCAD 2026 (`25.1.0.0`, `84/84` Rust tests, `37/37` Skill tests, `0` privacy leaks to Skill).
+  - Logged 4 honest zero-shot findings discovered on untouched sealed `Corpus-D` for `v0.3.0-alpha.10` (`DRAWING LIST` exclusion in `dossier.rs`, TCVN3/attributed door-detail extraction, `HIDDEN`/`DASHED` non-wall linetype filtering, and overlay-layer `X`-void + face-mounted sliding-door clear-opening width measurement).
+
 ## [0.3.0-alpha.8] - 2026-12-28
 
 ### Fixed & Added (Parallel `Skill_autocad` Co-Development, L01–L04 Architectural Intelligence, Bare `.dxf` `capture_view` & Idempotent `plan_drawing_completion` — 39 MCP Tools)

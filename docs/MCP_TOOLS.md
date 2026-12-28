@@ -1,6 +1,6 @@
 # MCP_AutoCAD v0.3.0-alpha — Tool API Reference
 
-All 38 tools are exposed by `autocad-mcp-server` over MCP `stdio` with strongly typed `schemars` JSON Schemas and structured error payloads (`ErrorCode`, `message`, optional `handle` and `layer`).
+All 41 tools are exposed by `autocad-mcp-server` over MCP `stdio` with strongly typed `schemars` JSON Schemas and structured error payloads (`ErrorCode`, `message`, optional `handle` and `layer`).
 
 ---
 
@@ -195,7 +195,7 @@ Every direct mutation tool internally runs the full `Inspect -> Validate -> Plan
 
 ---
 
-## F. Architectural Recognition, Verified Placement, Guarded Completion & Native AutoCAD Tables (`v0.3.0-alpha`) (4)
+## F. Architectural Recognition, Verified Placement, Guarded Completion, Full-Dossier Search & Native AutoCAD Tables (`v0.3.0-alpha`) (6)
 
 ### 36. `plan_object_placement`
 - **Read-only, preview-first empty-zone, collision, and architectural sheet layout planner** for `AcDbTable` (new or existing handle relocation), `TEXT`, `MTEXT`, `DIM`, symbols/blocks, and annotations inside an explicitly authorized rectangular zone (`approved_zone`, `owner_space`, `paper_margin_mm?`, `sheet_scale?`, `clearance?`, `sheet_rotation_deg?`, `exclude_handles?`, `target_floor?`, `target_option?`, `candidate_zones?`, `preferred_zone_id?`, `items[]`).
@@ -218,16 +218,39 @@ Every direct mutation tool internally runs the full `Inspect -> Validate -> Plan
 
 ### 38. `recognize_architectural_plan`
 - Read-only scoped architectural recognition & quantity takeoff engine (`window?`, `layers?`, `floor_label?`, `option_label?`, `blind_mode?`, `strip_block_names?`, `subdivide_open_plan_by_columns?`, `max_entities?`, `max_block_depth?`).
-- Detects walls, columns, doors/windows, fixtures/equipment (including anonymous blocks, nested blocks, and exploded polylines), room boundaries, Pass B blind nameless-room function inference (with explicit abstention `"chua_xac_dinh"` when evidence is insufficient), `needs_confirmation[]`, and `AcDbTable`-ready `autocad_tables[]` payloads without mutating the DWG.
+- Detects walls (double-line cut walls and single-line schematic walls `L05` with `thickness_mm = null` / `HeuristicEstimate`), columns, doors/windows/glazing partitions, fixtures/equipment (anonymous blocks, nested blocks, exploded polylines, and exploded `LINE+ARC` swing doors / furniture clusters), room boundaries (including oblique walls `L07` and curved `ARC`/bulge walls `L08`), Pass B blind nameless-room function inference (with explicit abstention `"chua_xac_dinh"`), `needs_confirmation[]`, and `AcDbTable`-ready `autocad_tables[]` payloads without mutating the DWG.
+- **P0 (`v0.3.0-alpha.9`) Identity, Role Taxonomy & Schedule Integrity:**
+  - Every recognized opening, space, and wall carries a deterministic `StableTargetId` (`drawing_id`, `drawing_revision`, `entity_handle`, `block_instance_path`, `boundary_hash?`, `display_ref`); ephemeral indices (`OP-xx`, `SP-xx`) are presentation-only and never valid as sole edit-approval keys.
+  - Strictly separates `OpeningRole` into `door`, `glazing_partition`, `window`, and `rough_opening_candidate`, quarantining non-opening voids (stair clearances, furniture bays, chases) in `rejected_false_gaps[]`.
+  - Recovers mis-layered door/window blocks whose outer insert sits on wall/`0` layers while child entities lie on door layers, and recovers alphanumeric door/window tags placed on dimension layers (`KICHTHUOC`).
+  - Door schedules (`autocad_tables[]` and Excel `Cua` sheet) emit verified original `project_mark` ONLY (or `"Chưa có mã (chờ KTS)"`), never ephemeral `OP-xx` IDs.
 - **L01–L04 Architectural Intelligence Extensions (excludes `KTS_REVIEW*` diagnostic overlay layers):**
-  - **L01 Rough Linework:** `micro_gaps[]` (collinear `0.05..35 mm` breaks with opposite-face continuity check & competing interpretations), paired-break rough opening candidates (`is_rough_candidate = true`, `mark_status = "unknown_width_only"`, never inventing door codes from width), `unclassified_strokes[]` (isolated free-end strokes `>= 300 mm`), 1D stroke raster-hole removal + exact orthogonal wall-face snapping, and mutually exclusive `virtual_closure_scenarios[]` (`approved_for_boq = false`).
-  - **L02 Door & Glazing Reconciliation:** `door_tags[]` + `door_reconciliation` (short VNI prefix decoding `Ñ* -> Đ*`, preserving `D` vs `Đ`, `VK*`, `WS*`, `W*`, `CĐ*`, `CS*`, `CL*`, `Dw`, `WvH`, separating `project_mark` from `OP-xx` instance ID, flagging missing/orphan/duplicate/width-conflict marks, and cross-checking schedule `AcDbTable`s).
-  - **L03 Room Label Audit:** Strips standalone door marks and floor-level lines from `existing_name` and surfaces `room_label_audit` (`labeled_and_consistent_ids`, `inferred_without_label_ids`, `merged_or_conflicting_ids`, `undetermined_space_ids`).
+  - **L01 Rough Linework:** `micro_gaps[]` (collinear `0.05..35 mm` breaks with opposite-face continuity check & competing interpretations), paired-break rough opening candidates (`is_rough_candidate = true`, `mark_status = "unknown_width_only"`, never inventing door codes from width), `unclassified_strokes[]` (isolated free-end strokes `>= 300 mm`), 1D stroke raster-hole removal + exact orthogonal/oblique wall-face snapping, and mutually exclusive `virtual_closure_scenarios[]` (`approved_for_boq = false`).
+  - **L02 Door & Glazing Reconciliation:** `door_tags[]` + `door_reconciliation` (short VNI prefix decoding `Ñ* -> Đ*`, preserving `D` vs `Đ`, `VK*`, `WS*`, `W*`, `CĐ*`, `CS*`, `CL*`, `S*`, `Dw`, `WvH`, separating `project_mark` from `OP-xx` instance ID, flagging missing/orphan/duplicate/width-conflict marks, and cross-checking schedule `AcDbTable`s).
+  - **L03 Room Label Audit:** Strips standalone door marks and floor-level lines from `existing_name`, detects `X`-crossed double-height voids (`THÔNG TẦNG`), and surfaces `room_label_audit` (`labeled_and_consistent_ids`, `inferred_without_label_ids`, `merged_or_conflicting_ids`, `undetermined_space_ids`).
   - **L04 Floor Level & Datum Audit:** `floor_levels[]` + `floor_level_audit` distinguishing `finished_floor` (`NT`/`FFL`), `structural_slab` (`KC`/`SSL`), and `unspecified_surface`, strictly guaranteeing `entity_z_used_as_floor_level = false`.
 
 ### 39. `plan_drawing_completion`
-- **Read-only, preview-first, idempotent architectural completion planner** (`approved_zone`, `window?`, `floor_label?`, `option_label?`, `include_review_overlay?`, `approved_room_labels?`, `approved_door_marks?`, `approved_floor_levels?`, `text_height_mm?`, `paper_margin_mm?`, `sheet_scale?`).
-- Proposes virtual closure review lines (`KTS_REVIEW_VIRTUAL_CLOSURE`), diagnostic check markers (`KTS_REVIEW_CHECK_MARKERS`), and explicitly architect-approved room labels (`KTS_COMPLETED_ROOM_LABELS`), door marks (`KTS_COMPLETED_DOOR_TAGS`), and floor-level notes (`KTS_COMPLETED_LEVELS`) with conservative Vietnamese `DBText` bounds, concentric target-centered neighborhood placement (`±1.8 m -> ±4.2 m -> ±7.5 m`), `recommended_placement_guard`, and 1-to-1 existing-annotation deduplication (`idempotent_no_new_items = true` on re-runs). Never fabricates unapproved marks or floor levels.
+- **Read-only, preview-first, idempotent architectural completion planner** (`approved_zone`, `window?`, `floor_label?`, `option_label?`, `include_review_overlay?`, **`approved_targets[]`** [mandatory `StableTargetId`], `text_height_mm?`, `paper_margin_mm?`, `sheet_scale?`, `subdivide_open_plan_by_columns?`).
+- Rejects legacy bare `OP-xx`/`SP-xx` maps (`approved_room_labels`, `approved_door_marks`, `approved_floor_levels`) with `INVALID_PARAMETERS` and rejects stale `drawing_revision` / mismatched `boundary_hash` with `DRAWING_TOKEN_MISMATCH`.
+- Checks room-polygon containment (`rect_inside_space_polygon`) before placing room labels; when a compact room cannot safely fit the label inside its true polygon, automatically switches to a native AutoCAD **`MLeader` callout** (`proposed_mleaders[]`) whose arrow targets the room interior and whose external landing text box is verified via `placement_guard`.
+- Enforces 1-to-1 idempotency (`idempotent_no_new_items = true` on re-runs, covering both `DBText` and `MLeader`) and never fabricates unapproved marks or floor levels.
+
+### 40. `create_mleaders`
+- Transactional creation of 1..=500 genuine native AutoCAD `MLeader` callouts (`arrow_point`, `landing_point`, `text_position`, `text_anchor_side?`, `content`, `text_height`, `arrow_size?`, `dogleg_length?`, `text_style?`, `mleader_style?`, `layer?`, `color_index?`, `placement_guard?`).
+- Explicitly sets dogleg direction (`SetDogleg`) and auto-centers `MText` vertically via `GeometricExtents`, enforces `placement_guard` on the landing text box inside the transaction, verifies via `inspect_entities` (`entity_type = "m_leader"`), and supports exact `rollback_operations`.
+
+### 41. `search_project_dossier`
+- **Read-only 7-stage full-dossier search engine** (`active_window?`, `target_floor?`, `option_label?`, `include_active_drawing?`, `reference_dwg_paths?`, `requested_mark_prefixes?`, `max_items_per_drawing?`).
+- Searches the active multi-sheet DWG plus optional read-only sibling `.dwg` files (via side-database `ReadDwgFile` without modifying any reference file) in strict architectural order:
+  1. **Stage 1:** Current entity (`current_entity`)
+  2. **Stage 2:** Similar entities on the same floor plan (`same_plan_peers`)
+  3. **Stage 3:** Other floors of the same project (`other_floors_same_project`)
+  4. **Stage 4:** Door schedule tables — both native `AcDbTable` and exploded `LINE + TEXT` schedules (`door_schedule_tables`)
+  5. **Stage 5:** Door construction detail sheets (`door_details`)
+  6. **Stage 6:** Elevations & sections (`elevations_and_sections`)
+  7. **Stage 7:** General project notes & conventions (`general_notes_and_conventions`)
+- Returns per-stage audit status (`hit` | `searched_no_hit` | `no_sheet_available_in_dossier`), recovered door marks/dimensions/levels/conventions with full provenance (`source_drawing`, `source_sheet`, `source_handles`, `stage_found`), `door_schedule_origin_audit` (verifying whether requested mark prefixes such as `CD-` truly exist in the project dossier), and per-claim `dossier_resolutions[]` (`verified_from_dossier` | `candidate_requires_confirmation` | `conflict_needs_architect` | `unknown_after_7_stage_search`). Concludes `UNKNOWN` only after all 7 stages are audited.
 
 ---
 

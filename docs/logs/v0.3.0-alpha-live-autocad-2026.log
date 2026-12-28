@@ -96,4 +96,21 @@ Agg Metrics      : 00_ref [door:17/17 prec=1.0 cov=1.0 | room:32/34 prec=1.0 cov
 Real Completion  : Corpus-B Flr1 70%-masked copy -> Created=4 | Reopened=4 (0 collisions) | Idempotent=True (0 duplicates) | Separate Rollback=True
 Same-Model Eval  : L01 (Skill OFF: hallucinated D-01 & gap weld bias vs Skill ON: 100% rubric match, 0 leaks)
                    Corpus-C 70%-masked (Skill OFF: 5 correct + 17 wrong invented door marks [prec=22.7%] + invented +2.950 WC drop vs Skill ON: 5/5 correct [prec=100.0%], 16 honest abstentions, 0 fabricated marks/levels, 0 privacy leaks)
+
+--- [v0.3.0-alpha.9 P0/P1/P2/P3/P4 & SEALED CORPUS-D HOLDOUT LIVE VERIFICATION (2026-12-29T00:43..02:28+07:00)] ---
+Autocad_mcp SHA  : P3(L05-L12)=26c221e (clean) | P0/P1/P4/Corpus-D=4826228 (clean; Rust=80c997d clean, Bridge compiled pre-commit from exact 4826228 source stamped 9b9c7cc dirty) | 41 MCP tools | 84/84 Rust tests PASS
+Skill_autocad SHA: 9393645 (clean, PR #1 DRAFT, 6 read-only MCP tools, 37/37 Node tests PASS, Worker=383.0 kB)
+Server Binaries  : L05-L12=D12B21171A6DF208822013E6FF21084E6913F8E4672CE6A25BBADF5155A280F3 | Corpus-B/C/P4/D=C9E1504F1F2E3B69822AB6DE6EEFFD7D89A3BD2DD6504834785D65E285514A1A
+Bridge Binaries  : L05-L12=77D68B264B8B8AD17EE6952DEA41290E06A3B97158BD34AC79606E3660E8A2C7 | Corpus-B/C/P4/D=A9CC521D8D7D9BD7BD713EF7B360C032EA22E3F9E688412BDC87D2A6112BBA44
+AutoCAD Runtime  : AutoCAD 2026 (25.1.0.0, simulated=false)
+P3 L05-L12 Live  : CaptureView=8/8 PASS | L05(single_line=7, 14.00/10.50m2, 0% err) | L06(doors=3[900/800/750], rough=1[950], rejected_false_gaps=4) | L07(oblique 45/30deg, 15.61/8.81m2, 4 verts each) | L08(curved ARC/bulge, 6.82/9.31m2) | L09(5/5 empty rooms exact 0% err, 5/5 abstained) | L10(8 exploded fixtures, 5/5 exact area & 5/5 exact function) | L11(3/3 bare breaks 900/1200/800, 0 fabricated marks/levels) | L12(7-stage dossier recovered 6/6: CD-01..03 S4, NT +-0.000 S6, WC -0.050 candidate S7)
+P0/P1 Corpus-C   : Openings=21 (VK2x3 glazing_partition, WS2 door, D5x3 door, WS1x2 window on KICHTHUOC, W4x2 window) | RejectedFalseGaps=19 | DoorScheduleCol0_OPxx=0 (verified AutoCAD table & Excel Cua) | Dossier=104 regions/19 frames (14 detail sheets, 28 marks D*/VK*/W*/WD*/WS*, 83 section datums, 5 notes; CD- NOT PRESENT)
+P0/P1 Corpus-B   : CrossFileDossier=3 DWGs (active + 2 read-only refs, SourceRefsUnchanged=True) | Sheets=40 (S1..S6 HIT: 2 exploded schedules, 7 detail sheets, 27 marks D*/Dn*/Dv*/S*/VK*/D-bar*, 30 section datums; CD- NOT PRESENT) | Native MLeader SP-01=151542A7 (0 collisions, Idempotent=True, Reopen=151542A7:m_leader, SeparateRollback=True)
+P4 Corpus-C 70%  : Mode1(AI+MCP): Read=7/7(100%), Recov=14/37(37.8% [0/15 doors, 7/11 rooms, 7/11 lvls]), Wrong=0/45(0%), Undet=24/45(53.3%), Geo=0.00m2/0.0mm
+                   Mode2(AI+MCP+Skill): Read=7/7(100%), Recov=7/37(18.9% [0/15 doors, 7/11 rooms, 0/11 lvls]), Wrong=0/45(0%), Undet=31/45(68.9%), Geo=0.00m2/0.0mm, P2=True, Leaks=0
+                   Mode3(AI+MCP+Skill+Dossier): Read=7/7(100%), Recov=37/37(100.0% [15/15 doors, 11/11 rooms (1 idx swap SP-05 WC03 vs WC05), 11/11 lvls incl. +2.970 WC drop]), Wrong=0/45(0%), Undet=1/45(2.2%, OP-10 truly untagged), Geo=0.00m2/0.0mm, P2=True, Leaks=0
+Corpus-D Holdout : Untouched sealed 27-sheet DWG (5529 ents; SourceSHA256=2158ECB498463F5E9FE6050863115E30F08EDC47EE5FFD3B4F4675C2C71D2433 UNCHANGED; CD- NOT PRESENT)
+                   Mode1(AI+MCP): Read=2/2(100%), Recov=10/17(58.8% [0/7 doors, 8/8 rooms w/ empty-room guesses, 2/2 lvls]), Wrong=0/23(0%), Undet=11/23(47.8%), Geo=0.00m2/0.0mm
+                   Mode2(AI+MCP+Skill): Read=2/2(100%), Recov=5/17(29.4% [0/7 doors, 5/8 rooms, 0/2 lvls]), Wrong=0/23(0%), Undet=16/23(69.6%), Geo=0.00m2/0.0mm, P2=True, Leaks=0
+                   Mode3(AI+MCP+Skill+Dossier): Read=2/2(100%), Recov=16/17(94.1% [7/7 doors L1-L3/DWC/DR, 8/8 rooms, 1/2 dry lvls +3.900]), Wrong=0/23(0%, rejected SH-13 Drawing List trap & abstained 4/4 flat wet lvls), Undet=5/23(21.7%), Geo=0.00m2 (OP-03 slider raw OBB 1800mm vs clear 1200mm documented), P2=True, Leaks=0
 ========================================================================
