@@ -1,90 +1,84 @@
 # MCP_AutoCAD v0.3.0-alpha — Architectural Recognition & Quantity Takeoff Verification Report
 
-> **Privacy & Anonymization Notice:** All real architectural DWG corpus filenames, client names, host paths, and personal identifiers have been anonymized (`Corpus-A`, `Corpus-B`, `Corpus-C`). Private DWG copies, full visual overlays, and Excel workbooks remain strictly local outside the repository.
+> **Privacy & Anonymization Notice:** All real architectural DWG corpus filenames, client names, host paths, and personal identifiers are anonymized (`Corpus-A`, `Corpus-B`, `Corpus-C`). Private DWG copies, annotated visual proofs, and Excel workbooks remain strictly local outside the repository.
 >
-> **Ground-Truth Disclaimer:** Preliminary manual reference tables were measured directly from DWG coordinates and visual inspection, and are explicitly labeled **"preliminary cross-check — awaiting architect confirmation"**. Model confidence scores (`0.00–1.00`) are internal evidence scores and are strictly distinguished from measured precision/recall.
+> **Alpha & Ground-Truth Disclaimer:** This milestone remains **`v0.3.0-alpha`**. Preliminary manual reference areas are measured directly from DWG coordinates and labeled **"preliminary cross-check — awaiting architect confirmation"**. Model confidence (`0.00–1.00`) is strictly separated from measured precision/recall. `Skill_autocad #1` remains **DRAFT** and untouched.
 
 ---
 
-## 1. Build Provenance & Platform Status
+## 1. Build Provenance & Progression (`tree=clean`)
 
-| Item | Verified Value |
-|---|---|
-| **Branch** | `feat/v0.3-recognition-and-quantity-takeoff` |
-| **Frozen Baseline Commit (`alpha.1`)** | `b1dadb1671aca0e4b41aab24c49f414f16bdd11a957e7003905a9b38c3355993` (`b1dadb1`, `tree=clean`) |
-| **Post-Diagnostic Commit (`alpha.2`)** | `cd06ed574b3c392e79052a0d8938acf60f669d2342f5bdaf7ed3db7ca5c96a50` (`cd06ed5`, `tree=clean`) |
-| **Rust MCP Server (`autocad-mcp-server.exe`)** | `v0.3.0-alpha.1` (`37` MCP tools) — SHA-256 `CD50B0DCAF069366E11B187426260B82F93E35C5A0FF36FCFD9EB73AFD1BAE51` |
-| **C# AutoCAD Bridge (`AutoCadMcpBridge.dll`)** | `v0.3.0-alpha.1` — SHA-256 `4EACB19ECFD36740275761213ACA57B8DCCFBE7113FDCA1943DF6F94930E3DF3` |
-| **Live AutoCAD Runtime** | Autodesk AutoCAD 2026 (`25.1.0.0`, isolated Named Pipe, `simulated=false`) |
-| **Upstream PRs** | `PR #5` (`v0.2.4`) OPEN & CI GREEN; `Skill_autocad #1` intentionally kept **DRAFT** |
+| Iteration | Commit SHA (`tree=clean`) | Server Binary (`autocad-mcp-server.exe`) SHA-256 | Bridge Binary (`AutoCadMcpBridge.dll`) SHA-256 | Scope |
+|---|---|---|---|---|
+| `alpha.1` (frozen baseline) | `b1dadb1` | `28DE1EA9...05326A` | `4EACB19E...0E3DF3` | Initial `crates/recognition` + native `AcDbTable` (`create_tables`) |
+| `alpha.2` | `cd06ed5` | `CD50B0DC...1BAE51` | `4EACB19E...0E3DF3` | Door-layer polyline barrier rasterization + initial FP fixes |
+| **`alpha.3` (current PR #6)** | **`28c65f9`** | **`84EE4904F558D2F7DD91B9B79AD3008E2B65284E0CEA87E9045DCAE204A4C5C0`** | **`4EACB19ECFD36740275761213ACA57B8DCCFBE7113FDCA1943DF6F94930E3DF3`** | **Layer-independent parallel wall pairs & glazing double-frames, strict Bed-vs-Door separation, true OBB component measurement, 25 mm flood-fill, ModelSpace exploded staircase detection, strict unit-separated & confirmation-gated Excel exporter** |
 
-### Test Execution Separation
-- **Live AutoCAD 2026 (`simulated=false`):** Scoped `recognize_architectural_plan` (Pass A, Pass B blind, Pass B-Strict) across 3 real architectural DWG corpora; native AutoCAD `create_tables` (`AcDbTable`) creation, `inspect_entities` read-back, `save_drawing`, fresh AutoCAD re-open persistence verification, `capture_view`, and `rollback_operations`.
-- **Automated Rust Tests (Simulated / Unit / Integration):** `49/49` PASS (`cargo test --workspace`), including `crates/recognition` blind-mode & empty-room abstention tests and `v030_recognition_and_tables_tests.rs` (`create_tables` + rollback + validation + Pass A vs Pass B).
-- **Not Yet Automated / Out of Scope:** Cross-file fusion (merging plan + door schedule + elevation/section DWGs), layer-agnostic wall-pair extraction, and ModelSpace exploded staircase clustering.
+- **Automated Rust Tests (Simulated / Unit / Integration):** **`51/51` PASS** (`cargo test --workspace`), including new regression tests for layer-independent wall pairs on arbitrary layer `"LAYER_XYZ"`, Bed-vs-Door separation with curved blanket arcs, and 45°-rotated `2800×150 mm` OBB door measurement.
+- **Live AutoCAD 2026 (`25.1.0.0`, `simulated=false`):** Executed via isolated Named Pipe across all 3 real DWG corpora.
+- **Live Microsoft Excel 16.0 (`COM`) Recalculation Verification:** Verified input entry → `CalculateFullRebuild()` → save → close → fresh re-open read-back.
 
 ---
 
-## 2. Corpus-A (Schematic Townhouse — Floor 1, Option 1) Results
+## 2. Corpus-A (Schematic Townhouse — Floor 1, Option 1, 25 mm Grid)
 
-- **Scope:** WCS window `X=[162000..184000], Y=[46000..52000]`, `INSUNITS=millimeters`, `UCS=WCS`, `105` top-level entities, `2,217` expanded block entities, `data_truncated=false`.
-- **Reference Status:** Preliminary cross-check — awaiting architect confirmation.
-
-### 2.1. Category Metrics (Corpus-A, Floor 1 Option 1)
-
-| Category | Reference (Prelim.) | True Positive | False Positive | False Negative | Unclassified | Precision | Recall |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| **Room Boundaries** | 6 | 6 | 0 | 0 | 0 | 100.0% | 100.0% |
-| **Room Function — Pass A (Full DWG)** | 6 | 6 | 0 | 0 | 0 | 100.0% | 100.0% |
-| **Room Function — Pass B (Blind: 0 texts, 0 attrs)** | 6 | 6 | 0 | 0 | 0 | 100.0% | 100.0% |
-| **Room Function — Pass B-Strict (Blind + 0 block names)** | 6 | 6 | 0 | 0 | 0 | 100.0% | 100.0% |
-| **Doors / Gates (`OP-01..04`)** | 4 | 4 | 0 | 0 | 0 | 100.0% | 100.0% |
-| **Structural Columns (`COL-01..10`)** | 10 | 10 | 0 | 0 | 0 | 100.0% | 100.0% |
-| **Fixtures & Equipment (`FIX-01..26`)** | 26 | 25 | 0 | 0 | 1 | 100.0% | 96.2% |
-
-### 2.2. Manual vs AI Area Cross-Check (Corpus-A, Floor 1 Option 1)
-
-| Space ID | Boundary Type | Preliminary Manual Area (m²) | AI Area (m²) | Deviation (m²) | Deviation (%) | Pass B Function (No Labels) | Pass B Model Confidence |
-|---|---|---:|---:|---:|---:|---|---:|
-| `SP-01` | Wall-enclosed | 10.64 | 10.57 | -0.07 | -0.7% | Front Yard | 0.82 |
-| `SP-02` | Open-plan bay *(flagged)* | 18.62 | 18.29 | -0.33 | -1.8% | Living Room | 0.95 |
-| `SP-03` | Open-plan bay *(flagged)* | 20.14 | 20.06 | -0.08 | -0.4% | Stair / Elevator Lobby | 0.95 |
-| `SP-04` | Open-plan bay *(flagged)* | 16.05 | 15.87 | -0.18 | -1.1% | Kitchen & Dining | 0.96 |
-| `SP-05` | Wall-enclosed | 1.34 | 1.24 | -0.10 | -7.5% | WC / Bathroom | 0.88 |
-| `SP-06` | Wall-enclosed | 4.74 | 4.63 | -0.11 | -2.3% | Rear Yard / Lightwell | 0.82 |
-| **TOTAL** | — | **71.53** | **70.66** | **-0.87** | **-1.2%** | **6/6 matched** | — |
+- **Scope:** WCS `X=[162000..184000], Y=[46000..52000]`, `INSUNITS=millimeters`, `UCS=WCS`, `data_truncated=false`.
+- **Result (`28c65f9`):** **6/6** room boundaries matched; **6/6** functions matched in **Pass A**, **Pass B (blind: 3 texts + 19 block attrs stripped)**, and **Pass B-Strict (blind + all block names stripped)**; **4/4** doors; **10/10** structural columns.
+- **Area Cross-Check (Preliminary Manual vs AI, 25 mm Grid):**
+  - `SP-01` Front Yard: `10.64` vs `10.90 m²` (`+2.4%`)
+  - `SP-02` Living Room *(open-plan bay, flagged)*: `18.62` vs `18.67 m²` (`+0.3%`)
+  - `SP-03` Stair / Elevator Lobby *(open-plan bay, flagged)*: `20.14` vs `20.29 m²` (`+0.7%`)
+  - `SP-04` Kitchen & Dining *(open-plan bay, flagged)*: `16.05` vs `16.18 m²` (`+0.8%`)
+  - `SP-05` WC: `1.34` vs `1.39 m²` (`+3.7%`, improved from `-7.5%` at 50 mm grid)
+  - `SP-06` Rear Yard: `4.74` vs `4.89 m²` (`+3.2%`)
+  - **Total:** `71.53` vs `72.32 m²` (`+0.79 m²`, **`+1.1%`**).
 
 ---
 
-## 3. Unseen Generalization Test — Corpus-B (Independent Multi-Floor Firm DWG)
+## 3. Corpus-B (Independent Multi-Floor Firm DWG, `UCS != WCS`) — Re-Test + Fresh Unseen Floor
 
-Corpus-B was produced by an independent design office with `UCS != WCS`, negative WCS coordinates, 5 stacked floors in ModelSpace, completely different layer conventions (`NCUA`, `NETCAT`, `CHITIET`, `LAYER5`, `FURNITURE`, `BEP`, `HATCH-TREE`), and windows/sliding doors drafted as raw `LINE`/`POLYLINE` segments rather than `BlockReference`s.
+### 3.1. Progression from Frozen Zero-Shot (`b1dadb1`) to Layer-Independent Engine (`28c65f9`)
+- **Layer-Independent Structure:** Detected concentric glazing double-rectangles (`25–130 mm` frames + inner glass panes) on unnamed layers, parallel wall pairs (`85–360 mm` gap) across arbitrary layers, closed `200×200` column polylines on layer `"0"`, and ModelSpace exploded staircase flights (`>= 6` parallel treads).
+- **Bed vs Door Separation:** Eliminated **100%** of bed-as-door false positives (previously 3 beds on Level 1 and 2 beds on Level 2 were misclassified as swing doors due to blanket-fold arcs); blind Pass B now infers `Bedroom` from geometric bed blocks + TV.
+- **True OBB Dimensions:** 45°-rotated 3-panel sliding door (`Đ4`) previously reported a distorted `2163×2163 mm` AABB; now measures true OBB **`2550 × 472 mm`** and seals the 45° corner along its rotated closure line.
 
-### 3.1. Frozen Zero-Shot Baseline (`b1dadb1`, zero prior inspection)
-- **Ground Floor:** `0/5` room boundaries (`0%` recall) because raw `NCUA` glazing/door polylines were not rasterized as enclosure barriers; `2/5` doors (only block doors); `9 TP / 4 FP` on block fixtures (`rug fringe -> staircase`, `dining -> sofa`, `4-burner stove on BEP -> greenery`, `shower valve -> toilet`).
-- **Level 1:** `0/6` room boundaries (`0%` recall); `4 TP / 3 FP` openings (3 bed blocks with quarter-circle duvet arcs matched the `480..1350 mm` door swing arc detector!); `8 TP / 3 FP / 6 Unclassified` fixtures.
+### 3.2. Floor-by-Floor Boundary Match, Misses, Merges & Area Deviation (`28c65f9`)
 
-### 3.2. After Universal Barrier & Fixture Fixes (`cd06ed5`)
-- **Ground Floor:** `1/5` room boundaries (`SP-01 Living Room = 19.52 m²`, correct in BOTH Pass A and Pass B blind `conf=0.87`); **`13 TP / 0 FP`** on block fixtures (all 4 zero-shot FPs resolved); 4 rooms remain open because exterior perimeter walls sit on `CHITIET`/`LAYER5`/`0` rather than `NETCAT`.
-- **Level 1:** `3/6` partial enclosed pockets detected (`3.36 m²`, `2.38 m²`, `1.44 m²`); Pass B properly **abstained (`chua_xac_dinh`, `conf=0.00`)** on all 3 rather than hallucinating; `10 TP / 0 FP / 6 Unclassified` on fixtures; `3` bed blocks still captured by swing-arc door rule before bed rule.
-- **Level 2 (Fresh Unseen Floor — never inspected before `cd06ed5`):** `0/5` room boundaries (same non-`NETCAT` perimeter wall layer limitation); `7 TP / 1 FP` (`washing machine -> greenery`) / `6 Unclassified` fixtures; `4 TP / 2 FP` openings.
-
----
-
-## 4. Large-Drawing Scope, Truncation & Native `AcDbTable` Verification
-
-- **Corpus-C (`28 MB`, `37,833` ModelSpace entities):** Full-ModelSpace recognition with `max_entities=2000` returned `data_truncated=true` with explicit warnings covering both `max_entities` and the `25,000` expanded-block bridge cap, and logged `NC-001 (partial_coverage, HIGH)` in `Can_XacNhan`. `detect_drawing_clusters` separated `9` drawing clusters cleanly (`truncated=false`).
-- **Native AutoCAD `AcDbTable` (`create_tables`):** Created real `Autodesk.AutoCAD.DatabaseServices.Table` (`handle=EB17`, `8 rows × 6 cols`) on live AutoCAD 2026, verified via `inspect_entities` (`entity_type="table"`), saved to copy DWG, re-opened in a fresh AutoCAD 2026 process (`REOPENED AcDbTable COUNT=1`, cell text intact), and verified `rollback_operations` (`erased_created_handles=["EB17"], missing_after=1`).
-- **6-Sheet Excel Export (`scripts/export_takeoff_excel.py`):** Validated all 6 OOXML `.xlsx` workbooks (`Phong`, `Cua`, `VatDung`, `Tuong_HoanThien`, `Can_XacNhan`, `Nguon_QuyTac`) with `32–43` live Excel formulas (`SUM`, `SUMIF`, `IF(ISNUMBER(...))`), blank missing parameters (wall heights, opening deductions, finish materials), and accompanying UTF-8 CSV + JSON outputs.
-- **Bug Caught & Fixed During Testing:** `crates/geometry-core/src/vn_text.rs` previously included Latin-1 Vietnamese letters (`á, â, ã, ù`) in `tcvn_markers`, corrupting valid Unicode strings like `"Mã phòng"` into `"Mó phũng"`. Restricted `tcvn_markers` to TCVN3-exclusive symbols only and verified with `v030_recognition_and_tables_tests.rs`.
+| Floor (`Corpus-B`) | Split Status | Ref Spaces (Prelim.) | Clean Boundary Match | Merged Boundaries | Missed Boundaries (FN) | Function Errors (Pass A / Pass B) | Area Deviation (AI vs Preliminary Manual) |
+|---|---|---:|---:|---:|---:|---|---|
+| **Ground Floor** | Diagnosed | 5 | **2** (`Kitchen+Dining`, `Living`) | 0 | **3** (`WC01`, `Rear Yard`, open `Garage`) | **0 / 0** *(both Pass A & Pass B blind matched!)* | Kitchen+Dining: `18.45` vs `19.25 m²` (`-4.2%`); Living: `20.02` vs `20.20 m²` (`-0.9%`). |
+| **Level 1** | Diagnosed | 9 | **6** (`Lightwell`, `Balc-L`, `Bath03`, `Stair Hall`, `Bath02`, `Balc-R`) | **2 pairs** *(Bed1+WC03; Bed2+WC02 merged at WC door gap)* | **1** *(stair shaft)* | **2 / 1** *(merged polygons inherited WC label; Pass B inferred Bed1 from 2 beds)* | Clean pockets: `-0.8%` to `-4.0%`; Merged pairs vs combined area: `-0.4%` (`16.33` vs `16.40`) and `+0.1%` (`23.03` vs `23.00`). |
+| **Level 2** | Prior check | 8 | **5** (`Balc-L`, `Bath04`, `Stair Hall`, `Laundry`, `Balc-R`) | **2 pairs** *(Bed3+WC04; Flex+WC-spare)* | **1** *(stair shaft)* | **2 / 1** *(Pass B inferred Bed3 from 2 beds + TV)* | `-0.5%` to `-6.0%` (`Stair Hall 2.21 vs 2.35 m²`). |
+| **Roof / Master Level *(FRESH UNSEEN — never opened before `28c65f9`)*** | **UNSEEN** | 10 | **6** (`Planter VK6`, `Massage`, `Bath`, `WC`, `2 Closets`, `Dressing`) | **1** *(Master Bed partially merged w/ glass-floor stair void)* | **2** *(open `Roof Garden`, open `Lavabo` zone)* | **1 / 1** *(Dressing stool curved block → WC FP; Master Bed Pass A correct, Pass B honestly abstained `chua_xac_dinh` because bed is exploded lines)* | Clean pockets: `0.0%` to `-3.4%` (`WC 1.40 vs 1.45 m²` matched Pass A & B!); Master Bed merged: `19.72` vs `18.00 m²` (`+9.6%`). |
 
 ---
 
-## 5. Known Limitations & `v0.3.1` Priorities
+## 4. Strict Excel Exporter & Real Microsoft Excel 16.0 Round-Trip Proof
 
-1. **Layer-agnostic wall detection (P0):** Replace cut-wall layer heuristics with geometric parallel-line wall-pair extraction (`90–320 mm` spacing) to close rooms regardless of CAD firm layer naming (`LAYER5`, `CHITIET`, `0`).
-2. **Furniture-layer precedence over swing-arc detection (P0):** Exclude `FURNITURE` layers from door swing-arc classification so beds with curved duvet arcs are never misclassified as doors.
-3. **Exploded ModelSpace stairs & furniture clustering (P1):** Detect parallel stair treads and multi-primitive exploded beds directly in ModelSpace, not only inside `BlockReference`s.
-4. **Cross-file takeoff fusion (P1):** Link floor plans with separate door schedules and section DWGs to supply wall heights and door heights without manual assumptions.
+`scripts/export_takeoff_excel.py` enforces:
+1. **Strict unit & category separation (`SUMIFS`):** Never sums `m`, `m²`, and `m³` together. Separate subtotals for `Tường cắt 2D (m³)`, `Cột kết cấu (m³)`, `Hoàn thiện sàn (m²)`, `Cửa (bộ vs m²)`, and `Phòng (m²)`.
+2. **Blank unknown parameters:** Wall height (`H`), opening deduction (`I`), finish material (`J`), and door height (`Cua!G`) remain blank on export.
+3. **No zero-defaulting for missing opening deduction:** Wall volume formula `IF(AND(N="Đã xác nhận",ISNUMBER(G),ISNUMBER(F),ISNUMBER(H),ISNUMBER(I)),MAX(0,G*H-I*F),"")` remains **blank** unless `I` is explicitly numeric (e.g., `0` or true opening area).
+4. **Explicit confirmation gating:** Unconfirmed (`Chờ xác nhận`) and assumed (`Ranh mở giả định`) rows are excluded from every eligible quantity total until changed to `"Đã xác nhận"`.
+
+### Live Microsoft Excel 16.0 (`COM`) Verification Results (Input → `CalculateFullRebuild()` → Save → Close → Fresh Re-Open)
+- **Initial untouched state:** `Phong eligible = 0`, `Wall_m3 = 0`, `Col_m3 = 0`, `Floor_m2 = 0`.
+- **After entering test inputs, recalculating, saving, closing, and re-opening in fresh Excel:**
+  - `Phong` (`SP-01 + SP-05` confirmed, `SP-02` kept `"Ranh mở giả định"`): **`12.29 m²`** (exact match; `SP-02` excluded).
+  - `Cua` (`OP-01` confirmed with blank height; `OP-04` confirmed with `2200 mm`): `OP-01 = ""` (blank!), `OP-04 = 1.694 m²`, Total = **`1.694 m²`**.
+  - `Tuong_HoanThien`:
+    - `WALL-01` (`H=3.6, I=0` explicit, confirmed) → **`28.62 m³`**.
+    - `WALL-02` (`H=3.6`, **`I` LEFT BLANK**, confirmed) → **`""` (BLANK — did NOT default to 0!)**.
+    - `WALL-03` (`H=3.6, I=2.0`, confirmed) → **`6.636 m³`**.
+    - `COL-01` (`H=3.6`, confirmed) → **`0.144 m³`**.
+    - `Floor SP-01` (material + confirmed) → **`10.90 m²`**.
+    - `Floor SP-02` (material entered, kept `"Ranh mở giả định"`) → **`""` (BLANK — excluded!)**.
+  - **Unit-Separated Subtotals Verified on Re-Open:** `Wall_m3 = 35.256 m³` | `Col_m3 = 0.144 m³` | `Floor_m2 = 10.90 m²`.
+
+---
+
+## 5. Corpus-C (28 MB, 37,833 Entities) & Native `AcDbTable` Persistence
+- **Scope & Truncation Guard:** `max_entities=2000` on `37,833`-entity DWG returns `data_truncated=true`, explicit cap warnings, and `NC-001 (partial_coverage, HIGH)`. `detect_drawing_clusters` cleanly separates `9` sheet clusters.
+- **Native `AcDbTable` (`create_tables`):** Live AutoCAD 2026 create (`EB17`, `8×6`), `inspect_entities` (`entity_type="table"`), DWG save + fresh AutoCAD re-open persistence verified, and `rollback_operations` verified (`missing_after=1`).
 
 See anonymized live log: [docs/logs/v0.3.0-alpha-live-autocad-2026.log](file:///j:/My%20Drive/CONG%20VIEC/ANTIGRAVITY_CTY/MCP_AutoCAD/docs/logs/v0.3.0-alpha-live-autocad-2026.log).

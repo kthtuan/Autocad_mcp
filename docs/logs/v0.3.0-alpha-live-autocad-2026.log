@@ -1,57 +1,49 @@
-# Anonymized Live AutoCAD 2026 Verification Log — MCP_AutoCAD v0.3.0-alpha
-# Host: Windows 11 x64 | AutoCAD: 2026 (25.1.0.0) | Mode: isolated Named Pipe (simulated=False)
-# Frozen Baseline Commit (alpha.1): b1dadb1671aca0e4b41aab24c49f414f16bdd11a957e7003905a9b38c3355993 (tree=clean)
-# Post-Diagnostic Commit (alpha.2): cd06ed574b3c392e79052a0d8938acf60f669d2342f5bdaf7ed3db7ca5c96a50 (tree=clean)
-# Server Binary SHA-256 (cd06ed5):  CD50B0DCAF069366E11B187426260B82F93E35C5A0FF36FCFD9EB73AFD1BAE51
-# Bridge Binary SHA-256 (cd06ed5):  4EACB19ECFD36740275761213ACA57B8DCCFBE7113FDCA1943DF6F94930E3DF3
+# Anonymized Live AutoCAD 2026 & Excel 16.0 Verification Log — MCP_AutoCAD v0.3.0-alpha (PR #6)
+# Host: Windows 11 x64 | AutoCAD: 2026 (25.1.0.0) | Excel: 16.0 COM | Mode: isolated Named Pipe (simulated=False)
+# Alpha.1 Frozen Baseline: b1dadb1671aca0e4b41aab24c49f414f16bdd11a957e7003905a9b38c3355993 (tree=clean)
+# Alpha.2 Commit:          cd06ed574b3c392e79052a0d8938acf60f669d2342f5bdaf7ed3db7ca5c96a50 (tree=clean)
+# Alpha.3 Current Commit:  28c65f944c7b9d5dfe52ff93e5a4c36a5e687f9be16061e20aa9fc6d34ff034b (tree=clean)
+# Server Binary SHA-256 (28c65f9): 84EE4904F558D2F7DD91B9B79AD3008E2B65284E0CEA87E9045DCAE204A4C5C0
+# Bridge Binary SHA-256 (28c65f9): 4EACB19ECFD36740275761213ACA57B8DCCFBE7113FDCA1943DF6F94930E3DF3
 
-=== 1. CORPUS-A (SCHEMATIC FLOOR 1, OPTION 1) — LIVE AUTOCAD 2026 ===
+=== 1. CORPUS-A (SCHEMATIC FLOOR 1, OPTION 1 — 25 mm GRID) ===
 LIVE STATUS: bridge=0.3.0-alpha.1 server=0.3.0-alpha.1 autocad=25.1.0.0 simulated=False
-DRAWING: corpus_a_copy.dwg units=millimeters entities=1941 ucs=wcs
-PASS A: spaces=6 openings=4 fixtures=26 walls=15 cols=10 nc=7 ms=8.6
-  SP-01 | ex='SÂN TRƯỚC' | fn='Sân trước / Hiến sân' (san_truoc) | 10.57 m2 | wall_enclosed | conf=0.97
-  SP-02 | ex='P. KHÁCH' | fn='Phòng Khách' (phong_khach) | 18.29 m2 | open_plan_bay_subdivision | conf=0.99
-  SP-03 | ex='SẢNH TẦNG' | fn='Sảnh tầng / Giao thông thang' (sanh_thang) | 20.06 m2 | open_plan_bay_subdivision | conf=0.99
-  SP-04 | ex='P. BẾP / P. ĂN' | fn='Phòng Bếp & Phòng Ăn' (bep_an) | 15.87 m2 | open_plan_bay_subdivision | conf=0.99
-  SP-05 | ex='WC' | fn='Phòng vệ sinh (WC)' (wc) | 1.24 m2 | wall_enclosed | conf=0.99
-  SP-06 | ex='SÂN SAU' | fn='Sân sau / Tiểu cảnh' (san_sau) | 4.63 m2 | wall_enclosed | conf=0.97
+PASS A: spaces=6 openings=4 fixtures=23 walls=15 cols=11 nc=7 ms=10.7
+  SP-01 (SÂN TRƯỚC): 10.90 m2 | SP-02 (P. KHÁCH): 18.67 m2 | SP-03 (SẢNH TẦNG): 20.29 m2
+  SP-04 (P. BẾP/ĂN): 16.18 m2 | SP-05 (WC): 1.39 m2 | SP-06 (SÂN SAU): 4.89 m2
+PASS B (BLIND — stripped_txt=3, stripped_attr=19): 6/6 spaces matched.
+PASS B-STRICT (BLIND + NO BLOCK NAMES): 6/6 spaces matched.
+NATIVE AcDbTable: CREATED handle=EB17 (8x6) | REOPEN VERIFIED | ROLLBACK erased=EB17 missing_after=1.
 
-PASS B (BLIND — stripped_txt=3, stripped_attr=19):
-  SP-01 | ex='' | fn='Sân trước / Hiến sân' (san_truoc) | 10.57 m2 | conf=0.82
-  SP-02 | ex='' | fn='Phòng Khách' (phong_khach) | 18.29 m2 | conf=0.95
-  SP-03 | ex='' | fn='Sảnh tầng / Giao thông thang' (sanh_thang) | 20.06 m2 | conf=0.95
-  SP-04 | ex='' | fn='Phòng Bếp & Phòng Ăn' (bep_an) | 15.87 m2 | conf=0.96
-  SP-05 | ex='' | fn='Phòng vệ sinh (WC)' (wc) | 1.24 m2 | conf=0.88
-  SP-06 | ex='' | fn='Sân sau / Tiểu cảnh' (san_sau) | 4.63 m2 | conf=0.82
+=== 2. CORPUS-B (MULTI-FLOOR INDEPENDENT FIRM DWG, ucs=ucs) — ALPHA.3 (28c65f9) ===
+GROUND FLOOR: spaces=2 openings=6 fixtures=14 walls=52 cols=10
+  [B] SP-01: Phòng Bếp & Phòng Ăn (18.45 m2, conf=0.96) | SP-02: Phòng Khách (20.02 m2, conf=0.87)
+  Exploded ModelSpace staircase detected (FIX-12); 4 concentric glazing windows detected layer-independently.
+LEVEL 1: spaces=8 openings=8 fixtures=20 walls=60 cols=8 ms=7.8
+  0 beds misclassified as doors (FIX-04, FIX-05 = bed); rotated 45-deg slider OP-07 = 2550x472 mm (true OBB).
+  6 clean boundary matches + 2 merged Bed+WC pairs + 1 missed stair shaft.
+  Pass B inferred Bedroom (19.89 m2, conf=0.78) from 2 geometric beds + TV.
+LEVEL 2: spaces=7 openings=8 fixtures=16 walls=62 cols=3 ms=8.8
+  5 clean boundary matches + 2 merged pairs + 1 missed stair shaft; Pass B inferred Bedroom (16.23 m2, conf=0.78).
+ROOF / MASTER LEVEL (FRESH UNSEEN — NEVER OPENED BEFORE 28c65f9): spaces=8 openings=2 fixtures=26 walls=84 cols=16 ms=6.6
+  6 clean boundary matches (VK6 2.56, Massage 3.34, Bath 1.21, WC 1.40, 2 Closets 0.95 each, Dressing 2.90)
+  1 partially merged (Master Bed 19.72 m2 — Pass A matched, Pass B abstained chua_xac_dinh)
+  2 missed (open Roof Garden, open Lavabo zone); WC 1.40 m2 matched Pass A & Pass B blind (conf=0.80).
 
-PASS B-STRICT (BLIND + ALL BLOCK NAMES STRIPPED):
-  6/6 spaces identical to Pass B (all inferred purely from 2D primitive geometry).
+=== 3. LIVE MICROSOFT EXCEL 16.0 (COM) INPUT -> RECALC -> SAVE -> CLOSE -> RE-OPEN ===
+INITIAL CHECK: Phong eligible total (K9) = 0 | Wall_m3 = 0 | Col_m3 = 0 | Floor_m2 = 0
+AFTER INPUT, CalculateFullRebuild(), SAVE, CLOSE & FRESH RE-OPEN:
+  Phong eligible sum (m2):    actual=12.29 expected=12.29 (SP-01+SP-05 only; SP-02 excluded)
+  Cua OP-01 (blank height):   actual='' (expected '')
+  Cua OP-04 (2200mm height):  actual=1.694 m2 | Cua total eligible=1.694 m2
+  Wall 1 (I=0 explicit):      actual=28.62 m3
+  Wall 2 (I=BLANK no-zero!):  actual='' (expected '')
+  Wall 3 (I=2.0 deducted):    actual=6.636 m3
+  Column 1 (H=3.6):           actual=0.144 m3
+  Floor 1 (confirmed+mat):    actual=10.9 m2
+  Floor 2 (Ranh mo gia dinh): actual='' (expected '')
+  UNIT-SEPARATED SUBTOTALS:   Wall_m3=35.256 | Col_m3=0.144 | Floor_m2=10.9
+EXCEL_COM_ROUNDTRIP=PASS
 
-NATIVE AcDbTable ROUND-TRIP & ROLLBACK:
-  NATIVE AcDbTable CREATED: handle=EB17 verified=True
-  INSPECT AcDbTable: type=table rows=8 cols=6
-  SAVED COPY WITH TABLE: corpus_a_after_table.dwg (646410 bytes)
-  TABLE ROLLBACK: rolled_back=True erased=EB17 missing_after=1
-  FRESH AUTOCAD RE-OPEN CHECK: REOPENED AcDbTable COUNT=1 | HANDLE=EB17 type=table rows=8 cols=6 row2='SP-01|Sân trước / Hiến sân|10.57'
-
-=== 2. CORPUS-B (UNSEEN INDEPENDENT FIRM MULTI-FLOOR DWG, ucs=ucs) ===
---- 2A. FROZEN ZERO-SHOT BASELINE (commit b1dadb1) ---
-  GROUND FLOOR: Pass A spaces=0 openings=2 fixtures=13 walls=21 cols=0 ms=4.1 (raw NCUA lines not rasterized)
-  LEVEL 1:      Pass A spaces=0 openings=7 fixtures=17 walls=28 cols=0 ms=2.7
-
---- 2B. UNIVERSAL BARRIER/FIXTURE FIX (commit cd06ed5) ---
-  GROUND FLOOR: Pass A spaces=1 openings=2 fixtures=13 walls=20 cols=1
-    [A] SP-01 | fn='Phòng Khách' (phong_khach) | 19.52 m2 | wall_enclosed | conf=0.99
-    [B] SP-01 | fn='Phòng Khách' (phong_khach) | 19.52 m2 | conf=0.87 (blind: txt=10, attr=20)
-  LEVEL 1:      Pass A spaces=3 openings=7 fixtures=16 walls=27 cols=3
-    [A] SP-01 (3.36 m2, chua_xac_dinh), SP-02 (2.38 m2, sanh_thang), SP-03 (1.44 m2, chua_xac_dinh)
-    [B] 3/3 abstained honestly as 'Chưa xác định' (conf=0.00, blind: txt=21, attr=32)
-  LEVEL 2 (FRESH UNSEEN): Pass A spaces=0 openings=6 fixtures=14 walls=35 cols=2
-
-=== 3. CORPUS-C (LARGE REAL DWG: 37,833 ENTITIES) — SCOPE & TRUNCATION GUARD ===
-  S3 TRUNCATION CHECK: top_scanned=2000 total_avail=37833 truncated=True
-  WARNINGS: Analysis input truncated to 2000 entities (max_entities=2000) out of 37833 total matching entities in the drawing. | Expanded block entities reached the bridge safety cap (25,000); results reflect a partial read.
-  S3 CLUSTERS: count=9 truncated=False
-
-=== 4. OOXML EXCEL (.xlsx) VALIDATION ===
-  6/6 workbooks valid OOXML with exact 6 sheets [Phong, Cua, VatDung, Tuong_HoanThien, Can_XacNhan, Nguon_QuyTac] and 32..43 live Excel formulas per workbook.
+=== 4. CORPUS-C (28 MB, 37,833 ENTITIES) ===
+TRUNCATION CHECK (max_entities=2000): top_scanned=2000 total_avail=37833 truncated=True | 9 sheet clusters separated.
