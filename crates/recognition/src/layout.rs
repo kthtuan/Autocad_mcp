@@ -659,10 +659,31 @@ pub fn analyze_sheet_context_with_drawing(
     }
     for indices in row_groups.values() {
         if indices.len() >= 2 {
-            // Check if frames in this horizontal row lack explicit option labels
+            // Count how many frames in this horizontal row share the same floor token.
+            // Only assign positional fallback `Phương án k` when multiple frames in the row
+            // depict the SAME floor (e.g. PA1 vs PA2 of Tầng 1), NEVER when horizontal adjacent
+            // frames depict different floors (e.g. Trệt, Tầng lửng, Tầng 2).
+            let mut floor_frame_counts: std::collections::HashMap<String, usize> =
+                std::collections::HashMap::new();
+            for &fi in indices {
+                let fb = detected_frames[fi].outer_bounds;
+                let mut seen_floors: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
+                for (_, txt, _, tbb) in &all_texts {
+                    if tbb.intersects_2d(&fb) {
+                        if let Some((fkey, _)) = extract_floor_token(txt) {
+                            seen_floors.insert(fkey);
+                        }
+                    }
+                }
+                for fkey in seen_floors {
+                    *floor_frame_counts.entry(fkey).or_insert(0) += 1;
+                }
+            }
+            let row_repeats_same_floor = floor_frame_counts.values().any(|&c| c >= 2);
+
             for (col_pos, &fi) in indices.iter().enumerate() {
                 if detected_frames[fi].detected_option.is_none() {
-                    // Check if any text inside that frame carries an option tag
                     let fb = detected_frames[fi].outer_bounds;
                     let explicit_in_frame = all_texts.iter().find_map(|(_, txt, _, tbb)| {
                         if tbb.intersects_2d(&fb) {
@@ -671,8 +692,13 @@ pub fn analyze_sheet_context_with_drawing(
                             None
                         }
                     });
-                    detected_frames[fi].detected_option =
-                        explicit_in_frame.or_else(|| Some(format!("Phương án {}", col_pos + 1)));
+                    detected_frames[fi].detected_option = explicit_in_frame.or_else(|| {
+                        if row_repeats_same_floor {
+                            Some(format!("Phương án {}", col_pos + 1))
+                        } else {
+                            None
+                        }
+                    });
                 }
             }
         }

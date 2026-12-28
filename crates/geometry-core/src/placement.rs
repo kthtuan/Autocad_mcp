@@ -66,10 +66,11 @@ impl Rect {
     }
 
     pub fn inside(self, area: Self) -> bool {
-        self.left >= area.left
-            && self.right <= area.right
-            && self.bottom >= area.bottom
-            && self.top <= area.top
+        const EPS: f64 = 1e-6;
+        self.left >= area.left - EPS
+            && self.right <= area.right + EPS
+            && self.bottom >= area.bottom - EPS
+            && self.top <= area.top + EPS
     }
 
     pub fn overlaps(self, r: Self) -> bool {
