@@ -829,6 +829,24 @@ public static class WriteHandlers
             ms.AppendEntity(ml);
             tr.AddNewlyCreatedDBObject(ml, true);
 
+            // Auto-align actual AutoCAD MText vertical extents onto `textPos.Y` regardless of active MLeaderStyle
+            // (`AttachmentTopOfTopLine` vs `AttachmentMiddle`) so landing text stays strictly inside the planned pocket!
+            try
+            {
+                var initMt = ml.MText;
+                if (initMt is not null)
+                {
+                    var ext0 = initMt.GeometricExtents;
+                    double dy = textPos.Y - 0.5 * (ext0.MinPoint.Y + ext0.MaxPoint.Y);
+                    if (double.IsFinite(dy) && Math.Abs(dy) > 1.0 && Math.Abs(dy) < height * 4.0)
+                    {
+                        ml.SetLastVertex(lineIdx, new Point3d(dogX, textPos.Y + dy, textPos.Z));
+                        ml.TextLocation = new Point3d(textPos.X, textPos.Y + dy, textPos.Z);
+                    }
+                }
+            }
+            catch { }
+
             if (item.TryGetProperty("placement_guard", out var mlGuard) && mlGuard.ValueKind == JsonValueKind.Object)
             {
                 // Verify the MLeader's landing MText box (NOT the arrow tip that intentionally points inside a crowded room!)
@@ -1640,7 +1658,8 @@ public static class WriteHandlers
             {
                 throw new BridgeException(
                     "PLACEMENT_COLLISION",
-                    $"Post-layout entity '{placedEnt.Handle}' collides with obstacle handle='{obs.Handle}' " +
+                    $"Post-layout entity '{placedEnt.Handle}' [{entSheet.MinX:F1}..{entSheet.MaxX:F1}, {entSheet.MinY:F1}..{entSheet.MaxY:F1}] " +
+                    $"collides with obstacle handle='{obs.Handle}' [{obS.MinX:F1}..{obS.MaxX:F1}, {obS.MinY:F1}..{obS.MaxY:F1}] " +
                     $"(type={obs.EntityType}, layer='{obs.Layer}', block='{obs.BlockName ?? "-"}') within clearance {clearance:F1}. Transaction aborted.",
                     handle: obs.Handle,
                     layer: obs.Layer);
