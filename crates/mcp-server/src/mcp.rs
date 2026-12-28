@@ -409,12 +409,39 @@ fn default_capture_height() -> u32 {
 pub struct CreateTablesArgs {
     #[serde(default)]
     pub drawing_token: Option<String>,
-    /// 1..=25 native AutoCAD `AcDbTable` specifications.
+    /// 1..=25 native AutoCAD `AcDbTable` specifications (each MUST carry a verified `placement_guard`).
     pub tables: Vec<TableSpec>,
-    #[serde(default)]
+    /// Preview-first default (`true`): validates plan without mutating DWG unless explicitly set `false` after preview review.
+    #[serde(default = "default_true")]
     pub dry_run: bool,
     #[serde(default)]
     pub confirm_high_risk: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct PlanObjectPlacementArgs {
+    /// Explicitly authorized rectangular placement zone on the target sheet (NEVER inferred from drawing extents).
+    pub approved_zone: BoundingBox3D,
+    /// 1..=25 objects to measure & plan (new tables, existing table handles to relocate, or TEXT/MTEXT/DIM/symbol footprints).
+    pub items: Vec<crate::service::PlacementTargetSpec>,
+    /// Optional paper-space margin in mm (converted via `sheet_scale` when `clearance` is omitted; default 3.0 mm).
+    #[serde(default)]
+    pub paper_margin_mm: Option<f64>,
+    /// Optional sheet scale denominator (e.g. 100.0 for 1:100; default 100.0 when `clearance` is omitted).
+    #[serde(default)]
+    pub sheet_scale: Option<f64>,
+    /// Explicit positive clearance in drawing units (overrides `paper_margin_mm * sheet_scale`).
+    #[serde(default)]
+    pub clearance: Option<f64>,
+    /// Sheet rotation angle in degrees (CCW, default 0.0) for rotated sheet layouts.
+    #[serde(default)]
+    pub sheet_rotation_deg: f64,
+    /// Target owner space (defaults to ModelSpace; PaperSpace returns UNSUPPORTED_SPACE rather than falling back).
+    #[serde(default)]
+    pub owner_space: project_schema::DrawingSpace,
+    /// Optional extra handles to exclude from obstacles (ONLY verified objects being relocated).
+    #[serde(default)]
+    pub exclude_handles: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1103,8 +1130,32 @@ impl AutoCadMcpServer {
     }
 
     #[tool(
+        name = "plan_object_placement",
+        description = "Read-only preview-first empty-zone & collision planner for CAD tables, existing table relocations, TEXT, MTEXT, DIM, symbols/blocks, and annotations. Measures real post-GenerateLayout table extents in an aborted transaction, scans complete sheet obstacles (protecting logos/titleblocks/grids/DIMs), checks clearance, reserves batch slots, and returns exact collisions or nearest safe location (or NO_SAFE_TABLE_LOCATION) without mutating the DWG."
+    )]
+    async fn plan_object_placement(
+        &self,
+        Parameters(args): Parameters<PlanObjectPlacementArgs>,
+    ) -> Result<Json<crate::service::PlanObjectPlacementResult>, ErrorData> {
+        self.service
+            .plan_object_placement(
+                args.approved_zone,
+                args.items,
+                args.paper_margin_mm,
+                args.sheet_scale,
+                args.clearance,
+                args.sheet_rotation_deg,
+                args.owner_space,
+                args.exclude_handles,
+            )
+            .await
+            .map(Json)
+            .map_err(to_mcp_error)
+    }
+
+    #[tool(
         name = "create_tables",
-        description = "Create 1..=25 native AutoCAD AcDbTable entities (title, headers, rows, widths, heights, TableStyle, layer) via the validated transactional pipeline with rollback support."
+        description = "Create 1..=25 native AutoCAD AcDbTable entities via the validated transactional pipeline with mandatory placement_guard collision verification and rollback support. Defaults to dry_run=true (preview only); run plan_object_placement first and pass dry_run=false only after reviewing the safe location."
     )]
     async fn create_tables(
         &self,

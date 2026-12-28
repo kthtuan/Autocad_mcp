@@ -126,6 +126,8 @@ async fn v022_layouts_blocks_clusters_offset_side_modify_closed_and_save() {
                 text_content: None,
                 move_vertices: None,
                 set_vertices: None,
+                table_update: None,
+                placement_guard: None,
             }],
             false,
             false,

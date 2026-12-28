@@ -134,6 +134,8 @@ async fn end_to_end_read_plan_execute_verify_and_rollback() {
                 text_content: None,
                 move_vertices: None,
                 set_vertices: None,
+                table_update: None,
+                placement_guard: None,
             }],
             false,
             false,

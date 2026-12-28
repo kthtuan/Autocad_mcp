@@ -342,6 +342,58 @@ impl MockAutoCadBridge {
         })
     }
 
+    fn enforce_mock_placement_guard(
+        drawing: &MockDrawing,
+        ent: &CadEntity,
+        guard: &project_schema::PlacementGuardSpec,
+    ) -> Result<(), StructuredError> {
+        if guard.owner_space != DrawingSpace::ModelSpace {
+            return Err(StructuredError::new(
+                ErrorCode::UnsupportedSpace,
+                format!("Unsupported space {:?}", guard.owner_space),
+            ));
+        }
+        let bb = ent.bounds.ok_or_else(|| {
+            StructuredError::new(ErrorCode::InvalidGeometry, "Placed entity has no bounds.")
+        })?;
+        let mut excludes: std::collections::HashSet<String> = guard
+            .exclude_handles
+            .iter()
+            .map(|h| h.to_uppercase())
+            .collect();
+        excludes.insert(ent.handle.to_uppercase());
+        let occupied: Vec<geometry_core::Rect> = drawing
+            .entities
+            .values()
+            .filter(|o| !excludes.contains(&o.handle.to_uppercase()))
+            .filter_map(|o| {
+                o.bounds.map(|b| {
+                    geometry_core::world_rect_to_sheet_rect(
+                        geometry_core::Rect::from_bbox_2d(&b),
+                        guard.sheet_rotation_deg,
+                    )
+                })
+            })
+            .collect();
+        let ent_rect = geometry_core::world_rect_to_sheet_rect(
+            geometry_core::Rect::from_bbox_2d(&bb),
+            guard.sheet_rotation_deg,
+        );
+        let scene = geometry_core::Scene {
+            zone: Some(geometry_core::Rect::from_bbox_2d(&guard.approved_zone)),
+            occupied: &occupied,
+            complete: true,
+            clearance: guard.clearance,
+        };
+        scene.validate(ent_rect).map_err(|stop| {
+            StructuredError::new(
+                ErrorCode::PlacementCollision,
+                format!("Mock placement guard rejected '{}': {:?}", ent.handle, stop),
+            )
+            .with_handle(ent.handle.clone())
+        })
+    }
+
     fn apply_modification(
         ent: &mut CadEntity,
         m: &project_schema::EntityModification,
@@ -469,7 +521,16 @@ impl MockAutoCadBridge {
                 }
             }
             EntityGeometry::Table { position, .. } => {
+                let old_pos = *position;
                 *position = transform_pt(*position);
+                let dx = position.x - old_pos.x;
+                let dy = position.y - old_pos.y;
+                let dz = position.z - old_pos.z;
+                if let Some(bb) = &mut ent.bounds {
+                    bb.min = Point3D::new(bb.min.x + dx, bb.min.y + dy, bb.min.z + dz);
+                    bb.max = Point3D::new(bb.max.x + dx, bb.max.y + dy, bb.max.z + dz);
+                }
+                return Ok(());
             }
             EntityGeometry::Hatch { .. }
             | EntityGeometry::Dimension { .. }
@@ -1155,6 +1216,14 @@ impl BridgeTransport for MockAutoCadBridge {
                                     block_depth: None,
                                     metadata: BTreeMap::new(),
                                 };
+                                // Enforce mandatory placement_guard in mock bridge too!
+                                let guard = tbl.placement_guard.as_ref().ok_or_else(|| {
+                                    StructuredError::new(
+                                        ErrorCode::InvalidParameters,
+                                        "create_tables requires placement_guard.",
+                                    )
+                                })?;
+                                Self::enforce_mock_placement_guard(&tx_drawing, &ent, guard)?;
                                 tx_drawing.entities.insert(handle.clone(), ent);
                                 created_handles.push(handle);
                             }
@@ -1307,6 +1376,9 @@ impl BridgeTransport for MockAutoCadBridge {
                                     updated.layer = l;
                                 }
                                 Self::apply_modification(&mut updated, m)?;
+                                if let Some(guard) = &m.placement_guard {
+                                    Self::enforce_mock_placement_guard(&tx_drawing, &updated, guard)?;
+                                }
                                 tx_drawing.entities.insert(key.clone(), updated);
                                 modified_handles.push(key);
                             }
@@ -1729,6 +1801,140 @@ impl BridgeTransport for MockAutoCadBridge {
                     timings: None,
                 };
                 Ok(serde_json::to_value(out).unwrap())
+            }
+            "measure_table_layout" => {
+                let d = Self::active_drawing(&st)?;
+                if let Some(eh) = request.params.get("existing_handle").and_then(|v| v.as_str()) {
+                    let ent = d.entities.get(&eh.to_uppercase()).ok_or_else(|| {
+                        StructuredError::new(
+                            ErrorCode::HandleNotFound,
+                            format!("Table handle '{eh}' not found."),
+                        )
+                    })?;
+                    let mut bb = ent.bounds.ok_or_else(|| {
+                        StructuredError::new(ErrorCode::InvalidGeometry, "Table has no bounds.")
+                    })?;
+                    let mut pos = match &ent.geometry {
+                        EntityGeometry::Table { position, .. } => *position,
+                        _ => Point3D::new(bb.min.x, bb.max.y, bb.min.z),
+                    };
+                    let (rows, cols) = match &ent.geometry {
+                        EntityGeometry::Table { rows, columns, .. } => (*rows, *columns),
+                        _ => (0, 0),
+                    };
+                    if let Some(tr) = request
+                        .params
+                        .get("translate")
+                        .and_then(|v| serde_json::from_value::<Point3D>(v.clone()).ok())
+                    {
+                        pos = Point3D::new(pos.x + tr.x, pos.y + tr.y, pos.z + tr.z);
+                        bb = project_schema::BoundingBox3D {
+                            min: Point3D::new(bb.min.x + tr.x, bb.min.y + tr.y, bb.min.z + tr.z),
+                            max: Point3D::new(bb.max.x + tr.x, bb.max.y + tr.y, bb.max.z + tr.z),
+                        };
+                    }
+                    Ok(serde_json::json!({
+                        "drawing_token": d.info.drawing_token,
+                        "position": pos,
+                        "bounds": bb,
+                        "width": bb.max.x - bb.min.x,
+                        "height": bb.max.y - bb.min.y,
+                        "num_rows": rows,
+                        "num_columns": cols,
+                        "table_style": "Standard",
+                        "units": "millimeters"
+                    }))
+                } else if let Some(tbl_val) = request.params.get("table") {
+                    let tbl: project_schema::TableSpec =
+                        serde_json::from_value(tbl_val.clone()).map_err(|e| {
+                            StructuredError::new(ErrorCode::InvalidParameters, e.to_string())
+                        })?;
+                    let rh = tbl.row_height.unwrap_or(350.0);
+                    let cw = tbl.column_width.unwrap_or(1800.0);
+                    let ncols = tbl.headers.len();
+                    let has_title = tbl.title.as_deref().is_some_and(|s| !s.trim().is_empty());
+                    let nrows = usize::from(has_title) + 1 + tbl.rows.len();
+                    let total_w: f64 = (0..ncols)
+                        .map(|c| {
+                            tbl.column_widths
+                                .as_ref()
+                                .and_then(|w| w.get(c).copied())
+                                .unwrap_or(cw)
+                        })
+                        .sum();
+                    let total_h = (nrows as f64) * rh;
+                    let bb = project_schema::BoundingBox3D {
+                        min: Point3D::new(tbl.position.x, tbl.position.y - total_h, tbl.position.z),
+                        max: Point3D::new(tbl.position.x + total_w, tbl.position.y, tbl.position.z),
+                    };
+                    Ok(serde_json::json!({
+                        "drawing_token": d.info.drawing_token,
+                        "position": tbl.position,
+                        "bounds": bb,
+                        "width": total_w,
+                        "height": total_h,
+                        "num_rows": nrows,
+                        "num_columns": ncols,
+                        "table_style": tbl.table_style.unwrap_or_else(|| "Standard".into()),
+                        "units": "millimeters"
+                    }))
+                } else {
+                    Err(StructuredError::new(
+                        ErrorCode::InvalidParameters,
+                        "measure_table_layout requires table or existing_handle.",
+                    ))
+                }
+            }
+            "scan_placement_obstacles" => {
+                let d = Self::active_drawing(&st)?;
+                let owner = request
+                    .params
+                    .get("owner_space")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("model_space");
+                if owner != "model_space" {
+                    return Err(StructuredError::new(
+                        ErrorCode::UnsupportedSpace,
+                        format!("Unsupported space '{owner}'."),
+                    ));
+                }
+                let excludes: std::collections::HashSet<String> = request
+                    .params
+                    .get("exclude_handles")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_str().map(|s| s.to_uppercase()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let mut obs = Vec::new();
+                for ent in d.entities.values() {
+                    if excludes.contains(&ent.handle.to_uppercase()) {
+                        continue;
+                    }
+                    if let Some(bb) = ent.bounds {
+                        obs.push(serde_json::json!({
+                            "handle": ent.handle,
+                            "entity_type": format!("{:?}", ent.entity_type).to_lowercase(),
+                            "layer": ent.layer,
+                            "block_name": ent.parent_block_name,
+                            "from_expanded_enclosing_block": false,
+                            "bounds": bb
+                        }));
+                    }
+                }
+                Ok(serde_json::json!({
+                    "drawing_token": d.info.drawing_token,
+                    "owner_space": "model_space",
+                    "units": "millimeters",
+                    "complete": true,
+                    "total_scanned_entities": d.entities.len(),
+                    "unmeasurable_entity_count": 0,
+                    "expanded_enclosing_blocks": [],
+                    "obstacles": obs,
+                    "warnings": []
+                }))
             }
             other => Err(StructuredError::new(
                 ErrorCode::InvalidParameters,

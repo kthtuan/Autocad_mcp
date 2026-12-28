@@ -1963,6 +1963,333 @@ impl AutoCadMcpService {
         .await
     }
 
+    /// Preview-first empty-zone & collision planner for CAD tables, existing table relocations,
+    /// TEXT, MTEXT, DIM, symbols/blocks, and annotations inside an explicitly authorized rectangular zone.
+    /// NEVER writes to the DWG. Returns exact post-GenerateLayout bounds, full obstacle collision list,
+    /// nearest safe proposal (with batch reservation), and NO_SAFE_TABLE_LOCATION when no safe space exists.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn plan_object_placement(
+        &self,
+        approved_zone: BoundingBox3D,
+        items: Vec<PlacementTargetSpec>,
+        paper_margin_mm: Option<f64>,
+        sheet_scale: Option<f64>,
+        clearance: Option<f64>,
+        sheet_rotation_deg: f64,
+        owner_space: project_schema::DrawingSpace,
+        exclude_handles: Vec<String>,
+    ) -> Result<PlanObjectPlacementResult, StructuredError> {
+        if owner_space != project_schema::DrawingSpace::ModelSpace {
+            return Err(StructuredError::new(
+                ErrorCode::UnsupportedSpace,
+                format!(
+                    "Placement planning in {:?} is not yet supported; refusing to fall back to ModelSpace.",
+                    owner_space
+                ),
+            ));
+        }
+        if items.is_empty() || items.len() > 25 {
+            return Err(StructuredError::new(
+                ErrorCode::InvalidParameters,
+                "plan_object_placement requires 1..=25 items.",
+            ));
+        }
+        let eff_clearance = match clearance {
+            Some(c) => c,
+            None => {
+                let pm = paper_margin_mm.unwrap_or(3.0);
+                let sc = sheet_scale.unwrap_or(100.0);
+                pm * sc
+            }
+        };
+        if !eff_clearance.is_finite() || eff_clearance <= 0.0 || !sheet_rotation_deg.is_finite() {
+            return Err(StructuredError::new(
+                ErrorCode::InvalidGeometry,
+                format!(
+                    "Invalid clearance ({eff_clearance}) or sheet_rotation_deg ({sheet_rotation_deg})."
+                ),
+            ));
+        }
+
+        // Collect all handles being relocated so ONLY those verified objects are excluded from obstacles
+        let mut all_excludes = exclude_handles.clone();
+        for it in &items {
+            if let Some(h) = &it.existing_table_handle {
+                if !all_excludes.iter().any(|x| x.eq_ignore_ascii_case(h)) {
+                    all_excludes.push(h.clone());
+                }
+            }
+        }
+
+        // Compute generous WCS scan window covering approved_zone + clearance + margin
+        let pad = eff_clearance + 150.0;
+        let zone_w = (approved_zone.max.x - approved_zone.min.x).abs();
+        let zone_h = (approved_zone.max.y - approved_zone.min.y).abs();
+        let scan_window = if sheet_rotation_deg.abs() < 1e-9 {
+            BoundingBox3D {
+                min: Point3D::new(approved_zone.min.x - pad, approved_zone.min.y - pad, -1e9),
+                max: Point3D::new(approved_zone.max.x + pad, approved_zone.max.y + pad, 1e9),
+            }
+        } else {
+            // Rotate approved_zone corners back to WCS to cover the full rotated sheet region
+            let corners_s = [
+                (approved_zone.min.x - pad, approved_zone.min.y - pad),
+                (approved_zone.max.x + pad, approved_zone.min.y - pad),
+                (approved_zone.max.x + pad, approved_zone.max.y + pad),
+                (approved_zone.min.x - pad, approved_zone.max.y + pad),
+            ];
+            let w_pts: Vec<Point3D> = corners_s
+                .iter()
+                .map(|&(sx, sy)| {
+                    let (wx, wy) = geometry_core::sheet_vec_to_world_2d(sx, sy, sheet_rotation_deg);
+                    Point3D::xy(wx, wy)
+                })
+                .collect();
+            BoundingBox3D::from_points(&w_pts).unwrap_or(BoundingBox3D {
+                min: Point3D::new(approved_zone.min.x - zone_w - pad, approved_zone.min.y - zone_h - pad, -1e9),
+                max: Point3D::new(approved_zone.max.x + zone_w + pad, approved_zone.max.y + zone_h + pad, 1e9),
+            })
+        };
+
+        // 1. Complete obstacle scan on the active sheet
+        let (scan, _): (ScanPlacementObstaclesResult, _) = self
+            .bridge_call_timed(
+                "scan_placement_obstacles",
+                serde_json::json!({
+                    "owner_space": "model_space",
+                    "approved_zone": approved_zone,
+                    "scan_window": scan_window,
+                    "exclude_handles": all_excludes,
+                }),
+                None,
+            )
+            .await?;
+
+        let zone_rect = geometry_core::Rect::from_bbox_2d(&approved_zone);
+        let mut occupied_rects: Vec<geometry_core::Rect> = scan
+            .obstacles
+            .iter()
+            .map(|o| {
+                geometry_core::world_rect_to_sheet_rect(
+                    geometry_core::Rect::from_bbox_2d(&o.bounds),
+                    sheet_rotation_deg,
+                )
+            })
+            .collect();
+        let mut obstacle_meta: Vec<PlacementObstacleMeta> = scan
+            .obstacles
+            .iter()
+            .map(|o| PlacementObstacleMeta {
+                handle: o.handle.clone(),
+                entity_type: o.entity_type.clone(),
+                layer: o.layer.clone(),
+                block_name: o.block_name.clone(),
+                bounds: o.bounds,
+            })
+            .collect();
+
+        let mut planned_items = Vec::with_capacity(items.len());
+
+        // 2. Measure and plan each item sequentially, reserving approved placements in the batch!
+        for (idx, item) in items.iter().enumerate() {
+            let (measured_pos, measured_bounds, measured_meta) = if let Some(h) = &item.existing_table_handle {
+                let (m, _): (MeasureTableLayoutResult, _) = self
+                    .bridge_call_timed(
+                        "measure_table_layout",
+                        serde_json::json!({
+                            "existing_handle": h,
+                            "table_update": item.table_update,
+                            "translate": item.translate,
+                        }),
+                        None,
+                    )
+                    .await?;
+                (m.position, m.bounds, Some(m))
+            } else if let Some(tbl) = &item.table {
+                let (m, _): (MeasureTableLayoutResult, _) = self
+                    .bridge_call_timed(
+                        "measure_table_layout",
+                        serde_json::json!({
+                            "table": tbl,
+                        }),
+                        None,
+                    )
+                    .await?;
+                (m.position, m.bounds, Some(m))
+            } else if let Some(fb) = item.footprint_bounds {
+                let pos = item.requested_position.unwrap_or(Point3D::new(fb.min.x, fb.max.y, fb.min.z));
+                (pos, fb, None)
+            } else {
+                return Err(StructuredError::new(
+                    ErrorCode::InvalidParameters,
+                    format!("items[{idx}] must supply `table`, `existing_table_handle`, or `footprint_bounds`."),
+                ));
+            };
+
+            let req_sheet_rect = geometry_core::world_rect_to_sheet_rect(
+                geometry_core::Rect::from_bbox_2d(&measured_bounds),
+                sheet_rotation_deg,
+            );
+
+            let scene = geometry_core::Scene {
+                zone: Some(zone_rect),
+                occupied: &occupied_rects,
+                complete: scan.complete,
+                clearance: eff_clearance,
+            };
+
+            let validate_res = scene.validate(req_sheet_rect);
+            let collision_indices = scene.find_all_collisions(req_sheet_rect);
+            let collisions: Vec<PlacementCollisionDetail> = collision_indices
+                .iter()
+                .filter_map(|&ci| obstacle_meta.get(ci))
+                .map(|m| PlacementCollisionDetail {
+                    handle: m.handle.clone(),
+                    entity_type: m.entity_type.clone(),
+                    layer: m.layer.clone(),
+                    block_name: m.block_name.clone(),
+                    bounds: m.bounds,
+                })
+                .collect();
+
+            let requested_status = match &validate_res {
+                Ok(()) => "VALID".to_string(),
+                Err(geometry_core::Stop::Collision(_)) => "COLLISION".to_string(),
+                Err(geometry_core::Stop::OutsideZone) => "OUTSIDE_ZONE".to_string(),
+                Err(geometry_core::Stop::IncompleteScan) => "INCOMPLETE_SCAN".to_string(),
+                Err(geometry_core::Stop::MissingZone) => "MISSING_ZONE".to_string(),
+                Err(geometry_core::Stop::NoSpace) => "NO_SAFE_TABLE_LOCATION".to_string(),
+                Err(geometry_core::Stop::SearchLimit) => "SEARCH_LIMIT".to_string(),
+                Err(geometry_core::Stop::InvalidGeometry) => "INVALID_GEOMETRY".to_string(),
+            };
+
+            let (proposed_position, proposed_bounds, translation_wcs, rejection_code, rejection_reason) =
+                match scene.suggest(req_sheet_rect) {
+                    Ok(prop) => {
+                        let (dx_w, dy_w) = geometry_core::sheet_vec_to_world_2d(
+                            prop.dx,
+                            prop.dy,
+                            sheet_rotation_deg,
+                        );
+                        let new_pos = Point3D::new(
+                            measured_pos.x + dx_w,
+                            measured_pos.y + dy_w,
+                            measured_pos.z,
+                        );
+                        let new_bounds = BoundingBox3D {
+                            min: Point3D::new(
+                                measured_bounds.min.x + dx_w,
+                                measured_bounds.min.y + dy_w,
+                                measured_bounds.min.z,
+                            ),
+                            max: Point3D::new(
+                                measured_bounds.max.x + dx_w,
+                                measured_bounds.max.y + dy_w,
+                                measured_bounds.max.z,
+                            ),
+                        };
+                        // Reserve this item's safe footprint for any subsequent items in the same batch!
+                        occupied_rects.push(prop.bounds);
+                        obstacle_meta.push(PlacementObstacleMeta {
+                            handle: format!("PENDING_BATCH_ITEM_{idx}"),
+                            entity_type: "pending_placement".into(),
+                            layer: "PENDING".into(),
+                            block_name: None,
+                            bounds: new_bounds,
+                        });
+                        (
+                            Some(new_pos),
+                            Some(new_bounds),
+                            Some(Point3D::new(dx_w, dy_w, 0.0)),
+                            None,
+                            None,
+                        )
+                    }
+                    Err(stop) => {
+                        let (code, msg) = match stop {
+                            geometry_core::Stop::NoSpace => (
+                                "NO_SAFE_TABLE_LOCATION",
+                                "No collision-free location fits inside the approved zone with the required clearance. Keep Excel output, choose another zone, or create a dedicated schedule sheet.",
+                            ),
+                            geometry_core::Stop::IncompleteScan => (
+                                "INCOMPLETE_SCAN",
+                                "Obstacle scan was incomplete or truncated; placement stopped rather than writing into an unverified area.",
+                            ),
+                            geometry_core::Stop::SearchLimit => (
+                                "SEARCH_LIMIT",
+                                "Obstacle search exceeded safety limit; narrow the approved zone scope.",
+                            ),
+                            geometry_core::Stop::MissingZone => (
+                                "MISSING_ZONE",
+                                "An explicitly authorized rectangular approved_zone is required.",
+                            ),
+                            geometry_core::Stop::InvalidGeometry => (
+                                "INVALID_GEOMETRY",
+                                "Invalid or non-finite geometry/clearance detected.",
+                            ),
+                            geometry_core::Stop::OutsideZone => (
+                                "OUTSIDE_ZONE",
+                                "Object exceeds approved zone bounds.",
+                            ),
+                            geometry_core::Stop::Collision(_) => (
+                                "COLLISION",
+                                "Object collides with an existing drawing obstacle.",
+                            ),
+                        };
+                        (None, None, None, Some(code.to_string()), Some(msg.to_string()))
+                    }
+                };
+
+            planned_items.push(PlannedObjectPlacement {
+                item_index: idx,
+                label: item.label.clone(),
+                existing_table_handle: item.existing_table_handle.clone(),
+                measured_position: measured_pos,
+                measured_bounds,
+                measured_width: measured_bounds.max.x - measured_bounds.min.x,
+                measured_height: measured_bounds.max.y - measured_bounds.min.y,
+                measured_table_style: measured_meta.as_ref().map(|m| m.table_style.clone()),
+                requested_valid: validate_res.is_ok(),
+                requested_status,
+                collision_count: collisions.len(),
+                collisions,
+                proposed_position,
+                proposed_bounds,
+                translation_wcs,
+                rejection_code,
+                rejection_reason,
+            });
+        }
+
+        let guard = project_schema::PlacementGuardSpec {
+            approved_zone,
+            clearance: eff_clearance,
+            owner_space,
+            sheet_rotation_deg,
+            paper_margin_mm,
+            sheet_scale,
+            exclude_handles: all_excludes,
+        };
+
+        Ok(PlanObjectPlacementResult {
+            preview_only: true,
+            drawing_token: scan.drawing_token,
+            owner_space,
+            units: scan.units,
+            approved_zone,
+            clearance: eff_clearance,
+            paper_margin_mm,
+            sheet_scale,
+            sheet_rotation_deg,
+            obstacle_scan_complete: scan.complete,
+            total_obstacles_considered: scan.obstacles.len(),
+            expanded_enclosing_blocks: scan.expanded_enclosing_blocks,
+            warnings: scan.warnings,
+            recommended_placement_guard: guard,
+            items: planned_items,
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn recognize_architectural_plan(
         &self,
@@ -2059,4 +2386,146 @@ pub struct DetectDrawingClustersResult {
     pub warnings: Vec<String>,
     pub analysis_ms: f64,
     pub report: DrawingClustersReport,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct MeasureTableLayoutResult {
+    #[allow(dead_code)]
+    drawing_token: String,
+    position: Point3D,
+    bounds: BoundingBox3D,
+    #[allow(dead_code)]
+    width: f64,
+    #[allow(dead_code)]
+    height: f64,
+    #[allow(dead_code)]
+    num_rows: usize,
+    #[allow(dead_code)]
+    num_columns: usize,
+    table_style: String,
+    #[allow(dead_code)]
+    units: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct BridgePlacementObstacle {
+    handle: String,
+    entity_type: String,
+    layer: String,
+    #[serde(default)]
+    block_name: Option<String>,
+    bounds: BoundingBox3D,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ScanPlacementObstaclesResult {
+    drawing_token: String,
+    #[allow(dead_code)]
+    owner_space: String,
+    units: String,
+    complete: bool,
+    #[allow(dead_code)]
+    total_scanned_entities: usize,
+    #[allow(dead_code)]
+    unmeasurable_entity_count: usize,
+    #[serde(default)]
+    expanded_enclosing_blocks: Vec<String>,
+    #[serde(default)]
+    obstacles: Vec<BridgePlacementObstacle>,
+    #[serde(default)]
+    warnings: Vec<String>,
+}
+
+struct PlacementObstacleMeta {
+    handle: String,
+    entity_type: String,
+    layer: String,
+    block_name: Option<String>,
+    bounds: BoundingBox3D,
+}
+
+/// One object to measure and plan inside `plan_object_placement` (table, existing table relocation,
+/// or any TEXT / MTEXT / DIM / symbol / annotation rectangular footprint).
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct PlacementTargetSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// New `AcDbTable` specification measured via dry-run `GenerateLayout` (aborted transaction).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table: Option<TableSpec>,
+    /// Existing `AcDbTable` handle (e.g. `"EB17"`) to check/relocate in place without duplicating it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub existing_table_handle: Option<String>,
+    /// Optional in-place formatting/content update applied transiently during dry-run layout measurement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table_update: Option<project_schema::TableContentUpdateSpec>,
+    /// Optional trial translation delta applied transiently during dry-run layout measurement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub translate: Option<Point3D>,
+    /// Generic measured 2D bounding box for TEXT, MTEXT, DIM, symbols/blocks, or annotations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub footprint_bounds: Option<BoundingBox3D>,
+    /// Reference anchor point corresponding to `footprint_bounds` (defaults to top-left corner).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_position: Option<Point3D>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct PlacementCollisionDetail {
+    pub handle: String,
+    pub entity_type: String,
+    pub layer: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_name: Option<String>,
+    pub bounds: BoundingBox3D,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct PlannedObjectPlacement {
+    pub item_index: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub existing_table_handle: Option<String>,
+    pub measured_position: Point3D,
+    pub measured_bounds: BoundingBox3D,
+    pub measured_width: f64,
+    pub measured_height: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measured_table_style: Option<String>,
+    pub requested_valid: bool,
+    pub requested_status: String,
+    pub collision_count: usize,
+    pub collisions: Vec<PlacementCollisionDetail>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposed_position: Option<Point3D>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposed_bounds: Option<BoundingBox3D>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub translation_wcs: Option<Point3D>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejection_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejection_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct PlanObjectPlacementResult {
+    pub preview_only: bool,
+    pub drawing_token: String,
+    pub owner_space: project_schema::DrawingSpace,
+    pub units: String,
+    pub approved_zone: BoundingBox3D,
+    pub clearance: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paper_margin_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sheet_scale: Option<f64>,
+    pub sheet_rotation_deg: f64,
+    pub obstacle_scan_complete: bool,
+    pub total_obstacles_considered: usize,
+    pub expanded_enclosing_blocks: Vec<String>,
+    pub warnings: Vec<String>,
+    pub recommended_placement_guard: project_schema::PlacementGuardSpec,
+    pub items: Vec<PlannedObjectPlacement>,
 }

@@ -33,6 +33,13 @@ public sealed class RevisionState
     public ulong Increment() => (ulong)Interlocked.Increment(ref _revision);
 }
 
+public sealed class TableCellSnapshot
+{
+    public string Text { get; init; } = string.Empty;
+    public double? TextHeight { get; init; }
+    public CellAlignment? Alignment { get; init; }
+}
+
 public sealed class EntitySnapshot
 {
     public string Handle { get; init; } = string.Empty;
@@ -47,6 +54,15 @@ public sealed class EntitySnapshot
     public bool PolylineClosed { get; init; }
     public double PolylineElevation { get; init; }
     public string? TextContent { get; init; }
+    public Point3d? EntityPosition { get; init; }
+    public Point3d? TablePosition { get; init; }
+    public ObjectId? TableStyleId { get; init; }
+    public int TableNumRows { get; init; }
+    public int TableNumCols { get; init; }
+    public bool TableTitleMerged { get; init; }
+    public List<double>? TableRowHeights { get; init; }
+    public List<double>? TableColWidths { get; init; }
+    public List<List<TableCellSnapshot>>? TableCells { get; init; }
 }
 
 public sealed class LayerSnapshot
@@ -285,6 +301,8 @@ public sealed class DocumentRouter : IDisposable
                 "assign_kts_ids" => WriteHandlers.AssignKtsIds(this, request.Params, ctx),
                 "save_drawing" => WriteHandlers.SaveDrawing(this, request.Params, ctx),
                 "capture_view" => WriteHandlers.CaptureView(this, request.Params, ctx),
+                "measure_table_layout" => WriteHandlers.MeasureTableLayout(this, request.Params, ctx),
+                "scan_placement_obstacles" => ReadHandlers.ScanPlacementObstacles(this, request.Params, ctx),
                 _ => throw new BridgeException(
                     "INVALID_PARAMETERS",
                     $"Unsupported bridge method '{request.Method}'. Arbitrary code/command execution is disabled.")

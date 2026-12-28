@@ -28,6 +28,9 @@ pub enum ErrorCode {
     TransactionFailed,
     VerificationFailed,
     RollbackFailed,
+    NoSafeTableLocation,
+    PlacementCollision,
+    UnsupportedSpace,
     InternalError,
 }
 

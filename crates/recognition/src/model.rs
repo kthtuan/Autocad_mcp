@@ -394,6 +394,12 @@ pub struct TakeoffTablePayload {
     pub title: String,
     pub headers: Vec<String>,
     pub rows: Vec<Vec<String>>,
+    /// Recommended per-column alignments (`"center"`, `"left"`, `"right"`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub column_alignments: Vec<String>,
+    /// Recommended content-aware column widths (in mm at 1:100 sheet scale; adjust to sheet text_height).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recommended_column_widths: Vec<f64>,
 }
 
 /// Complete structured output of `recognize_architectural_plan`.

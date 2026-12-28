@@ -414,7 +414,8 @@ public static class WriteHandlers
                 break;
             case Table tb:
                 sb.Append("|tbl=").Append(tb.Rows.Count.ToString(ci)).Append('x').Append(tb.Columns.Count.ToString(ci))
-                  .Append("|p=").Append(tb.Position.X.ToString("R", ci)).Append(',').Append(tb.Position.Y.ToString("R", ci));
+                  .Append("|p=").Append(tb.Position.X.ToString("R", ci)).Append(',').Append(tb.Position.Y.ToString("R", ci)).Append(',').Append(tb.Position.Z.ToString("R", ci))
+                  .Append("|st=").Append(tb.TableStyle.ToString());
                 break;
             case BlockReference br:
                 sb.Append("|blk=").Append(br.Name)
@@ -710,6 +711,8 @@ public static class WriteHandlers
             ms.AppendEntity(dbt);
             tr.AddNewlyCreatedDBObject(dbt, true);
             ApplyDbTextAlignment(dbt, db, pos, alignment);
+            if (item.TryGetProperty("placement_guard", out var tGuard) && tGuard.ValueKind == JsonValueKind.Object)
+                EnforcePlacementGuardInTransaction(db, tr, dbt, tGuard, ctx);
 
             var h = dbt.Handle.ToString();
             createdHandles.Add(h);
@@ -768,6 +771,8 @@ public static class WriteHandlers
 
             ms.AppendEntity(mt);
             tr.AddNewlyCreatedDBObject(mt, true);
+            if (item.TryGetProperty("placement_guard", out var mtGuard) && mtGuard.ValueKind == JsonValueKind.Object)
+                EnforcePlacementGuardInTransaction(db, tr, mt, mtGuard, ctx);
 
             var h = mt.Handle.ToString();
             createdHandles.Add(h);
@@ -906,6 +911,8 @@ public static class WriteHandlers
             ms.AppendEntity(dim);
             tr.AddNewlyCreatedDBObject(dim, true);
             dim.RecomputeDimensionBlock(true);
+            if (item.TryGetProperty("placement_guard", out var dimGuard) && dimGuard.ValueKind == JsonValueKind.Object)
+                EnforcePlacementGuardInTransaction(db, tr, dim, dimGuard, ctx);
 
             var h = dim.Handle.ToString();
             createdHandles.Add(h);
@@ -989,9 +996,445 @@ public static class WriteHandlers
                 }
             }
 
+            if (item.TryGetProperty("placement_guard", out var brGuard) && brGuard.ValueKind == JsonValueKind.Object)
+                EnforcePlacementGuardInTransaction(db, tr, br, brGuard, ctx);
+
             var h = br.Handle.ToString();
             createdHandles.Add(h);
             postFingerprints[h] = ComputeEntityFingerprint(br);
+        }
+    }
+
+    /// <summary>
+    /// Dry-run table layout measurement inside a guaranteed-aborted AutoCAD transaction (`tr.Abort()`).
+    /// Measures true post-GenerateLayout GeometricExtents & Position for either a new TableSpec (`table`)
+    /// or an existing table (`existing_handle` + optional `table_update` / `translate`), NEVER mutating the DWG.
+    /// </summary>
+    public static MeasureTableLayoutResultDto MeasureTableLayout(
+        DocumentRouter router,
+        JsonElement paramsElem,
+        RequestExecutionContext ctx)
+    {
+        ctx.ThrowIfCancelledOrExpired();
+        var sw = Stopwatch.StartNew();
+        var doc = router.RequireActiveDocument();
+        var db = doc.Database;
+        string token = router.GetDrawingToken(db);
+
+        using (doc.LockDocument())
+        using (var tr = db.TransactionManager.StartTransaction())
+        {
+            try
+            {
+                var bt = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
+                var ms = (BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForWrite);
+                var tsDict = (DBDictionary)tr.GetObject(db.TableStyleDictionaryId, OpenMode.ForRead);
+
+                Table table;
+                if (paramsElem.TryGetProperty("existing_handle", out var ehProp) &&
+                    ehProp.ValueKind == JsonValueKind.String &&
+                    !string.IsNullOrWhiteSpace(ehProp.GetString()))
+                {
+                    var rawH = ehProp.GetString()!.Trim();
+                    if (!ReadHandlers.TryParseHandle(rawH, out var hv) || !db.TryGetObjectId(hv, out var oid) || oid.IsNull || oid.IsErased)
+                        throw new BridgeException("HANDLE_NOT_FOUND", $"Table handle '{rawH}' was not found.", handle: rawH);
+                    if (tr.GetObject(oid, OpenMode.ForWrite, false) is not Table existing)
+                        throw new BridgeException("INVALID_PARAMETERS", $"Handle '{rawH}' is not an AcDbTable.", handle: rawH);
+                    table = existing;
+                    if (paramsElem.TryGetProperty("table_update", out var updElem) && updElem.ValueKind == JsonValueKind.Object)
+                    {
+                        ApplyTableSpecToEntity(db, tr, tsDict, table, updElem, isPartialUpdate: true);
+                    }
+                    if (paramsElem.TryGetProperty("translate", out var trElem) && trElem.ValueKind == JsonValueKind.Object)
+                    {
+                        var delta = ReadPointValue(trElem);
+                        table.TransformBy(Matrix3d.Displacement(new Vector3d(delta.X, delta.Y, delta.Z)));
+                    }
+                    table.GenerateLayout();
+                }
+                else if (paramsElem.TryGetProperty("table", out var tblElem) && tblElem.ValueKind == JsonValueKind.Object)
+                {
+                    table = new Table();
+                    table.SetDatabaseDefaults(db);
+                    ApplyTableSpecToEntity(db, tr, tsDict, table, tblElem, isPartialUpdate: false);
+                    table.GenerateLayout();
+                    ms.AppendEntity(table);
+                    tr.AddNewlyCreatedDBObject(table, true);
+                    table.GenerateLayout();
+                }
+                else
+                {
+                    throw new BridgeException("INVALID_PARAMETERS", "measure_table_layout requires either 'table' or 'existing_handle'.");
+                }
+
+                var bb = ReadHandlers.TryGetBounds(table)
+                    ?? throw new BridgeException("INVALID_GEOMETRY", "AcDbTable produced unmeasurable GeometricExtents after GenerateLayout.");
+
+                string styleName = "Standard";
+                try
+                {
+                    foreach (DBDictionaryEntry entry in tsDict)
+                    {
+                        if (entry.Value == table.TableStyle) { styleName = entry.Key; break; }
+                    }
+                }
+                catch { }
+
+                var dto = new MeasureTableLayoutResultDto
+                {
+                    DrawingToken = token,
+                    Position = ReadHandlers.ToDto(table.Position),
+                    Bounds = bb,
+                    Width = bb.Max.X - bb.Min.X,
+                    Height = bb.Max.Y - bb.Min.Y,
+                    NumRows = table.Rows.Count,
+                    NumColumns = table.Columns.Count,
+                    TableStyle = styleName,
+                    Units = db.Insunits switch
+                    {
+                        UnitsValue.Inches => "inches",
+                        UnitsValue.Feet => "feet",
+                        UnitsValue.Millimeters => "millimeters",
+                        UnitsValue.Centimeters => "centimeters",
+                        UnitsValue.Meters => "meters",
+                        _ => "unitless"
+                    }
+                };
+
+                sw.Stop();
+                ctx.Timings.AutocadReadMs = sw.Elapsed.TotalMilliseconds;
+                return dto;
+            }
+            finally
+            {
+                // ALWAYS abort dry-run measurement transaction — ZERO DWG mutations!
+                tr.Abort();
+            }
+        }
+    }
+
+    private static CellAlignment ParseColumnAlignment(string? raw, CellAlignment fallback)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return fallback;
+        return raw.Trim().ToLowerInvariant() switch
+        {
+            "center" or "middle_center" => CellAlignment.MiddleCenter,
+            "right" or "middle_right" => CellAlignment.MiddleRight,
+            "left" or "middle_left" => CellAlignment.MiddleLeft,
+            _ => fallback
+        };
+    }
+
+    private static void ApplyTableSpecToEntity(
+        Database db,
+        Transaction tr,
+        DBDictionary tsDict,
+        Table table,
+        JsonElement item,
+        bool isPartialUpdate)
+    {
+        var requestedStyle = ReadOptionalString(item, "table_style");
+        if (!string.IsNullOrWhiteSpace(requestedStyle))
+        {
+            ObjectId styleId = ObjectId.Null;
+            foreach (DBDictionaryEntry entry in tsDict)
+            {
+                if (string.Equals(entry.Key, requestedStyle.Trim(), StringComparison.OrdinalIgnoreCase))
+                {
+                    styleId = entry.Value;
+                    break;
+                }
+            }
+            if (styleId.IsNull)
+                throw new BridgeException("INVALID_PARAMETERS", $"TableStyle '{requestedStyle}' was not found in the active drawing.");
+            table.TableStyle = styleId;
+        }
+        else if (!isPartialUpdate)
+        {
+            table.TableStyle = db.Tablestyle;
+        }
+
+        if (item.TryGetProperty("position", out var posE) && posE.ValueKind == JsonValueKind.Object)
+        {
+            table.Position = ReadPointValue(posE);
+        }
+        else if (!isPartialUpdate)
+        {
+            throw new BridgeException("INVALID_PARAMETERS", "create_tables missing 'position'.");
+        }
+
+        var title = ReadOptionalString(item, "title");
+        var headers = new List<string>();
+        bool hasHeadersProp = item.TryGetProperty("headers", out var hdrArr) && hdrArr.ValueKind == JsonValueKind.Array;
+        if (hasHeadersProp)
+        {
+            foreach (var hElem in hdrArr.EnumerateArray())
+            {
+                headers.Add(hElem.ValueKind == JsonValueKind.String ? (hElem.GetString() ?? string.Empty) : hElem.ToString());
+            }
+        }
+
+        var rows = new List<List<string>>();
+        bool hasRowsProp = item.TryGetProperty("rows", out var rowsArr) && rowsArr.ValueKind == JsonValueKind.Array;
+        if (hasRowsProp)
+        {
+            foreach (var rowElem in rowsArr.EnumerateArray())
+            {
+                var rowCells = new List<string>();
+                if (rowElem.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var cellElem in rowElem.EnumerateArray())
+                    {
+                        rowCells.Add(cellElem.ValueKind == JsonValueKind.String ? (cellElem.GetString() ?? string.Empty) : cellElem.ToString());
+                    }
+                }
+                rows.Add(rowCells);
+            }
+        }
+
+        double rowHeight = item.TryGetProperty("row_height", out var rhP) && rhP.ValueKind == JsonValueKind.Number
+            ? rhP.GetDouble() : (isPartialUpdate && table.Rows.Count > 0 ? table.Rows[table.Rows.Count - 1].Height : 350.0);
+        double colWidth = item.TryGetProperty("column_width", out var cwP) && cwP.ValueKind == JsonValueKind.Number
+            ? cwP.GetDouble() : (isPartialUpdate && table.Columns.Count > 0 ? table.Columns[0].Width : 1800.0);
+        double textHeight = item.TryGetProperty("text_height", out var thP) && thP.ValueKind == JsonValueKind.Number
+            ? thP.GetDouble() : 150.0;
+
+        var colWidths = new List<double>();
+        if (item.TryGetProperty("column_widths", out var cwsArr) && cwsArr.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var wElem in cwsArr.EnumerateArray())
+            {
+                if (wElem.ValueKind == JsonValueKind.Number) colWidths.Add(wElem.GetDouble());
+            }
+        }
+
+        var colAligns = new List<string>();
+        if (item.TryGetProperty("column_alignments", out var alignArr) && alignArr.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var aElem in alignArr.EnumerateArray())
+            {
+                colAligns.Add(aElem.ValueKind == JsonValueKind.String ? (aElem.GetString() ?? "left") : "left");
+            }
+        }
+
+        if (!isPartialUpdate || hasHeadersProp || hasRowsProp)
+        {
+            if (headers.Count == 0 || headers.Count > 32)
+                throw new BridgeException("INVALID_PARAMETERS", "Table requires 1..=32 column headers.");
+
+            bool hasTitle = !string.IsNullOrWhiteSpace(title);
+            int totalRows = (hasTitle ? 1 : 0) + 1 + rows.Count;
+            int totalCols = headers.Count;
+
+            if (isPartialUpdate && table.Rows.Count > 0 && table.Columns.Count > 1)
+            {
+                try { table.UnmergeCells(CellRange.Create(table, 0, 0, 0, table.Columns.Count - 1)); } catch { }
+            }
+            table.SetSize(totalRows, totalCols);
+            table.SetRowHeight(rowHeight);
+            table.SetColumnWidth(colWidth);
+
+            for (int c = 0; c < totalCols; c++)
+            {
+                if (c < colWidths.Count && colWidths[c] > 1e-4)
+                    table.Columns[c].Width = colWidths[c];
+            }
+
+            // Clean readable cell margins proportional to text height
+            try
+            {
+                double hMarg = Math.Max(textHeight * 0.45, 25.0);
+                double vMarg = Math.Max(textHeight * 0.30, 18.0);
+                for (int r = 0; r < totalRows; r++)
+                {
+                    for (int c = 0; c < totalCols; c++)
+                    {
+                        table.Cells[r, c].Borders.Horizontal.Margin = hMarg;
+                        table.Cells[r, c].Borders.Vertical.Margin = vMarg;
+                    }
+                }
+            }
+            catch { /* TableStyle margins remain active */ }
+
+            int rowOffset = 0;
+            if (hasTitle)
+            {
+                if (totalCols > 1)
+                    table.MergeCells(CellRange.Create(table, 0, 0, 0, totalCols - 1));
+                table.Cells[0, 0].TextString = title!;
+                table.Cells[0, 0].TextHeight = textHeight * 1.25;
+                table.Cells[0, 0].Alignment = CellAlignment.MiddleCenter;
+                table.Rows[0].Height = rowHeight * 1.40;
+                rowOffset = 1;
+            }
+
+            for (int c = 0; c < totalCols; c++)
+            {
+                table.Cells[rowOffset, c].TextString = headers[c];
+                table.Cells[rowOffset, c].TextHeight = textHeight;
+                table.Cells[rowOffset, c].Alignment = CellAlignment.MiddleCenter;
+            }
+            table.Rows[rowOffset].Height = rowHeight * 1.20;
+
+            for (int r = 0; r < rows.Count; r++)
+            {
+                int targetRow = rowOffset + 1 + r;
+                var rowData = rows[r];
+                for (int c = 0; c < totalCols; c++)
+                {
+                    string val = c < rowData.Count ? rowData[c] : string.Empty;
+                    table.Cells[targetRow, c].TextString = val;
+                    table.Cells[targetRow, c].TextHeight = textHeight;
+                    var align = c < colAligns.Count
+                        ? ParseColumnAlignment(colAligns[c], CellAlignment.MiddleLeft)
+                        : CellAlignment.MiddleLeft;
+                    table.Cells[targetRow, c].Alignment = align;
+                }
+                table.Rows[targetRow].Height = rowHeight;
+            }
+        }
+        else
+        {
+            // Partial style/width/height adjustment without replacing cell data
+            for (int c = 0; c < Math.Min(colWidths.Count, table.Columns.Count); c++)
+            {
+                if (colWidths[c] > 1e-4) table.Columns[c].Width = colWidths[c];
+            }
+        }
+    }
+
+    private static (double MinX, double MinY, double MaxX, double MaxY) WorldBoundsToSheetRect(BoundingBox3DDto bb, double rotDeg)
+    {
+        if (Math.Abs(rotDeg) < 1e-9)
+            return (bb.Min.X, bb.Min.Y, bb.Max.X, bb.Max.Y);
+        double rad = -rotDeg * Math.PI / 180.0;
+        double s = Math.Sin(rad), c = Math.Cos(rad);
+        double[] xs = { bb.Min.X, bb.Max.X, bb.Max.X, bb.Min.X };
+        double[] ys = { bb.Min.Y, bb.Min.Y, bb.Max.Y, bb.Max.Y };
+        double mnX = double.PositiveInfinity, mnY = double.PositiveInfinity;
+        double mxX = double.NegativeInfinity, mxY = double.NegativeInfinity;
+        for (int i = 0; i < 4; i++)
+        {
+            double sx = xs[i] * c - ys[i] * s;
+            double sy = xs[i] * s + ys[i] * c;
+            if (sx < mnX) mnX = sx;
+            if (sx > mxX) mxX = sx;
+            if (sy < mnY) mnY = sy;
+            if (sy > mxY) mxY = sy;
+        }
+        return (mnX, mnY, mxX, mxY);
+    }
+
+    /// <summary>
+    /// Atomic in-transaction post-layout placement guard enforced before Commit().
+    /// Measures actual post-GenerateLayout GeometricExtents of `placedEnt`, scans live ModelSpace obstacles
+    /// inside the same transaction, and throws PLACEMENT_COLLISION (aborting the entire transaction!) if
+    /// out-of-zone, incomplete scan, or colliding with any obstacle + clearance.
+    /// </summary>
+    private static void EnforcePlacementGuardInTransaction(
+        Database db,
+        Transaction tr,
+        Entity placedEnt,
+        JsonElement guardElem,
+        RequestExecutionContext ctx)
+    {
+        string ownerSpace = (ReadOptionalString(guardElem, "owner_space") ?? "model_space").Trim().ToLowerInvariant();
+        if (!string.Equals(ownerSpace, "model_space", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new BridgeException(
+                "UNSUPPORTED_SPACE",
+                $"Placement in '{ownerSpace}' is not supported; transaction aborted rather than falling back to ModelSpace.");
+        }
+
+        if (!guardElem.TryGetProperty("approved_zone", out var azElem) || azElem.ValueKind != JsonValueKind.Object)
+            throw new BridgeException("INVALID_PARAMETERS", "placement_guard missing 'approved_zone'.");
+
+        var zMin = ReadPoint(azElem, "min");
+        var zMax = ReadPoint(azElem, "max");
+        var zoneDto = new BoundingBox3DDto
+        {
+            Min = new Point3DDto { X = Math.Min(zMin.X, zMax.X), Y = Math.Min(zMin.Y, zMax.Y), Z = Math.Min(zMin.Z, zMax.Z) },
+            Max = new Point3DDto { X = Math.Max(zMin.X, zMax.X), Y = Math.Max(zMin.Y, zMax.Y), Z = Math.Max(zMin.Z, zMax.Z) }
+        };
+
+        double clearance = guardElem.TryGetProperty("clearance", out var clP) && clP.ValueKind == JsonValueKind.Number
+            ? clP.GetDouble() : 0.0;
+        if (!double.IsFinite(clearance) || clearance <= 0.0)
+            throw new BridgeException("INVALID_GEOMETRY", $"placement_guard.clearance ({clearance}) must be finite and > 0.");
+
+        double rotDeg = guardElem.TryGetProperty("sheet_rotation_deg", out var rP) && rP.ValueKind == JsonValueKind.Number
+            ? rP.GetDouble() : 0.0;
+
+        var exclude = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { placedEnt.Handle.ToString() };
+        if (guardElem.TryGetProperty("exclude_handles", out var exArr) && exArr.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var h in exArr.EnumerateArray())
+            {
+                if (h.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(h.GetString()))
+                    exclude.Add(h.GetString()!.Trim());
+            }
+        }
+
+        var entBounds = ReadHandlers.TryGetBounds(placedEnt)
+            ?? throw new BridgeException("INVALID_GEOMETRY", $"Placed entity '{placedEnt.Handle}' has unmeasurable GeometricExtents; transaction aborted.");
+
+        var entSheet = WorldBoundsToSheetRect(entBounds, rotDeg);
+        double usableL = zoneDto.Min.X + clearance;
+        double usableB = zoneDto.Min.Y + clearance;
+        double usableR = zoneDto.Max.X - clearance;
+        double usableT = zoneDto.Max.Y - clearance;
+
+        const double Tol = 1e-3;
+        if (entSheet.MinX < usableL - Tol || entSheet.MaxX > usableR + Tol ||
+            entSheet.MinY < usableB - Tol || entSheet.MaxY > usableT + Tol)
+        {
+            throw new BridgeException(
+                "PLACEMENT_COLLISION",
+                $"Post-layout entity '{placedEnt.Handle}' bounds [{entSheet.MinX:F1}..{entSheet.MaxX:F1}, {entSheet.MinY:F1}..{entSheet.MaxY:F1}] " +
+                $"fall outside approved_zone minus clearance ({clearance:F1}): [{usableL:F1}..{usableR:F1}, {usableB:F1}..{usableT:F1}]. Transaction aborted.",
+                handle: placedEnt.Handle.ToString());
+        }
+
+        // Convert approved_zone to WCS scan window (generous margin for rotated sheets)
+        double pad = clearance + 100.0;
+        var scanWin = Math.Abs(rotDeg) < 1e-9
+            ? new BoundingBox3DDto
+            {
+                Min = new Point3DDto { X = zoneDto.Min.X - pad, Y = zoneDto.Min.Y - pad, Z = -1e9 },
+                Max = new Point3DDto { X = zoneDto.Max.X + pad, Y = zoneDto.Max.Y + pad, Z = 1e9 }
+            }
+            : new BoundingBox3DDto
+            {
+                Min = new Point3DDto { X = entBounds.Min.X - (zoneDto.Max.X - zoneDto.Min.X) - pad, Y = entBounds.Min.Y - (zoneDto.Max.Y - zoneDto.Min.Y) - pad, Z = -1e9 },
+                Max = new Point3DDto { X = entBounds.Max.X + (zoneDto.Max.X - zoneDto.Min.X) + pad, Y = entBounds.Max.Y + (zoneDto.Max.Y - zoneDto.Min.Y) + pad, Z = 1e9 }
+            };
+
+        var scan = ReadHandlers.CollectObstaclesInTransaction(db, tr, zoneDto, scanWin, exclude, ctx);
+        if (!scan.Complete)
+        {
+            throw new BridgeException(
+                "PLACEMENT_COLLISION",
+                $"Obstacle scan was incomplete ({string.Join("; ", scan.Warnings)}); refusing to commit unverified placement.",
+                handle: placedEnt.Handle.ToString());
+        }
+
+        foreach (var obs in scan.Obstacles)
+        {
+            var obS = WorldBoundsToSheetRect(obs.Bounds, rotDeg);
+            bool overlaps =
+                entSheet.MinX < obS.MaxX + clearance - Tol &&
+                entSheet.MaxX > obS.MinX - clearance + Tol &&
+                entSheet.MinY < obS.MaxY + clearance - Tol &&
+                entSheet.MaxY > obS.MinY - clearance + Tol;
+            if (overlaps)
+            {
+                throw new BridgeException(
+                    "PLACEMENT_COLLISION",
+                    $"Post-layout entity '{placedEnt.Handle}' collides with obstacle handle='{obs.Handle}' " +
+                    $"(type={obs.EntityType}, layer='{obs.Layer}', block='{obs.BlockName ?? "-"}') within clearance {clearance:F1}. Transaction aborted.",
+                    handle: obs.Handle,
+                    layer: obs.Layer);
+            }
         }
     }
 
@@ -1012,130 +1455,17 @@ public static class WriteHandlers
         foreach (var item in arr.EnumerateArray())
         {
             ctx.ThrowIfCancelledOrExpired();
-            var pos = ReadPoint(item, "position");
-            var title = ReadOptionalString(item, "title");
-            var headers = new List<string>();
-            if (item.TryGetProperty("headers", out var hdrArr) && hdrArr.ValueKind == JsonValueKind.Array)
+            // P0 Guard: NEVER allow direct create_tables without a verified placement_guard!
+            if (!item.TryGetProperty("placement_guard", out var guardElem) || guardElem.ValueKind != JsonValueKind.Object)
             {
-                foreach (var hElem in hdrArr.EnumerateArray())
-                {
-                    headers.Add(hElem.ValueKind == JsonValueKind.String ? (hElem.GetString() ?? string.Empty) : hElem.ToString());
-                }
+                throw new BridgeException(
+                    "INVALID_PARAMETERS",
+                    "create_tables requires 'placement_guard' (approved_zone + positive clearance). Run plan_object_placement preview first.");
             }
-            if (headers.Count == 0 || headers.Count > 32)
-                throw new BridgeException("INVALID_PARAMETERS", "create_tables requires 1..=32 column headers.");
-
-            var rows = new List<List<string>>();
-            if (item.TryGetProperty("rows", out var rowsArr) && rowsArr.ValueKind == JsonValueKind.Array)
-            {
-                foreach (var rowElem in rowsArr.EnumerateArray())
-                {
-                    var rowCells = new List<string>();
-                    if (rowElem.ValueKind == JsonValueKind.Array)
-                    {
-                        foreach (var cellElem in rowElem.EnumerateArray())
-                        {
-                            rowCells.Add(cellElem.ValueKind == JsonValueKind.String ? (cellElem.GetString() ?? string.Empty) : cellElem.ToString());
-                        }
-                    }
-                    rows.Add(rowCells);
-                }
-            }
-
-            double rowHeight = item.TryGetProperty("row_height", out var rhP) && rhP.ValueKind == JsonValueKind.Number
-                ? rhP.GetDouble() : 350.0;
-            double colWidth = item.TryGetProperty("column_width", out var cwP) && cwP.ValueKind == JsonValueKind.Number
-                ? cwP.GetDouble() : 1800.0;
-            double textHeight = item.TryGetProperty("text_height", out var thP) && thP.ValueKind == JsonValueKind.Number
-                ? thP.GetDouble() : 150.0;
-
-            var colWidths = new List<double>();
-            if (item.TryGetProperty("column_widths", out var cwsArr) && cwsArr.ValueKind == JsonValueKind.Array)
-            {
-                foreach (var wElem in cwsArr.EnumerateArray())
-                {
-                    if (wElem.ValueKind == JsonValueKind.Number) colWidths.Add(wElem.GetDouble());
-                }
-            }
-
-            bool hasTitle = !string.IsNullOrWhiteSpace(title);
-            int totalRows = (hasTitle ? 1 : 0) + 1 + rows.Count;
-            int totalCols = headers.Count;
 
             var table = new Table();
             table.SetDatabaseDefaults(db);
-
-            var requestedStyle = ReadOptionalString(item, "table_style");
-            if (!string.IsNullOrWhiteSpace(requestedStyle))
-            {
-                ObjectId styleId = ObjectId.Null;
-                foreach (DBDictionaryEntry entry in tsDict)
-                {
-                    if (string.Equals(entry.Key, requestedStyle.Trim(), StringComparison.OrdinalIgnoreCase))
-                    {
-                        styleId = entry.Value;
-                        break;
-                    }
-                }
-                if (styleId.IsNull)
-                    throw new BridgeException("INVALID_PARAMETERS", $"TableStyle '{requestedStyle}' was not found in the active drawing.");
-                table.TableStyle = styleId;
-            }
-            else
-            {
-                table.TableStyle = db.Tablestyle;
-            }
-
-            table.SetSize(totalRows, totalCols);
-            table.Position = pos;
-            table.SetRowHeight(rowHeight);
-            table.SetColumnWidth(colWidth);
-
-            for (int c = 0; c < totalCols; c++)
-            {
-                if (c < colWidths.Count && colWidths[c] > 1e-4)
-                {
-                    table.Columns[c].Width = colWidths[c];
-                }
-            }
-
-            int rowOffset = 0;
-            if (hasTitle)
-            {
-                if (totalCols > 1)
-                {
-                    table.MergeCells(CellRange.Create(table, 0, 0, 0, totalCols - 1));
-                }
-                table.Cells[0, 0].TextString = title!;
-                table.Cells[0, 0].TextHeight = textHeight * 1.25;
-                table.Cells[0, 0].Alignment = CellAlignment.MiddleCenter;
-                table.Rows[0].Height = rowHeight * 1.35;
-                rowOffset = 1;
-            }
-
-            // Header row
-            for (int c = 0; c < totalCols; c++)
-            {
-                table.Cells[rowOffset, c].TextString = headers[c];
-                table.Cells[rowOffset, c].TextHeight = textHeight;
-                table.Cells[rowOffset, c].Alignment = CellAlignment.MiddleCenter;
-            }
-            table.Rows[rowOffset].Height = rowHeight * 1.15;
-
-            // Data rows
-            for (int r = 0; r < rows.Count; r++)
-            {
-                int targetRow = rowOffset + 1 + r;
-                var rowData = rows[r];
-                for (int c = 0; c < totalCols; c++)
-                {
-                    string val = c < rowData.Count ? rowData[c] : string.Empty;
-                    table.Cells[targetRow, c].TextString = val;
-                    table.Cells[targetRow, c].TextHeight = textHeight;
-                    table.Cells[targetRow, c].Alignment = CellAlignment.MiddleLeft;
-                }
-                table.Rows[targetRow].Height = rowHeight;
-            }
+            ApplyTableSpecToEntity(db, tr, tsDict, table, item, isPartialUpdate: false);
 
             var layer = EnsureWritableLayer(db, tr, ReadOptionalString(item, "layer"));
             if (layer is not null) table.Layer = layer;
@@ -1144,6 +1474,10 @@ public static class WriteHandlers
             table.GenerateLayout();
             ms.AppendEntity(table);
             tr.AddNewlyCreatedDBObject(table, true);
+            table.GenerateLayout();
+
+            // Mandatory in-transaction post-layout collision & zone verification (aborts transaction on ANY violation!)
+            EnforcePlacementGuardInTransaction(db, tr, table, guardElem, ctx);
 
             var h = table.Handle.ToString();
             createdHandles.Add(h);
@@ -1569,6 +1903,24 @@ public static class WriteHandlers
                 else if (ent is MText mtxt) mtxt.Contents = newText;
             }
 
+            if (item.TryGetProperty("table_update", out var tblUpdProp) && tblUpdProp.ValueKind == JsonValueKind.Object)
+            {
+                if (ent is not Table modTable)
+                    throw new BridgeException("INVALID_PARAMETERS", $"Handle '{rawHandle}' is not an AcDbTable (table_update requires Table).", handle: rawHandle);
+                var tsDict = (DBDictionary)tr.GetObject(db.TableStyleDictionaryId, OpenMode.ForRead);
+                ApplyTableSpecToEntity(db, tr, tsDict, modTable, tblUpdProp, isPartialUpdate: true);
+                modTable.GenerateLayout();
+            }
+            else if (ent is Table movedTable)
+            {
+                movedTable.GenerateLayout();
+            }
+
+            if (item.TryGetProperty("placement_guard", out var modGuard) && modGuard.ValueKind == JsonValueKind.Object)
+            {
+                EnforcePlacementGuardInTransaction(db, tr, ent, modGuard, ctx);
+            }
+
             var h = ent.Handle.ToString();
             modifiedHandles.Add(h);
             postFingerprints[h] = ComputeEntityFingerprint(ent);
@@ -1726,7 +2078,8 @@ public static class WriteHandlers
                 Layer = ent.Layer,
                 ColorIndex = ent.ColorIndex,
                 Kind = "text",
-                TextContent = dbt.TextString
+                TextContent = dbt.TextString,
+                EntityPosition = dbt.Position
             },
             MText mtxt => new EntitySnapshot
             {
@@ -1734,7 +2087,17 @@ public static class WriteHandlers
                 Layer = ent.Layer,
                 ColorIndex = ent.ColorIndex,
                 Kind = "m_text",
-                TextContent = mtxt.Contents
+                TextContent = mtxt.Contents,
+                EntityPosition = mtxt.Location
+            },
+            Table tb => CaptureTableSnapshot(tb),
+            BlockReference br => new EntitySnapshot
+            {
+                Handle = ent.Handle.ToString(),
+                Layer = ent.Layer,
+                ColorIndex = ent.ColorIndex,
+                Kind = "block_reference",
+                EntityPosition = br.Position
             },
             _ => new EntitySnapshot
             {
@@ -1743,6 +2106,52 @@ public static class WriteHandlers
                 ColorIndex = ent.ColorIndex,
                 Kind = "generic"
             }
+        };
+    }
+
+    private static EntitySnapshot CaptureTableSnapshot(Table tb)
+    {
+        int nr = tb.Rows.Count;
+        int nc = tb.Columns.Count;
+        var rowHeights = new List<double>(nr);
+        for (int r = 0; r < nr; r++) rowHeights.Add(tb.Rows[r].Height);
+        var colWidths = new List<double>(nc);
+        for (int c = 0; c < nc; c++) colWidths.Add(tb.Columns[c].Width);
+
+        bool titleMerged = false;
+        try { titleMerged = nr > 0 && nc > 1 && tb.Cells[0, 0].IsMerged == true; } catch { }
+
+        var cells = new List<List<TableCellSnapshot>>(nr);
+        for (int r = 0; r < nr; r++)
+        {
+            var rowList = new List<TableCellSnapshot>(nc);
+            for (int c = 0; c < nc; c++)
+            {
+                string txt = string.Empty;
+                double? th = null;
+                CellAlignment? al = null;
+                try { txt = tb.Cells[r, c].TextString ?? string.Empty; } catch { }
+                try { th = tb.Cells[r, c].TextHeight; } catch { }
+                try { al = tb.Cells[r, c].Alignment; } catch { }
+                rowList.Add(new TableCellSnapshot { Text = txt, TextHeight = th, Alignment = al });
+            }
+            cells.Add(rowList);
+        }
+
+        return new EntitySnapshot
+        {
+            Handle = tb.Handle.ToString(),
+            Layer = tb.Layer,
+            ColorIndex = tb.ColorIndex,
+            Kind = "table",
+            TablePosition = tb.Position,
+            TableStyleId = tb.TableStyle,
+            TableNumRows = nr,
+            TableNumCols = nc,
+            TableTitleMerged = titleMerged,
+            TableRowHeights = rowHeights,
+            TableColWidths = colWidths,
+            TableCells = cells
         };
     }
 
@@ -1784,15 +2193,64 @@ public static class WriteHandlers
                 pl.Closed = snap.PolylineClosed;
                 pl.Elevation = snap.PolylineElevation;
                 break;
-            case DBText dbt when snap.TextContent is not null:
-                dbt.TextString = snap.TextContent;
+            case DBText dbt:
+                if (snap.EntityPosition.HasValue) dbt.Position = snap.EntityPosition.Value;
+                if (snap.TextContent is not null) dbt.TextString = snap.TextContent;
                 if (dbt.HorizontalMode != TextHorizontalMode.TextLeft || dbt.VerticalMode != TextVerticalMode.TextBase)
                 {
                     try { dbt.AdjustAlignment(dbt.Database); } catch { }
                 }
                 break;
-            case MText mtxt when snap.TextContent is not null:
-                mtxt.Contents = snap.TextContent;
+            case MText mtxt:
+                if (snap.EntityPosition.HasValue) mtxt.Location = snap.EntityPosition.Value;
+                if (snap.TextContent is not null) mtxt.Contents = snap.TextContent;
+                break;
+            case Table tb when snap.TablePosition.HasValue:
+                if (snap.TableStyleId.HasValue && !snap.TableStyleId.Value.IsNull && !snap.TableStyleId.Value.IsErased)
+                    tb.TableStyle = snap.TableStyleId.Value;
+                if (snap.TableNumRows > 0 && snap.TableNumCols > 0)
+                {
+                    if (tb.Rows.Count > 0 && tb.Columns.Count > 1)
+                    {
+                        try { tb.UnmergeCells(CellRange.Create(tb, 0, 0, 0, tb.Columns.Count - 1)); } catch { }
+                    }
+                    tb.SetSize(snap.TableNumRows, snap.TableNumCols);
+                    if (snap.TableTitleMerged && snap.TableNumCols > 1)
+                    {
+                        try { tb.MergeCells(CellRange.Create(tb, 0, 0, 0, snap.TableNumCols - 1)); } catch { }
+                    }
+                    if (snap.TableRowHeights is not null)
+                    {
+                        for (int r = 0; r < Math.Min(snap.TableRowHeights.Count, tb.Rows.Count); r++)
+                            tb.Rows[r].Height = snap.TableRowHeights[r];
+                    }
+                    if (snap.TableColWidths is not null)
+                    {
+                        for (int c = 0; c < Math.Min(snap.TableColWidths.Count, tb.Columns.Count); c++)
+                            tb.Columns[c].Width = snap.TableColWidths[c];
+                    }
+                    if (snap.TableCells is not null)
+                    {
+                        for (int r = 0; r < Math.Min(snap.TableCells.Count, tb.Rows.Count); r++)
+                        {
+                            for (int c = 0; c < Math.Min(snap.TableCells[r].Count, tb.Columns.Count); c++)
+                            {
+                                if (r == 0 && c > 0 && snap.TableTitleMerged) continue;
+                                var cellSnap = snap.TableCells[r][c];
+                                tb.Cells[r, c].TextString = cellSnap.Text;
+                                if (cellSnap.TextHeight.HasValue && cellSnap.TextHeight.Value > 1e-4)
+                                    tb.Cells[r, c].TextHeight = cellSnap.TextHeight.Value;
+                                if (cellSnap.Alignment.HasValue)
+                                    tb.Cells[r, c].Alignment = cellSnap.Alignment.Value;
+                            }
+                        }
+                    }
+                }
+                tb.Position = snap.TablePosition.Value;
+                tb.GenerateLayout();
+                break;
+            case BlockReference br when snap.EntityPosition.HasValue:
+                br.Position = snap.EntityPosition.Value;
                 break;
         }
     }

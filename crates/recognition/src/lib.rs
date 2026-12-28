@@ -220,66 +220,127 @@ pub fn recognize_plan(
         }
     }
 
-    // Prepare native AutoCAD AcDbTable payloads directly from the same verified source dataset
-    let room_table = TakeoffTablePayload {
-        title: format!(
-            "BANG THONG KE PHONG - {} {}",
-            opts.floor_label, opts.option_label
-        )
-        .trim()
-        .to_string(),
-        headers: vec![
-            "Ma phong".into(),
-            "Ten hien co".into(),
-            "Cong nang de xuat".into(),
-            "Dien tich (m2)".into(),
-            "Chu vi (m)".into(),
-            "Trang thai".into(),
-        ],
-        rows: spaces
+    // Prepare native AutoCAD AcDbTable payloads with proper Vietnamese Unicode display strings,
+    // human-readable status labels (keeping machine codes inside `RecognizedSpace.confirmation_status`),
+    // clean numeric right-alignment, code center-alignment, and content-aware column widths!
+    let display_status_vi = |code: &str| -> String {
+        match code {
+            "đủ_bằng_chứng_sơ_bộ" => "Đủ bằng chứng sơ bộ".into(),
+            "chờ_xác_nhận" => "Chờ xác nhận".into(),
+            "vùng_gộp_cần_kiểm_tra" => "Vùng gộp / cần kiểm tra".into(),
+            "chưa_xác_định" => "Chưa xác định".into(),
+            other => other.replace('_', " "),
+        }
+    };
+    let room_title = match (opts.floor_label.trim(), opts.option_label.trim()) {
+        ("", "") => "BẢNG THỐNG KÊ PHÒNG".into(),
+        (fl, "") => format!("BẢNG THỐNG KÊ PHÒNG – {fl}"),
+        ("", opt) => format!("BẢNG THỐNG KÊ PHÒNG – {opt}"),
+        (fl, opt) => format!("BẢNG THỐNG KÊ PHÒNG – {fl} – {opt}"),
+    };
+    let room_headers = vec![
+        "Mã phòng".into(),
+        "Tên hiện có".into(),
+        "Công năng đề xuất".into(),
+        "Diện tích (m²)".into(),
+        "Chu vi (m)".into(),
+        "Trạng thái".into(),
+    ];
+    let room_rows: Vec<Vec<String>> = spaces
+        .iter()
+        .map(|s| {
+            vec![
+                s.space_id.clone(),
+                s.existing_name.clone().unwrap_or_else(|| "–".into()),
+                s.proposed_function.clone(),
+                format!("{:.2}", s.area_m2),
+                format!("{:.2}", s.perimeter_m),
+                display_status_vi(&s.confirmation_status),
+            ]
+        })
+        .collect();
+    let compute_col_widths = |headers: &[String], rows: &[Vec<String>], min_widths: &[f64]| -> Vec<f64> {
+        headers
             .iter()
-            .map(|s| {
-                vec![
-                    s.space_id.clone(),
-                    s.existing_name.clone().unwrap_or_else(|| "-".into()),
-                    s.proposed_function.clone(),
-                    format!("{:.2}", s.area_m2),
-                    format!("{:.2}", s.perimeter_m),
-                    s.confirmation_status.clone(),
-                ]
+            .enumerate()
+            .map(|(c, h)| {
+                let mut max_chars = h.chars().count();
+                for r in rows {
+                    if let Some(cell) = r.get(c) {
+                        max_chars = max_chars.max(cell.chars().count());
+                    }
+                }
+                let est = (max_chars as f64) * 145.0 + 420.0;
+                est.max(min_widths.get(c).copied().unwrap_or(1400.0)).min(4200.0)
             })
-            .collect(),
+            .collect()
+    };
+    let room_col_widths = compute_col_widths(
+        &room_headers,
+        &room_rows,
+        &[1300.0, 1800.0, 2600.0, 1700.0, 1450.0, 2500.0],
+    );
+    let room_table = TakeoffTablePayload {
+        title: room_title,
+        headers: room_headers,
+        rows: room_rows,
+        column_alignments: vec![
+            "center".into(),
+            "left".into(),
+            "left".into(),
+            "right".into(),
+            "right".into(),
+            "left".into(),
+        ],
+        recommended_column_widths: room_col_widths,
     };
 
+    let door_title = match (opts.floor_label.trim(), opts.option_label.trim()) {
+        ("", "") => "BẢNG THỐNG KÊ CỬA".into(),
+        (fl, "") => format!("BẢNG THỐNG KÊ CỬA – {fl}"),
+        ("", opt) => format!("BẢNG THỐNG KÊ CỬA – {opt}"),
+        (fl, opt) => format!("BẢNG THỐNG KÊ CỬA – {fl} – {opt}"),
+    };
+    let door_headers = vec![
+        "Mã cửa".into(),
+        "Loại cửa".into(),
+        "Rộng (mm)".into(),
+        "Block nguồn".into(),
+        "Phòng liên quan".into(),
+        "Handle".into(),
+    ];
+    let door_rows: Vec<Vec<String>> = extracted
+        .openings
+        .iter()
+        .map(|o| {
+            vec![
+                o.opening_id.clone(),
+                format!("{:?}", o.opening_kind),
+                format!("{:.0}", o.width_mm),
+                o.block_name.clone().unwrap_or_else(|| "–".into()),
+                o.adjacent_space_ids.join(", "),
+                o.provenance.handle.clone(),
+            ]
+        })
+        .collect();
+    let door_col_widths = compute_col_widths(
+        &door_headers,
+        &door_rows,
+        &[1200.0, 2200.0, 1400.0, 2000.0, 2000.0, 1400.0],
+    );
     let door_table = TakeoffTablePayload {
-        title: format!(
-            "BANG THONG KE CUA - {} {}",
-            opts.floor_label, opts.option_label
-        )
-        .trim()
-        .to_string(),
-        headers: vec![
-            "Ma cua".into(),
-            "Loai".into(),
-            "Rong (mm)".into(),
-            "Block nguon".into(),
-            "Phong lien quan".into(),
-            "Handle".into(),
+        title: door_title,
+        headers: door_headers,
+        rows: door_rows,
+        column_alignments: vec![
+            "center".into(),
+            "left".into(),
+            "right".into(),
+            "left".into(),
+            "left".into(),
+            "center".into(),
         ],
-        rows: extracted
-            .openings
-            .iter()
-            .map(|o| {
-                vec![
-                    o.opening_id.clone(),
-                    format!("{:?}", o.opening_kind),
-                    format!("{:.0}", o.width_mm),
-                    o.block_name.clone().unwrap_or_else(|| "-".into()),
-                    o.adjacent_space_ids.join(", "),
-                    o.provenance.handle.clone(),
-                ]
-            })
-            .collect(),
+        recommended_column_widths: door_col_widths,
     };
 
     RecognitionReport {
