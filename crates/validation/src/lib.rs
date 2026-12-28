@@ -1110,6 +1110,23 @@ fn validate_placement_guard(
             layer: None,
         });
     }
+    // P0.3 Plan-Confusion Write Lock: NEVER allow automatic DWG writes when risk_of_plan_confusion=true!
+    if guard.risk_of_plan_confusion && !guard.architect_confirmed_confusion_override {
+        let detail = guard
+            .confusion_warning
+            .as_deref()
+            .unwrap_or("Placement is closer to a different floor plan or design option than its source plan.");
+        diags.push(ValidationDiagnostic {
+            severity: DiagnosticSeverity::Error,
+            code: ErrorCode::HighRiskConfirmationRequired,
+            operation_index: op_idx,
+            message: format!(
+                "P0.3: Automatic DWG write blocked because {field}.risk_of_plan_confusion=true ({detail}). Choose a zone near the source plan, use a dedicated schedule sheet, or have the architect explicitly confirm `architect_confirmed_confusion_override=true` after reviewing the preview."
+            ),
+            handle: None,
+            layer: None,
+        });
+    }
     // P0.2 Strict exclude_handles Governance:
     // - On object creation (`allowed_exclude_handles == None`), NO external handle may be excluded.
     // - On modification (`allowed_exclude_handles == Some(set)`), ONLY handles verified as actively relocating in this batch may be excluded.

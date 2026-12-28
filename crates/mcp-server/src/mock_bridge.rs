@@ -394,6 +394,19 @@ impl MockAutoCadBridge {
                 format!("Unsupported space {:?}", guard.owner_space),
             ));
         }
+        if guard.risk_of_plan_confusion && !guard.architect_confirmed_confusion_override {
+            return Err(StructuredError::new(
+                ErrorCode::HighRiskConfirmationRequired,
+                format!(
+                    "P0.3: Automatic DWG write blocked because risk_of_plan_confusion=true ({}).",
+                    guard
+                        .confusion_warning
+                        .as_deref()
+                        .unwrap_or("plan confusion risk")
+                ),
+            )
+            .with_handle(ent.handle.clone()));
+        }
         let bb = ent.bounds.ok_or_else(|| {
             StructuredError::new(ErrorCode::InvalidGeometry, "Placed entity has no bounds.")
         })?;

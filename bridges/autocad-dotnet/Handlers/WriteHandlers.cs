@@ -1365,6 +1365,18 @@ public static class WriteHandlers
                 $"Placement in '{ownerSpace}' is not supported; transaction aborted rather than falling back to ModelSpace.");
         }
 
+        // P0.3 Plan-Confusion Write Lock (defense-in-depth inside AutoCAD transaction!)
+        bool riskConfusion = guardElem.TryGetProperty("risk_of_plan_confusion", out var rcProp) && rcProp.ValueKind == JsonValueKind.True;
+        bool archConfirmed = guardElem.TryGetProperty("architect_confirmed_confusion_override", out var acProp) && acProp.ValueKind == JsonValueKind.True;
+        if (riskConfusion && !archConfirmed)
+        {
+            var cw = ReadOptionalString(guardElem, "confusion_warning") ?? "Placement risks confusion with another floor plan or design option.";
+            throw new BridgeException(
+                "HIGH_RISK_CONFIRMATION_REQUIRED",
+                $"P0.3: Automatic DWG write blocked because risk_of_plan_confusion=true ({cw}). Architect must pick a non-confusing zone, use a dedicated schedule sheet, or explicitly confirm architect_confirmed_confusion_override=true.",
+                handle: placedEnt.Handle.ToString());
+        }
+
         if (!guardElem.TryGetProperty("approved_zone", out var azElem) || azElem.ValueKind != JsonValueKind.Object)
             throw new BridgeException("INVALID_PARAMETERS", "placement_guard missing 'approved_zone'.");
 
