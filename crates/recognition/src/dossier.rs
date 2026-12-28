@@ -1,0 +1,1776 @@
+//! P1 — 7-Stage Full-Dossier Architectural Search Engine & P2 7-Field Claim Synthesizer.
+//!
+//! Actively searches missing information across the entire project dossier (active multi-sheet DWG
+//! plus read-only sibling reference DWGs) in the mandatory 7-stage sequence BEFORE concluding `UNKNOWN`:
+//!   1. Current entity (`stage_1_current_entity`)
+//!   2. Similar peers on the same floor plan (`stage_2_same_plan_peers`)
+//!   3. Other floors of the same project (`stage_3_other_floors_same_project`)
+//!   4. Door schedule tables — both native `AcDbTable` and exploded `LINE+TEXT` grids (`stage_4_door_schedule_tables`)
+//!   5. Door construction detail sheets (`stage_5_door_details`)
+//!   6. Elevations and sections (`stage_6_elevations_and_sections`)
+//!   7. General project notes and conventions (`stage_7_general_notes_and_conventions`)
+
+use crate::model::{RecognitionReport, RecognizedOpening, RecognizedSpace};
+use crate::rough_doors_levels::{
+    normalize_vn_door_or_cad_token, parse_door_or_glazing_mark, parse_floor_level_line,
+};
+use geometry_core::distance_2d;
+use project_schema::{BoundingBox3D, Point3D, StableTargetId};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct DossierTextItem {
+    pub handle: String,
+    pub layer: String,
+    pub text: String,
+    pub position: Point3D,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bounds: Option<BoundingBox3D>,
+    #[serde(default)]
+    pub height: f64,
+    #[serde(default)]
+    pub source_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_block_handle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_block_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct DossierTableItem {
+    pub handle: String,
+    pub layer: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bounds: Option<BoundingBox3D>,
+    #[serde(default)]
+    pub cells: Vec<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct DossierDimItem {
+    pub handle: String,
+    pub layer: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bounds: Option<BoundingBox3D>,
+    pub measurement: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_override: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct DossierBlockItem {
+    pub handle: String,
+    pub block_name: String,
+    pub layer: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bounds: Option<BoundingBox3D>,
+    #[serde(default)]
+    pub child_layers: Vec<String>,
+    #[serde(default)]
+    pub attributes: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct DossierFrameCandidate {
+    pub handle: String,
+    pub layer: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_name: Option<String>,
+    pub bounds: BoundingBox3D,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct DossierDrawingScan {
+    pub drawing_name: String,
+    pub drawing_id: String,
+    pub units: String,
+    pub is_active_drawing: bool,
+    pub entity_count: usize,
+    #[serde(default)]
+    pub texts: Vec<DossierTextItem>,
+    #[serde(default)]
+    pub tables: Vec<DossierTableItem>,
+    #[serde(default)]
+    pub dimensions: Vec<DossierDimItem>,
+    #[serde(default)]
+    pub blocks: Vec<DossierBlockItem>,
+    #[serde(default)]
+    pub frame_candidates: Vec<DossierFrameCandidate>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct DossierSearchQuery {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_window: Option<BoundingBox3D>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_floor: Option<String>,
+    #[serde(default)]
+    pub requested_mark_prefixes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ClassifiedDossierSheet {
+    pub sheet_id: String,
+    pub drawing_name: String,
+    pub is_active_drawing: bool,
+    /// `"floor_plan"` | `"door_schedule"` | `"door_detail"` | `"section"` | `"elevation"` | `"general_notes"` | `"other"`
+    pub sheet_kind: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub floor_hint: Option<String>,
+    pub bounds: BoundingBox3D,
+    pub text_count: usize,
+    pub table_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct DossierStageTrace {
+    pub stage_number: u8,
+    pub stage_name: String,
+    pub sheets_searched: usize,
+    pub hits_found: usize,
+    /// `"hit"` | `"searched_no_hit"` | `"no_sheet_available_in_dossier"`
+    pub status: String,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct RecoveredDoorSpec {
+    pub mark: String,
+    pub tag_family: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quantity_note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location_note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub material_note: Option<String>,
+    pub stage_found: u8,
+    pub source_drawing: String,
+    pub source_sheet: String,
+    pub source_handles: Vec<String>,
+    pub raw_excerpt: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct RecoveredLevelSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub floor_hint: Option<String>,
+    pub raw_text: String,
+    pub elevation_m: f64,
+    pub surface_kind: String,
+    pub stage_found: u8,
+    pub source_drawing: String,
+    pub source_sheet: String,
+    pub source_handle: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct RecoveredConventionNote {
+    pub category: String,
+    pub text: String,
+    pub source_drawing: String,
+    pub source_sheet: String,
+    pub source_handle: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct DoorScheduleOriginAudit {
+    pub native_acdb_door_tables_found: usize,
+    pub exploded_text_door_schedules_found: usize,
+    pub door_detail_sheets_found: usize,
+    pub discovered_mark_families: Vec<String>,
+    pub discovered_marks: Vec<String>,
+    pub requested_prefix_audit: BTreeMap<String, String>,
+    pub summary: String,
+}
+
+/// P2 Mandatory 7-Field Structured Architectural Claim Assessment.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct StructuredClaimResolution {
+    pub claim_id: String,
+    /// `"door_mark"` | `"room_function"` | `"floor_level"`
+    pub claim_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stable_target_id: Option<StableTargetId>,
+    pub display_ref: String,
+    pub observed_data: Vec<String>,
+    pub supporting_evidence: Vec<String>,
+    pub contradicting_evidence: Vec<String>,
+    pub competing_interpretations: Vec<String>,
+    pub next_information_to_search: Vec<String>,
+    /// `"verified_from_dossier"` | `"candidate_requires_confirmation"` | `"conflict_needs_architect"` | `"unknown_after_7_stage_search"`
+    pub status: String,
+    pub conclusion: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovered_value: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovered_stage: Option<u8>,
+    pub confidence: f64,
+    pub implementation_conditions: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct DossierSearchReport {
+    pub drawings_searched: Vec<String>,
+    pub sheets_discovered: Vec<ClassifiedDossierSheet>,
+    pub stages_trace: Vec<DossierStageTrace>,
+    pub door_schedule_origin_audit: DoorScheduleOriginAudit,
+    pub recovered_door_specs: Vec<RecoveredDoorSpec>,
+    pub recovered_level_specs: Vec<RecoveredLevelSpec>,
+    pub recovered_conventions: Vec<RecoveredConventionNote>,
+    pub target_resolutions: Vec<StructuredClaimResolution>,
+}
+
+fn upper_vi_ascii_hint(raw: &str) -> String {
+    normalize_vn_door_or_cad_token(raw).to_uppercase()
+}
+
+fn detect_floor_hint(text: &str) -> Option<String> {
+    let u = upper_vi_ascii_hint(text);
+    for (pat, canon) in [
+        ("TẦNG TRỆT", "Tầng Trệt"),
+        ("MẶT BẰNG TRỆT", "Tầng Trệt"),
+        ("TANG TRET", "Tầng Trệt"),
+        ("TẦNG LỬNG", "Tầng Lửng"),
+        ("MẶT BẰNG LỬNG", "Tầng Lửng"),
+        ("TANG LUNG", "Tầng Lửng"),
+        ("LẦU 1", "Lầu 1"),
+        ("LAU 1", "Lầu 1"),
+        ("LẦU 2", "Lầu 2"),
+        ("LAU 2", "Lầu 2"),
+        ("LẦU 3", "Lầu 3"),
+        ("TẦNG 1", "Tầng 1"),
+        ("TANG 1", "Tầng 1"),
+        ("TẦNG 2", "Tầng 2"),
+        ("TANG 2", "Tầng 2"),
+        ("TẦNG 3", "Tầng 3"),
+        ("TẦNG 4", "Tầng 4"),
+        ("TẦNG 5", "Tầng 5"),
+        ("TẦNG THƯỢNG", "Tầng Thượng"),
+        ("SÂN THƯỢNG", "Sân Thượng"),
+        ("TẦNG MÁI", "Tầng Mái"),
+        ("MẶT BẰNG MÁI", "Tầng Mái"),
+    ] {
+        if u.contains(pat) {
+            return Some(canon.to_string());
+        }
+    }
+    None
+}
+
+fn parse_w_x_h_mm(raw: &str) -> Option<(f64, f64)> {
+    let norm = normalize_vn_door_or_cad_token(raw);
+    let chars: Vec<char> = norm.chars().collect();
+    for i in 0..chars.len() {
+        if !matches!(chars[i], 'x' | 'X' | '×') {
+            continue;
+        }
+        // Scan backwards for width digits
+        let mut l_end = i;
+        while l_end > 0 && chars[l_end - 1].is_whitespace() {
+            l_end -= 1;
+        }
+        let mut l_start = l_end;
+        while l_start > 0 && chars[l_start - 1].is_ascii_digit() {
+            l_start -= 1;
+        }
+        // Scan forwards for height digits
+        let mut r_start = i + 1;
+        while r_start < chars.len() && chars[r_start].is_whitespace() {
+            r_start += 1;
+        }
+        let mut r_end = r_start;
+        while r_end < chars.len() && chars[r_end].is_ascii_digit() {
+            r_end += 1;
+        }
+        if l_start < l_end && r_start < r_end {
+            let ws: String = chars[l_start..l_end].iter().collect();
+            let hs: String = chars[r_start..r_end].iter().collect();
+            if let (Ok(w), Ok(h)) = (ws.parse::<f64>(), hs.parse::<f64>()) {
+                if (350.0..=6000.0).contains(&w) && (350.0..=4500.0).contains(&h) {
+                    return Some((w, h));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_marks_from_heading(raw: &str) -> Vec<(String, String)> {
+    let norm = normalize_vn_door_or_cad_token(raw);
+    let mut out = Vec::new();
+    for piece in norm.split(|c: char| matches!(c, ',' | ';' | ':' | '(' | ')' | ' ' | '\t' | '\r' | '\n')) {
+        let p = piece.trim();
+        if p.is_empty() {
+            continue;
+        }
+        if let Some((m, fam)) = parse_door_or_glazing_mark(p, "0") {
+            if !out.iter().any(|(x, _)| x == &m) {
+                out.push((m, fam));
+            }
+        }
+    }
+    out
+}
+
+fn bbox_iou_2d(a: &BoundingBox3D, b: &BoundingBox3D) -> f64 {
+    let ix = (a.max.x.min(b.max.x) - a.min.x.max(b.min.x)).max(0.0);
+    let iy = (a.max.y.min(b.max.y) - a.min.y.max(b.min.y)).max(0.0);
+    let inter = ix * iy;
+    if inter <= 0.0 {
+        return 0.0;
+    }
+    let aa = ((a.max.x - a.min.x).max(0.0)) * ((a.max.y - a.min.y).max(0.0));
+    let ba = ((b.max.x - b.min.x).max(0.0)) * ((b.max.y - b.min.y).max(0.0));
+    let un = aa + ba - inter;
+    if un > 0.0 { inter / un } else { 0.0 }
+}
+
+fn point_in_bb_2d(p: Point3D, b: &BoundingBox3D, pad: f64) -> bool {
+    p.x >= b.min.x - pad && p.x <= b.max.x + pad && p.y >= b.min.y - pad && p.y <= b.max.y + pad
+}
+
+/// Partition a scanned drawing into distinct logical sheets (using detected frames when present,
+/// or spatial gap clustering of texts when frame blocks are omitted like in synthetic DXFs).
+fn segment_drawing_sheets(dwg: &DossierDrawingScan, sheet_seq: &mut usize) -> Vec<(ClassifiedDossierSheet, Vec<usize>, Vec<usize>)> {
+    // 1. Deduplicate near-identical overlapping frames
+    let mut frames: Vec<BoundingBox3D> = Vec::new();
+    let mut sorted_cands = dwg.frame_candidates.clone();
+    sorted_cands.sort_by(|a, b| {
+        let aa = (a.bounds.max.x - a.bounds.min.x) * (a.bounds.max.y - a.bounds.min.y);
+        let ba = (b.bounds.max.x - b.bounds.min.x) * (b.bounds.max.y - b.bounds.min.y);
+        ba.total_cmp(&aa)
+    });
+    for fc in sorted_cands {
+        if !frames.iter().any(|f| bbox_iou_2d(f, &fc.bounds) > 0.65) {
+            frames.push(fc.bounds);
+        }
+    }
+
+    // 2. Fallback spatial text clustering when no rectangular title frames exist (e.g. L12 synthetic DXF)
+    if frames.is_empty() && !dwg.texts.is_empty() {
+        let n = dwg.texts.len();
+        let mut vis = vec![false; n];
+        for i in 0..n {
+            if vis[i] {
+                continue;
+            }
+            vis[i] = true;
+            let mut stack = vec![i];
+            let mut pts = Vec::new();
+            while let Some(u) = stack.pop() {
+                pts.push(dwg.texts[u].position);
+                for v in 0..n {
+                    if !vis[v] && distance_2d(dwg.texts[u].position, dwg.texts[v].position) <= 4500.0 {
+                        vis[v] = true;
+                        stack.push(v);
+                    }
+                }
+            }
+            if let Some(mut bb) = BoundingBox3D::from_points(&pts) {
+                bb.min.x -= 1200.0;
+                bb.min.y -= 1200.0;
+                bb.max.x += 1200.0;
+                bb.max.y += 1200.0;
+                frames.push(bb);
+            }
+        }
+    }
+
+    if frames.is_empty() {
+        // Whole-drawing fallback sheet
+        let mut pts: Vec<Point3D> = dwg.texts.iter().map(|t| t.position).collect();
+        for tb in &dwg.tables {
+            if let Some(bb) = tb.bounds {
+                pts.push(bb.min);
+                pts.push(bb.max);
+            }
+        }
+        if let Some(bb) = BoundingBox3D::from_points(&pts) {
+            frames.push(bb);
+        }
+    }
+
+    // Assign each text & table to its smallest containing sheet frame (or fallback catch-all)
+    let mut text_buckets: Vec<Vec<usize>> = vec![Vec::new(); frames.len()];
+    let mut table_buckets: Vec<Vec<usize>> = vec![Vec::new(); frames.len()];
+    let mut unassigned_texts: Vec<usize> = Vec::new();
+
+    for (ti, t) in dwg.texts.iter().enumerate() {
+        let mut best: Option<(usize, f64)> = None;
+        for (fi, fb) in frames.iter().enumerate() {
+            if point_in_bb_2d(t.position, fb, 600.0) {
+                let area = (fb.max.x - fb.min.x) * (fb.max.y - fb.min.y);
+                if best.is_none_or(|(_, ba)| area < ba) {
+                    best = Some((fi, area));
+                }
+            }
+        }
+        if let Some((fi, _)) = best {
+            text_buckets[fi].push(ti);
+        } else {
+            unassigned_texts.push(ti);
+        }
+    }
+
+    for (tbi, tb) in dwg.tables.iter().enumerate() {
+        let ctr = tb
+            .bounds
+            .map(|b| Point3D::xy(0.5 * (b.min.x + b.max.x), 0.5 * (b.min.y + b.max.y)))
+            .unwrap_or(Point3D::xy(0.0, 0.0));
+        if let Some(fi) = frames.iter().position(|fb| point_in_bb_2d(ctr, fb, 1200.0)) {
+            table_buckets[fi].push(tbi);
+        } else if !table_buckets.is_empty() {
+            table_buckets[0].push(tbi);
+        }
+    }
+
+    if !unassigned_texts.is_empty() {
+        // Cluster unassigned texts into one catch-all sheet if substantial
+        let pts: Vec<Point3D> = unassigned_texts.iter().map(|&i| dwg.texts[i].position).collect();
+        if let Some(bb) = BoundingBox3D::from_points(&pts) {
+            frames.push(bb);
+            text_buckets.push(unassigned_texts);
+            table_buckets.push(Vec::new());
+        }
+    }
+
+    let mut out = Vec::new();
+    for fi in 0..frames.len() {
+        if text_buckets[fi].is_empty() && table_buckets[fi].is_empty() {
+            continue;
+        }
+        let mut combined_upper = String::new();
+        let mut best_title = String::new();
+        let mut best_title_score = 0i32;
+
+        for &ti in &text_buckets[fi] {
+            let clean = normalize_vn_door_or_cad_token(&dwg.texts[ti].text);
+            let up = clean.to_uppercase();
+            combined_upper.push_str(&up);
+            combined_upper.push('\n');
+
+            let score = if up.contains("BẢNG THỐNG KÊ CỬA") || up.contains("THỐNG KÊ CỬA") || up.contains("DOOR SCHEDULE") {
+                100
+            } else if up.contains("CHI TIẾT CỬA") || up.contains("CHI TIẾT VÁCH KÍNH") || up.contains("DOOR DETAIL") {
+                95
+            } else if up.contains("MẶT CẮT") || up.contains("SECTION") {
+                90
+            } else if up.contains("MẶT ĐỨNG") || up.contains("ELEVATION") {
+                88
+            } else if up.contains("GHI CHÚ CHUNG") || up.contains("QUY ƯỚC") || up.contains("GENERAL NOTES") {
+                85
+            } else if up.contains("MẶT BẰNG") || up.contains("FLOOR PLAN") {
+                82
+            } else {
+                0
+            };
+            if score > best_title_score || (score == best_title_score && score > 0 && clean.len() > best_title.len() && clean.len() <= 90) {
+                best_title_score = score;
+                best_title = clean.lines().next().unwrap_or("").trim().to_string();
+            }
+        }
+
+        let has_door_acdb_table = table_buckets[fi].iter().any(|&tbi| {
+            let flat = dwg.tables[tbi]
+                .cells
+                .iter()
+                .take(3)
+                .flatten()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_uppercase();
+            flat.contains("CỬA") || flat.contains("CUA") || flat.contains("DOOR")
+        });
+
+        let sheet_kind = if has_door_acdb_table
+            || combined_upper.contains("BẢNG THỐNG KÊ CỬA")
+            || combined_upper.contains("THỐNG KÊ CỬA")
+            || combined_upper.contains("DOOR SCHEDULE")
+        {
+            "door_schedule"
+        } else if combined_upper.contains("CHI TIẾT CỬA")
+            || combined_upper.contains("CHI TIẾT VÁCH KÍNH")
+            || combined_upper.contains("KÍCH THƯỚC CHI TIẾT")
+            || combined_upper.contains("DOOR DETAIL")
+        {
+            "door_detail"
+        } else if combined_upper.contains("MẶT CẮT") || combined_upper.contains("SECTION") {
+            "section"
+        } else if combined_upper.contains("MẶT ĐỨNG") || combined_upper.contains("ELEVATION") {
+            "elevation"
+        } else if combined_upper.contains("GHI CHÚ CHUNG")
+            || combined_upper.contains("QUY ƯỚC")
+            || combined_upper.contains("GENERAL NOTES")
+        {
+            "general_notes"
+        } else if combined_upper.contains("MẶT BẰNG") || combined_upper.contains("FLOOR PLAN") {
+            "floor_plan"
+        } else {
+            "other"
+        };
+
+        let floor_hint = detect_floor_hint(&best_title).or_else(|| detect_floor_hint(&combined_upper));
+        *sheet_seq += 1;
+        let title = if best_title.is_empty() {
+            format!("{} #{}", dwg.drawing_name, *sheet_seq)
+        } else {
+            best_title
+        };
+        let sh = ClassifiedDossierSheet {
+            sheet_id: format!("SH-{:02}", *sheet_seq),
+            drawing_name: dwg.drawing_name.clone(),
+            is_active_drawing: dwg.is_active_drawing,
+            sheet_kind: sheet_kind.into(),
+            title,
+            floor_hint,
+            bounds: frames[fi],
+            text_count: text_buckets[fi].len(),
+            table_count: table_buckets[fi].len(),
+        };
+        out.push((sh, text_buckets[fi].clone(), table_buckets[fi].clone()));
+    }
+    out
+}
+
+/// Execute the full 7-stage architectural dossier search across active & sibling reference DWGs.
+pub fn run_full_dossier_search(
+    drawings: &[DossierDrawingScan],
+    active_report: Option<&RecognitionReport>,
+    query: &DossierSearchQuery,
+) -> DossierSearchReport {
+    let drawings_searched: Vec<String> = drawings.iter().map(|d| d.drawing_name.clone()).collect();
+    let mut sheet_seq = 0usize;
+    let mut all_sheets: Vec<(usize, ClassifiedDossierSheet, Vec<usize>, Vec<usize>)> = Vec::new();
+
+    for (di, dwg) in drawings.iter().enumerate() {
+        for (sh, tb, tbb) in segment_drawing_sheets(dwg, &mut sheet_seq) {
+            all_sheets.push((di, sh, tb, tbb));
+        }
+    }
+
+    let mut recovered_door_specs: Vec<RecoveredDoorSpec> = Vec::new();
+    let mut recovered_level_specs: Vec<RecoveredLevelSpec> = Vec::new();
+    let mut recovered_conventions: Vec<RecoveredConventionNote> = Vec::new();
+    let mut stages_trace: Vec<DossierStageTrace> = Vec::new();
+
+    // Helper to deduplicate recovered door specs by (mark, stage_found, source_drawing)
+    let mut seen_door_keys: BTreeSet<(String, u8, String)> = BTreeSet::new();
+
+    // =========================================================================
+    // STAGE 1: Current Entity (Active Plan Observations)
+    // =========================================================================
+    let (s1_hits, s1_summary) = if let Some(rep) = active_report {
+        let tagged = rep.openings.iter().filter(|o| o.project_mark.is_some()).count();
+        let leveled = rep.spaces.iter().filter(|s| s.floor_level_m.is_some()).count();
+        (
+            tagged + leveled,
+            format!(
+                "Mặt bằng hiện tại có {}/{} cửa đã có mã trực tiếp và {}/{} phòng có cốt trực tiếp.",
+                tagged,
+                rep.openings.len(),
+                leveled,
+                rep.spaces.len()
+            ),
+        )
+    } else {
+        (0, "Không truyền active_plan_report cho bước 1; tiếp tục quét toàn bộ hồ sơ.".into())
+    };
+    stages_trace.push(DossierStageTrace {
+        stage_number: 1,
+        stage_name: "current_entity".into(),
+        sheets_searched: usize::from(active_report.is_some()),
+        hits_found: s1_hits,
+        status: if s1_hits > 0 { "hit" } else { "searched_no_hit" }.into(),
+        summary: s1_summary,
+    });
+
+    // =========================================================================
+    // STAGE 2: Similar Peers on the Same Floor Plan
+    // =========================================================================
+    let mut s2_peer_map_by_block: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut s2_peer_map_by_width: BTreeMap<(String, i64), BTreeSet<String>> = BTreeMap::new();
+    let mut s2_hits = 0usize;
+    if let Some(rep) = active_report {
+        for op in &rep.openings {
+            if let Some(mark) = &op.project_mark {
+                if op.mark_status == "matched" {
+                    if let Some(bn) = &op.block_name {
+                        if !bn.starts_with('*') && bn.len() > 2 {
+                            s2_peer_map_by_block.entry(bn.to_uppercase()).or_default().insert(mark.clone());
+                        }
+                    }
+                    let w_bucket = (op.width_mm / 40.0).round() as i64 * 40;
+                    s2_peer_map_by_width
+                        .entry((op.opening_role.clone(), w_bucket))
+                        .or_default()
+                        .insert(mark.clone());
+                    s2_hits += 1;
+                }
+            }
+        }
+    }
+    stages_trace.push(DossierStageTrace {
+        stage_number: 2,
+        stage_name: "same_plan_peers".into(),
+        sheets_searched: usize::from(active_report.is_some()),
+        hits_found: s2_hits,
+        status: if s2_hits > 0 { "hit" } else { "searched_no_hit" }.into(),
+        summary: format!(
+            "Tìm thấy {} nhóm block cùng loại và {} nhóm bề rộng có mã xác minh trên cùng mặt bằng.",
+            s2_peer_map_by_block.len(),
+            s2_peer_map_by_width.len()
+        ),
+    });
+
+    // =========================================================================
+    // STAGE 3: Other Floors of the Same Project (Active DWG & Sibling DWGs)
+    // =========================================================================
+    let mut s3_sheets = 0usize;
+    let mut s3_hits = 0usize;
+    let mut s3_block_to_marks: BTreeMap<String, BTreeSet<(String, String, String)>> = BTreeMap::new();
+    for &(di, ref sh, ref tb, _) in &all_sheets {
+        if sh.sheet_kind != "floor_plan" {
+            continue;
+        }
+        // Skip the active floor window itself in Stage 3
+        if sh.is_active_drawing {
+            if let Some(aw) = query.active_window {
+                if bbox_iou_2d(&sh.bounds, &aw) > 0.35 {
+                    continue;
+                }
+            }
+        }
+        s3_sheets += 1;
+        let dwg = &drawings[di];
+        // Match tag texts on other floor plans to nearby door/window blocks
+        let mut plan_tags: Vec<(String, String, Point3D, String)> = Vec::new();
+        for &ti in tb {
+            let t = &dwg.texts[ti];
+            if let Some((mark, fam)) = parse_door_or_glazing_mark(&t.text, &t.layer) {
+                plan_tags.push((mark, fam, t.position, t.handle.clone()));
+            }
+            for line in t.text.lines() {
+                if let Some((raw, elev, surf)) = parse_floor_level_line(line) {
+                    recovered_level_specs.push(RecoveredLevelSpec {
+                        floor_hint: sh.floor_hint.clone(),
+                        raw_text: raw,
+                        elevation_m: elev,
+                        surface_kind: surf,
+                        stage_found: 3,
+                        source_drawing: dwg.drawing_name.clone(),
+                        source_sheet: sh.title.clone(),
+                        source_handle: t.handle.clone(),
+                    });
+                    s3_hits += 1;
+                }
+            }
+        }
+        for blk in &dwg.blocks {
+            let Some(bb) = blk.bounds else { continue };
+            let ctr = Point3D::xy(0.5 * (bb.min.x + bb.max.x), 0.5 * (bb.min.y + bb.max.y));
+            if !point_in_bb_2d(ctr, &sh.bounds, 400.0) {
+                continue;
+            }
+            if let Some((mark, fam, _, th)) = plan_tags
+                .iter()
+                .filter(|(_, _, tp, _)| distance_2d(*tp, ctr) <= 1600.0)
+                .min_by(|a, b| distance_2d(a.2, ctr).total_cmp(&distance_2d(b.2, ctr)))
+            {
+                s3_block_to_marks
+                    .entry(blk.block_name.to_uppercase())
+                    .or_default()
+                    .insert((mark.clone(), dwg.drawing_name.clone(), sh.title.clone()));
+                let bw = (bb.max.x - bb.min.x).max(bb.max.y - bb.min.y);
+                if seen_door_keys.insert((mark.clone(), 3, dwg.drawing_name.clone())) {
+                    recovered_door_specs.push(RecoveredDoorSpec {
+                        mark: mark.clone(),
+                        tag_family: fam.clone(),
+                        width_mm: Some((bw * 10.0).round() / 10.0),
+                        height_mm: None,
+                        quantity_note: None,
+                        location_note: sh.floor_hint.clone(),
+                        material_note: Some(format!("Block '{}' ở tầng khác", blk.block_name)),
+                        stage_found: 3,
+                        source_drawing: dwg.drawing_name.clone(),
+                        source_sheet: sh.title.clone(),
+                        source_handles: vec![blk.handle.clone(), th.clone()],
+                        raw_excerpt: format!("{} -> block '{}' (rộng ~{:.0}mm)", mark, blk.block_name, bw),
+                    });
+                }
+                s3_hits += 1;
+            }
+        }
+    }
+    stages_trace.push(DossierStageTrace {
+        stage_number: 3,
+        stage_name: "other_floors_same_project".into(),
+        sheets_searched: s3_sheets,
+        hits_found: s3_hits,
+        status: if s3_sheets == 0 {
+            "no_sheet_available_in_dossier"
+        } else if s3_hits > 0 {
+            "hit"
+        } else {
+            "searched_no_hit"
+        }
+        .into(),
+        summary: format!(
+            "Quét {s3_sheets} mặt bằng tầng khác: tìm thấy {s3_hits} đối chiếu cửa/cốt ({} tên block liên kết mã).",
+            s3_block_to_marks.len()
+        ),
+    });
+
+    // =========================================================================
+    // STAGE 4: Door Schedule Tables (BOTH native AcDbTable AND exploded LINE+TEXT grids!)
+    // =========================================================================
+    let mut native_acdb_door_tables = 0usize;
+    let mut exploded_door_schedules = 0usize;
+    let mut s4_hits = 0usize;
+
+    for &(di, ref sh, ref tb, ref tbb) in &all_sheets {
+        let dwg = &drawings[di];
+        // 4a. Native AcDbTable schedules anywhere in the sheet
+        for &tbi in tbb {
+            let tbl = &dwg.tables[tbi];
+            let hdr = tbl
+                .cells
+                .iter()
+                .take(3)
+                .flatten()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_uppercase();
+            if hdr.contains("CỬA") || hdr.contains("CUA") || hdr.contains("DOOR") {
+                native_acdb_door_tables += 1;
+                for row in tbl.cells.iter().skip(1) {
+                    let row_str = row.join(" | ");
+                    for cell in row.iter().take(2) {
+                        if let Some((mark, fam)) = parse_door_or_glazing_mark(cell, "0") {
+                            let wh = parse_w_x_h_mm(&row_str).or_else(|| {
+                                let nums: Vec<f64> = row
+                                    .iter()
+                                    .filter_map(|c| c.trim().replace(',', ".").parse::<f64>().ok())
+                                    .filter(|&v| (350.0..=6000.0).contains(&v))
+                                    .collect();
+                                if nums.len() >= 2 { Some((nums[0], nums[1])) } else { None }
+                            });
+                            if seen_door_keys.insert((mark.clone(), 4, dwg.drawing_name.clone())) {
+                                recovered_door_specs.push(RecoveredDoorSpec {
+                                    mark,
+                                    tag_family: fam,
+                                    width_mm: wh.map(|x| x.0),
+                                    height_mm: wh.map(|x| x.1),
+                                    quantity_note: None,
+                                    location_note: None,
+                                    material_note: None,
+                                    stage_found: 4,
+                                    source_drawing: dwg.drawing_name.clone(),
+                                    source_sheet: sh.title.clone(),
+                                    source_handles: vec![tbl.handle.clone()],
+                                    raw_excerpt: row_str.chars().take(140).collect(),
+                                });
+                                s4_hits += 1;
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4b. Exploded `LINE + TEXT` schedule grids (e.g. `BẢNG THỐNG KÊ CỬA` in real Vietnamese DWGs & L12!)
+        if sh.sheet_kind == "door_schedule" {
+            exploded_door_schedules += 1;
+            // Group texts into horizontal rows by Y coordinate
+            let mut items: Vec<&DossierTextItem> = tb.iter().map(|&i| &dwg.texts[i]).collect();
+            items.sort_by(|a, b| b.position.y.total_cmp(&a.position.y));
+            let mut rows: Vec<Vec<&DossierTextItem>> = Vec::new();
+            for it in items {
+                let tol = (it.height * 1.4).clamp(110.0, 320.0);
+                if let Some(last_row) = rows.last_mut() {
+                    if (last_row[0].position.y - it.position.y).abs() <= tol {
+                        last_row.push(it);
+                        continue;
+                    }
+                }
+                rows.push(vec![it]);
+            }
+            for row in &mut rows {
+                row.sort_by(|a, b| a.position.x.total_cmp(&b.position.x));
+                let row_joined = row
+                    .iter()
+                    .map(|t| normalize_vn_door_or_cad_token(&t.text))
+                    .collect::<Vec<_>>()
+                    .join(" | ");
+                let mut found_mark = None;
+                for cell in row.iter().take(3) {
+                    if let Some((m, fam)) = parse_door_or_glazing_mark(&cell.text, &cell.layer) {
+                        found_mark = Some((m, fam, cell.handle.clone()));
+                        break;
+                    }
+                }
+                if let Some((mark, fam, mh)) = found_mark {
+                    let wh = parse_w_x_h_mm(&row_joined).or_else(|| {
+                        let nums: Vec<f64> = row
+                            .iter()
+                            .filter_map(|t| t.text.trim().parse::<f64>().ok())
+                            .filter(|&v| (350.0..=6000.0).contains(&v))
+                            .collect();
+                        if nums.len() >= 2 { Some((nums[0], nums[1])) } else { None }
+                    });
+                    if seen_door_keys.insert((mark.clone(), 4, dwg.drawing_name.clone())) {
+                        recovered_door_specs.push(RecoveredDoorSpec {
+                            mark,
+                            tag_family: fam,
+                            width_mm: wh.map(|x| x.0),
+                            height_mm: wh.map(|x| x.1),
+                            quantity_note: None,
+                            location_note: None,
+                            material_note: None,
+                            stage_found: 4,
+                            source_drawing: dwg.drawing_name.clone(),
+                            source_sheet: sh.title.clone(),
+                            source_handles: vec![mh],
+                            raw_excerpt: row_joined.chars().take(160).collect(),
+                        });
+                        s4_hits += 1;
+                    }
+                }
+            }
+        }
+    }
+    let s4_sheets = native_acdb_door_tables + exploded_door_schedules;
+    stages_trace.push(DossierStageTrace {
+        stage_number: 4,
+        stage_name: "door_schedule_tables".into(),
+        sheets_searched: s4_sheets,
+        hits_found: s4_hits,
+        status: if s4_sheets == 0 {
+            "no_sheet_available_in_dossier"
+        } else if s4_hits > 0 {
+            "hit"
+        } else {
+            "searched_no_hit"
+        }
+        .into(),
+        summary: format!(
+            "Quét {native_acdb_door_tables} bảng AcDbTable và {exploded_door_schedules} bảng thống kê cửa dạng lưới chữ (LINE+TEXT): đọc được {s4_hits} mã cửa."
+        ),
+    });
+
+    // =========================================================================
+    // STAGE 5: Door Construction Detail Sheets (e.g. `03-CHI TIET CUA.dwg`, `Corpus-C` 493B8..498CF)
+    // =========================================================================
+    let mut s5_sheets = 0usize;
+    let mut s5_hits = 0usize;
+    for &(di, ref sh, ref tb, _) in &all_sheets {
+        if sh.sheet_kind != "door_detail" {
+            continue;
+        }
+        s5_sheets += 1;
+        let dwg = &drawings[di];
+        let sh_texts: Vec<&DossierTextItem> = tb.iter().map(|&i| &dwg.texts[i]).collect();
+
+        // Collect all standalone door-mark anchors on this detail sheet for Voronoi ownership
+        let mark_anchors: Vec<(usize, Vec<(String, String)>)> = sh_texts
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, t)| {
+                let mut marks_here: Vec<(String, String)> = Vec::new();
+                if let Some(m) = parse_door_or_glazing_mark(&t.text, &t.layer) {
+                    marks_here.push(m);
+                } else {
+                    let up = upper_vi_ascii_hint(&t.text);
+                    if up.contains("CHI TIẾT CỬA") || up.contains("CHI TIẾT VÁCH") || up.contains("VK2") {
+                        marks_here.extend(extract_marks_from_heading(&t.text));
+                    }
+                }
+                if marks_here.is_empty() { None } else { Some((idx, marks_here)) }
+            })
+            .collect();
+
+        for (anchor_idx, marks_here) in &mark_anchors {
+            let t = sh_texts[*anchor_idx];
+            // Gather nearby detail notes (`KÍCH THƯỚC CHI TIẾT`, `SỐ LƯỢNG`, `VỊ TRÍ`, `VẬT LIỆU`) within 4200 mm,
+            // enforcing nearest-anchor Voronoi ownership so neighboring detail cards never steal each other's WxH.
+            let mut wh: Option<(f64, f64)> = None;
+            let mut best_wh_dist = f64::INFINITY;
+            let mut qty: Option<String> = None;
+            let mut loc: Option<String> = None;
+            let mut mat: Option<String> = None;
+            let mut handles = vec![t.handle.clone()];
+            let mut excerpts = vec![normalize_vn_door_or_cad_token(&t.text)];
+
+            for other in &sh_texts {
+                if other.handle == t.handle {
+                    continue;
+                }
+                let dist = distance_2d(t.position, other.position);
+                if dist > 4200.0 {
+                    continue;
+                }
+                let nearest_other_anchor = mark_anchors
+                    .iter()
+                    .filter(|(oi, _)| oi != anchor_idx)
+                    .map(|(oi, _)| distance_2d(sh_texts[*oi].position, other.position))
+                    .fold(f64::INFINITY, f64::min);
+                if nearest_other_anchor + 10.0 < dist {
+                    continue;
+                }
+                let clean = normalize_vn_door_or_cad_token(&other.text);
+                let up = clean.to_uppercase();
+                if let Some(parsed) = parse_w_x_h_mm(&clean) {
+                    if dist < best_wh_dist {
+                        best_wh_dist = dist;
+                        wh = Some(parsed);
+                        handles.push(other.handle.clone());
+                        excerpts.push(clean.chars().take(90).collect());
+                    }
+                }
+                if qty.is_none() && (up.contains("SỐ LƯỢNG") || up.contains("SO LUONG")) {
+                    qty = Some(clean.lines().next().unwrap_or("").trim().to_string());
+                    handles.push(other.handle.clone());
+                }
+                if loc.is_none() && (up.contains("VỊ TRÍ") || up.contains("VI TRI")) {
+                    loc = Some(clean.lines().next().unwrap_or("").trim().to_string());
+                    handles.push(other.handle.clone());
+                }
+                if mat.is_none() && (up.contains("VẬT LIỆU") || up.contains("VAT LIEU") || up.contains("KÍNH") || up.contains("GỖ") || up.contains("NHÔM") || up.contains("EUROWINDOW")) {
+                    mat = Some(clean.lines().take(2).collect::<Vec<_>>().join(" "));
+                }
+            }
+
+            // Fallback to nearby Dimensions inside the detail sheet if text had no `W x H`
+            if wh.is_none() {
+                let mut dims_near: Vec<f64> = dwg
+                    .dimensions
+                    .iter()
+                    .filter(|d| {
+                        d.bounds.is_some_and(|b| {
+                            let dc = Point3D::xy(0.5 * (b.min.x + b.max.x), 0.5 * (b.min.y + b.max.y));
+                            distance_2d(dc, t.position) <= 3200.0
+                        }) && (450.0..=5000.0).contains(&d.measurement)
+                    })
+                    .map(|d| (d.measurement * 10.0).round() / 10.0)
+                    .collect();
+                dims_near.sort_by(|a, b| a.total_cmp(b));
+                dims_near.dedup_by(|a, b| (*a - *b).abs() < 15.0);
+                if dims_near.len() >= 2 {
+                    wh = Some((dims_near[0], *dims_near.last().unwrap()));
+                }
+            }
+
+            handles.sort();
+            handles.dedup();
+            for (mark, fam) in marks_here {
+                if seen_door_keys.insert((mark.clone(), 5, dwg.drawing_name.clone())) {
+                    recovered_door_specs.push(RecoveredDoorSpec {
+                        mark: mark.clone(),
+                        tag_family: fam.clone(),
+                        width_mm: wh.map(|x| x.0),
+                        height_mm: wh.map(|x| x.1),
+                        quantity_note: qty.clone(),
+                        location_note: loc.clone(),
+                        material_note: mat.clone(),
+                        stage_found: 5,
+                        source_drawing: dwg.drawing_name.clone(),
+                        source_sheet: sh.title.clone(),
+                        source_handles: handles.clone(),
+                        raw_excerpt: excerpts.join(" | ").chars().take(160).collect(),
+                    });
+                    s5_hits += 1;
+                }
+            }
+        }
+    }
+    stages_trace.push(DossierStageTrace {
+        stage_number: 5,
+        stage_name: "door_details".into(),
+        sheets_searched: s5_sheets,
+        hits_found: s5_hits,
+        status: if s5_sheets == 0 {
+            "no_sheet_available_in_dossier"
+        } else if s5_hits > 0 {
+            "hit"
+        } else {
+            "searched_no_hit"
+        }
+        .into(),
+        summary: format!(
+            "Quét {s5_sheets} tờ chi tiết cấu tạo cửa: trích xuất được {s5_hits} hồ sơ mã cửa kèm kích thước/vật liệu."
+        ),
+    });
+
+    // =========================================================================
+    // STAGE 6: Elevations and Sections (`MẶT ĐỨNG`, `MẶT CẮT`)
+    // =========================================================================
+    let mut s6_sheets = 0usize;
+    let mut s6_hits = 0usize;
+    let mut seen_lvl_keys: BTreeSet<(String, i64, String)> = BTreeSet::new();
+    for &(di, ref sh, ref tb, _) in &all_sheets {
+        if sh.sheet_kind != "section" && sh.sheet_kind != "elevation" {
+            continue;
+        }
+        s6_sheets += 1;
+        let dwg = &drawings[di];
+        let sh_texts: Vec<&DossierTextItem> = tb.iter().map(|&i| &dwg.texts[i]).collect();
+
+        for t in &sh_texts {
+            for line in t.text.lines() {
+                if let Some((raw, elev, surf)) = parse_floor_level_line(line) {
+                    // Find nearest floor label on the same horizontal datum line (|dy| <= 1200 mm)
+                    let near_floor = sh_texts
+                        .iter()
+                        .filter(|o| (o.position.y - t.position.y).abs() <= 1200.0)
+                        .find_map(|o| detect_floor_hint(&o.text));
+                    let ek = (dwg.drawing_name.clone(), (elev * 1000.0).round() as i64, sh.title.clone());
+                    if seen_lvl_keys.insert(ek) {
+                        recovered_level_specs.push(RecoveredLevelSpec {
+                            floor_hint: near_floor.or_else(|| sh.floor_hint.clone()),
+                            raw_text: raw,
+                            elevation_m: elev,
+                            surface_kind: surf,
+                            stage_found: 6,
+                            source_drawing: dwg.drawing_name.clone(),
+                            source_sheet: sh.title.clone(),
+                            source_handle: t.handle.clone(),
+                        });
+                        s6_hits += 1;
+                    }
+                }
+            }
+        }
+    }
+    stages_trace.push(DossierStageTrace {
+        stage_number: 6,
+        stage_name: "elevations_and_sections".into(),
+        sheets_searched: s6_sheets,
+        hits_found: s6_hits,
+        status: if s6_sheets == 0 {
+            "no_sheet_available_in_dossier"
+        } else if s6_hits > 0 {
+            "hit"
+        } else {
+            "searched_no_hit"
+        }
+        .into(),
+        summary: format!(
+            "Quét {s6_sheets} bản vẽ mặt đứng & mặt cắt: trích xuất được {s6_hits} mốc cao độ tầng/sàn."
+        ),
+    });
+
+    // =========================================================================
+    // STAGE 7: General Project Notes and Conventions (`GHI CHÚ CHUNG`, `QUY ƯỚC`)
+    // =========================================================================
+    let mut s7_sheets = 0usize;
+    let mut seen_notes: BTreeSet<String> = BTreeSet::new();
+    for &(di, ref sh, ref tb, _) in &all_sheets {
+        let dwg = &drawings[di];
+        let is_note_sheet = sh.sheet_kind == "general_notes";
+        if is_note_sheet {
+            s7_sheets += 1;
+        }
+        for &ti in tb {
+            let t = &dwg.texts[ti];
+            let clean = normalize_vn_door_or_cad_token(&t.text);
+            let up = clean.to_uppercase();
+            if clean.chars().count() < 10 {
+                continue;
+            }
+            let cat = if up.contains("WC") && (up.contains("ÂM") || up.contains("HẠ CỐT") || up.contains("-0.0") || up.contains("50MM") || up.contains("30MM")) {
+                Some("wc_floor_drop_rule")
+            } else if up.contains("CỐT HOÀN THIỆN") || up.contains("CỐT KẾT CẤU") || up.contains("CAO ĐỘ") || up.contains("FFL") || up.contains("SSL") {
+                Some("level_datum_convention")
+            } else if up.contains("QUY ƯỚC") || up.contains("GHI CHÚ CHUNG") || up.contains("TIÊU CHUẨN") || up.contains("ĐƠN VỊ TÍNH") {
+                Some("project_general_note")
+            } else if up.contains("TƯỜNG XÂY") || up.contains("GẠCH ỐNG") || up.contains("BỀ DÀY TƯỜNG") {
+                Some("wall_construction_note")
+            } else if is_note_sheet && (up.contains("CỬA") || up.contains("KÍNH") || up.contains("SƠN")) {
+                Some("material_or_door_convention")
+            } else {
+                None
+            };
+            if let Some(c) = cat {
+                let key = format!("{c}:{}", up.chars().take(60).collect::<String>());
+                if seen_notes.insert(key) {
+                    recovered_conventions.push(RecoveredConventionNote {
+                        category: c.into(),
+                        text: clean.chars().take(240).collect(),
+                        source_drawing: dwg.drawing_name.clone(),
+                        source_sheet: sh.title.clone(),
+                        source_handle: t.handle.clone(),
+                    });
+                }
+            }
+        }
+    }
+    let s7_hits = recovered_conventions.len();
+    stages_trace.push(DossierStageTrace {
+        stage_number: 7,
+        stage_name: "general_notes_and_conventions".into(),
+        sheets_searched: s7_sheets.max(all_sheets.len()),
+        hits_found: s7_hits,
+        status: if s7_hits > 0 { "hit" } else { "searched_no_hit" }.into(),
+        summary: format!(
+            "Quét ghi chú chung & quy ước dự án trên {} bản vẽ: tìm thấy {s7_hits} quy ước áp dụng.",
+            drawings.len()
+        ),
+    });
+
+    // =========================================================================
+    // Door Schedule Origin Audit (P0: reconciles actual project marks vs `CD-01..CD-04`!)
+    // =========================================================================
+    let discovered_marks: Vec<String> = recovered_door_specs
+        .iter()
+        .map(|s| s.mark.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let discovered_families: Vec<String> = discovered_marks
+        .iter()
+        .map(|m| {
+            let pfx: String = m.chars().take_while(|c| c.is_alphabetic()).collect();
+            format!("{pfx}*")
+        })
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let mut requested_prefix_audit: BTreeMap<String, String> = BTreeMap::new();
+    let prefixes_to_check: Vec<String> = if query.requested_mark_prefixes.is_empty() {
+        vec!["CD-".into(), "CĐ-".into()]
+    } else {
+        query.requested_mark_prefixes.clone()
+    };
+    for pfx in prefixes_to_check {
+        let pu = pfx.to_uppercase();
+        let matched: Vec<String> = discovered_marks
+            .iter()
+            .filter(|m| m.to_uppercase().starts_with(&pu))
+            .cloned()
+            .collect();
+        let status = if matched.is_empty() {
+            format!(
+                "KHÔNG TỒN TẠI trong hồ sơ DWG hiện có (hồ sơ thực tế dùng nhóm mã: {})",
+                if discovered_families.is_empty() {
+                    "chưa có bảng/chi tiết cửa".to_string()
+                } else {
+                    discovered_families.join(", ")
+                }
+            )
+        } else {
+            format!("TÌM THẤY {} mã trong hồ sơ: {}", matched.len(), matched.join(", "))
+        };
+        requested_prefix_audit.insert(pfx, status);
+    }
+
+    let origin_summary = format!(
+        "Hồ sơ có {} bảng cửa AcDbTable, {} bảng cửa lưới chữ (LINE+TEXT) và {} tờ chi tiết cửa; tổng {} mã cửa gốc ({}).",
+        native_acdb_door_tables,
+        exploded_door_schedules,
+        s5_sheets,
+        discovered_marks.len(),
+        if discovered_families.is_empty() { "không có".into() } else { discovered_families.join(", ") }
+    );
+    let door_schedule_origin_audit = DoorScheduleOriginAudit {
+        native_acdb_door_tables_found: native_acdb_door_tables,
+        exploded_text_door_schedules_found: exploded_door_schedules,
+        door_detail_sheets_found: s5_sheets,
+        discovered_mark_families: discovered_families,
+        discovered_marks,
+        requested_prefix_audit,
+        summary: origin_summary,
+    };
+
+    // =========================================================================
+    // Synthesize P2 7-Field Resolutions for Missing Targets on the Active Plan
+    // =========================================================================
+    let mut target_resolutions: Vec<StructuredClaimResolution> = Vec::new();
+    let mut claim_seq = 0usize;
+
+    if let Some(rep) = active_report {
+        // Resolve untagged physical openings using Stages 2 -> 3 -> 4 -> 5
+        for op in &rep.openings {
+            if op.project_mark.is_some() && op.mark_status == "matched" {
+                continue;
+            }
+            claim_seq += 1;
+            target_resolutions.push(resolve_missing_opening_p2(
+                claim_seq,
+                op,
+                &s2_peer_map_by_block,
+                &s2_peer_map_by_width,
+                &s3_block_to_marks,
+                &recovered_door_specs,
+            ));
+        }
+
+        // Resolve spaces missing floor levels using Stages 3 -> 6 -> 7
+        for sp in &rep.spaces {
+            if sp.floor_level_m.is_some() && sp.floor_level_status == "verified_note" {
+                continue;
+            }
+            claim_seq += 1;
+            target_resolutions.push(resolve_missing_level_p2(
+                claim_seq,
+                sp,
+                query.target_floor.as_deref().or(if rep.floor_label.is_empty() {
+                    None
+                } else {
+                    Some(rep.floor_label.as_str())
+                }),
+                &recovered_level_specs,
+                &recovered_conventions,
+            ));
+        }
+    }
+
+    DossierSearchReport {
+        drawings_searched,
+        sheets_discovered: all_sheets.into_iter().map(|(_, s, _, _)| s).collect(),
+        stages_trace,
+        door_schedule_origin_audit,
+        recovered_door_specs,
+        recovered_level_specs,
+        recovered_conventions,
+        target_resolutions,
+    }
+}
+
+fn resolve_missing_opening_p2(
+    claim_seq: usize,
+    op: &RecognizedOpening,
+    s2_by_block: &BTreeMap<String, BTreeSet<String>>,
+    s2_by_width: &BTreeMap<(String, i64), BTreeSet<String>>,
+    s3_by_block: &BTreeMap<String, BTreeSet<(String, String, String)>>,
+    dossier_specs: &[RecoveredDoorSpec],
+) -> StructuredClaimResolution {
+    let mut observed = vec![format!(
+        "{} ({}, rộng {:.0} mm, sâu {:.0} mm, handle={}, layer='{}', block={:?})",
+        op.opening_id,
+        op.opening_role,
+        op.width_mm,
+        op.depth_mm,
+        op.provenance.handle,
+        op.provenance.layer,
+        op.block_name
+    )];
+    if op.is_rough_candidate {
+        observed.push("Ứng viên ô mở sơ phác (không có cánh/block cửa vật lý).".into());
+    }
+
+    let mut support: Vec<String> = Vec::new();
+    let mut contra: Vec<String> = Vec::new();
+    let mut competing: Vec<String> = Vec::new();
+    let mut next_search: Vec<String> = Vec::new();
+    let mut candidate_marks: BTreeMap<String, (u8, f64)> = BTreeMap::new();
+
+    if !op.is_rough_candidate {
+        // Stage 2: Same-plan exact block peer
+        if let Some(bn) = &op.block_name {
+            let bnu = bn.to_uppercase();
+            if let Some(marks) = s2_by_block.get(&bnu) {
+                for m in marks {
+                    support.push(format!(
+                        "Bước 2 (cùng mặt bằng): block trùng tên '{}' mang mã xác minh '{}'",
+                        bn, m
+                    ));
+                    candidate_marks.entry(m.clone()).or_insert((2, 0.84));
+                }
+            }
+            // Stage 3: Other floors exact block peer
+            if let Some(entries) = s3_by_block.get(&bnu) {
+                for (m, dwg, sh) in entries {
+                    support.push(format!(
+                        "Bước 3 (tầng khác): block '{}' mang mã '{}' tại {} / {}",
+                        bn, m, dwg, sh
+                    ));
+                    candidate_marks.entry(m.clone()).or_insert((3, 0.82));
+                }
+            }
+        }
+        // Stage 2 width peer (lower confidence unless corroborated)
+        let wb = (op.width_mm / 40.0).round() as i64 * 40;
+        if let Some(wmarks) = s2_by_width.get(&(op.opening_role.clone(), wb)) {
+            if wmarks.len() > 1 {
+                contra.push(format!(
+                    "Bước 2: cùng bề rộng ~{wb} mm tồn tại nhiều mã khác nhau ({}) — bề rộng đơn lẻ không đủ phân biệt.",
+                    wmarks.iter().cloned().collect::<Vec<_>>().join(", ")
+                ));
+            } else if let Some(m) = wmarks.iter().next() {
+                support.push(format!(
+                    "Bước 2: cửa cùng phân loại '{}' & bề rộng ~{wb} mm trên cùng mặt bằng mang mã '{}'",
+                    op.opening_role, m
+                ));
+                candidate_marks.entry(m.clone()).or_insert((2, 0.68));
+            }
+        }
+        // Stage 4 & 5: Door schedule / detail sheets matching width ± 45 mm and compatible family!
+        for sp in dossier_specs {
+            if sp.stage_found != 4 && sp.stage_found != 5 {
+                continue;
+            }
+            if sp.tag_family != op.opening_role && !(op.opening_role == "door" && sp.tag_family == "door") {
+                continue;
+            }
+            if let Some(sw) = sp.width_mm {
+                if (sw - op.width_mm).abs() <= 45.0 {
+                    support.push(format!(
+                        "Bước {} ({} / {}): mã '{}' có kích thước rộng {:.0} mm{} (handles: {})",
+                        sp.stage_found,
+                        sp.source_drawing,
+                        sp.source_sheet,
+                        sp.mark,
+                        sw,
+                        sp.height_mm.map(|h| format!(" × cao {:.0} mm", h)).unwrap_or_default(),
+                        sp.source_handles.join(",")
+                    ));
+                    let entry = candidate_marks.entry(sp.mark.clone()).or_insert((sp.stage_found, 0.78));
+                    entry.1 = entry.1.max(0.86);
+                }
+            }
+        }
+    }
+
+    let (status, conclusion, recovered_val, recovered_stage, confidence) = if op.is_rough_candidate {
+        competing.push("Ô chờ lắp cửa đi / cửa sổ chưa vẽ cánh".into());
+        competing.push("Lối thông không lắp cửa (open portal)".into());
+        next_search.push("Bổ sung chi tiết cánh cửa / bảng thống kê cửa từ KTS.".into());
+        (
+            "unknown_after_7_stage_search".into(),
+            "UNKNOWN — Ô mở sơ phác chỉ đo được bề rộng, không đủ căn cứ gán mã cửa chính thức.".into(),
+            None,
+            None,
+            0.35,
+        )
+    } else if candidate_marks.len() == 1 {
+        let (mark, (st, conf)) = candidate_marks.into_iter().next().unwrap();
+        let has_schedule_or_detail = dossier_specs.iter().any(|s| s.mark == mark && (s.stage_found == 4 || s.stage_found == 5));
+        let st_str = if has_schedule_or_detail && contra.is_empty() && conf >= 0.82 {
+            "verified_from_dossier"
+        } else {
+            competing.push(format!("Khả năng dùng mã '{}' theo đối chiếu bước {st}", mark));
+            competing.push("Khả năng là mã biến thể khác cùng bề rộng nhưng khác vật liệu/chiều cao".into());
+            next_search.push("Đối chiếu bản chi tiết cửa & xác nhận KTS trước khi ghi vào DWG.".into());
+            "candidate_requires_confirmation"
+        };
+        (
+            st_str.into(),
+            format!(
+                "{} — Đề xuất khôi phục mã '{}' từ bước {} toàn bộ hồ sơ.",
+                if st_str == "verified_from_dossier" { "ĐỦ BẰNG CHỨNG HỒ SƠ" } else { "ỨNG VIÊN CẦN XÁC NHẬN" },
+                mark, st
+            ),
+            Some(mark),
+            Some(st),
+            conf,
+        )
+    } else if candidate_marks.len() > 1 {
+        let list: Vec<String> = candidate_marks.keys().cloned().collect();
+        contra.push(format!(
+            "Xung đột nhiều mã ứng viên tương thích cùng bề rộng/block: {}",
+            list.join(" vs ")
+        ));
+        for m in &list {
+            competing.push(format!("Có thể là mã '{m}'"));
+        }
+        next_search.push("Kiểm tra ký hiệu chi tiết cánh, vật liệu hoặc hỏi KTS chọn giữa các mã ứng viên.".into());
+        (
+            "conflict_needs_architect".into(),
+            format!("XUNG ĐỘT — Không tự chọn giữa {} khi thiếu bằng chứng phân biệt.", list.join(" / ")),
+            None,
+            None,
+            0.40,
+        )
+    } else {
+        competing.push("Cửa/vách kính chưa có trong bảng thống kê hoặc bảng chi tiết cửa chưa nạp vào hồ sơ tham chiếu".into());
+        next_search.push("Cung cấp tệp bảng thống kê cửa / chi tiết cửa tương ứng (Bước 4–5).".into());
+        (
+            "unknown_after_7_stage_search".into(),
+            "UNKNOWN — Đã tìm đủ 7 bước hồ sơ nhưng không có bằng chứng mã cửa tương ứng.".into(),
+            None,
+            None,
+            0.25,
+        )
+    };
+
+    StructuredClaimResolution {
+        claim_id: format!("CLM-{claim_seq:03}"),
+        claim_kind: "door_mark".into(),
+        stable_target_id: op.stable_target_id.clone(),
+        display_ref: op.opening_id.clone(),
+        observed_data: observed,
+        supporting_evidence: support,
+        contradicting_evidence: contra,
+        competing_interpretations: competing,
+        next_information_to_search: next_search,
+        status,
+        conclusion,
+        recovered_value: recovered_val,
+        recovered_stage,
+        confidence,
+        implementation_conditions: vec![
+            "Chỉ ghi sau khi kiến trúc sư xác nhận mã cửa và đính kèm StableTargetId (drawing + revision + handle + block_instance_path).".into(),
+            "Bắt buộc kiểm tra placement_guard không va chạm và chạy lại idempotent 0 trùng lặp.".into(),
+        ],
+    }
+}
+
+fn resolve_missing_level_p2(
+    claim_seq: usize,
+    sp: &RecognizedSpace,
+    target_floor: Option<&str>,
+    level_specs: &[RecoveredLevelSpec],
+    conventions: &[RecoveredConventionNote],
+) -> StructuredClaimResolution {
+    let is_wc = sp.proposed_function_code == "wc"
+        || sp.proposed_function_code == "phong_tam"
+        || sp.existing_name.as_deref().is_some_and(|n| n.to_uppercase().contains("WC"));
+    let observed = vec![format!(
+        "{} (tên hiện có={:?}, công năng='{}', diện tích={:.2} m², trạng thái cốt='{}')",
+        sp.space_id, sp.existing_name, sp.proposed_function, sp.area_m2, sp.floor_level_status
+    )];
+    let mut support: Vec<String> = Vec::new();
+    let mut contra: Vec<String> = Vec::new();
+    let mut competing: Vec<String> = Vec::new();
+    let mut next_search: Vec<String> = Vec::new();
+
+    // Filter Stage 6 (section/elevation) & Stage 3 level specs matching `target_floor`
+    let floor_norm = target_floor.map(upper_vi_ascii_hint).unwrap_or_default();
+    let matching_lvls: Vec<&RecoveredLevelSpec> = level_specs
+        .iter()
+        .filter(|lv| {
+            !floor_norm.is_empty()
+                && lv
+                    .floor_hint
+                    .as_deref()
+                    .is_some_and(|fh| upper_vi_ascii_hint(fh) == floor_norm)
+        })
+        .collect();
+
+    let wc_drop_note = conventions.iter().find(|c| c.category == "wc_floor_drop_rule");
+    let mut distinct_elevs: BTreeMap<i64, Vec<&RecoveredLevelSpec>> = BTreeMap::new();
+    for lv in &matching_lvls {
+        distinct_elevs
+            .entry((lv.elevation_m * 1000.0).round() as i64)
+            .or_default()
+            .push(*lv);
+    }
+
+    let (status, conclusion, recovered_val, recovered_stage, confidence) = if distinct_elevs.len() == 1 {
+        let (&em_mm, srcs) = distinct_elevs.iter().next().unwrap();
+        let elev_m = em_mm as f64 / 1000.0;
+        let best_src = srcs.iter().min_by_key(|s| if s.stage_found == 6 { 0 } else { 1 }).unwrap();
+        support.push(format!(
+            "Bước {} ({} / {}): tìm thấy mốc '{}' ({:.3} m, bề mặt={}) cho {}",
+            best_src.stage_found,
+            best_src.source_drawing,
+            best_src.source_sheet,
+            best_src.raw_text,
+            elev_m,
+            best_src.surface_kind,
+            target_floor.unwrap_or("tầng mục tiêu")
+        ));
+        if is_wc {
+            if let Some(note) = wc_drop_note {
+                support.push(format!(
+                    "Bước 7 ({} / {}): quy ước hạ cốt WC '{}'",
+                    note.source_drawing, note.source_sheet, note.text
+                ));
+                let drop_m = if note.text.contains("30") { 0.030 } else { 0.050 };
+                let wc_elev = elev_m - drop_m;
+                let fmt = format!("{:+.3}", wc_elev);
+                (
+                    "candidate_requires_confirmation".into(),
+                    format!("ỨNG VIÊN CẦN XÁC NHẬN — Cốt sàn WC suy ra {fmt} từ mốc tầng ({:+.3}) và quy ước Bước 7.", elev_m),
+                    Some(fmt),
+                    Some(7),
+                    0.78,
+                )
+            } else {
+                contra.push("Phòng WC thường có chênh cốt hạ sàn (-30/-50 mm) nhưng Bước 6–7 không có ghi chú/mặt cắt hạ cốt WC.".into());
+                competing.push(format!("Cốt bằng sàn tầng {:+.3} (sàn phẳng có phễu thu/gờ ngăn)", elev_m));
+                competing.push(format!("Cốt hạ sàn WC {:+.3} hoặc {:+.3} chưa ghi trên mặt cắt", elev_m - 0.03, elev_m - 0.05));
+                next_search.push("Kiểm tra bản chi tiết vệ sinh / mặt cắt qua khu WC trước khi ghi cốt.".into());
+                (
+                    "candidate_requires_confirmation".into(),
+                    format!("CẦN XÁC NHẬN — Có mốc tầng {:+.3} ở Bước {}, nhưng không tự giả định độ hạ cốt WC.", elev_m, best_src.stage_found),
+                    None,
+                    Some(best_src.stage_found),
+                    0.50,
+                )
+            }
+        } else {
+            let surf_pfx = match best_src.surface_kind.as_str() {
+                "finished_floor" => "NT ",
+                "structural_slab" => "KC ",
+                _ => "",
+            };
+            let fmt = if elev_m.abs() < 1e-4 {
+                format!("{surf_pfx}±0.000")
+            } else {
+                format!("{surf_pfx}{elev_m:+.3}")
+            };
+            if best_src.surface_kind == "unspecified_surface" {
+                contra.push("Mốc cốt trên hồ sơ thiếu tiền tố bề mặt hoàn thiện (NT/FFL) hay kết cấu (KC/SSL).".into());
+            }
+            let st_s = if best_src.surface_kind != "unspecified_surface" && best_src.stage_found == 6 {
+                "verified_from_dossier"
+            } else {
+                "candidate_requires_confirmation"
+            };
+            (
+                st_s.into(),
+                format!("Khôi phục mốc cốt '{fmt}' từ Bước {} ({} / {}).", best_src.stage_found, best_src.source_drawing, best_src.source_sheet),
+                Some(fmt),
+                Some(best_src.stage_found),
+                if st_s == "verified_from_dossier" { 0.88 } else { 0.76 },
+            )
+        }
+    } else if distinct_elevs.len() > 1 {
+        let vals: Vec<String> = distinct_elevs.keys().map(|&m| format!("{:+.3}", m as f64 / 1000.0)).collect();
+        contra.push(format!("Tồn tại nhiều mốc cao độ khác nhau cho cùng tầng ({}) — cần phân biệt sàn chính, ban công, WC hoặc NT vs KC.", vals.join(" vs ")));
+        for v in &vals {
+            competing.push(format!("Cốt {v}"));
+        }
+        next_search.push("Đối chiếu mặt cắt đi qua đúng phòng này để chốt cốt cục bộ.".into());
+        (
+            "conflict_needs_architect".into(),
+            format!("XUNG ĐỘT — Có nhiều cao độ ({}) cho cùng tầng, cần KTS chọn đúng mốc cho {}.", vals.join(", "), sp.space_id),
+            None,
+            Some(6),
+            0.45,
+        )
+    } else {
+        competing.push("Tầng chưa có ghi chú cốt trên mặt bằng lẫn mặt cắt/mặt đứng trong hồ sơ tham chiếu".into());
+        next_search.push("Bổ sung bản vẽ mặt cắt / mặt đứng có mốc cao độ tầng (Bước 6).".into());
+        (
+            "unknown_after_7_stage_search".into(),
+            "UNKNOWN — Đã tìm đủ 7 bước hồ sơ vẫn thiếu mốc cao độ; tuyệt đối không dùng tọa độ Z của nét 2D.".into(),
+            None,
+            None,
+            0.20,
+        )
+    };
+
+    StructuredClaimResolution {
+        claim_id: format!("CLM-{claim_seq:03}"),
+        claim_kind: "floor_level".into(),
+        stable_target_id: sp.stable_target_id.clone(),
+        display_ref: sp.space_id.clone(),
+        observed_data: observed,
+        supporting_evidence: support,
+        contradicting_evidence: contra,
+        competing_interpretations: competing,
+        next_information_to_search: next_search,
+        status,
+        conclusion,
+        recovered_value: recovered_val,
+        recovered_stage,
+        confidence,
+        implementation_conditions: vec![
+            "Chỉ ghi sau khi xác nhận bề mặt (NT hoàn thiện hay KC kết cấu) và đính kèm StableTargetId (boundary_hash + revision).".into(),
+            "Kiểm tra nhãn nằm trong polygon phòng; nếu thiếu chỗ chuyển sang MLeader có placement_guard.".into(),
+        ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::*;
+
+    #[test]
+    fn seven_stage_dossier_recovers_cd01_cd04_from_exploded_schedule_and_section_levels() {
+        let mk_txt = |h: &str, x: f64, y: f64, s: &str| DossierTextItem {
+            handle: h.into(),
+            layer: "TEXT".into(),
+            text: s.into(),
+            position: Point3D::xy(x, y),
+            bounds: None,
+            height: 150.0,
+            source_kind: "text".into(),
+            parent_block_handle: None,
+            parent_block_name: None,
+        };
+
+        let dwg = DossierDrawingScan {
+            drawing_name: "L12_FULL_DOSSIER.dwg".into(),
+            drawing_id: "dwg_l12".into(),
+            units: "millimeters".into(),
+            is_active_drawing: true,
+            entity_count: 120,
+            texts: vec![
+                // Sheet 1: Exploded Door Schedule CD-01..CD-04
+                mk_txt("S1", 20000.0, 8000.0, "BẢNG THỐNG KÊ CỬA"),
+                mk_txt("S2", 20000.0, 7200.0, "CD-01"),
+                mk_txt("S3", 21500.0, 7200.0, "900 x 2200"),
+                mk_txt("S4", 20000.0, 6600.0, "CD-02"),
+                mk_txt("S5", 21500.0, 6600.0, "780 x 2100"),
+                // Sheet 2: Section A-A
+                mk_txt("C1", 40000.0, 8000.0, "MẶT CẮT A-A"),
+                mk_txt("C2", 40000.0, 4000.0, "TẦNG 1"),
+                mk_txt("C3", 41200.0, 4000.0, "NT ±0.000"),
+                // Sheet 3: General Notes
+                mk_txt("N1", 60000.0, 8000.0, "GHI CHÚ CHUNG"),
+                mk_txt("N2", 60000.0, 7000.0, "Sàn WC hạ cốt âm 50mm so với cốt hoàn thiện tầng"),
+            ],
+            tables: vec![],
+            dimensions: vec![],
+            blocks: vec![],
+            frame_candidates: vec![],
+            warnings: vec![],
+        };
+
+        let active_rep = RecognitionReport {
+            source_drawing_name: "L12_FULL_DOSSIER.dwg".into(),
+            drawing_id: "dwg_l12".into(),
+            drawing_revision: "rev:1".into(),
+            floor_label: "Tầng 1".into(),
+            option_label: String::new(),
+            units: project_schema::CadUnit::Millimeters,
+            scope_window: None,
+            blind_stats: BlindFilterStats::default(),
+            input_top_entity_count: 20,
+            input_expanded_entity_count: 20,
+            data_truncated: false,
+            warnings: vec![],
+            columns: vec![],
+            walls: vec![],
+            single_line_schematic_walls: vec![],
+            openings: vec![RecognizedOpening {
+                opening_id: "OP-01".into(),
+                stable_target_id: Some(StableTargetId {
+                    drawing_id: "dwg_l12".into(),
+                    revision: "rev:1".into(),
+                    handle: "A10".into(),
+                    block_instance_path: vec![],
+                    boundary_hash: None,
+                    display_ref: Some("OP-01".into()),
+                }),
+                opening_kind: OpeningKind::SingleSwingDoor,
+                opening_role: "door".into(),
+                center: Point3D::xy(2000.0, 2000.0),
+                bounds: BoundingBox3D {
+                    min: Point3D::xy(1550.0, 1900.0),
+                    max: Point3D::xy(2450.0, 2100.0),
+                },
+                width_mm: 900.0,
+                depth_mm: 200.0,
+                measurement_kind: MeasurementKind::DirectMeasurement,
+                closure_line: None,
+                adjacent_space_ids: vec!["SP-01".into()],
+                block_name: Some("DOOR_900".into()),
+                attributes: BTreeMap::new(),
+                project_mark: None,
+                mark_source_handle: None,
+                mark_status: "missing".into(),
+                evidence_codes: vec!["leaf_and_swing".into()],
+                is_rough_candidate: false,
+                evidence: vec![],
+                provenance: ProvenanceRef {
+                    handle: "A10".into(),
+                    source_entity_handle: None,
+                    block_name: Some("DOOR_900".into()),
+                    block_instance_path: vec![],
+                    layer: "CUA".into(),
+                    is_from_xref: false,
+                },
+                confidence: 0.9,
+                uncertainties: vec![],
+            }],
+            rejected_false_gaps: vec![],
+            crossed_void_bays: vec![],
+            fixtures: vec![],
+            spaces: vec![RecognizedSpace {
+                space_id: "SP-01".into(),
+                stable_target_id: Some(StableTargetId {
+                    drawing_id: "dwg_l12".into(),
+                    revision: "rev:1".into(),
+                    handle: "W1".into(),
+                    block_instance_path: vec![],
+                    boundary_hash: Some("abcdef123456".into()),
+                    display_ref: Some("SP-01".into()),
+                }),
+                floor_label: "Tầng 1".into(),
+                option_label: String::new(),
+                space_category: SpaceCategory::Room,
+                boundary_polygon: vec![
+                    Point3D::xy(0.0, 0.0),
+                    Point3D::xy(4000.0, 0.0),
+                    Point3D::xy(4000.0, 4000.0),
+                    Point3D::xy(0.0, 4000.0),
+                ],
+                boundary_holes: vec![],
+                boundary_hash: "abcdef123456".into(),
+                bounds: BoundingBox3D {
+                    min: Point3D::xy(0.0, 0.0),
+                    max: Point3D::xy(4000.0, 4000.0),
+                },
+                boundary_kind: SpaceBoundaryKind::WallEnclosed,
+                measurement_kind: MeasurementKind::GridEstimate,
+                area_m2: 16.0,
+                polygon_area_m2: 16.0,
+                perimeter_m: 16.0,
+                measurement_rule: String::new(),
+                existing_name: None,
+                proposed_function: "Phòng Khách".into(),
+                proposed_function_code: "phong_khach".into(),
+                evidence: vec![],
+                conflict_evidences: vec![],
+                source_handles: vec!["W1".into()],
+                source_refs: vec![],
+                contained_fixture_ids: vec![],
+                adjacent_opening_ids: vec!["OP-01".into()],
+                adjacent_space_ids: vec![],
+                confidence: 0.85,
+                uncertainties: vec![],
+                needs_confirmation: true,
+                confirmation_status: "chờ_xác_nhận".into(),
+                floor_level_m: None,
+                floor_level_raw: None,
+                floor_level_surface: None,
+                floor_level_status: "unknown_missing_datum".into(),
+            }],
+            micro_gaps: vec![],
+            unclassified_strokes: vec![],
+            virtual_closure_scenarios: vec![],
+            door_tags: vec![],
+            door_reconciliation: None,
+            room_label_audit: None,
+            floor_levels: vec![],
+            floor_level_audit: None,
+            needs_confirmation: vec![],
+            autocad_tables: vec![],
+        };
+
+        let rep = run_full_dossier_search(
+            &[dwg],
+            Some(&active_rep),
+            &DossierSearchQuery {
+                active_window: None,
+                target_floor: Some("Tầng 1".into()),
+                requested_mark_prefixes: vec!["CD-".into()],
+            },
+        );
+        assert_eq!(rep.stages_trace.len(), 7);
+        assert!(rep.door_schedule_origin_audit.exploded_text_door_schedules_found >= 1);
+        assert!(rep.door_schedule_origin_audit.discovered_marks.contains(&"CD-01".to_string()));
+        let door_res = rep.target_resolutions.iter().find(|r| r.claim_kind == "door_mark").unwrap();
+        assert_eq!(door_res.recovered_value.as_deref(), Some("CD-01"));
+        assert_eq!(door_res.status, "verified_from_dossier");
+        let lvl_res = rep.target_resolutions.iter().find(|r| r.claim_kind == "floor_level").unwrap();
+        assert_eq!(lvl_res.recovered_value.as_deref(), Some("NT ±0.000"));
+        assert_eq!(lvl_res.status, "verified_from_dossier");
+    }
+}

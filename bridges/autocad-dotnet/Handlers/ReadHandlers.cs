@@ -2429,8 +2429,12 @@ public static class ReadHandlers
                 continue;
             }
 
-            // Enclosing standalone outer frame Polyline -> emit its border edges instead of a solid interior box!
-            if (ent is Polyline topPl && ShouldExpandBlock(bb))
+            // Enclosing standalone frame or large hollow room-outline Polyline (>= 500x500 mm, <= 64 verts):
+            // emit its exact border edges instead of blocking its hollow interior as a solid box!
+            if (ent is Polyline topPl &&
+                (ShouldExpandBlock(bb) ||
+                 (topPl.NumberOfVertices is >= 3 and <= 64 &&
+                  (bb.Max.X - bb.Min.X) >= 500.0 && (bb.Max.Y - bb.Min.Y) >= 500.0)))
             {
                 AddPolylineEdgeObstacles(topPl, Matrix3d.Identity, handleStr, ent.Layer, null, false);
                 continue;
@@ -2516,6 +2520,364 @@ public static class ReadHandlers
         Solid => "solid",
         _ => ent.GetType().Name.ToLowerInvariant()
     };
+
+    /// <summary>
+    /// P1 Full-Dossier Read-Only Scanner: extracts texts, tables, dimensions, block summaries, and sheet frame
+    /// candidates from the active drawing plus optional sibling reference `.dwg` files (via read-only
+    /// side `Database.ReadDwgFile`, zero active-tab switching, zero DWG mutation).
+    /// </summary>
+    public static ScanDossierSheetsResultDto ScanDossierSheets(
+        DocumentRouter router,
+        JsonElement paramsElem,
+        RequestExecutionContext ctx)
+    {
+        ctx.ThrowIfCancelledOrExpired();
+        var sw = Stopwatch.StartNew();
+        var doc = router.RequireActiveDocument();
+        var activeDb = doc.Database;
+        string token = router.GetDrawingToken(activeDb);
+
+        bool includeActive = !paramsElem.TryGetProperty("include_active_drawing", out var ia) || ia.ValueKind != JsonValueKind.False;
+        int maxItems = paramsElem.TryGetProperty("max_items_per_drawing", out var mi) && mi.ValueKind == JsonValueKind.Number
+            ? Math.Clamp(mi.GetInt32(), 500, 50_000) : 20_000;
+
+        var refPaths = new List<string>();
+        if (paramsElem.TryGetProperty("reference_dwg_paths", out var rpArr) && rpArr.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var p in rpArr.EnumerateArray())
+            {
+                if (p.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(p.GetString()))
+                    refPaths.Add(p.GetString()!.Trim());
+            }
+        }
+
+        var result = new ScanDossierSheetsResultDto { DrawingToken = token };
+
+        if (includeActive)
+        {
+            using (doc.LockDocument())
+            using (router.BeginDryRunReadOnly(activeDb))
+            {
+                string activeName = Path.GetFileName(doc.Name);
+                string activeId = router.GetRevisionState(activeDb).DrawingId;
+                result.Drawings.Add(ExtractDossierFromDatabase(activeDb, activeName, activeId, true, maxItems, ctx));
+            }
+        }
+
+        foreach (var path in refPaths.Distinct(StringComparer.OrdinalIgnoreCase))
+        {
+            ctx.ThrowIfCancelledOrExpired();
+            if (!File.Exists(path) || !path.EndsWith(".dwg", StringComparison.OrdinalIgnoreCase))
+            {
+                result.Warnings.Add($"Reference DWG skipped (not found or non-.dwg): '{Path.GetFileName(path)}'.");
+                continue;
+            }
+            try
+            {
+                using var sideDb = new Database(false, true);
+                sideDb.ReadDwgFile(path, FileOpenMode.OpenForReadAndAllShare, true, string.Empty);
+                string fileName = Path.GetFileName(path);
+                string sideId = string.IsNullOrWhiteSpace(sideDb.FingerprintGuid)
+                    ? fileName
+                    : sideDb.FingerprintGuid;
+                result.Drawings.Add(ExtractDossierFromDatabase(sideDb, fileName, sideId, false, maxItems, ctx));
+            }
+            catch (Exception ex)
+            {
+                result.Warnings.Add($"Failed to read reference DWG '{Path.GetFileName(path)}': {ex.Message}");
+            }
+        }
+
+        sw.Stop();
+        ctx.Timings.AutocadReadMs = sw.Elapsed.TotalMilliseconds;
+        return result;
+    }
+
+    private static DossierDrawingScanDto ExtractDossierFromDatabase(
+        Database db,
+        string drawingName,
+        string drawingId,
+        bool isActive,
+        int maxItems,
+        RequestExecutionContext ctx)
+    {
+        var dto = new DossierDrawingScanDto
+        {
+            DrawingName = drawingName,
+            DrawingId = drawingId,
+            Units = MapUnits(db.Insunits),
+            IsActiveDrawing = isActive
+        };
+
+        using var tr = db.TransactionManager.StartTransaction();
+        var bt = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
+        var ms = (BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForRead);
+        var hiddenLayers = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var lt = (LayerTable)tr.GetObject(db.LayerTableId, OpenMode.ForRead);
+        foreach (ObjectId lid in lt)
+        {
+            if (lid.IsErased) continue;
+            if (tr.GetObject(lid, OpenMode.ForRead) is LayerTableRecord ltr && (ltr.IsOff || ltr.IsFrozen))
+                hiddenLayers.Add(ltr.Name);
+        }
+
+        int totalEnts = 0;
+        int collected = 0;
+        foreach (ObjectId id in ms)
+        {
+            if (id.IsErased) continue;
+            totalEnts++;
+            if ((totalEnts & 511) == 0) ctx.ThrowIfCancelledOrExpired();
+            if (collected >= maxItems) continue;
+
+            if (tr.GetObject(id, OpenMode.ForRead, false) is not Entity ent) continue;
+            if (hiddenLayers.Contains(ent.Layer)) continue;
+
+            var bb = TryGetBounds(ent);
+            string handle = ent.Handle.ToString();
+
+            switch (ent)
+            {
+                case DBText dt:
+                {
+                    var txt = dt.TextString?.Trim() ?? string.Empty;
+                    if (!string.IsNullOrEmpty(txt))
+                    {
+                        dto.Texts.Add(new DossierTextItemDto
+                        {
+                            Handle = handle,
+                            Layer = ent.Layer,
+                            Text = txt,
+                            Position = ToDto(dt.Position),
+                            Bounds = bb,
+                            Height = dt.Height,
+                            SourceKind = "text"
+                        });
+                        collected++;
+                    }
+                    break;
+                }
+                case MText mt:
+                {
+                    var txt = mt.Text?.Trim() ?? string.Empty;
+                    if (!string.IsNullOrEmpty(txt))
+                    {
+                        dto.Texts.Add(new DossierTextItemDto
+                        {
+                            Handle = handle,
+                            Layer = ent.Layer,
+                            Text = txt,
+                            Position = ToDto(mt.Location),
+                            Bounds = bb,
+                            Height = mt.TextHeight,
+                            SourceKind = "mtext"
+                        });
+                        collected++;
+                    }
+                    break;
+                }
+                case MLeader ml when ml.ContentType == ContentType.MTextContent:
+                {
+                    var txt = ml.MText?.Text?.Trim() ?? string.Empty;
+                    if (!string.IsNullOrEmpty(txt))
+                    {
+                        dto.Texts.Add(new DossierTextItemDto
+                        {
+                            Handle = handle,
+                            Layer = ent.Layer,
+                            Text = txt,
+                            Position = ToDto(ml.TextLocation),
+                            Bounds = bb,
+                            Height = ml.MText?.TextHeight ?? 0.0,
+                            SourceKind = "mleader"
+                        });
+                        collected++;
+                    }
+                    break;
+                }
+                case Table tb:
+                {
+                    var rows = new List<List<string>>();
+                    for (int r = 0; r < tb.Rows.Count; r++)
+                    {
+                        var row = new List<string>();
+                        for (int c = 0; c < tb.Columns.Count; c++)
+                        {
+                            string cellTxt = string.Empty;
+                            try { cellTxt = tb.Cells[r, c].TextString ?? string.Empty; } catch { }
+                            row.Add(cellTxt.Trim());
+                        }
+                        rows.Add(row);
+                    }
+                    dto.Tables.Add(new DossierTableItemDto
+                    {
+                        Handle = handle,
+                        Layer = ent.Layer,
+                        Bounds = bb,
+                        Cells = rows
+                    });
+                    collected++;
+                    break;
+                }
+                case Dimension dim:
+                {
+                    dto.Dimensions.Add(new DossierDimItemDto
+                    {
+                        Handle = handle,
+                        Layer = ent.Layer,
+                        Bounds = bb,
+                        Measurement = dim.Measurement,
+                        TextOverride = string.IsNullOrWhiteSpace(dim.DimensionText) ? null : dim.DimensionText.Trim()
+                    });
+                    collected++;
+                    break;
+                }
+                case Polyline pl when bb is not null:
+                {
+                    double w = bb.Max.X - bb.Min.X;
+                    double h = bb.Max.Y - bb.Min.Y;
+                    if (w >= 9000.0 && h >= 6000.0 && w <= 120000.0 && h <= 90000.0 && pl.NumberOfVertices >= 4 && pl.NumberOfVertices <= 8)
+                    {
+                        dto.FrameCandidates.Add(new DossierFrameCandidateDto
+                        {
+                            Handle = handle,
+                            Layer = ent.Layer,
+                            Bounds = bb
+                        });
+                    }
+                    break;
+                }
+                case BlockReference br:
+                {
+                    string bname = GetEffectiveBlockName(br, tr);
+                    if (bb is not null)
+                    {
+                        double w = bb.Max.X - bb.Min.X;
+                        double h = bb.Max.Y - bb.Min.Y;
+                        if (w >= 9000.0 && h >= 6000.0 && w <= 120000.0 && h <= 90000.0)
+                        {
+                            dto.FrameCandidates.Add(new DossierFrameCandidateDto
+                            {
+                                Handle = handle,
+                                Layer = ent.Layer,
+                                BlockName = bname,
+                                Bounds = bb
+                            });
+                        }
+                    }
+
+                    var attrs = new Dictionary<string, string>();
+                    foreach (ObjectId attId in br.AttributeCollection)
+                    {
+                        if (attId.IsErased) continue;
+                        if (tr.GetObject(attId, OpenMode.ForRead, false) is AttributeReference ar)
+                        {
+                            var val = ar.TextString?.Trim() ?? string.Empty;
+                            if (!string.IsNullOrEmpty(val))
+                            {
+                                attrs[ar.Tag] = val;
+                                dto.Texts.Add(new DossierTextItemDto
+                                {
+                                    Handle = $"{handle}:{ar.Handle}",
+                                    Layer = ar.Layer == "0" ? ent.Layer : ar.Layer,
+                                    Text = val,
+                                    Position = ToDto(ar.Position),
+                                    Bounds = TryGetBounds(ar) ?? bb,
+                                    Height = ar.Height,
+                                    SourceKind = "block_attr",
+                                    ParentBlockHandle = handle,
+                                    ParentBlockName = bname
+                                });
+                            }
+                        }
+                    }
+
+                    var childLayers = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    try
+                    {
+                        if (br.BlockTableRecord.IsValid && tr.GetObject(br.BlockTableRecord, OpenMode.ForRead) is BlockTableRecord btr && !btr.IsFromExternalReference)
+                        {
+                            int childCount = 0;
+                            var xf = br.BlockTransform;
+                            foreach (ObjectId cid in btr)
+                            {
+                                if (cid.IsErased || ++childCount > 120) break;
+                                if (tr.GetObject(cid, OpenMode.ForRead, false) is not Entity ce) continue;
+                                childLayers.Add(ce.Layer);
+                                if (ce is DBText cdt)
+                                {
+                                    var ct = cdt.TextString?.Trim() ?? string.Empty;
+                                    if (!string.IsNullOrEmpty(ct))
+                                    {
+                                        var pos = cdt.Position.TransformBy(xf);
+                                        dto.Texts.Add(new DossierTextItemDto
+                                        {
+                                            Handle = $"{handle}:{cdt.Handle}",
+                                            Layer = cdt.Layer == "0" ? ent.Layer : cdt.Layer,
+                                            Text = ct,
+                                            Position = ToDto(pos),
+                                            Bounds = bb,
+                                            Height = cdt.Height * UniformScaleApprox(xf),
+                                            SourceKind = "nested_block_text",
+                                            ParentBlockHandle = handle,
+                                            ParentBlockName = bname
+                                        });
+                                    }
+                                }
+                                else if (ce is MText cmt)
+                                {
+                                    var ct = cmt.Text?.Trim() ?? string.Empty;
+                                    if (!string.IsNullOrEmpty(ct))
+                                    {
+                                        var pos = cmt.Location.TransformBy(xf);
+                                        dto.Texts.Add(new DossierTextItemDto
+                                        {
+                                            Handle = $"{handle}:{cmt.Handle}",
+                                            Layer = cmt.Layer == "0" ? ent.Layer : cmt.Layer,
+                                            Text = ct,
+                                            Position = ToDto(pos),
+                                            Bounds = bb,
+                                            Height = cmt.TextHeight * UniformScaleApprox(xf),
+                                            SourceKind = "nested_block_text",
+                                            ParentBlockHandle = handle,
+                                            ParentBlockName = bname
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    catch { }
+
+                    if (bb is not null)
+                    {
+                        double bw = bb.Max.X - bb.Min.X;
+                        double bh = bb.Max.Y - bb.Min.Y;
+                        if (Math.Max(bw, bh) >= 150.0 && Math.Max(bw, bh) <= 6000.0)
+                        {
+                            dto.Blocks.Add(new DossierBlockItemDto
+                            {
+                                Handle = handle,
+                                BlockName = bname,
+                                Layer = ent.Layer,
+                                Bounds = bb,
+                                ChildLayers = childLayers.Take(8).ToList(),
+                                Attributes = attrs
+                            });
+                            collected++;
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+
+        dto.EntityCount = totalEnts;
+        if (collected >= maxItems)
+            dto.Warnings.Add($"Dossier scan reached max_items_per_drawing={maxItems} on '{drawingName}'.");
+        tr.Commit();
+        return dto;
+    }
 
     private static string MapUnits(UnitsValue insunits) => insunits switch
     {

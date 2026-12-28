@@ -768,6 +768,7 @@ pub fn extract_and_infer_spaces(
 
         spaces.push(RecognizedSpace {
             space_id: sid,
+            stable_target_id: None,
             floor_label: opts.floor_label.clone(),
             option_label: opts.option_label.clone(),
             space_category: SpaceCategory::Room,
@@ -1020,6 +1021,7 @@ pub fn extract_and_infer_spaces(
             });
             elems.fixtures.push(RecognizedFixture {
                 fixture_id: format!("FIX-{next_fix_num:02}"),
+                stable_target_id: None,
                 category: FixtureCategory::WardrobeOrCabinet,
                 label: format!(
                     "Tủ áo / Hộc tủ âm tường ({:.0}x{:.0} mm — vật dụng, không tính là phòng)",
@@ -1091,6 +1093,36 @@ pub fn extract_and_infer_spaces(
             env_max_y,
             opts.blind_mode,
         );
+        let sp_ctr = Point3D::xy(
+            0.5 * (sp.bounds.min.x + sp.bounds.max.x),
+            0.5 * (sp.bounds.min.y + sp.bounds.max.y),
+        );
+        if let Some(vb) = elems.crossed_void_bays.iter().find(|vb| {
+            sp_ctr.x >= vb.bounds.min.x - 150.0
+                && sp_ctr.x <= vb.bounds.max.x + 150.0
+                && sp_ctr.y >= vb.bounds.min.y - 150.0
+                && sp_ctr.y <= vb.bounds.max.y + 150.0
+                && sp.contained_fixture_ids.is_empty()
+        }) {
+            sp.space_category = SpaceCategory::StairVoid;
+            sp.proposed_function_code = "thong_tang".into();
+            sp.proposed_function = "Ô thông tầng / Khoảng trống (nét chéo X)".into();
+            sp.confidence = 0.88;
+            sp.evidence.push(format!(
+                "Có cặp nét gạch chéo chữ X ({}) đánh dấu khoảng thông tầng / không có sàn đi lại",
+                vb.diagonal_handles.join(", ")
+            ));
+        }
+        if elems.walls.is_empty() && !elems.single_line_schematic_walls.is_empty() {
+            sp.space_category = SpaceCategory::FunctionalZone;
+            sp.measurement_kind = MeasurementKind::OpenBoundaryEstimate;
+            sp.needs_confirmation = true;
+            sp.confirmation_status = "chờ_xác_nhận".into();
+            sp.uncertainties.push(
+                "Mặt bằng vẽ tường đơn LINE chưa có bề dày tường — diện tích chỉ là ước lượng sơ bộ theo tim/nét đơn, KHÔNG dùng cho khối lượng chính thức."
+                    .into(),
+            );
+        }
     }
 
     kept_spaces

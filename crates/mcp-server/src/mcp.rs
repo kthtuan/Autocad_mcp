@@ -312,13 +312,16 @@ pub struct PlanDrawingCompletionArgs {
     /// When true (default), includes read-only review overlay proposals (`KTS_REVIEW_VIRTUAL_CLOSURE`, `KTS_REVIEW_CHECK_MARKERS`) for virtual closures, micro-gaps, and unclassified strokes.
     #[serde(default = "default_true_mcp")]
     pub include_review_overlay: bool,
-    /// Explicitly approved room labels keyed by `space_id` (e.g. `{"SP-01": "PHÒNG KHÁCH"}`). Unapproved spaces are never auto-labeled.
+    /// P0.1 Mandatory stable-target approvals bound to `StableTargetId` (drawing_id + revision + handle + block_instance_path / boundary_hash).
+    #[serde(default)]
+    pub approved_targets: Vec<recognition::ApprovedCompletionTarget>,
+    /// DEPRECATED legacy ephemeral map — rejected with `INVALID_PARAMETERS` unless `approved_targets` supplies stable IDs.
     #[serde(default)]
     pub approved_room_labels: std::collections::BTreeMap<String, String>,
-    /// Explicitly approved project door marks keyed by `opening_id` (e.g. `{"OP-01": "Đ1"}`). Unapproved openings never receive invented marks.
+    /// DEPRECATED legacy ephemeral map — rejected with `INVALID_PARAMETERS` unless `approved_targets` supplies stable IDs.
     #[serde(default)]
     pub approved_door_marks: std::collections::BTreeMap<String, String>,
-    /// Explicitly approved floor level notes keyed by `space_id` (e.g. `{"SP-01": "NT ±0.000"}`). Never inferred from 2D `Entity.Z`.
+    /// DEPRECATED legacy ephemeral map — rejected with `INVALID_PARAMETERS` unless `approved_targets` supplies stable IDs.
     #[serde(default)]
     pub approved_floor_levels: std::collections::BTreeMap<String, String>,
     #[serde(default)]
@@ -327,6 +330,41 @@ pub struct PlanDrawingCompletionArgs {
     pub paper_margin_mm: Option<f64>,
     #[serde(default)]
     pub sheet_scale: Option<f64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct CreateMLeadersArgs {
+    #[serde(default)]
+    pub drawing_token: Option<String>,
+    /// 1..=500 native AutoCAD `MLeader` callout specifications (arrow inside crowded room/object, text box verified via `placement_guard`).
+    pub mleaders: Vec<project_schema::MLeaderSpec>,
+    #[serde(default)]
+    pub dry_run: bool,
+    #[serde(default)]
+    pub confirm_high_risk: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SearchProjectDossierArgs {
+    /// Optional 2D WCS window of the active floor plan currently missing door marks, room names, or floor levels.
+    #[serde(default)]
+    pub active_window: Option<BoundingBox3D>,
+    /// Optional target floor label (e.g. `"Tầng Lửng"`, `"Lầu 1"`, `"Tầng 1"`).
+    #[serde(default)]
+    pub target_floor: Option<String>,
+    #[serde(default)]
+    pub option_label: Option<String>,
+    /// When true (default), scans all sheets/frames in the currently open AutoCAD drawing.
+    #[serde(default = "default_true_mcp")]
+    pub include_active_drawing: bool,
+    /// Optional read-only sibling `.dwg` file paths in the same architectural dossier (e.g. door details, sections/elevations, general notes).
+    #[serde(default)]
+    pub reference_dwg_paths: Vec<String>,
+    /// Optional door-mark prefixes to audit across the dossier (defaults to `["CD-", "CĐ-"]`).
+    #[serde(default)]
+    pub requested_mark_prefixes: Vec<String>,
+    #[serde(default)]
+    pub max_items_per_drawing: Option<usize>,
 }
 
 fn default_true_mcp() -> bool {
@@ -1251,7 +1289,7 @@ impl AutoCadMcpServer {
 
     #[tool(
         name = "plan_drawing_completion",
-        description = "Read-only, preview-first, idempotent architectural completion planner: proposes collision-checked review overlays (virtual closures, micro-gap & unclassified-stroke markers on KTS_REVIEW_* layers) and explicitly approved room labels, door marks, and floor level notes with placement_guard, skipping items already present so re-runs never create duplicates."
+        description = "Read-only, preview-first, idempotent architectural completion planner requiring StableTargetId approvals (drawing + revision + handle + block_instance_path / boundary_hash — rejects bare OP-xx/SP-xx keys). Checks room-polygon containment first and falls back to native MLeader callouts with placement_guard when a room is too crowded."
     )]
     async fn plan_drawing_completion(
         &self,
@@ -1264,12 +1302,56 @@ impl AutoCadMcpServer {
                 args.floor_label,
                 args.option_label,
                 args.include_review_overlay,
+                args.approved_targets,
                 args.approved_room_labels,
                 args.approved_door_marks,
                 args.approved_floor_levels,
                 args.text_height_mm,
                 args.paper_margin_mm,
                 args.sheet_scale,
+            )
+            .await
+            .map(Json)
+            .map_err(to_mcp_error)
+    }
+
+    #[tool(
+        name = "create_mleaders",
+        description = "Create 1..=500 native AutoCAD MLeader callout entities (arrow tip inside crowded room/object, landing MText verified collision-free via placement_guard) inside a rollback-capable transaction."
+    )]
+    async fn create_mleaders(
+        &self,
+        Parameters(args): Parameters<CreateMLeadersArgs>,
+    ) -> Result<Json<DirectMutationOutcome>, ErrorData> {
+        self.service
+            .create_mleaders(
+                args.drawing_token,
+                args.mleaders,
+                args.dry_run,
+                args.confirm_high_risk,
+            )
+            .await
+            .map(Json)
+            .map_err(to_mcp_error)
+    }
+
+    #[tool(
+        name = "search_project_dossier",
+        description = "P1 Read-only 7-stage architectural dossier search across all sheets in the active DWG plus optional read-only sibling reference DWGs (current entity -> same-plan peers -> other floors -> AcDbTable & exploded LINE+TEXT door schedules -> door details -> elevations/sections -> general project notes), returning P2 7-field claim assessments and door-schedule origin audits before concluding UNKNOWN."
+    )]
+    async fn search_project_dossier(
+        &self,
+        Parameters(args): Parameters<SearchProjectDossierArgs>,
+    ) -> Result<Json<crate::service::SearchProjectDossierResult>, ErrorData> {
+        self.service
+            .search_project_dossier(
+                args.active_window,
+                args.target_floor,
+                args.option_label,
+                args.include_active_drawing,
+                args.reference_dwg_paths,
+                args.requested_mark_prefixes,
+                args.max_items_per_drawing,
             )
             .await
             .map(Json)

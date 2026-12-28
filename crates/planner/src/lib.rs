@@ -55,6 +55,8 @@ pub struct PlanPreview {
     #[serde(default)]
     pub mtexts_to_create: usize,
     #[serde(default)]
+    pub mleaders_to_create: usize,
+    #[serde(default)]
     pub hatches_to_create: usize,
     #[serde(default)]
     pub dimensions_to_create: usize,
@@ -186,6 +188,7 @@ pub fn build_preview(operations: &[CadOperation]) -> PlanPreview {
     let mut splines_to_create = 0usize;
     let mut texts_to_create = 0usize;
     let mut mtexts_to_create = 0usize;
+    let mut mleaders_to_create = 0usize;
     let mut hatches_to_create = 0usize;
     let mut dimensions_to_create = 0usize;
     let mut tables_to_create = 0usize;
@@ -253,6 +256,14 @@ pub fn build_preview(operations: &[CadOperation]) -> PlanPreview {
                     }
                 }
             }
+            CadOperation::CreateMLeaders { mleaders } => {
+                mleaders_to_create += mleaders.len();
+                for ml in mleaders {
+                    if let Some(layer) = &ml.layer {
+                        layer_set.insert(layer.clone());
+                    }
+                }
+            }
             CadOperation::CreateHatches { hatches } => {
                 hatches_to_create += hatches.len();
                 for h in hatches {
@@ -311,7 +322,7 @@ pub fn build_preview(operations: &[CadOperation]) -> PlanPreview {
     let destructive = entities_to_delete > 0;
 
     let summary = format!(
-        "Create {} line(s), {} polyline(s), {} circle(s), {} arc(s), {} spline(s), {} text(s), {} mtext(s), {} hatch(es), {} dimension(s), {} table(s), insert {} block(s); manage {} layer(s); modify {} entity(ies); delete {} entity(ies).",
+        "Create {} line(s), {} polyline(s), {} circle(s), {} arc(s), {} spline(s), {} text(s), {} mtext(s), {} mleader(s), {} hatch(es), {} dimension(s), {} table(s), insert {} block(s); manage {} layer(s); modify {} entity(ies); delete {} entity(ies).",
         lines_to_create,
         polylines_to_create,
         circles_to_create,
@@ -319,6 +330,7 @@ pub fn build_preview(operations: &[CadOperation]) -> PlanPreview {
         splines_to_create,
         texts_to_create,
         mtexts_to_create,
+        mleaders_to_create,
         hatches_to_create,
         dimensions_to_create,
         tables_to_create,
@@ -336,6 +348,7 @@ pub fn build_preview(operations: &[CadOperation]) -> PlanPreview {
         splines_to_create,
         texts_to_create,
         mtexts_to_create,
+        mleaders_to_create,
         hatches_to_create,
         dimensions_to_create,
         tables_to_create,

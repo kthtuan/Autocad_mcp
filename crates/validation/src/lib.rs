@@ -5,8 +5,8 @@ use geometry_core::{distance_3d, DEFAULT_EPSILON};
 use project_schema::{
     ArcSpec, BlockInsertSpec, CadEntity, CadOperation, CircleSpec, DimensionSpec, DrawingSpace,
     EntityModification, ErrorCode, HatchSpec, LayerInfo, LayerMutationAction, LayerMutationSpec,
-    LineSpec, MTextSpec, PermissionMode, PlacementGuardSpec, Point3D, PolylineSpec, SplineSpec,
-    StructuredError, TableSpec, TextSpec,
+    LineSpec, MLeaderSpec, MTextSpec, PermissionMode, PlacementGuardSpec, Point3D, PolylineSpec,
+    SplineSpec, StructuredError, TableSpec, TextSpec,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -138,6 +138,14 @@ pub fn assess_operation_risk(
                 total_affected += mtexts.len();
                 for t in mtexts {
                     if let Some(layer) = &t.layer {
+                        layers.insert(layer.to_lowercase());
+                    }
+                }
+            }
+            CadOperation::CreateMLeaders { mleaders } => {
+                total_affected += mleaders.len();
+                for ml in mleaders {
+                    if let Some(layer) = &ml.layer {
                         layers.insert(layer.to_lowercase());
                     }
                 }
@@ -850,6 +858,54 @@ fn validate_mtext(
     validate_color_index(t.color_index, op_idx, diags);
     if let Some(guard) = &t.placement_guard {
         validate_placement_guard(guard, "mtext.placement_guard", op_idx, policy, None, diags);
+    }
+}
+
+fn validate_mleader(
+    ml: &MLeaderSpec,
+    op_idx: usize,
+    policy: &ValidationPolicy,
+    ctx: Option<&LiveValidationContext>,
+    diags: &mut Vec<ValidationDiagnostic>,
+) {
+    validate_point(ml.arrow_point, "mleader.arrow_point", op_idx, policy, diags);
+    validate_point(ml.text_position, "mleader.text_position", op_idx, policy, diags);
+    if ml.content.trim().is_empty() {
+        diags.push(ValidationDiagnostic {
+            severity: DiagnosticSeverity::Error,
+            code: ErrorCode::InvalidParameters,
+            operation_index: op_idx,
+            message: "mleader.content must not be empty.".to_string(),
+            handle: None,
+            layer: ml.layer.clone(),
+        });
+    }
+    if !ml.text_height.is_finite() || ml.text_height <= 1e-4 {
+        diags.push(ValidationDiagnostic {
+            severity: DiagnosticSeverity::Error,
+            code: ErrorCode::InvalidGeometry,
+            operation_index: op_idx,
+            message: format!("mleader.text_height ({}) must be finite and > 0.0001.", ml.text_height),
+            handle: None,
+            layer: ml.layer.clone(),
+        });
+    }
+    if let Some(g) = ml.landing_gap {
+        if !g.is_finite() || g < 0.0 {
+            diags.push(ValidationDiagnostic {
+                severity: DiagnosticSeverity::Error,
+                code: ErrorCode::InvalidGeometry,
+                operation_index: op_idx,
+                message: format!("mleader.landing_gap ({g}) must be finite and >= 0."),
+                handle: None,
+                layer: ml.layer.clone(),
+            });
+        }
+    }
+    validate_layer_name(ml.layer.as_deref(), op_idx, ctx, diags);
+    validate_color_index(ml.color_index, op_idx, diags);
+    if let Some(guard) = &ml.placement_guard {
+        validate_placement_guard(guard, "mleader.placement_guard", op_idx, policy, None, diags);
     }
 }
 
@@ -1755,6 +1811,25 @@ pub fn validate_operations(
                 }
                 for t in mtexts {
                     validate_mtext(t, op_idx, policy, ctx, &mut diags);
+                }
+            }
+            CadOperation::CreateMLeaders { mleaders } => {
+                if mleaders.is_empty() || mleaders.len() > policy.max_entities_per_operation {
+                    diags.push(ValidationDiagnostic {
+                        severity: DiagnosticSeverity::Error,
+                        code: ErrorCode::InvalidParameters,
+                        operation_index: op_idx,
+                        message: format!(
+                            "create_mleaders requires 1..={} items (got {}).",
+                            policy.max_entities_per_operation,
+                            mleaders.len()
+                        ),
+                        handle: None,
+                        layer: None,
+                    });
+                }
+                for ml in mleaders {
+                    validate_mleader(ml, op_idx, policy, ctx, &mut diags);
                 }
             }
             CadOperation::CreateHatches { hatches } => {

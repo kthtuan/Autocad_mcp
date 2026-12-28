@@ -307,6 +307,7 @@ def opening_kind_vi(ok: str) -> str:
         "single_swing_door": "Cửa đi mở quay 1 cánh",
         "double_swing_door": "Cửa đi mở quay 2 cánh",
         "sliding_or_folding_door": "Cửa đi lùa / xếp trượt",
+        "glazing_partition": "Vách kính cố định",
         "window": "Cửa sổ",
         "unclassified_opening": "Ô mở chưa xác định",
     }.get(ok, ok or "Ô mở chưa xác định")
@@ -598,10 +599,10 @@ def build_takeoff_sheets(payload: dict, meta: dict):
     # Sheet 2: Cua (Strict validation rejecting <=0, unknown fallback, eligible count!)
     # -------------------------------------------------------------------------
     cua_headers = [
-        "Tầng", "Phương án", "Mã cửa", "Loại cửa", "Nguồn đo gốc [máy]", "Số lượng (bộ)",
+        "Tầng", "Phương án", "Mã cửa gốc (xác minh)", "Phân loại", "Nguồn đo gốc [máy]", "Số lượng (bộ)",
         "Rộng hình học thực (mm)", "Cao cửa (mm - trống 2D)", "Bề dày / Khung (mm)",
         "Block / Attributes nguồn", "Phòng liên quan", "Tin cậy mô hình",
-        "Trạng thái duyệt", "DT ô cửa đủ điều kiện (m²)", "Handle nguồn", "Đường dẫn Block/Xref", "File DWG nguồn"
+        "Trạng thái duyệt", "DT ô cửa đủ điều kiện (m²)", "Định danh ổn định (Handle/Path)", "Đường dẫn Block/Xref", "File DWG nguồn"
     ]
     cua_rows = [
         [Cell.text(f"BẢNG THỐNG KÊ CỬA ĐI & CỬA SỔ — {floor_label} ({option_label}) — ĐO OBB & CHẶN KÍCH THƯỚC <= 0", 2)]
@@ -633,10 +634,26 @@ def build_takeoff_sheets(payload: dict, meta: dict):
             f'F{r}*G{r}*H{r}/1000000,""))'
         )
 
+        mark_status = (op.get("mark_status") or "").strip().lower()
+        proj_mark = (op.get("project_mark") or "").strip()
+        if mark_status == "matched" and proj_mark:
+            verified_door_code = proj_mark
+        elif mark_status == "conflict" and proj_mark:
+            verified_door_code = f"Xung đột ({proj_mark})"
+        elif op.get("is_rough_candidate"):
+            verified_door_code = "Chưa xác nhận (ô mở sơ phác)"
+        else:
+            verified_door_code = "Chưa có mã (chờ KTS)"
+        stid = op.get("stable_target_id") or {}
+        stable_str = (
+            f"dwg:{stid.get('drawing_id','')}|rev:{stid.get('revision','')}|h:{stid.get('handle', prov.get('handle',''))}"
+            if stid else prov.get("handle", "")
+        )
+
         cua_rows.append([
             Cell.text(floor_label, 0),
             Cell.text(option_label, 0),
-            Cell.text(op.get("opening_id", ""), 0),
+            Cell.text(verified_door_code, 9 if (mark_status == "matched" and proj_mark) else 8),
             Cell.text(opening_kind_vi(op.get("opening_kind") or op.get("kind", "")), 0),
             Cell.text(mk_vi, 9 if mk_vi == "Đo trực tiếp" else 11),
             Cell.integer(1, 4),
@@ -648,14 +665,14 @@ def build_takeoff_sheets(payload: dict, meta: dict):
             Cell.num(conf, 3),
             Cell.text(status, 8),
             Cell.formula_text(area_formula, "", 9),
-            Cell.text(prov.get("handle", ""), 0),
+            Cell.text(stable_str, 0),
             Cell.text(format_path(prov), 0),
             Cell.text(dwg_name, 0),
         ])
         cua_csv.append([
-            floor_label, option_label, op.get("opening_id", ""), opening_kind_vi(op.get("opening_kind") or op.get("kind", "")),
+            floor_label, option_label, verified_door_code, opening_kind_vi(op.get("opening_kind") or op.get("kind", "")),
             mk_vi, "1", f"{w_mm:.1f}", "" if h_mm is None else f"{h_mm:.1f}", f"{d_mm:.1f}",
-            blk_src, linked, f"{conf:.2f}", status, "", prov.get("handle", ""), format_path(prov), dwg_name
+            blk_src, linked, f"{conf:.2f}", status, "", stable_str, format_path(prov), dwg_name
         ])
     cua_end = max(cua_start, cua_start + len(openings) - 1)
     if openings:

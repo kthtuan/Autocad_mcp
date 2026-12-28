@@ -100,6 +100,10 @@ public static class WriteHandlers
                     case "create_m_texts":
                         HandleCreateMTexts(db, tr, ms, opElem, createdHandles, postFingerprints, ctx);
                         break;
+                    case "create_mleaders":
+                    case "create_m_leaders":
+                        HandleCreateMLeaders(db, tr, ms, opElem, createdHandles, postFingerprints, ctx);
+                        break;
                     case "create_hatches":
                         HandleCreateHatches(db, tr, ms, opElem, createdHandles, postFingerprints, ctx);
                         break;
@@ -402,6 +406,10 @@ public static class WriteHandlers
                 sb.Append("|mtxt=").Append(mt.Contents)
                   .Append("|h=").Append(mt.TextHeight.ToString("R", ci))
                   .Append("|p=").Append(mt.Location.X.ToString("R", ci)).Append(',').Append(mt.Location.Y.ToString("R", ci));
+                break;
+            case MLeader mld:
+                sb.Append("|mld=").Append(mld.ContentType == ContentType.MTextContent ? (mld.MText?.Text ?? "") : "")
+                  .Append("|lc=").Append(mld.LeaderCount.ToString(ci));
                 break;
             case Hatch h:
                 sb.Append("|pat=").Append(h.PatternName)
@@ -717,6 +725,133 @@ public static class WriteHandlers
             var h = dbt.Handle.ToString();
             createdHandles.Add(h);
             postFingerprints[h] = ComputeEntityFingerprint(dbt);
+        }
+    }
+
+    private static ObjectId ResolveUnicodeFriendlyTextStyle(Database db, Transaction tr, string? requestedStyle, string content)
+    {
+        if (!string.IsNullOrWhiteSpace(requestedStyle))
+            return ResolveExistingTextStyle(db, tr, requestedStyle);
+
+        var activeId = db.Textstyle;
+        bool hasNonAscii = false;
+        foreach (char c in content) { if (c > 127) { hasNonAscii = true; break; } }
+        if (!hasNonAscii) return activeId;
+
+        try
+        {
+            var tst = (TextStyleTable)tr.GetObject(db.TextStyleTableId, OpenMode.ForRead);
+            if (activeId.IsValid && tr.GetObject(activeId, OpenMode.ForRead) is TextStyleTableRecord curRec)
+            {
+                var fn = (curRec.FileName ?? string.Empty).ToLowerInvariant();
+                if (!fn.EndsWith("txt.shx") && !fn.EndsWith("simplex.shx") && !string.IsNullOrWhiteSpace(curRec.Font.TypeFace))
+                    return activeId;
+            }
+            // Prefer an existing Unicode TTF TextStyle in the drawing (e.g. Arial / Tahoma / Times) without mutating styles!
+            foreach (ObjectId sid in tst)
+            {
+                if (sid.IsErased) continue;
+                if (tr.GetObject(sid, OpenMode.ForRead) is TextStyleTableRecord rec && !string.IsNullOrWhiteSpace(rec.Font.TypeFace))
+                {
+                    var tf = rec.Font.TypeFace.ToLowerInvariant();
+                    if (tf.Contains("arial") || tf.Contains("tahoma") || tf.Contains("segoe") || tf.Contains("times") || tf.Contains("calibri"))
+                        return sid;
+                }
+            }
+        }
+        catch { }
+        return activeId;
+    }
+
+    private static void HandleCreateMLeaders(
+        Database db,
+        Transaction tr,
+        BlockTableRecord ms,
+        JsonElement opElem,
+        List<string> createdHandles,
+        Dictionary<string, string> postFingerprints,
+        RequestExecutionContext ctx)
+    {
+        if (!opElem.TryGetProperty("mleaders", out var arr) || arr.ValueKind != JsonValueKind.Array)
+            throw new BridgeException("INVALID_PARAMETERS", "create_mleaders missing 'mleaders' array.");
+
+        foreach (var item in arr.EnumerateArray())
+        {
+            ctx.ThrowIfCancelledOrExpired();
+            var content = item.GetProperty("content").GetString() ?? string.Empty;
+            var arrowPt = ReadPoint(item, "arrow_point");
+            var textPos = ReadPoint(item, "text_position");
+            double height = item.GetProperty("text_height").GetDouble();
+            double gap = item.TryGetProperty("landing_gap", out var gp) && gp.ValueKind == JsonValueKind.Number
+                ? gp.GetDouble() : Math.Max(height * 0.8, 80.0);
+            var styleId = ResolveUnicodeFriendlyTextStyle(db, tr, ReadOptionalString(item, "text_style"), content);
+            var layer = EnsureWritableLayer(db, tr, ReadOptionalString(item, "layer"));
+
+            var ml = new MLeader();
+            ml.SetDatabaseDefaults(db);
+            ml.ContentType = ContentType.MTextContent;
+            ml.ArrowSize = Math.Max(height * 0.70, 50.0);
+            ml.EnableDogleg = true;
+            ml.DoglegLength = gap;
+            ml.LandingGap = Math.Max(height * 0.25, 20.0);
+
+            var mt = new MText();
+            mt.SetDatabaseDefaults(db);
+            mt.Contents = content;
+            mt.TextHeight = height;
+            mt.TextStyleId = styleId;
+            mt.Location = textPos;
+            mt.Attachment = arrowPt.X <= textPos.X ? AttachmentPoint.MiddleLeft : AttachmentPoint.MiddleRight;
+            ml.MText = mt;
+
+            int ldrIdx = ml.AddLeader();
+            int lineIdx = ml.AddLeaderLine(ldrIdx);
+            ml.AddFirstVertex(lineIdx, arrowPt);
+            double dogX = arrowPt.X <= textPos.X ? (textPos.X - gap) : (textPos.X + gap);
+            ml.AddLastVertex(lineIdx, new Point3d(dogX, textPos.Y, textPos.Z));
+            ml.TextLocation = textPos;
+
+            if (layer is not null) ml.Layer = layer;
+            if (ReadOptionalInt(item, "color_index") is { } aci) ml.ColorIndex = aci;
+
+            ms.AppendEntity(ml);
+            tr.AddNewlyCreatedDBObject(ml, true);
+
+            if (item.TryGetProperty("placement_guard", out var mlGuard) && mlGuard.ValueKind == JsonValueKind.Object)
+            {
+                // Verify the MLeader's landing MText box (NOT the arrow tip that intentionally points inside a crowded room!)
+                BoundingBox3DDto? textBoxBounds = null;
+                try
+                {
+                    var curMt = ml.MText;
+                    if (curMt is not null)
+                    {
+                        var ext = curMt.GeometricExtents;
+                        textBoxBounds = new BoundingBox3DDto
+                        {
+                            Min = ReadHandlers.ToDto(ext.MinPoint),
+                            Max = ReadHandlers.ToDto(ext.MaxPoint)
+                        };
+                    }
+                }
+                catch { }
+                if (textBoxBounds is null)
+                {
+                    double estW = Math.Max(content.Length, 2) * height * 0.95 + height;
+                    double minX = arrowPt.X <= textPos.X ? textPos.X : (textPos.X - estW);
+                    double maxX = arrowPt.X <= textPos.X ? (textPos.X + estW) : textPos.X;
+                    textBoxBounds = new BoundingBox3DDto
+                    {
+                        Min = new Point3DDto { X = minX, Y = textPos.Y - height * 0.8, Z = textPos.Z },
+                        Max = new Point3DDto { X = maxX, Y = textPos.Y + height * 0.8, Z = textPos.Z }
+                    };
+                }
+                EnforcePlacementGuardInTransaction(db, tr, ml, mlGuard, ctx, null, textBoxBounds);
+            }
+
+            var h = ml.Handle.ToString();
+            createdHandles.Add(h);
+            postFingerprints[h] = ComputeEntityFingerprint(ml);
         }
     }
 
@@ -1374,7 +1509,8 @@ public static class WriteHandlers
         Entity placedEnt,
         JsonElement guardElem,
         RequestExecutionContext ctx,
-        HashSet<string>? verifiedRelocatingHandles = null)
+        HashSet<string>? verifiedRelocatingHandles = null,
+        BoundingBox3DDto? overrideBounds = null)
     {
         string ownerSpace = (ReadOptionalString(guardElem, "owner_space") ?? "model_space").Trim().ToLowerInvariant();
         if (!string.Equals(ownerSpace, "model_space", StringComparison.OrdinalIgnoreCase))
@@ -1437,7 +1573,7 @@ public static class WriteHandlers
             }
         }
 
-        var entBounds = ReadHandlers.TryGetBounds(placedEnt)
+        var entBounds = overrideBounds ?? ReadHandlers.TryGetBounds(placedEnt)
             ?? throw new BridgeException("INVALID_GEOMETRY", $"Placed entity '{placedEnt.Handle}' has unmeasurable GeometricExtents; transaction aborted.");
 
         var entSheet = WorldBoundsToSheetRect(entBounds, rotDeg);

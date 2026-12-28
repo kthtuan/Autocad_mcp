@@ -139,7 +139,10 @@ public sealed class DocumentRouter : IDisposable
         "rollback_execution",
         "assign_kts_ids",
         "save_drawing",
-        "capture_view"
+        "capture_view",
+        "measure_table_layout",
+        "scan_placement_obstacles",
+        "scan_dossier_sheets"
     };
 
     public DocumentRouter(MainThreadDispatcher dispatcher)
@@ -347,6 +350,7 @@ public sealed class DocumentRouter : IDisposable
                 "capture_view" => WriteHandlers.CaptureView(this, request.Params, ctx),
                 "measure_table_layout" => WriteHandlers.MeasureTableLayout(this, request.Params, ctx),
                 "scan_placement_obstacles" => ReadHandlers.ScanPlacementObstacles(this, request.Params, ctx),
+                "scan_dossier_sheets" => ReadHandlers.ScanDossierSheets(this, request.Params, ctx),
                 _ => throw new BridgeException(
                     "INVALID_PARAMETERS",
                     $"Unsupported bridge method '{request.Method}'. Arbitrary code/command execution is disabled.")

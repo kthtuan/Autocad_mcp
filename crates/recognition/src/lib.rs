@@ -5,15 +5,22 @@
 //! registers, and structured AutoCAD `AcDbTable` / Excel takeoff datasets.
 
 pub mod blind;
+pub mod dossier;
 pub mod elements;
 pub mod layout;
 pub mod model;
 pub mod rough_doors_levels;
 pub mod spaces;
 
+pub use dossier::{
+    run_full_dossier_search, DossierBlockItem, DossierDimItem, DossierDrawingScan,
+    DossierFrameCandidate, DossierSearchQuery, DossierSearchReport, DossierTableItem,
+    DossierTextItem,
+};
 pub use rough_doors_levels::{
     build_idempotent_completion_proposals, clean_room_label_excluding_tags_and_levels,
-    normalize_vn_door_or_cad_token, parse_door_or_glazing_mark, parse_floor_level_line,
+    interior_point_of_space, normalize_vn_door_or_cad_token, parse_door_or_glazing_mark,
+    parse_floor_level_line, point_in_polygon_2d, rect_inside_space_polygon,
 };
 
 pub use layout::{
@@ -64,7 +71,7 @@ pub fn recognize_plan(
         &mut spaces,
         &extracted.wall_segments,
     );
-    let (micro_gaps, unclassified_strokes, virtual_closure_scenarios) =
+    let (micro_gaps, unclassified_strokes, virtual_closure_scenarios, rejected_false_gaps) =
         rough_doors_levels::analyze_rough_plan_features(&proc_top, &mut extracted, &mut spaces, opts);
     let (door_tags, door_reconciliation) = rough_doors_levels::extract_and_reconcile_door_tags(
         &proc_top,
@@ -79,6 +86,77 @@ pub fn recognize_plan(
         &mut spaces,
         opts,
     );
+
+    // P0.1: Stamp deterministic StableTargetId (drawing + revision + handle + block_instance_path + boundary_hash)
+    // onto every recognized element so edits never rely solely on ephemeral `OP-xx` / `SP-xx` indices!
+    let dwg_id = if opts.drawing_id.trim().is_empty() {
+        opts.source_drawing_name.clone()
+    } else {
+        opts.drawing_id.clone()
+    };
+    let rev_str = if opts.drawing_revision.trim().is_empty() {
+        "rev:unpinned".to_string()
+    } else {
+        opts.drawing_revision.clone()
+    };
+    let make_sid = |handle: &str, path: &[String], bhash: Option<String>, disp: &str| {
+        project_schema::StableTargetId {
+            drawing_id: dwg_id.clone(),
+            revision: rev_str.clone(),
+            handle: handle.to_string(),
+            block_instance_path: path.to_vec(),
+            boundary_hash: bhash,
+            display_ref: Some(disp.to_string()),
+        }
+    };
+    for c in &mut extracted.columns {
+        c.stable_target_id = Some(make_sid(
+            &c.provenance.handle,
+            &c.provenance.block_instance_path,
+            None,
+            &c.column_id,
+        ));
+    }
+    for w in &mut extracted.walls {
+        w.stable_target_id = Some(make_sid(
+            &w.provenance.handle,
+            &w.provenance.block_instance_path,
+            None,
+            &w.wall_id,
+        ));
+    }
+    for sl in &mut extracted.single_line_schematic_walls {
+        sl.stable_target_id = Some(make_sid(&sl.handle, &[], None, &sl.wall_id));
+    }
+    for o in &mut extracted.openings {
+        o.stable_target_id = Some(make_sid(
+            &o.provenance.handle,
+            &o.provenance.block_instance_path,
+            None,
+            &o.opening_id,
+        ));
+    }
+    for f in &mut extracted.fixtures {
+        f.stable_target_id = Some(make_sid(
+            &f.provenance.handle,
+            &f.provenance.block_instance_path,
+            None,
+            &f.fixture_id,
+        ));
+    }
+    for s in &mut spaces {
+        let anchor_h = s
+            .source_handles
+            .first()
+            .cloned()
+            .unwrap_or_else(|| format!("SPACE_{}", s.boundary_hash));
+        s.stable_target_id = Some(make_sid(
+            &anchor_h,
+            &[],
+            Some(s.boundary_hash.clone()),
+            &s.space_id,
+        ));
+    }
 
     let mut needs_confirmation: Vec<NeedsConfirmationItem> = Vec::new();
     let mut nc_idx = 0usize;
@@ -418,31 +496,58 @@ pub fn recognize_plan(
         (fl, opt) => format!("BẢNG THỐNG KÊ CỬA – {fl} – {opt}"),
     };
     let door_headers = vec![
-        "Mã cửa".into(),
-        "Loại cửa".into(),
+        "Mã cửa gốc".into(),
+        "Phân loại".into(),
         "Rộng (mm)".into(),
         "Block nguồn".into(),
         "Phòng liên quan".into(),
-        "Handle".into(),
+        "Định danh truy vết".into(),
     ];
+    let display_opening_kind_vi = |k: OpeningKind| -> &'static str {
+        match k {
+            OpeningKind::SingleSwingDoor => "Cửa đi 1 cánh",
+            OpeningKind::DoubleSwingDoor => "Cửa đi 2 cánh",
+            OpeningKind::SlidingOrFoldingDoor => "Cửa lùa / xếp",
+            OpeningKind::Window => "Cửa sổ",
+            OpeningKind::GlazingPartition => "Vách kính",
+            OpeningKind::UnclassifiedOpening => "Ô mở sơ phác (chưa xác nhận)",
+        }
+    };
     let door_rows: Vec<Vec<String>> = extracted
         .openings
         .iter()
         .map(|o| {
+            // P0.2: NEVER emit ephemeral `OP-xx` as a verified project door mark!
+            let verified_mark_cell = match (o.mark_status.as_str(), o.project_mark.as_deref()) {
+                ("matched", Some(m)) => m.to_string(),
+                ("conflict", Some(m)) => format!("Xung đột ({m})"),
+                _ if o.is_rough_candidate => "Chưa xác nhận (ô mở)".to_string(),
+                _ => "Chưa có mã (chờ KTS)".to_string(),
+            };
+            let trace_id = if o.provenance.block_instance_path.is_empty() {
+                format!("{} [{}]", o.provenance.handle, o.opening_id)
+            } else {
+                format!(
+                    "{}:{} [{}]",
+                    o.provenance.block_instance_path.join("/"),
+                    o.provenance.handle,
+                    o.opening_id
+                )
+            };
             vec![
-                o.opening_id.clone(),
-                format!("{:?}", o.opening_kind),
+                verified_mark_cell,
+                display_opening_kind_vi(o.opening_kind).into(),
                 format!("{:.0}", o.width_mm),
                 o.block_name.clone().unwrap_or_else(|| "–".into()),
                 o.adjacent_space_ids.join(", "),
-                o.provenance.handle.clone(),
+                trace_id,
             ]
         })
         .collect();
     let door_col_widths = compute_col_widths(
         &door_headers,
         &door_rows,
-        &[1200.0, 2200.0, 1400.0, 2000.0, 2000.0, 1400.0],
+        &[1900.0, 2300.0, 1400.0, 2000.0, 2000.0, 2200.0],
     );
     let door_table = TakeoffTablePayload {
         title: door_title,
@@ -461,6 +566,8 @@ pub fn recognize_plan(
 
     RecognitionReport {
         source_drawing_name: opts.source_drawing_name.clone(),
+        drawing_id: dwg_id,
+        drawing_revision: rev_str,
         floor_label: opts.floor_label.clone(),
         option_label: opts.option_label.clone(),
         units: opts.units,
@@ -472,7 +579,10 @@ pub fn recognize_plan(
         warnings: input_warnings,
         columns: extracted.columns,
         walls: extracted.walls,
+        single_line_schematic_walls: extracted.single_line_schematic_walls,
         openings: extracted.openings,
+        rejected_false_gaps,
+        crossed_void_bays: extracted.crossed_void_bays,
         fixtures: extracted.fixtures,
         spaces,
         micro_gaps,

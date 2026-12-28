@@ -20,12 +20,17 @@ use project_schema::{
     BridgeRequest, CadEntity, CadOperation, CaptureViewResult, CircleSpec, DimensionSpec,
     DrawingInfo, EntityGeometry, EntityModification, EntityQueryFilter, ErrorCode,
     ExecuteBatchParams, ExecuteBatchResult, HatchSpec, InspectBlockDefinitionResult,
-    InspectEntitiesResult, LayerMutationSpec, LayersResult, LineSpec, ListLayoutsResult, MTextSpec,
-    OpenDrawingsResult, PermissionMode, Point3D, PolylineSpec, QueryEntitiesResult,
-    RemoteStatusResult, RollbackParams, RollbackResult, SaveDrawingResult, SelectionResult,
-    SplineSpec, StageTimings, StructuredError, TableSpec, TextSpec, BRIDGE_PROTOCOL_VERSION,
+    InspectEntitiesResult, LayerMutationSpec, LayersResult, LineSpec, ListLayoutsResult,
+    MLeaderSpec, MTextSpec, OpenDrawingsResult, PermissionMode, Point3D, PolylineSpec,
+    QueryEntitiesResult, RemoteStatusResult, RollbackParams, RollbackResult, SaveDrawingResult,
+    SelectionResult, SplineSpec, StageTimings, StructuredError, TableSpec, TextSpec,
+    BRIDGE_PROTOCOL_VERSION,
 };
-use recognition::{recognize_plan, RecognitionOptions, RecognitionReport};
+use recognition::{
+    interior_point_of_space, recognize_plan, rect_inside_space_polygon, run_full_dossier_search,
+    DossierDrawingScan, DossierSearchQuery, DossierSearchReport, RecognitionOptions,
+    RecognitionReport,
+};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use spatial_index::{SpatialEntry, SpatialIndex};
@@ -1842,6 +1847,23 @@ impl AutoCadMcpService {
         .await
     }
 
+    pub async fn create_mleaders(
+        &self,
+        drawing_token: Option<String>,
+        mleaders: Vec<MLeaderSpec>,
+        dry_run: bool,
+        confirm_high_risk: bool,
+    ) -> Result<DirectMutationOutcome, StructuredError> {
+        self.run_direct_mutation(
+            drawing_token,
+            "Direct create_mleaders",
+            CadOperation::CreateMLeaders { mleaders },
+            dry_run,
+            confirm_high_risk,
+        )
+        .await
+    }
+
     pub async fn create_hatches(
         &self,
         drawing_token: Option<String>,
@@ -3167,6 +3189,8 @@ impl AutoCadMcpService {
 
         let opts = RecognitionOptions {
             source_drawing_name: info.name.clone(),
+            drawing_id: info.drawing_id.clone(),
+            drawing_revision: info.drawing_token.clone(),
             floor_label: floor_label.unwrap_or_default(),
             option_label: option_label.unwrap_or_default(),
             units: info.units,
@@ -3200,6 +3224,70 @@ impl AutoCadMcpService {
         })
     }
 
+    /// P1 Full-Dossier 7-Stage Architectural Search across active multi-sheet DWG and optional
+    /// read-only sibling reference DWGs (other floors, exploded/AcDbTable door schedules, door details,
+    /// elevations/sections, and general project notes).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn search_project_dossier(
+        &self,
+        active_window: Option<BoundingBox3D>,
+        target_floor: Option<String>,
+        option_label: Option<String>,
+        include_active_drawing: bool,
+        reference_dwg_paths: Vec<String>,
+        requested_mark_prefixes: Vec<String>,
+        max_items_per_drawing: Option<usize>,
+    ) -> Result<SearchProjectDossierResult, StructuredError> {
+        let t0 = Instant::now();
+        let active_rec = if active_window.is_some() {
+            Some(
+                self.recognize_architectural_plan(
+                    active_window,
+                    None,
+                    target_floor.clone(),
+                    option_label,
+                    false,
+                    false,
+                    true,
+                    20000,
+                    Some(3),
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
+
+        let (scan_res, _): (ScanDossierSheetsBridgeResult, _) = self
+            .bridge_call_timed(
+                "scan_dossier_sheets",
+                serde_json::json!({
+                    "include_active_drawing": include_active_drawing,
+                    "reference_dwg_paths": reference_dwg_paths,
+                    "max_items_per_drawing": max_items_per_drawing.unwrap_or(20000),
+                }),
+                None,
+            )
+            .await?;
+
+        let query = DossierSearchQuery {
+            active_window,
+            target_floor,
+            requested_mark_prefixes,
+        };
+        let report = run_full_dossier_search(
+            &scan_res.drawings,
+            active_rec.as_ref().map(|r| &r.report),
+            &query,
+        );
+        Ok(SearchProjectDossierResult {
+            drawing_token: scan_res.drawing_token,
+            warnings: scan_res.warnings,
+            analysis_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            report,
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn plan_drawing_completion(
         &self,
@@ -3208,6 +3296,7 @@ impl AutoCadMcpService {
         floor_label: Option<String>,
         option_label: Option<String>,
         include_review_overlay: bool,
+        approved_targets: Vec<recognition::ApprovedCompletionTarget>,
         approved_room_labels: std::collections::BTreeMap<String, String>,
         approved_door_marks: std::collections::BTreeMap<String, String>,
         approved_floor_levels: std::collections::BTreeMap<String, String>,
@@ -3215,6 +3304,18 @@ impl AutoCadMcpService {
         paper_margin_mm: Option<f64>,
         sheet_scale: Option<f64>,
     ) -> Result<PlanDrawingCompletionResult, StructuredError> {
+        // P0.1 Strict Governance: NEVER accept ephemeral `OP-xx` / `SP-xx` maps as the sole approval key!
+        if (!approved_room_labels.is_empty()
+            || !approved_door_marks.is_empty()
+            || !approved_floor_levels.is_empty())
+            && approved_targets.is_empty()
+        {
+            return Err(StructuredError::new(
+                ErrorCode::InvalidParameters,
+                "P0.1: Ephemeral IDs (OP-xx / SP-xx) cannot be used as the sole approval key for drawing edits. Supply `approved_targets[]` bound to `StableTargetId` (drawing_id + revision + handle + block_instance_path / boundary_hash).",
+            ));
+        }
+
         let scope_win = window.unwrap_or(approved_zone);
         let rec = self
             .recognize_architectural_plan(
@@ -3229,6 +3330,94 @@ impl AutoCadMcpService {
                 Some(3),
             )
             .await?;
+
+        // Resolve verified `approved_targets[]` against live recognized spaces/openings using StableTargetId!
+        let mut resolved_room_labels = std::collections::BTreeMap::new();
+        let mut resolved_door_marks = std::collections::BTreeMap::new();
+        let mut resolved_floor_levels = std::collections::BTreeMap::new();
+
+        for tgt in &approved_targets {
+            if !tgt.target_id.is_valid_stable() {
+                return Err(StructuredError::new(
+                    ErrorCode::InvalidParameters,
+                    format!(
+                        "P0.1: Invalid StableTargetId '{}' — drawing_id, revision, and non-ephemeral handle/boundary_hash are required.",
+                        tgt.target_id.canonical_key()
+                    ),
+                ));
+            }
+            // Enforce live drawing_token / revision binding so stale approvals cannot apply to a mutated DWG!
+            if !tgt.target_id.revision.eq_ignore_ascii_case(&rec.drawing_token)
+                && !tgt.target_id.revision.eq_ignore_ascii_case(&rec.report.drawing_revision)
+            {
+                return Err(StructuredError::new(
+                    ErrorCode::DrawingTokenMismatch,
+                    format!(
+                        "P0.1: Approved target '{}' is bound to stale revision '{}' (active drawing token is '{}'). Re-inspect and re-approve.",
+                        tgt.target_id.canonical_key(),
+                        tgt.target_id.revision,
+                        rec.drawing_token
+                    ),
+                ));
+            }
+
+            let kind_l = tgt.kind.trim().to_lowercase();
+            match kind_l.as_str() {
+                "door_mark" => {
+                    let matched_op = rec.report.openings.iter().find(|o| {
+                        o.provenance.handle.eq_ignore_ascii_case(&tgt.target_id.handle)
+                            && o.provenance.block_instance_path == tgt.target_id.block_instance_path
+                    });
+                    let Some(op) = matched_op else {
+                        return Err(StructuredError::new(
+                            ErrorCode::HandleNotFound,
+                            format!(
+                                "P0.1: StableTargetId '{}' did not match any recognized opening in the active scope.",
+                                tgt.target_id.canonical_key()
+                            ),
+                        ));
+                    };
+                    resolved_door_marks.insert(op.opening_id.clone(), tgt.value.clone());
+                }
+                "room_label" | "floor_level_note" => {
+                    let matched_sp = if let Some(bh) = tgt.target_id.boundary_hash.as_deref() {
+                        rec.report
+                            .spaces
+                            .iter()
+                            .find(|s| s.boundary_hash.eq_ignore_ascii_case(bh))
+                    } else {
+                        rec.report.spaces.iter().find(|s| {
+                            s.source_handles
+                                .iter()
+                                .any(|h| h.eq_ignore_ascii_case(&tgt.target_id.handle))
+                        })
+                    };
+                    let Some(sp) = matched_sp else {
+                        return Err(StructuredError::new(
+                            ErrorCode::HandleNotFound,
+                            format!(
+                                "P0.1: StableTargetId '{}' did not match any recognized space (boundary_hash or source handle) in the active scope.",
+                                tgt.target_id.canonical_key()
+                            ),
+                        ));
+                    };
+                    if kind_l == "room_label" {
+                        resolved_room_labels.insert(sp.space_id.clone(), tgt.value.clone());
+                    } else {
+                        resolved_floor_levels.insert(sp.space_id.clone(), tgt.value.clone());
+                    }
+                }
+                other => {
+                    return Err(StructuredError::new(
+                        ErrorCode::InvalidParameters,
+                        format!(
+                            "Unsupported approved_targets[].kind '{other}'; expected 'room_label', 'door_mark', or 'floor_level_note'."
+                        ),
+                    ));
+                }
+            }
+        }
+
         let existing = self
             .fetch_entities_for_analysis(None, Some(approved_zone), 20000, false, None)
             .await?;
@@ -3240,13 +3429,13 @@ impl AutoCadMcpService {
                 &rec.report,
                 &existing.entities,
                 include_review_overlay,
-                &approved_room_labels,
-                &approved_door_marks,
-                &approved_floor_levels,
+                &resolved_room_labels,
+                &resolved_door_marks,
+                &resolved_floor_levels,
                 th,
             );
 
-        // Separate review overlay lines from text annotations that require collision-free placement_guard
+        // Separate review overlay lines from text/MLeader annotations that require collision-free placement_guard
         let mut proposed_review_lines: Vec<LineSpec> = Vec::new();
         let mut text_action_indices: Vec<usize> = Vec::new();
 
@@ -3264,6 +3453,7 @@ impl AutoCadMcpService {
         }
 
         let mut proposed_texts: Vec<TextSpec> = Vec::new();
+        let mut proposed_mleaders: Vec<MLeaderSpec> = Vec::new();
         let mut obstacle_scan_complete = true;
         let mut placement_guard_out: Option<project_schema::PlacementGuardSpec> = None;
         let mut unplaceable_indices: std::collections::HashSet<usize> =
@@ -3329,12 +3519,58 @@ impl AutoCadMcpService {
                 let req_pos = actions[a_idx].position;
                 let req_bb = actions[a_idx].estimated_bounds;
                 let req_rect = geometry_core::Rect::from_bbox_2d(&req_bb);
+                let is_room_scoped = matches!(
+                    actions[a_idx].kind.as_str(),
+                    "room_label" | "floor_level_note"
+                );
+                let target_space = if is_room_scoped {
+                    rec.report
+                        .spaces
+                        .iter()
+                        .find(|s| s.space_id == actions[a_idx].target_id)
+                } else {
+                    None
+                };
 
-                // Search concentric local neighborhoods around the target room/opening FIRST
-                // (`±1800 mm`, `±4200 mm`, `±7500 mm`) before expanding to the full `approved_zone`,
-                // so completed annotations stay right next to their source room/door rather than jumping to sheet corners!
-                let mut found_rect: Option<geometry_core::Rect> = None;
+                // P0.4 Room-Scope Placement Check:
+                // 1) For room labels & floor levels, attempt placement STRICTLY inside `sp.boundary_polygon` first!
+                let mut placed_inside_room: Option<geometry_core::Rect> = None;
                 if guard.is_some() {
+                    if let Some(sp) = target_space {
+                        let sp_rect = geometry_core::Rect {
+                            left: sp.bounds.min.x.max(full_zone_rect.left),
+                            bottom: sp.bounds.min.y.max(full_zone_rect.bottom),
+                            right: sp.bounds.max.x.min(full_zone_rect.right),
+                            top: sp.bounds.max.y.min(full_zone_rect.top),
+                        };
+                        if sp_rect.right - sp_rect.left >= (req_rect.right - req_rect.left)
+                            && sp_rect.top - sp_rect.bottom >= (req_rect.top - req_rect.bottom)
+                        {
+                            let scene_in = geometry_core::Scene {
+                                zone: Some(sp_rect),
+                                occupied: &occupied,
+                                complete: scan.complete,
+                                clearance: eff_clearance,
+                            };
+                            if let Ok(prop) = scene_in.suggest(req_rect) {
+                                let cand_bb = BoundingBox3D {
+                                    min: Point3D::new(prop.bounds.left, prop.bounds.bottom, req_bb.min.z),
+                                    max: Point3D::new(prop.bounds.right, prop.bounds.top, req_bb.max.z),
+                                };
+                                if rect_inside_space_polygon(cand_bb, sp) {
+                                    placed_inside_room = Some(prop.bounds);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 2) If room interior has insufficient clearance (or non-room marker), search concentric neighborhoods
+                //    in `approved_zone` and use native `MLeader` for displaced room annotations so labels NEVER float ambiguously in another room!
+                let mut found_rect: Option<geometry_core::Rect> = placed_inside_room;
+                let use_mleader_callout = is_room_scoped && target_space.is_some() && placed_inside_room.is_none();
+
+                if found_rect.is_none() && guard.is_some() {
                     for radius in [1800.0_f64, 4200.0, 7500.0, f64::INFINITY] {
                         let sub_zone = if radius.is_finite() {
                             geometry_core::Rect {
@@ -3375,21 +3611,54 @@ impl AutoCadMcpService {
                     };
                     actions[a_idx].position = p_pos;
                     actions[a_idx].estimated_bounds = p_bb;
-                    proposed_texts.push(TextSpec {
-                        content: actions[a_idx].text_or_summary.clone(),
-                        position: p_pos,
-                        height: th,
-                        rotation_rad: 0.0,
-                        text_style: None,
-                        alignment: None,
-                        layer: Some(actions[a_idx].target_layer.clone()),
-                        color_index: Some(if actions[a_idx].is_review_only_overlay {
-                            1
+
+                    if use_mleader_callout {
+                        let arrow_pt = target_space
+                            .map(interior_point_of_space)
+                            .or(actions[a_idx].arrow_point)
+                            .unwrap_or(req_pos);
+                        let mid_y = 0.5 * (prop_r.bottom + prop_r.top);
+                        let text_anchor = if arrow_pt.x <= prop_r.left {
+                            Point3D::new(prop_r.left + th * 0.4, mid_y, p_pos.z)
                         } else {
-                            7
-                        }),
-                        placement_guard: guard.clone(),
-                    });
+                            Point3D::new(prop_r.right - th * 0.4, mid_y, p_pos.z)
+                        };
+                        actions[a_idx].placement_mode = "mleader_callout".into();
+                        actions[a_idx].inside_target_room = Some(false);
+                        actions[a_idx].arrow_point = Some(arrow_pt);
+                        proposed_mleaders.push(MLeaderSpec {
+                            arrow_point: arrow_pt,
+                            text_position: text_anchor,
+                            content: actions[a_idx].text_or_summary.clone(),
+                            text_height: th,
+                            landing_gap: Some((th * 0.8).max(80.0)),
+                            text_style: None,
+                            layer: Some(actions[a_idx].target_layer.clone()),
+                            color_index: Some(7),
+                            placement_guard: guard.clone(),
+                        });
+                    } else {
+                        if let Some(sp) = target_space {
+                            actions[a_idx].placement_mode = "inside_room_polygon".into();
+                            actions[a_idx].inside_target_room =
+                                Some(rect_inside_space_polygon(p_bb, sp));
+                        }
+                        proposed_texts.push(TextSpec {
+                            content: actions[a_idx].text_or_summary.clone(),
+                            position: p_pos,
+                            height: th,
+                            rotation_rad: 0.0,
+                            text_style: None,
+                            alignment: None,
+                            layer: Some(actions[a_idx].target_layer.clone()),
+                            color_index: Some(if actions[a_idx].is_review_only_overlay {
+                                1
+                            } else {
+                                7
+                            }),
+                            placement_guard: guard.clone(),
+                        });
+                    }
                 } else {
                     unplaceable_indices.insert(a_idx);
                     skipped_existing_items.push(format!(
@@ -3423,9 +3692,29 @@ impl AutoCadMcpService {
             proposed_actions: actions,
             proposed_review_lines,
             proposed_texts,
+            proposed_mleaders,
             recommended_placement_guard: placement_guard_out,
         })
     }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ScanDossierSheetsBridgeResult {
+    drawing_token: String,
+    #[serde(default)]
+    drawings: Vec<DossierDrawingScan>,
+    #[serde(default)]
+    warnings: Vec<String>,
+}
+
+/// Result of P1 `search_project_dossier` (7-stage full-dossier search + P2 7-field claim assessments).
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SearchProjectDossierResult {
+    pub drawing_token: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    pub analysis_ms: f64,
+    pub report: DossierSearchReport,
 }
 
 /// Result of preview-first, idempotent `plan_drawing_completion`.
@@ -3440,6 +3729,8 @@ pub struct PlanDrawingCompletionResult {
     pub proposed_actions: Vec<recognition::ProposedCompletionAction>,
     pub proposed_review_lines: Vec<LineSpec>,
     pub proposed_texts: Vec<TextSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub proposed_mleaders: Vec<MLeaderSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recommended_placement_guard: Option<project_schema::PlacementGuardSpec>,
 }

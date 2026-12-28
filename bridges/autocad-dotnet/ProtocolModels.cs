@@ -703,3 +703,150 @@ public sealed class ScanPlacementObstaclesResultDto
     [JsonPropertyName("warnings")]
     public List<string> Warnings { get; set; } = new();
 }
+
+public sealed class DossierTextItemDto
+{
+    [JsonPropertyName("handle")]
+    public string Handle { get; set; } = string.Empty;
+
+    [JsonPropertyName("layer")]
+    public string Layer { get; set; } = "0";
+
+    [JsonPropertyName("text")]
+    public string Text { get; set; } = string.Empty;
+
+    [JsonPropertyName("position")]
+    public Point3DDto Position { get; set; } = new();
+
+    [JsonPropertyName("bounds")]
+    public BoundingBox3DDto? Bounds { get; set; }
+
+    [JsonPropertyName("height")]
+    public double Height { get; set; }
+
+    [JsonPropertyName("source_kind")]
+    public string SourceKind { get; set; } = "text";
+
+    [JsonPropertyName("parent_block_handle")]
+    public string? ParentBlockHandle { get; set; }
+
+    [JsonPropertyName("parent_block_name")]
+    public string? ParentBlockName { get; set; }
+}
+
+public sealed class DossierTableItemDto
+{
+    [JsonPropertyName("handle")]
+    public string Handle { get; set; } = string.Empty;
+
+    [JsonPropertyName("layer")]
+    public string Layer { get; set; } = "0";
+
+    [JsonPropertyName("bounds")]
+    public BoundingBox3DDto? Bounds { get; set; }
+
+    [JsonPropertyName("cells")]
+    public List<List<string>> Cells { get; set; } = new();
+}
+
+public sealed class DossierDimItemDto
+{
+    [JsonPropertyName("handle")]
+    public string Handle { get; set; } = string.Empty;
+
+    [JsonPropertyName("layer")]
+    public string Layer { get; set; } = "0";
+
+    [JsonPropertyName("bounds")]
+    public BoundingBox3DDto? Bounds { get; set; }
+
+    [JsonPropertyName("measurement")]
+    public double Measurement { get; set; }
+
+    [JsonPropertyName("text_override")]
+    public string? TextOverride { get; set; }
+}
+
+public sealed class DossierBlockItemDto
+{
+    [JsonPropertyName("handle")]
+    public string Handle { get; set; } = string.Empty;
+
+    [JsonPropertyName("block_name")]
+    public string BlockName { get; set; } = string.Empty;
+
+    [JsonPropertyName("layer")]
+    public string Layer { get; set; } = "0";
+
+    [JsonPropertyName("bounds")]
+    public BoundingBox3DDto? Bounds { get; set; }
+
+    [JsonPropertyName("child_layers")]
+    public List<string> ChildLayers { get; set; } = new();
+
+    [JsonPropertyName("attributes")]
+    public Dictionary<string, string> Attributes { get; set; } = new();
+}
+
+public sealed class DossierFrameCandidateDto
+{
+    [JsonPropertyName("handle")]
+    public string Handle { get; set; } = string.Empty;
+
+    [JsonPropertyName("layer")]
+    public string Layer { get; set; } = "0";
+
+    [JsonPropertyName("block_name")]
+    public string? BlockName { get; set; }
+
+    [JsonPropertyName("bounds")]
+    public BoundingBox3DDto Bounds { get; set; } = new();
+}
+
+public sealed class DossierDrawingScanDto
+{
+    [JsonPropertyName("drawing_name")]
+    public string DrawingName { get; set; } = string.Empty;
+
+    [JsonPropertyName("drawing_id")]
+    public string DrawingId { get; set; } = string.Empty;
+
+    [JsonPropertyName("units")]
+    public string Units { get; set; } = "millimeters";
+
+    [JsonPropertyName("is_active_drawing")]
+    public bool IsActiveDrawing { get; set; }
+
+    [JsonPropertyName("entity_count")]
+    public int EntityCount { get; set; }
+
+    [JsonPropertyName("texts")]
+    public List<DossierTextItemDto> Texts { get; set; } = new();
+
+    [JsonPropertyName("tables")]
+    public List<DossierTableItemDto> Tables { get; set; } = new();
+
+    [JsonPropertyName("dimensions")]
+    public List<DossierDimItemDto> Dimensions { get; set; } = new();
+
+    [JsonPropertyName("blocks")]
+    public List<DossierBlockItemDto> Blocks { get; set; } = new();
+
+    [JsonPropertyName("frame_candidates")]
+    public List<DossierFrameCandidateDto> FrameCandidates { get; set; } = new();
+
+    [JsonPropertyName("warnings")]
+    public List<string> Warnings { get; set; } = new();
+}
+
+public sealed class ScanDossierSheetsResultDto
+{
+    [JsonPropertyName("drawing_token")]
+    public string DrawingToken { get; set; } = string.Empty;
+
+    [JsonPropertyName("drawings")]
+    public List<DossierDrawingScanDto> Drawings { get; set; } = new();
+
+    [JsonPropertyName("warnings")]
+    public List<string> Warnings { get; set; } = new();
+}

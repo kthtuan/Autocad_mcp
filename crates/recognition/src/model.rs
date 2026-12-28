@@ -1,4 +1,4 @@
-use project_schema::{BoundingBox3D, CadUnit, Point3D};
+use project_schema::{BoundingBox3D, CadUnit, Point3D, StableTargetId};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -8,6 +8,10 @@ use std::collections::BTreeMap;
 pub struct RecognitionOptions {
     #[serde(default)]
     pub source_drawing_name: String,
+    #[serde(default)]
+    pub drawing_id: String,
+    #[serde(default)]
+    pub drawing_revision: String,
     #[serde(default)]
     pub floor_label: String,
     #[serde(default)]
@@ -40,6 +44,8 @@ impl Default for RecognitionOptions {
     fn default() -> Self {
         Self {
             source_drawing_name: String::new(),
+            drawing_id: String::new(),
+            drawing_revision: String::new(),
             floor_label: String::new(),
             option_label: String::new(),
             units: CadUnit::Millimeters,
@@ -174,6 +180,8 @@ fn default_space_category() -> SpaceCategory {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct RecognizedColumn {
     pub column_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stable_target_id: Option<StableTargetId>,
     pub center: Point3D,
     pub bounds: BoundingBox3D,
     pub width_mm: f64,
@@ -191,6 +199,8 @@ pub struct RecognizedColumn {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct RecognizedWall {
     pub wall_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stable_target_id: Option<StableTargetId>,
     pub bounds: BoundingBox3D,
     /// Elevation (Z coordinate in mm) used to distinguish stacked floors/levels cleanly.
     #[serde(default)]
@@ -227,7 +237,7 @@ pub struct RecognizedWall {
     pub uncertainties: Vec<String>,
 }
 
-/// Opening classification for doors and windows.
+/// Opening classification distinguishing doors, windows, fixed glazing partitions, and rough opening candidates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum OpeningKind {
@@ -235,14 +245,20 @@ pub enum OpeningKind {
     DoubleSwingDoor,
     SlidingOrFoldingDoor,
     Window,
+    GlazingPartition,
     UnclassifiedOpening,
 }
 
-/// Recognized door or window opening with width, source block/attributes, and adjacent rooms.
+/// Recognized door, window, glazing partition, or rough opening candidate with stable target ID & provenance.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct RecognizedOpening {
     pub opening_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stable_target_id: Option<StableTargetId>,
     pub opening_kind: OpeningKind,
+    /// Explicit architectural role separating `"door"`, `"window"`, `"glazing_partition"`, and `"rough_opening_candidate"`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub opening_role: String,
     pub center: Point3D,
     pub bounds: BoundingBox3D,
     pub width_mm: f64,
@@ -309,6 +325,8 @@ pub enum FixtureCategory {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct RecognizedFixture {
     pub fixture_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stable_target_id: Option<StableTargetId>,
     pub category: FixtureCategory,
     pub label: String,
     pub center: Point3D,
@@ -340,6 +358,8 @@ pub enum SpaceBoundaryKind {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct RecognizedSpace {
     pub space_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stable_target_id: Option<StableTargetId>,
     pub floor_label: String,
     pub option_label: String,
     #[serde(default = "default_space_category")]
@@ -553,6 +573,56 @@ pub struct FloorLevelAuditSummary {
     pub spaces_missing_level: Vec<String>,
 }
 
+/// P0: Paired wall-face break rejected as a false gap (e.g. overlapping an existing physical door/window
+/// block or spanned by a solid wall stub), kept transparently out of `openings[]`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct RejectedFalseGap {
+    pub gap_id: String,
+    pub handles: Vec<String>,
+    pub center: Point3D,
+    pub width_mm: f64,
+    pub reason: String,
+}
+
+/// P3 (L05): Single-line schematic wall drawn without double-line thickness (`thickness_mm = None`,
+/// `measurement_kind = HeuristicEstimate`, never eligible for formal masonry BOQ).
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SingleLineWallCandidate {
+    pub wall_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stable_target_id: Option<StableTargetId>,
+    pub handle: String,
+    pub layer: String,
+    pub start: Point3D,
+    pub end: Point3D,
+    pub length_mm: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thickness_mm: Option<f64>,
+    #[serde(default = "default_unknown_measurement")]
+    pub measurement_kind: MeasurementKind,
+}
+
+/// P0: Detected X-crossed architectural void / double-height opening (`"THÔNG TẦNG"` / shaft)
+/// formed by intersecting diagonal lines across a bay.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct CrossedVoidBay {
+    pub void_id: String,
+    pub diagonal_handles: Vec<String>,
+    pub bounds: BoundingBox3D,
+    pub area_m2: f64,
+}
+
+/// P0: Architect-approved completion target strictly bound to a `StableTargetId`
+/// (drawing + revision + handle + block_instance_path / boundary_hash — NEVER bare `OP-xx`/`SP-xx`).
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ApprovedCompletionTarget {
+    pub target_id: StableTargetId,
+    /// `"room_label"` | `"door_mark"` | `"floor_level_note"`
+    pub kind: String,
+    /// Verified approved annotation string (e.g. `"Phòng vệ sinh (WC)"`, `"D5"`, `"NT +3.000"`).
+    pub value: String,
+}
+
 /// Proposed idempotent, preview-first drawing completion action (never executed without explicit approval & `placement_guard`).
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ProposedCompletionAction {
@@ -560,10 +630,19 @@ pub struct ProposedCompletionAction {
     /// `"virtual_closure_overlay"` | `"review_marker"` | `"room_label"` | `"door_mark"` | `"floor_level_note"` | `"schedule_table"`
     pub kind: String,
     pub target_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stable_target_id: Option<StableTargetId>,
     pub target_layer: String,
     pub text_or_summary: String,
     pub position: Point3D,
     pub estimated_bounds: BoundingBox3D,
+    /// `"inside_room_polygon"` | `"mleader_callout"` | `"local_proximity"` | `"overlay_line"`
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub placement_mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inside_target_room: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arrow_point: Option<Point3D>,
     pub is_review_only_overlay: bool,
     pub requires_architect_approval: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -574,6 +653,10 @@ pub struct ProposedCompletionAction {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct RecognitionReport {
     pub source_drawing_name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub drawing_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub drawing_revision: String,
     pub floor_label: String,
     pub option_label: String,
     pub units: CadUnit,
@@ -587,7 +670,13 @@ pub struct RecognitionReport {
     pub warnings: Vec<String>,
     pub columns: Vec<RecognizedColumn>,
     pub walls: Vec<RecognizedWall>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub single_line_schematic_walls: Vec<SingleLineWallCandidate>,
     pub openings: Vec<RecognizedOpening>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rejected_false_gaps: Vec<RejectedFalseGap>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub crossed_void_bays: Vec<CrossedVoidBay>,
     pub fixtures: Vec<RecognizedFixture>,
     pub spaces: Vec<RecognizedSpace>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

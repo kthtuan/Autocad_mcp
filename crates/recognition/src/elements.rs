@@ -1,7 +1,7 @@
 use crate::model::{
-    FixtureCategory, MeasurementKind, OpeningKind, ProvenanceRef, RecognitionOptions,
-    RecognizedColumn, RecognizedFixture, RecognizedOpening, RecognizedWall,
-    WallAttributeMeasurements, WallOverlapStatus, WallSegmentRef,
+    CrossedVoidBay, FixtureCategory, MeasurementKind, OpeningKind, ProvenanceRef,
+    RecognitionOptions, RecognizedColumn, RecognizedFixture, RecognizedOpening, RecognizedWall,
+    SingleLineWallCandidate, WallAttributeMeasurements, WallOverlapStatus, WallSegmentRef,
 };
 use geometry_core::{arc_sweep_angle, compute_bounds, distance_2d, entity_area};
 use project_schema::{BoundingBox3D, CadEntity, EntityGeometry, Point3D};
@@ -11,11 +11,93 @@ use std::collections::{HashMap, HashSet};
 pub struct ExtractedElements {
     pub columns: Vec<RecognizedColumn>,
     pub walls: Vec<RecognizedWall>,
+    pub single_line_schematic_walls: Vec<SingleLineWallCandidate>,
+    pub crossed_void_bays: Vec<CrossedVoidBay>,
     pub openings: Vec<RecognizedOpening>,
     pub fixtures: Vec<RecognizedFixture>,
     pub wall_segments: Vec<(Point3D, Point3D)>,
     pub thin_partition_segments: Vec<(Point3D, Point3D)>,
     pub room_labels: Vec<RoomLabelHint>,
+}
+
+/// Tessellate a 2D circular arc into chord segments with bounded sagitta error (`<= max_sagitta_mm`)
+/// so curved architectural walls (`ARC` / bulged `LWPOLYLINE`) enclose spaces and measure accurately.
+pub(crate) fn tessellate_arc_segments_mm(
+    center: Point3D,
+    radius_mm: f64,
+    start_rad: f64,
+    end_rad: f64,
+    max_sagitta_mm: f64,
+) -> Vec<(Point3D, Point3D)> {
+    let r = radius_mm.abs();
+    if r < 10.0 {
+        return vec![];
+    }
+    let sweep = arc_sweep_angle(start_rad, end_rad);
+    if sweep <= 1e-4 {
+        return vec![];
+    }
+    let cos_half = (1.0 - (max_sagitta_mm / r).clamp(1e-4, 0.5)).clamp(-1.0, 1.0);
+    let max_dtheta = (2.0 * cos_half.acos()).max(0.06);
+    let steps = ((sweep / max_dtheta).ceil() as usize).clamp(4, 64);
+    let mut out = Vec::with_capacity(steps);
+    let mut prev = Point3D::new(
+        center.x + r * start_rad.cos(),
+        center.y + r * start_rad.sin(),
+        center.z,
+    );
+    for k in 1..=steps {
+        let a = start_rad + sweep * (k as f64 / steps as f64);
+        let cur = Point3D::new(center.x + r * a.cos(), center.y + r * a.sin(), center.z);
+        out.push((prev, cur));
+        prev = cur;
+    }
+    out
+}
+
+/// Tessellate a bulged LWPOLYLINE segment `(p1 -> p2, bulge = tan(theta / 4))` in mm into chord segments.
+pub(crate) fn tessellate_bulge_segments_mm(
+    p1: Point3D,
+    p2: Point3D,
+    bulge: f64,
+    max_sagitta_mm: f64,
+) -> Vec<(Point3D, Point3D)> {
+    if bulge.abs() <= 1e-4 {
+        return vec![(p1, p2)];
+    }
+    let chord = distance_2d(p1, p2);
+    if chord < 10.0 {
+        return vec![(p1, p2)];
+    }
+    let theta = 4.0 * bulge.atan(); // signed included angle in (-2pi, 2pi)
+    let sin_half = (0.5 * theta).sin();
+    if sin_half.abs() < 1e-6 {
+        return vec![(p1, p2)];
+    }
+    let r = (0.5 * chord / sin_half).abs();
+    let dx = (p2.x - p1.x) / chord;
+    let dy = (p2.y - p1.y) / chord;
+    let mid_x = 0.5 * (p1.x + p2.x);
+    let mid_y = 0.5 * (p1.y + p2.y);
+    let apothem = (r * r - 0.25 * chord * chord).max(0.0).sqrt();
+    let sign = if bulge > 0.0 { 1.0 } else { -1.0 };
+    // For |theta| > pi (|bulge| > 1), center lies on the opposite side of chord
+    let side = if bulge.abs() > 1.0 { -sign } else { sign };
+    let cx = mid_x - dy * apothem * side;
+    let cy = mid_y + dx * apothem * side;
+    let a1 = (p1.y - cy).atan2(p1.x - cx);
+    let cos_half = (1.0 - (max_sagitta_mm / r).clamp(1e-4, 0.5)).clamp(-1.0, 1.0);
+    let max_dtheta = (2.0 * cos_half.acos()).max(0.06);
+    let steps = ((theta.abs() / max_dtheta).ceil() as usize).clamp(4, 64);
+    let mut out = Vec::with_capacity(steps);
+    let mut prev = p1;
+    for k in 1..=steps {
+        let a = a1 + theta * (k as f64 / steps as f64);
+        let cur = Point3D::new(cx + r * a.cos(), cy + r * a.sin(), p1.z);
+        out.push((prev, cur));
+        prev = cur;
+    }
+    out
 }
 
 /// Room label read from text, MText, or BlockReference attributes (always empty in Pass B blind mode!).
@@ -931,6 +1013,7 @@ pub fn extract_elements(
                         };
                         out.columns.push(RecognizedColumn {
                             column_id: format!("COL-{col_idx:02}"),
+                            stable_target_id: None,
                             center: ctr,
                             bounds: bb,
                             width_mm: w,
@@ -947,15 +1030,24 @@ pub fn extract_elements(
                         continue;
                     }
 
-                    // 3. Door & Window Opening detection with STRICT Bed-vs-Door separation & OBB rotated-door support!
+                    // 3. Door, Window & Glazing Partition detection with child-layer inspection (catches blocks placed on
+                    // `0` or wall layers like `KX- NET TUONG` whose inner geometry lives on `CUA DI` / `KINH`!).
                     let explicit_door_name = !anon
                         && (blk_u.contains("CUA")
                             || blk_u.contains("DOOR")
                             || blk_u.contains("WIN")
                             || blk_u.contains("SLID")
                             || blk_u.contains("TRUOT")
+                            || blk_u.contains("VK")
                             || blk_u == "CDI"
                             || blk_u == "SDD");
+                    let door_child_count = children
+                        .iter()
+                        .filter(|c| is_door_layer(&c.layer) || upper_ascii(&c.layer).contains("KINH"))
+                        .count();
+                    let has_door_child_layer = !children.is_empty()
+                        && door_child_count >= 3
+                        && (door_child_count * 2 >= children.len());
                     let is_furn_or_green =
                         is_furniture_or_fixture_layer(&ent.layer) || is_greenery_layer(&ent.layer);
                     // A genuine swing door never lives on a furniture layer and never has 31 blanket-fold arcs!
@@ -965,29 +1057,52 @@ pub fn extract_elements(
                         && min_s <= 1450.0
                         && max_s <= 3600.0
                         && prof.swing_arcs_500_1300[0] >= max_s * 0.30;
-                    // Pure-geometry thin multi-panel sliding door / window on neutral layer (e.g. 45° rotated 3-panel slider!)
+                    // Pure-geometry thin multi-panel sliding door / window / fixed glazing on neutral layer
                     let valid_thin_slider_geom = !is_furn_or_green
                         && !is_annotation_layer(&ent.layer)
                         && min_s <= 280.0
                         && (900.0..=4500.0).contains(&max_s)
                         && (max_s / min_s.max(1.0)) >= 5.5
                         && prof.closed_rect_count >= 2;
+                    let valid_child_layer_opening = !is_furn_or_green
+                        && !is_annotation_layer(&ent.layer)
+                        && has_door_child_layer
+                        && min_s <= 360.0
+                        && (450.0..=5000.0).contains(&max_s)
+                        && (max_s / min_s.max(1.0)) >= 3.0;
 
                     if valid_swing_door_geom
                         || (is_door_layer(&ent.layer) && (450.0..=5000.0).contains(&max_s))
                         || (explicit_door_name && (450.0..=5000.0).contains(&max_s))
                         || valid_thin_slider_geom
+                        || valid_child_layer_opening
                     {
                         open_idx += 1;
                         let is_rotated = {
                             let a = obb.axis_angle_rad.rem_euclid(std::f64::consts::FRAC_PI_2);
                             a > 0.12 && (std::f64::consts::FRAC_PI_2 - a) > 0.12
                         };
-                        let (kind, open_w, open_d, conf, mut ev, mut unc) =
+                        let is_fixed_glazing = prof.swing_arcs_500_1300.is_empty()
+                            && ((upper_ascii(&ent.layer).contains("KINH") || blk_u.contains("VK"))
+                                || (min_s <= 135.0
+                                    && max_s >= 1800.0
+                                    && (max_s / min_s.max(1.0)) >= 14.0));
+                        let is_narrow_window = prof.swing_arcs_500_1300.is_empty()
+                            && !is_fixed_glazing
+                            && (((upper_ascii(&ent.layer).contains("WIN")
+                                || blk_u.contains("WIN")
+                                || blk_u.contains("CS"))
+                                && !blk_u.contains("TRUOT")
+                                && !blk_u.contains("SLID"))
+                                || (valid_child_layer_opening
+                                    && min_s <= 210.0
+                                    && (480.0..=1650.0).contains(&max_s)));
+                        let (kind, role, open_w, open_d, conf, mut ev, mut unc) =
                             if prof.swing_arcs_500_1300.len() >= 2 && prof.arc_count <= 6 {
                                 let sum_r: f64 = prof.swing_arcs_500_1300.iter().take(2).sum();
                                 (
                                     OpeningKind::DoubleSwingDoor,
+                                    "door",
                                     max_s.max(sum_r),
                                     min_s,
                                     0.92,
@@ -1001,6 +1116,7 @@ pub fn extract_elements(
                                 let r = prof.swing_arcs_500_1300[0];
                                 (
                                     OpeningKind::SingleSwingDoor,
+                                    "door",
                                     max_s.max(r),
                                     min_s,
                                     0.93,
@@ -1010,26 +1126,36 @@ pub fn extract_elements(
                                     )],
                                     vec![],
                                 )
-                            } else if (upper_ascii(&ent.layer).contains("WIN")
-                                || blk_u.contains("WIN")
-                                || blk_u.contains("CS"))
-                                && !blk_u.contains("TRUOT")
-                                && !blk_u.contains("SLID")
-                            {
+                            } else if is_fixed_glazing {
                                 (
-                                    OpeningKind::Window,
+                                    OpeningKind::GlazingPartition,
+                                    "glazing_partition",
                                     max_s,
                                     min_s,
-                                    0.80,
+                                    0.85,
                                     vec![format!(
-                                        "Window opening true OBB {:.0}x{:.0} mm on '{}'",
-                                        w, h, ent.layer
+                                        "Fixed glazing partition true OBB {:.0}x{:.0} mm on '{}' (door_children={})",
+                                        w, h, ent.layer, door_child_count
+                                    )],
+                                    vec!["Xác nhận chiều cao vách kính cố định và độ dày kính.".into()],
+                                )
+                            } else if is_narrow_window {
+                                (
+                                    OpeningKind::Window,
+                                    "window",
+                                    max_s,
+                                    min_s,
+                                    0.82,
+                                    vec![format!(
+                                        "Window opening true OBB {:.0}x{:.0} mm on '{}' (door_children={})",
+                                        w, h, ent.layer, door_child_count
                                     )],
                                     vec!["Xác nhận cao độ bậu cửa sổ và chiều cao ô cửa.".into()],
                                 )
                             } else {
                                 (
                                     OpeningKind::SlidingOrFoldingDoor,
+                                    "door",
                                     max_s,
                                     min_s,
                                     0.86,
@@ -1045,8 +1171,18 @@ pub fn extract_elements(
                         } else {
                             ev.push(format!("Anonymous block '{block_name}' classified from true geometry/layer"));
                         }
+                        if valid_child_layer_opening && !is_door_layer(&ent.layer) {
+                            ev.push(format!(
+                                "Khôi phục block cửa/vách kính đặt nhầm trên layer '{}' nhờ {}/{} nét con thuộc layer cửa/kính",
+                                ent.layer, door_child_count, children.len()
+                            ));
+                        }
                         if unc.is_empty() {
                             unc.push("Thiếu chiều cao cửa (không thể hiện trên mặt bằng 2D).".into());
+                        }
+                        // Seal room shells cleanly across wide fixed glazing / mis-layered window panels!
+                        if matches!(kind, OpeningKind::GlazingPartition | OpeningKind::Window) {
+                            out.wall_segments.push(obb.centerline);
                         }
                         // Strict MeasurementKind: ONLY DirectMeasurement when true OBB from physical child geometry
                         // was used AND width was not substituted/inferred from an arc-radius fallback or AABB!
@@ -1061,17 +1197,20 @@ pub fn extract_elements(
                         };
                         out.openings.push(RecognizedOpening {
                             opening_id: format!("OP-{open_idx:02}"),
+                            stable_target_id: None,
                             opening_kind: kind,
+                            opening_role: role.into(),
                             center: ctr,
                             bounds: bb,
                             width_mm: open_w,
                             depth_mm: open_d,
                             measurement_kind: open_meas,
-                            closure_line: if is_rotated
+                            closure_line: if (is_rotated
                                 && matches!(
                                     kind,
                                     OpeningKind::SlidingOrFoldingDoor | OpeningKind::Window
-                                )
+                                ))
+                                || matches!(kind, OpeningKind::GlazingPartition)
                             {
                                 Some(obb.centerline)
                             } else {
@@ -1083,7 +1222,11 @@ pub fn extract_elements(
                             project_mark: None,
                             mark_source_handle: None,
                             mark_status: String::new(),
-                            evidence_codes: vec!["leaf_and_swing".into()],
+                            evidence_codes: vec![if matches!(kind, OpeningKind::GlazingPartition) {
+                                "glazing_panel".into()
+                            } else {
+                                "leaf_and_swing".into()
+                            }],
                             is_rough_candidate: false,
                             evidence: ev,
                             provenance: make_provenance(ent, Some(block_name.clone())),
@@ -1100,6 +1243,7 @@ pub fn extract_elements(
                         fix_idx += 1;
                         out.fixtures.push(RecognizedFixture {
                             fixture_id: format!("FIX-{fix_idx:02}"),
+                            stable_target_id: None,
                             category: cat,
                             label,
                             center: ctr,
@@ -1144,6 +1288,7 @@ pub fn extract_elements(
                             col_idx += 1;
                             out.columns.push(RecognizedColumn {
                                 column_id: format!("COL-{col_idx:02}"),
+                                stable_target_id: None,
                                 center: ctr,
                                 bounds: bb,
                                 width_mm: true_long,
@@ -1173,10 +1318,13 @@ pub fn extract_elements(
                         for i in 0..segs {
                             let va = &vertices[i];
                             let vb = &vertices[(i + 1) % n];
-                            out.wall_segments.push((
-                                Point3D::new(va.x * to_mm, va.y * to_mm, *elevation * to_mm),
-                                Point3D::new(vb.x * to_mm, vb.y * to_mm, *elevation * to_mm),
-                            ));
+                            let pa = Point3D::new(va.x * to_mm, va.y * to_mm, *elevation * to_mm);
+                            let pb = Point3D::new(vb.x * to_mm, vb.y * to_mm, *elevation * to_mm);
+                            if va.bulge.abs() > 1e-4 {
+                                out.wall_segments.extend(tessellate_bulge_segments_mm(pa, pb, va.bulge, 12.0));
+                            } else {
+                                out.wall_segments.push((pa, pb));
+                            }
                         }
                     }
                     if is_cut_wall_layer(&ent.layer) {
@@ -1313,6 +1461,7 @@ pub fn extract_elements(
                             wall_idx += 1;
                             out.walls.push(RecognizedWall {
                                 wall_id: format!("WALL-{wall_idx:02}"),
+                                stable_target_id: None,
                                 bounds: bb,
                                 elevation_mm: elev_mm,
                                 footprint_polygon: fp_poly,
@@ -1352,6 +1501,7 @@ pub fn extract_elements(
                             fix_idx += 1;
                             out.fixtures.push(RecognizedFixture {
                                 fixture_id: format!("FIX-{fix_idx:02}"),
+                                stable_target_id: None,
                                 category: cat,
                                 label,
                                 center: bounds_center(&bb),
@@ -1375,6 +1525,27 @@ pub fn extract_elements(
                         let b = Point3D::new(end.x * to_mm, end.y * to_mm, end.z * to_mm);
                         if distance_2d(a, b) >= 50.0 {
                             out.wall_segments.push((a, b));
+                        }
+                    }
+                }
+                EntityGeometry::Arc {
+                    center,
+                    radius,
+                    start_angle_rad,
+                    end_angle_rad,
+                    ..
+                } => {
+                    if !is_non_structural_overlay_layer(&ent.layer) {
+                        let ctr = Point3D::new(center.x * to_mm, center.y * to_mm, center.z * to_mm);
+                        let r_mm = radius.abs() * to_mm;
+                        if r_mm >= 250.0 && (is_cut_wall_layer(&ent.layer) || is_door_layer(&ent.layer)) {
+                            out.wall_segments.extend(tessellate_arc_segments_mm(
+                                ctr,
+                                r_mm,
+                                *start_angle_rad,
+                                *end_angle_rad,
+                                12.0,
+                            ));
                         }
                     }
                 }
@@ -2286,7 +2457,17 @@ fn extract_layer_independent_structure(
                     *open_idx += 1;
                     out.openings.push(RecognizedOpening {
                         opening_id: format!("OP-{:02}", *open_idx),
-                        opening_kind: OpeningKind::Window,
+                        stable_target_id: None,
+                        opening_kind: if outer.long_mm >= 1800.0 && outer.short_mm <= 130.0 {
+                            OpeningKind::GlazingPartition
+                        } else {
+                            OpeningKind::Window
+                        },
+                        opening_role: if outer.long_mm >= 1800.0 && outer.short_mm <= 130.0 {
+                            "glazing_partition".into()
+                        } else {
+                            "window".into()
+                        },
                         center: outer.center,
                         bounds: outer.bounds,
                         width_mm: outer.long_mm,
@@ -2358,7 +2539,9 @@ fn extract_layer_independent_structure(
             if s2.from_small_closed_box || s2.is_stair_tread {
                 continue;
             }
-            if s1.from_cut_layer && s2.from_cut_layer {
+            if existing_wall_handles.contains(&s1.handle.to_uppercase())
+                && existing_wall_handles.contains(&s2.handle.to_uppercase())
+            {
                 continue;
             }
             // Prevent open/multi-segment polyline self-pairing (closed cut walls are already extracted above)
@@ -2466,6 +2649,7 @@ fn extract_layer_independent_structure(
             let elev = 0.5 * (s1.elevation_mm + s2.elevation_mm);
             out.walls.push(RecognizedWall {
                 wall_id: format!("WALL-{:02}", *wall_idx),
+                stable_target_id: None,
                 bounds: wbb,
                 elevation_mm: elev,
                 footprint_polygon: cand.quad,
@@ -2651,6 +2835,311 @@ fn extract_layer_independent_structure(
         }
     }
 
+    // 2.6b. P3 (L08): Curved ARC & Bulged-Polyline Parallel Wall Pairs + Curved Barrier Tessellation!
+    struct ArcItem {
+        handle: String,
+        layer: String,
+        center: Point3D,
+        radius_mm: f64,
+        start_rad: f64,
+        end_rad: f64,
+        sweep: f64,
+        is_from_xref: bool,
+    }
+    let mut curved_arcs: Vec<ArcItem> = Vec::new();
+    for ent in top_entities {
+        if is_non_structural_overlay_layer(&ent.layer) || is_door_layer(&ent.layer) {
+            continue;
+        }
+        if let Some(bb) = entity_bounds_mm(ent, to_mm) {
+            if let Some(sw) = scope_mm {
+                if !bb.intersects_2d(&sw) {
+                    continue;
+                }
+            }
+        }
+        match &ent.geometry {
+            EntityGeometry::Arc {
+                center,
+                radius,
+                start_angle_rad,
+                end_angle_rad,
+                ..
+            } => {
+                let r_mm = radius.abs() * to_mm;
+                let sweep = arc_sweep_angle(*start_angle_rad, *end_angle_rad);
+                if r_mm >= 350.0 && sweep >= 0.12 {
+                    curved_arcs.push(ArcItem {
+                        handle: ent.handle.clone(),
+                        layer: ent.layer.clone(),
+                        center: Point3D::new(center.x * to_mm, center.y * to_mm, center.z * to_mm),
+                        radius_mm: r_mm,
+                        start_rad: *start_angle_rad,
+                        end_rad: *end_angle_rad,
+                        sweep,
+                        is_from_xref: ent.is_from_xref,
+                    });
+                }
+            }
+            EntityGeometry::Polyline {
+                vertices,
+                closed,
+                elevation,
+            } => {
+                let n = vertices.len();
+                let sc = if *closed && n >= 2 { n } else { n.saturating_sub(1) };
+                for i in 0..sc {
+                    let va = &vertices[i];
+                    if va.bulge.abs() > 1e-4 {
+                        let vb = &vertices[(i + 1) % n];
+                        let p1 = Point3D::new(va.x * to_mm, va.y * to_mm, *elevation * to_mm);
+                        let p2 = Point3D::new(vb.x * to_mm, vb.y * to_mm, *elevation * to_mm);
+                        let chords = tessellate_bulge_segments_mm(p1, p2, va.bulge, 12.0);
+                        out.wall_segments.extend(chords);
+                        // Also add arc representation for concentric pair recognition
+                        let chord = distance_2d(p1, p2);
+                        let theta = 4.0 * va.bulge.atan();
+                        let sin_h = (0.5 * theta).sin();
+                        if chord >= 200.0 && sin_h.abs() > 1e-4 {
+                            let r = (0.5 * chord / sin_h).abs();
+                            if r >= 350.0 {
+                                let dx = (p2.x - p1.x) / chord;
+                                let dy = (p2.y - p1.y) / chord;
+                                let ap = (r * r - 0.25 * chord * chord).max(0.0).sqrt();
+                                let sign = if va.bulge > 0.0 { 1.0 } else { -1.0 };
+                                let side = if va.bulge.abs() > 1.0 { -sign } else { sign };
+                                let cx = 0.5 * (p1.x + p2.x) - dy * ap * side;
+                                let cy = 0.5 * (p1.y + p2.y) + dx * ap * side;
+                                let a1 = (p1.y - cy).atan2(p1.x - cx);
+                                let a2 = (p2.y - cy).atan2(p2.x - cx);
+                                let (st, en) = if theta >= 0.0 { (a1, a2) } else { (a2, a1) };
+                                curved_arcs.push(ArcItem {
+                                    handle: ent.handle.clone(),
+                                    layer: ent.layer.clone(),
+                                    center: Point3D::new(cx, cy, *elevation * to_mm),
+                                    radius_mm: r,
+                                    start_rad: st,
+                                    end_rad: en,
+                                    sweep: theta.abs(),
+                                    is_from_xref: ent.is_from_xref,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut arc_paired = vec![false; curved_arcs.len()];
+    for i in 0..curved_arcs.len() {
+        if arc_paired[i] {
+            continue;
+        }
+        for j in (i + 1)..curved_arcs.len() {
+            if arc_paired[j] {
+                continue;
+            }
+            let a = &curved_arcs[i];
+            let b = &curved_arcs[j];
+            if distance_2d(a.center, b.center) > 35.0 {
+                continue;
+            }
+            let thick = (a.radius_mm - b.radius_mm).abs();
+            if !(75.0..=360.0).contains(&thick) {
+                continue;
+            }
+            if (a.sweep - b.sweep).abs() > 0.35 {
+                continue;
+            }
+            arc_paired[i] = true;
+            arc_paired[j] = true;
+            let ch_a = tessellate_arc_segments_mm(a.center, a.radius_mm, a.start_rad, a.end_rad, 12.0);
+            let ch_b = tessellate_arc_segments_mm(b.center, b.radius_mm, b.start_rad, b.end_rad, 12.0);
+            out.wall_segments.extend(ch_a.iter().copied());
+            out.wall_segments.extend(ch_b.iter().copied());
+            let r_mid = 0.5 * (a.radius_mm + b.radius_mm);
+            let sweep = a.sweep.min(b.sweep);
+            let len_mm = r_mid * sweep;
+            let area_m2 = 0.5 * (a.radius_mm.max(b.radius_mm).powi(2) - a.radius_mm.min(b.radius_mm).powi(2)) * sweep / 1_000_000.0;
+            let mut pts: Vec<Point3D> = ch_a.iter().map(|s| s.0).collect();
+            if let Some(last) = ch_a.last() {
+                pts.push(last.1);
+            }
+            for s in ch_b.iter().rev() {
+                pts.push(s.1);
+            }
+            if let Some(first) = ch_b.first() {
+                pts.push(first.0);
+            }
+            if let Some(wbb) = BoundingBox3D::from_points(&pts) {
+                *wall_idx += 1;
+                out.walls.push(RecognizedWall {
+                    wall_id: format!("WALL-{:02}", *wall_idx),
+                    stable_target_id: None,
+                    bounds: wbb,
+                    elevation_mm: 0.5 * (a.center.z + b.center.z),
+                    footprint_polygon: pts,
+                    length_mm: len_mm,
+                    thickness_mm: thick,
+                    footprint_area_m2: area_m2,
+                    measurement_kind: MeasurementKind::DirectMeasurement,
+                    attribute_measurements: WallAttributeMeasurements {
+                        footprint_area: MeasurementKind::DirectMeasurement,
+                        length: MeasurementKind::DirectMeasurement,
+                        thickness: MeasurementKind::DirectMeasurement,
+                        height: MeasurementKind::Unknown,
+                    },
+                    overlap_status: WallOverlapStatus::Unique,
+                    duplicate_of_wall_id: None,
+                    conflicting_wall_ids: vec![],
+                    overlap_ratio: None,
+                    height_mm: None,
+                    volume_m3: None,
+                    evidence: vec![format!(
+                        "Concentric curved wall arc pair ({}, {}): r_mid={:.0} mm, thick={:.0} mm, arc_len={:.0} mm",
+                        a.handle, b.handle, r_mid, thick, len_mm
+                    )],
+                    provenance: ProvenanceRef {
+                        handle: a.handle.clone(),
+                        source_entity_handle: Some(b.handle.clone()),
+                        block_name: None,
+                        block_instance_path: vec![],
+                        layer: a.layer.clone(),
+                        is_from_xref: a.is_from_xref,
+                    },
+                    source_segment_refs: vec![
+                        WallSegmentRef {
+                            handle: a.handle.clone(),
+                            segment_index: 0,
+                            layer: a.layer.clone(),
+                            elevation_mm: a.center.z,
+                            block_instance_path: vec![],
+                        },
+                        WallSegmentRef {
+                            handle: b.handle.clone(),
+                            segment_index: 0,
+                            layer: b.layer.clone(),
+                            elevation_mm: b.center.z,
+                            block_instance_path: vec![],
+                        },
+                    ],
+                    confidence: 0.85,
+                    uncertainties: vec![
+                        "Tường cong (ARC / Polyline bulge) — thiếu chiều cao tường và quy tắc trừ ô mở."
+                            .into(),
+                    ],
+                });
+            }
+        }
+    }
+
+    // 2.6c. P0.6: Detect X-Crossed Double-Height Void Bays (`"THÔNG TẦNG"` diagonal cross lines)!
+    let mut diag_segs: Vec<&SegItem> = Vec::new();
+    for s in &segs {
+        if s.len >= 1200.0 && !s.is_stair_tread && !s.from_small_closed_box {
+            let dx = (s.b.x - s.a.x).abs();
+            let dy = (s.b.y - s.a.y).abs();
+            if dx >= 250.0 && dy >= 250.0 {
+                let slope_ratio = dy.min(dx) / dy.max(dx);
+                if slope_ratio >= 0.08 {
+                    diag_segs.push(s);
+                }
+            }
+        }
+    }
+    let mut used_diag = vec![false; diag_segs.len()];
+    for i in 0..diag_segs.len() {
+        if used_diag[i] {
+            continue;
+        }
+        let d1 = diag_segs[i];
+        let m1 = Point3D::xy(0.5 * (d1.a.x + d1.b.x), 0.5 * (d1.a.y + d1.b.y));
+        for j in (i + 1)..diag_segs.len() {
+            if used_diag[j] {
+                continue;
+            }
+            let d2 = diag_segs[j];
+            if (d1.len - d2.len).abs() > d1.len.max(d2.len) * 0.20 + 150.0 {
+                continue;
+            }
+            let m2 = Point3D::xy(0.5 * (d2.a.x + d2.b.x), 0.5 * (d2.a.y + d2.b.y));
+            if distance_2d(m1, m2) > 250.0 {
+                continue;
+            }
+            // Opposite diagonal orientation (forming an X)
+            let s1x = d1.b.x - d1.a.x;
+            let s1y = d1.b.y - d1.a.y;
+            let s2x = d2.b.x - d2.a.x;
+            let s2y = d2.b.y - d2.a.y;
+            let cross = (s1x * s2y - s1y * s2x).abs() / (d1.len * d2.len);
+            if cross < 0.14 {
+                continue;
+            }
+            if let Some(vbb) = BoundingBox3D::from_points(&[d1.a, d1.b, d2.a, d2.b]) {
+                let vw = vbb.max.x - vbb.min.x;
+                let vh = vbb.max.y - vbb.min.y;
+                let varea = (vw * vh) / 1_000_000.0;
+                if vw >= 600.0 && vh >= 600.0 && (1.0..=80.0).contains(&varea) {
+                    used_diag[i] = true;
+                    used_diag[j] = true;
+                    out.crossed_void_bays.push(CrossedVoidBay {
+                        void_id: format!("VOID-{:02}", out.crossed_void_bays.len() + 1),
+                        diagonal_handles: vec![d1.handle.clone(), d2.handle.clone()],
+                        bounds: vbb,
+                        area_m2: (varea * 100.0).round() / 100.0,
+                    });
+                    // Seal the perimeter of X-crossed void bays so sliding glass adjacent to `"THÔNG TẦNG"`
+                    // does NOT merge the void into adjacent usable floor area!
+                    let p_bl = Point3D::xy(vbb.min.x, vbb.min.y);
+                    let p_br = Point3D::xy(vbb.max.x, vbb.min.y);
+                    let p_tr = Point3D::xy(vbb.max.x, vbb.max.y);
+                    let p_tl = Point3D::xy(vbb.min.x, vbb.max.y);
+                    for edge in [(p_bl, p_br), (p_br, p_tr), (p_tr, p_tl), (p_tl, p_bl)] {
+                        out.wall_segments.push(edge);
+                        out.thin_partition_segments.push(edge);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    // 2.6d. P3 (L05): Single-Line Schematic Wall Fallback (when plan has 0 double-line walls!)
+    if out.walls.is_empty() && out.wall_segments.is_empty() && segs.len() >= 3 {
+        let mut connected_count = 0usize;
+        for (i, s1) in segs.iter().enumerate() {
+            let joined = segs.iter().enumerate().any(|(j, s2)| {
+                i != j
+                    && (distance_2d(s1.a, s2.a) <= 25.0
+                        || distance_2d(s1.a, s2.b) <= 25.0
+                        || distance_2d(s1.b, s2.a) <= 25.0
+                        || distance_2d(s1.b, s2.b) <= 25.0)
+            });
+            if joined {
+                connected_count += 1;
+            }
+        }
+        if connected_count >= 3 {
+            for (idx, s) in segs.iter().enumerate() {
+                if !s.is_stair_tread && s.len >= 300.0 {
+                    out.wall_segments.push((s.a, s.b));
+                    out.single_line_schematic_walls.push(SingleLineWallCandidate {
+                        wall_id: format!("SLWALL-{:02}", idx + 1),
+                        stable_target_id: None,
+                        handle: s.handle.clone(),
+                        layer: s.layer.clone(),
+                        start: s.a,
+                        end: s.b,
+                        length_mm: (s.len * 10.0).round() / 10.0,
+                        thickness_mm: None,
+                        measurement_kind: MeasurementKind::HeuristicEstimate,
+                    });
+                }
+            }
+        }
+    }
+
     // 3. ModelSpace Exploded Staircase Flight Detection (raw Lines/Polylines!)
     let has_stair_already = out
         .fixtures
@@ -2740,6 +3229,7 @@ fn extract_layer_independent_structure(
                     *fix_idx += 1;
                     out.fixtures.push(RecognizedFixture {
                         fixture_id: format!("FIX-{:02}", *fix_idx),
+                        stable_target_id: None,
                         category: FixtureCategory::Staircase,
                         label: "Cầu thang bộ (nét rời ModelSpace)".into(),
                         center: bounds_center(&sbb),
