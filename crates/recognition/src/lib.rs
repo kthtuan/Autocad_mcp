@@ -6,9 +6,15 @@
 
 pub mod blind;
 pub mod elements;
+pub mod layout;
 pub mod model;
 pub mod spaces;
 
+pub use layout::{
+    analyze_sheet_context, evaluate_placement_layout, preferred_anchors_for_source_plan,
+    ArchitecturalPlacementEvaluation, DedicatedSheetRecommendation, NamedPlacementZone,
+    PlanAssociationAssessment, SheetContextReport, SheetLayoutScorecard, SheetPlanView,
+};
 pub use model::*;
 
 use blind::apply_blind_filter;

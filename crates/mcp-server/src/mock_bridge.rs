@@ -342,10 +342,51 @@ impl MockAutoCadBridge {
         })
     }
 
+    /// Test helper: inject a visible entity with unmeasurable bounds (`bounds: None`) to test P0.3 fail-closed behavior.
+    pub fn inject_unmeasurable_entity(&self, handle: impl Into<String>, layer: impl Into<String>) {
+        let mut st = self.state.write().unwrap();
+        if let Some(idx) = st.active_index {
+            if let Some(d) = st.drawings.get_mut(idx) {
+                let h = handle.into().to_uppercase();
+                let l = layer.into();
+                let _ = d.ensure_layer(&l);
+                d.entities.insert(
+                    h.clone(),
+                    CadEntity {
+                        handle: h.clone(),
+                        persistent_id: Some(format!("dwg:{}:{}", d.info.drawing_id, h)),
+                        kts_object_id: None,
+                        entity_type: EntityKind::Other("OLE2Frame".into()),
+                        layer: l,
+                        color_index: None,
+                        linetype: Some("ByLayer".into()),
+                        lineweight: Some(-1),
+                        space: DrawingSpace::ModelSpace,
+                        is_from_xref: false,
+                        is_on_locked_layer: false,
+                        bounds: None,
+                        geometry: EntityGeometry::Generic {
+                            summary: Some("Unmeasurable OLE2Frame".into()),
+                        },
+                        source_entity_handle: None,
+                        parent_block_handle: None,
+                        parent_block_name: None,
+                        block_instance_path: vec![],
+                        block_name_path: vec![],
+                        block_depth: None,
+                        metadata: BTreeMap::new(),
+                    },
+                );
+                d.bump_revision();
+            }
+        }
+    }
+
     fn enforce_mock_placement_guard(
         drawing: &MockDrawing,
         ent: &CadEntity,
         guard: &project_schema::PlacementGuardSpec,
+        verified_relocating_handles: Option<&std::collections::HashSet<String>>,
     ) -> Result<(), StructuredError> {
         if guard.owner_space != DrawingSpace::ModelSpace {
             return Err(StructuredError::new(
@@ -356,25 +397,38 @@ impl MockAutoCadBridge {
         let bb = ent.bounds.ok_or_else(|| {
             StructuredError::new(ErrorCode::InvalidGeometry, "Placed entity has no bounds.")
         })?;
-        let mut excludes: std::collections::HashSet<String> = guard
-            .exclude_handles
-            .iter()
-            .map(|h| h.to_uppercase())
-            .collect();
-        excludes.insert(ent.handle.to_uppercase());
-        let occupied: Vec<geometry_core::Rect> = drawing
-            .entities
-            .values()
-            .filter(|o| !excludes.contains(&o.handle.to_uppercase()))
-            .filter_map(|o| {
-                o.bounds.map(|b| {
-                    geometry_core::world_rect_to_sheet_rect(
-                        geometry_core::Rect::from_bbox_2d(&b),
-                        guard.sheet_rotation_deg,
-                    )
-                })
-            })
-            .collect();
+        let self_upper = ent.handle.to_uppercase();
+        let mut excludes = std::collections::HashSet::new();
+        excludes.insert(self_upper.clone());
+        for eh in &guard.exclude_handles {
+            let u = eh.trim().to_uppercase();
+            let allowed = u == self_upper
+                || verified_relocating_handles.is_some_and(|set| set.contains(&u));
+            if !allowed {
+                return Err(StructuredError::new(
+                    ErrorCode::InvalidParameters,
+                    format!("P0.2: Unverified handle '{eh}' in exclude_handles is forbidden."),
+                )
+                .with_handle(eh.clone()));
+            }
+            excludes.insert(u);
+        }
+        let mut occupied = Vec::new();
+        let mut complete = true;
+        for o in drawing.entities.values() {
+            if excludes.contains(&o.handle.to_uppercase()) {
+                continue;
+            }
+            if let Some(b) = o.bounds {
+                occupied.push(geometry_core::world_rect_to_sheet_rect(
+                    geometry_core::Rect::from_bbox_2d(&b),
+                    guard.sheet_rotation_deg,
+                ));
+            } else {
+                // P0.3 Fail-Closed: visible entity with unmeasurable bounds blocks writes!
+                complete = false;
+            }
+        }
         let ent_rect = geometry_core::world_rect_to_sheet_rect(
             geometry_core::Rect::from_bbox_2d(&bb),
             guard.sheet_rotation_deg,
@@ -382,7 +436,7 @@ impl MockAutoCadBridge {
         let scene = geometry_core::Scene {
             zone: Some(geometry_core::Rect::from_bbox_2d(&guard.approved_zone)),
             occupied: &occupied,
-            complete: true,
+            complete,
             clearance: guard.clearance,
         };
         scene.validate(ent_rect).map_err(|stop| {
@@ -1223,7 +1277,7 @@ impl BridgeTransport for MockAutoCadBridge {
                                         "create_tables requires placement_guard.",
                                     )
                                 })?;
-                                Self::enforce_mock_placement_guard(&tx_drawing, &ent, guard)?;
+                                Self::enforce_mock_placement_guard(&tx_drawing, &ent, guard, None)?;
                                 tx_drawing.entities.insert(handle.clone(), ent);
                                 created_handles.push(handle);
                             }
@@ -1336,6 +1390,16 @@ impl BridgeTransport for MockAutoCadBridge {
                             }
                         }
                         CadOperation::ModifyEntities { modifications } => {
+                            let verified_relocating: std::collections::HashSet<String> = modifications
+                                .iter()
+                                .filter(|m| {
+                                    m.translate.is_some()
+                                        || m.rotate_z_deg.is_some()
+                                        || m.scale_factor.is_some()
+                                        || m.table_update.is_some()
+                                })
+                                .map(|m| m.handle.trim().to_uppercase())
+                                .collect();
                             for m in modifications {
                                 let key = m.handle.to_uppercase();
                                 let target_layer = if let Some(l) = &m.layer {
@@ -1370,6 +1434,20 @@ impl BridgeTransport for MockAutoCadBridge {
                                     .with_handle(m.handle.clone())
                                     .with_layer(ent.layer.clone()));
                                 }
+                                // P0.1: Mandatory placement_guard for table move/resize/rotate/table_update
+                                if ent.entity_type == EntityKind::Table
+                                    && (m.translate.is_some()
+                                        || m.rotate_z_deg.is_some()
+                                        || m.scale_factor.is_some()
+                                        || m.table_update.is_some())
+                                    && m.placement_guard.is_none()
+                                {
+                                    return Err(StructuredError::new(
+                                        ErrorCode::InvalidParameters,
+                                        format!("P0.1: Table '{}' modification requires verified placement_guard.", m.handle),
+                                    )
+                                    .with_handle(m.handle.clone()));
+                                }
                                 modified_snapshots.push(ent.clone());
                                 let mut updated = ent;
                                 if let Some(l) = target_layer {
@@ -1377,7 +1455,12 @@ impl BridgeTransport for MockAutoCadBridge {
                                 }
                                 Self::apply_modification(&mut updated, m)?;
                                 if let Some(guard) = &m.placement_guard {
-                                    Self::enforce_mock_placement_guard(&tx_drawing, &updated, guard)?;
+                                    Self::enforce_mock_placement_guard(
+                                        &tx_drawing,
+                                        &updated,
+                                        guard,
+                                        Some(&verified_relocating),
+                                    )?;
                                 }
                                 tx_drawing.entities.insert(key.clone(), updated);
                                 modified_handles.push(key);
@@ -1909,6 +1992,9 @@ impl BridgeTransport for MockAutoCadBridge {
                     })
                     .unwrap_or_default();
                 let mut obs = Vec::new();
+                let mut unmeasurable_list = Vec::new();
+                let mut complete = true;
+                let mut warnings = Vec::new();
                 for ent in d.entities.values() {
                     if excludes.contains(&ent.handle.to_uppercase()) {
                         continue;
@@ -1922,18 +2008,35 @@ impl BridgeTransport for MockAutoCadBridge {
                             "from_expanded_enclosing_block": false,
                             "bounds": bb
                         }));
+                    } else {
+                        complete = false;
+                        unmeasurable_list.push(serde_json::json!({
+                            "handle": ent.handle,
+                            "entity_type": format!("{:?}", ent.entity_type).to_lowercase(),
+                            "layer": ent.layer,
+                            "block_name": ent.parent_block_name,
+                            "reason": "Visible entity GeometricExtents unavailable",
+                            "potentially_affects_zone": true
+                        }));
                     }
+                }
+                if !unmeasurable_list.is_empty() {
+                    warnings.push(format!(
+                        "FAIL-CLOSED: {} potentially-affecting entity/entities had unmeasurable bounds; placement blocked.",
+                        unmeasurable_list.len()
+                    ));
                 }
                 Ok(serde_json::json!({
                     "drawing_token": d.info.drawing_token,
                     "owner_space": "model_space",
                     "units": "millimeters",
-                    "complete": true,
+                    "complete": complete,
                     "total_scanned_entities": d.entities.len(),
-                    "unmeasurable_entity_count": 0,
+                    "unmeasurable_entity_count": unmeasurable_list.len(),
+                    "unmeasurable_entities": unmeasurable_list,
                     "expanded_enclosing_blocks": [],
                     "obstacles": obs,
-                    "warnings": []
+                    "warnings": warnings
                 }))
             }
             other => Err(StructuredError::new(
