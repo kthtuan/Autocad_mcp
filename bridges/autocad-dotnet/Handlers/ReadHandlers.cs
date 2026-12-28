@@ -2124,6 +2124,71 @@ public static class ReadHandlers
             return null;
         }
 
+        BoundingBox3DDto? TryMeasureBlockConservative(BlockReference brObj, Matrix3d parentXform, int depth, out string? failReason)
+        {
+            failReason = null;
+            if (depth > 4)
+            {
+                failReason = "Block nesting depth exceeded 4 during conservative bounds measurement";
+                return null;
+            }
+            var combined = parentXform * brObj.BlockTransform;
+            var allPts = new List<Point3d>();
+
+            foreach (ObjectId attId in brObj.AttributeCollection)
+            {
+                if (attId.IsErased) continue;
+                if (tr.GetObject(attId, OpenMode.ForRead, false) is AttributeReference att && !att.Invisible && !string.IsNullOrWhiteSpace(att.TextString))
+                {
+                    var abb = TryGetBounds(att);
+                    if (abb is not null)
+                    {
+                        allPts.Add(new Point3d(abb.Min.X, abb.Min.Y, abb.Min.Z));
+                        allPts.Add(new Point3d(abb.Max.X, abb.Max.Y, abb.Max.Z));
+                    }
+                }
+            }
+
+            var btrId = brObj.DynamicBlockTableRecord.IsValid ? brObj.DynamicBlockTableRecord : brObj.BlockTableRecord;
+            if (!btrId.IsValid)
+            {
+                failReason = "BlockReference has invalid BlockTableRecord";
+                return null;
+            }
+            var btr = (BlockTableRecord)tr.GetObject(btrId, OpenMode.ForRead);
+            foreach (ObjectId cid in btr)
+            {
+                if (cid.IsErased) continue;
+                if (tr.GetObject(cid, OpenMode.ForRead, false) is not Entity child || !child.Visible) continue;
+                if (child is Xline or Ray) continue;
+                if (IsZeroInkNonRenderingEntity(child, insideBlockDef: true)) continue;
+
+                string childLayer = string.Equals(child.Layer, "0", StringComparison.OrdinalIgnoreCase) ? brObj.Layer : child.Layer;
+                if (hiddenLayers.Contains(childLayer)) continue;
+
+                BoundingBox3DDto? cbb;
+                if (child is BlockReference nestedBr && child is not Table)
+                {
+                    cbb = TryMeasureBlockConservative(nestedBr, combined, depth + 1, out var nf);
+                    if (cbb is null) { failReason = nf ?? "Nested block bounds unavailable"; return null; }
+                }
+                else
+                {
+                    cbb = TryMeasureChildConservative(child, combined, out var cf);
+                    if (cbb is null) { failReason = cf ?? $"Child '{child.Handle}' ({ClassifyEntityKindKey(child)}) bounds unavailable"; return null; }
+                }
+                allPts.Add(new Point3d(cbb.Min.X, cbb.Min.Y, cbb.Min.Z));
+                allPts.Add(new Point3d(cbb.Max.X, cbb.Max.Y, cbb.Max.Z));
+            }
+
+            if (allPts.Count == 0)
+            {
+                failReason = "BlockReference contains no measurable visible children";
+                return null;
+            }
+            return BoundsFromPoints(allPts);
+        }
+
         void RecordUnmeasurableBlocking(string hStr, Entity entObj, string layerName, string? blkName, string reason)
         {
             unmeasurable++;
@@ -2316,14 +2381,30 @@ public static class ReadHandlers
             if (IsZeroInkNonRenderingEntity(ent, insideBlockDef: false)) continue;
 
             var bb = TryGetBounds(ent);
-            if (bb is null)
+            if (bb is null && ent is BlockReference brFallback && ent is not Table)
+            {
+                // AutoCAD br.GeometricExtents frequently throws on mirrored/non-uniformly scaled blocks (e.g., fixture blocks).
+                // Recursively compute conservative WCS bounds from all visible children so real blocks are NEVER dropped!
+                bb = TryMeasureBlockConservative(brFallback, Matrix3d.Identity, 1, out var brReason);
+                if (bb is null)
+                {
+                    RecordUnmeasurableBlocking(
+                        handleStr,
+                        ent,
+                        ent.Layer,
+                        GetEffectiveBlockName(brFallback, tr),
+                        brReason ?? "BlockReference children bounds unavailable");
+                    continue;
+                }
+            }
+            else if (bb is null)
             {
                 // P0.3 Fail-Closed: visible non-empty entity with unknown geometric bounds could overlap the target sheet!
                 RecordUnmeasurableBlocking(
                     handleStr,
                     ent,
                     ent.Layer,
-                    ent is BlockReference brUnm && ent is not Table ? GetEffectiveBlockName(brUnm, tr) : null,
+                    null,
                     "Top-level visible entity GeometricExtents unavailable");
                 continue;
             }
