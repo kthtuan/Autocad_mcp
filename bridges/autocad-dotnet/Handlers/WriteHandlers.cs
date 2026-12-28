@@ -1050,17 +1050,16 @@ public static class WriteHandlers
                         var delta = ReadPointValue(trElem);
                         table.TransformBy(Matrix3d.Displacement(new Vector3d(delta.X, delta.Y, delta.Z)));
                     }
-                    table.GenerateLayout();
+                    RebuildTableGraphics(table);
                 }
                 else if (paramsElem.TryGetProperty("table", out var tblElem) && tblElem.ValueKind == JsonValueKind.Object)
                 {
                     table = new Table();
                     table.SetDatabaseDefaults(db);
                     ApplyTableSpecToEntity(db, tr, tsDict, table, tblElem, isPartialUpdate: false);
-                    table.GenerateLayout();
                     ms.AppendEntity(table);
                     tr.AddNewlyCreatedDBObject(table, true);
-                    table.GenerateLayout();
+                    RebuildTableGraphics(table);
                 }
                 else
                 {
@@ -1111,6 +1110,14 @@ public static class WriteHandlers
                 tr.Abort();
             }
         }
+    }
+
+    private static void RebuildTableGraphics(Table table)
+    {
+        try { table.SuppressRegenerateTable(false); } catch { }
+        table.GenerateLayout();
+        try { table.RecomputeTableBlock(true); } catch { }
+        try { table.RecordGraphicsModified(true); } catch { }
     }
 
     private static CellAlignment ParseColumnAlignment(string? raw, CellAlignment fallback)
@@ -1226,71 +1233,66 @@ public static class WriteHandlers
             int totalRows = (hasTitle ? 1 : 0) + 1 + rows.Count;
             int totalCols = headers.Count;
 
-            if (isPartialUpdate && table.Rows.Count > 0 && table.Columns.Count > 1)
-            {
-                try { table.UnmergeCells(CellRange.Create(table, 0, 0, 0, table.Columns.Count - 1)); } catch { }
-            }
-            table.SetSize(totalRows, totalCols);
-            table.SetRowHeight(rowHeight);
-            table.SetColumnWidth(colWidth);
-
-            for (int c = 0; c < totalCols; c++)
-            {
-                if (c < colWidths.Count && colWidths[c] > 1e-4)
-                    table.Columns[c].Width = colWidths[c];
-            }
-
-            // Clean readable cell margins proportional to text height
+            try { table.SuppressRegenerateTable(true); } catch { }
             try
             {
-                double hMarg = Math.Max(textHeight * 0.45, 25.0);
-                double vMarg = Math.Max(textHeight * 0.30, 18.0);
-                for (int r = 0; r < totalRows; r++)
+                if (isPartialUpdate && table.Rows.Count > 0 && table.Columns.Count > 1)
                 {
-                    for (int c = 0; c < totalCols; c++)
-                    {
-                        table.Cells[r, c].Borders.Horizontal.Margin = hMarg;
-                        table.Cells[r, c].Borders.Vertical.Margin = vMarg;
-                    }
+                    try { table.UnmergeCells(CellRange.Create(table, 0, 0, 0, table.Columns.Count - 1)); } catch { }
                 }
-            }
-            catch { /* TableStyle margins remain active */ }
 
-            int rowOffset = 0;
-            if (hasTitle)
-            {
-                if (totalCols > 1)
-                    table.MergeCells(CellRange.Create(table, 0, 0, 0, totalCols - 1));
-                table.Cells[0, 0].TextString = title!;
-                table.Cells[0, 0].TextHeight = textHeight * 1.25;
-                table.Cells[0, 0].Alignment = CellAlignment.MiddleCenter;
-                table.Rows[0].Height = rowHeight * 1.40;
-                rowOffset = 1;
-            }
+                if (!isPartialUpdate || table.Rows.Count != totalRows || table.Columns.Count != totalCols)
+                {
+                    table.SetSize(totalRows, totalCols);
+                }
 
-            for (int c = 0; c < totalCols; c++)
-            {
-                table.Cells[rowOffset, c].TextString = headers[c];
-                table.Cells[rowOffset, c].TextHeight = textHeight;
-                table.Cells[rowOffset, c].Alignment = CellAlignment.MiddleCenter;
-            }
-            table.Rows[rowOffset].Height = rowHeight * 1.20;
-
-            for (int r = 0; r < rows.Count; r++)
-            {
-                int targetRow = rowOffset + 1 + r;
-                var rowData = rows[r];
+                // Set every column width directly through the modern Columns API (never mix legacy SetColumnWidth on existing tables!)
                 for (int c = 0; c < totalCols; c++)
                 {
-                    string val = c < rowData.Count ? rowData[c] : string.Empty;
-                    table.Cells[targetRow, c].TextString = val;
-                    table.Cells[targetRow, c].TextHeight = textHeight;
-                    var align = c < colAligns.Count
-                        ? ParseColumnAlignment(colAligns[c], CellAlignment.MiddleLeft)
-                        : CellAlignment.MiddleLeft;
-                    table.Cells[targetRow, c].Alignment = align;
+                    double w = (c < colWidths.Count && colWidths[c] > 1e-4) ? colWidths[c] : colWidth;
+                    table.Columns[c].Width = w;
                 }
-                table.Rows[targetRow].Height = rowHeight;
+
+                int rowOffset = 0;
+                if (hasTitle)
+                {
+                    if (totalCols > 1)
+                        table.MergeCells(CellRange.Create(table, 0, 0, 0, totalCols - 1));
+                    table.Cells[0, 0].TextString = title!;
+                    table.Cells[0, 0].TextHeight = textHeight * 1.25;
+                    table.Cells[0, 0].Alignment = CellAlignment.MiddleCenter;
+                    table.Rows[0].Height = rowHeight * 1.40;
+                    rowOffset = 1;
+                }
+
+                for (int c = 0; c < totalCols; c++)
+                {
+                    table.Cells[rowOffset, c].TextString = headers[c];
+                    table.Cells[rowOffset, c].TextHeight = textHeight;
+                    table.Cells[rowOffset, c].Alignment = CellAlignment.MiddleCenter;
+                }
+                table.Rows[rowOffset].Height = rowHeight * 1.20;
+
+                for (int r = 0; r < rows.Count; r++)
+                {
+                    int targetRow = rowOffset + 1 + r;
+                    var rowData = rows[r];
+                    for (int c = 0; c < totalCols; c++)
+                    {
+                        string val = c < rowData.Count ? rowData[c] : string.Empty;
+                        table.Cells[targetRow, c].TextString = val;
+                        table.Cells[targetRow, c].TextHeight = textHeight;
+                        var align = c < colAligns.Count
+                            ? ParseColumnAlignment(colAligns[c], CellAlignment.MiddleLeft)
+                            : CellAlignment.MiddleLeft;
+                        table.Cells[targetRow, c].Alignment = align;
+                    }
+                    table.Rows[targetRow].Height = rowHeight;
+                }
+            }
+            finally
+            {
+                try { table.SuppressRegenerateTable(false); } catch { }
             }
         }
         else
@@ -1471,10 +1473,9 @@ public static class WriteHandlers
             if (layer is not null) table.Layer = layer;
             if (ReadOptionalInt(item, "color_index") is { } aci) table.ColorIndex = aci;
 
-            table.GenerateLayout();
             ms.AppendEntity(table);
             tr.AddNewlyCreatedDBObject(table, true);
-            table.GenerateLayout();
+            RebuildTableGraphics(table);
 
             // Mandatory in-transaction post-layout collision & zone verification (aborts transaction on ANY violation!)
             EnforcePlacementGuardInTransaction(db, tr, table, guardElem, ctx);
@@ -1909,11 +1910,11 @@ public static class WriteHandlers
                     throw new BridgeException("INVALID_PARAMETERS", $"Handle '{rawHandle}' is not an AcDbTable (table_update requires Table).", handle: rawHandle);
                 var tsDict = (DBDictionary)tr.GetObject(db.TableStyleDictionaryId, OpenMode.ForRead);
                 ApplyTableSpecToEntity(db, tr, tsDict, modTable, tblUpdProp, isPartialUpdate: true);
-                modTable.GenerateLayout();
+                RebuildTableGraphics(modTable);
             }
             else if (ent is Table movedTable)
             {
-                movedTable.GenerateLayout();
+                RebuildTableGraphics(movedTable);
             }
 
             if (item.TryGetProperty("placement_guard", out var modGuard) && modGuard.ValueKind == JsonValueKind.Object)
@@ -2206,48 +2207,59 @@ public static class WriteHandlers
                 if (snap.TextContent is not null) mtxt.Contents = snap.TextContent;
                 break;
             case Table tb when snap.TablePosition.HasValue:
-                if (snap.TableStyleId.HasValue && !snap.TableStyleId.Value.IsNull && !snap.TableStyleId.Value.IsErased)
-                    tb.TableStyle = snap.TableStyleId.Value;
-                if (snap.TableNumRows > 0 && snap.TableNumCols > 0)
+                try { tb.SuppressRegenerateTable(true); } catch { }
+                try
                 {
-                    if (tb.Rows.Count > 0 && tb.Columns.Count > 1)
+                    if (snap.TableStyleId.HasValue && !snap.TableStyleId.Value.IsNull && !snap.TableStyleId.Value.IsErased)
+                        tb.TableStyle = snap.TableStyleId.Value;
+                    if (snap.TableNumRows > 0 && snap.TableNumCols > 0)
                     {
-                        try { tb.UnmergeCells(CellRange.Create(tb, 0, 0, 0, tb.Columns.Count - 1)); } catch { }
-                    }
-                    tb.SetSize(snap.TableNumRows, snap.TableNumCols);
-                    if (snap.TableTitleMerged && snap.TableNumCols > 1)
-                    {
-                        try { tb.MergeCells(CellRange.Create(tb, 0, 0, 0, snap.TableNumCols - 1)); } catch { }
-                    }
-                    if (snap.TableRowHeights is not null)
-                    {
-                        for (int r = 0; r < Math.Min(snap.TableRowHeights.Count, tb.Rows.Count); r++)
-                            tb.Rows[r].Height = snap.TableRowHeights[r];
-                    }
-                    if (snap.TableColWidths is not null)
-                    {
-                        for (int c = 0; c < Math.Min(snap.TableColWidths.Count, tb.Columns.Count); c++)
-                            tb.Columns[c].Width = snap.TableColWidths[c];
-                    }
-                    if (snap.TableCells is not null)
-                    {
-                        for (int r = 0; r < Math.Min(snap.TableCells.Count, tb.Rows.Count); r++)
+                        if (tb.Rows.Count > 0 && tb.Columns.Count > 1)
                         {
-                            for (int c = 0; c < Math.Min(snap.TableCells[r].Count, tb.Columns.Count); c++)
+                            try { tb.UnmergeCells(CellRange.Create(tb, 0, 0, 0, tb.Columns.Count - 1)); } catch { }
+                        }
+                        if (tb.Rows.Count != snap.TableNumRows || tb.Columns.Count != snap.TableNumCols)
+                        {
+                            tb.SetSize(snap.TableNumRows, snap.TableNumCols);
+                        }
+                        if (snap.TableTitleMerged && snap.TableNumCols > 1)
+                        {
+                            try { tb.MergeCells(CellRange.Create(tb, 0, 0, 0, snap.TableNumCols - 1)); } catch { }
+                        }
+                        if (snap.TableColWidths is not null)
+                        {
+                            for (int c = 0; c < Math.Min(snap.TableColWidths.Count, tb.Columns.Count); c++)
+                                tb.Columns[c].Width = snap.TableColWidths[c];
+                        }
+                        if (snap.TableCells is not null)
+                        {
+                            for (int r = 0; r < Math.Min(snap.TableCells.Count, tb.Rows.Count); r++)
                             {
-                                if (r == 0 && c > 0 && snap.TableTitleMerged) continue;
-                                var cellSnap = snap.TableCells[r][c];
-                                tb.Cells[r, c].TextString = cellSnap.Text;
-                                if (cellSnap.TextHeight.HasValue && cellSnap.TextHeight.Value > 1e-4)
-                                    tb.Cells[r, c].TextHeight = cellSnap.TextHeight.Value;
-                                if (cellSnap.Alignment.HasValue)
-                                    tb.Cells[r, c].Alignment = cellSnap.Alignment.Value;
+                                for (int c = 0; c < Math.Min(snap.TableCells[r].Count, tb.Columns.Count); c++)
+                                {
+                                    if (r == 0 && c > 0 && snap.TableTitleMerged) continue;
+                                    var cellSnap = snap.TableCells[r][c];
+                                    tb.Cells[r, c].TextString = cellSnap.Text;
+                                    if (cellSnap.TextHeight.HasValue && cellSnap.TextHeight.Value > 1e-4)
+                                        tb.Cells[r, c].TextHeight = cellSnap.TextHeight.Value;
+                                    if (cellSnap.Alignment.HasValue)
+                                        tb.Cells[r, c].Alignment = cellSnap.Alignment.Value;
+                                }
                             }
                         }
+                        if (snap.TableRowHeights is not null)
+                        {
+                            for (int r = 0; r < Math.Min(snap.TableRowHeights.Count, tb.Rows.Count); r++)
+                                tb.Rows[r].Height = snap.TableRowHeights[r];
+                        }
                     }
+                    tb.Position = snap.TablePosition.Value;
                 }
-                tb.Position = snap.TablePosition.Value;
-                tb.GenerateLayout();
+                finally
+                {
+                    try { tb.SuppressRegenerateTable(false); } catch { }
+                }
+                RebuildTableGraphics(tb);
                 break;
             case BlockReference br when snap.EntityPosition.HasValue:
                 br.Position = snap.EntityPosition.Value;
