@@ -1,6 +1,6 @@
-# MCP_AutoCAD v0.2.4 — Tool API Reference
+# MCP_AutoCAD v0.3.0-alpha — Tool API Reference
 
-All 35 tools are exposed by `autocad-mcp-server` over MCP `stdio` with strongly typed `schemars` JSON Schemas and structured error payloads (`ErrorCode`, `message`, optional `handle` and `layer`).
+All 37 tools are exposed by `autocad-mcp-server` over MCP `stdio` with strongly typed `schemars` JSON Schemas and structured error payloads (`ErrorCode`, `message`, optional `handle` and `layer`).
 
 ---
 
@@ -192,6 +192,17 @@ Every direct mutation tool internally runs the full `Inspect -> Validate -> Plan
 
 ### 35. `capture_view`
 - Export a direct PNG visual verification image (`output_path` ending in `.png`, optional WCS `window`, optional `layout_name`, `width_px`, `height_px`) via native AutoCAD `.NET` `PlotEngine` (`PublishToWeb PNG.pc3`), read-only with zero command-line or LISP execution.
+
+---
+
+## E. Architectural Recognition & Native AutoCAD Tables (`v0.3.0-alpha`) (2)
+
+### 36. `create_tables`
+- Create 1..=25 genuine native AutoCAD `AcDbTable` entities (`position`, optional merged `title`, `headers`, `rows`, `row_height?`, `column_width?`, `column_widths?`, `text_height?`, `table_style?`, `layer?`, `color_index?`) via the validated transactional pipeline with `inspect_entities` verification and full `rollback_operations` support.
+
+### 37. `recognize_architectural_plan`
+- Read-only scoped architectural recognition & quantity takeoff engine (`window?`, `layers?`, `floor_label?`, `option_label?`, `blind_mode?`, `strip_block_names?`, `subdivide_open_plan_by_columns?`, `max_entities?`, `max_block_depth?`).
+- Detects walls, columns, doors/windows, fixtures/equipment (including anonymous blocks, nested blocks, and exploded polylines), room boundaries, Pass B blind nameless-room function inference (with explicit abstention `"chua_xac_dinh"` when evidence is insufficient), `needs_confirmation[]`, and `AcDbTable`-ready `autocad_tables[]` payloads without mutating the DWG.
 
 ---
 

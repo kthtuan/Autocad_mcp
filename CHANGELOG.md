@@ -3,6 +3,23 @@
 All notable changes to `MCP_AutoCAD` will be documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [0.3.0-alpha.1] - 2026-12-28
+
+### Added (Architectural Recognition, Blind Inference, Native `AcDbTable` & 6-Sheet Takeoff — 37 MCP Tools Total)
+- **Architectural Recognition Engine (`crates/recognition` + MCP tool `recognize_architectural_plan`):**
+  - Read-only scoped architectural recognition of cut walls, structural columns (anonymous blocks & closed rectangular polylines), doors/windows, fixtures/equipment (anonymous blocks, named blocks, exploded polylines, and blocks synthesized from `expanded_entities` when top-level `GeometricExtents` misses the scope window), and 2D room boundaries (50 mm flood-fill + optional open-plan structural column-bay subdivision explicitly flagged for architect confirmation).
+  - **Pass B Nameless-Room Blind Mode (`blind_mode: true`, optional `strip_block_names: true`):** Strips all `Text`, `MText`, `Leader`/`MLeader`, `Table` cells, `Dimension.text_override`, and `BlockReference.attributes` before recognition, reporting exact `BlindFilterStats` and abstaining honestly (`chua_xac_dinh`) whenever geometric/fixture evidence is insufficient.
+  - **Explicit Needs-Confirmation Register & Scope Guards:** Surfaces `needs_confirmation[]` for missing 2D parameters (wall heights, opening deductions, finish materials), open-plan virtual boundaries, `INSUNITS != millimeters`, and `data_truncated = true` partial reads.
+- **Native AutoCAD `AcDbTable` Tool (`create_tables`):**
+  - Transactional creation of genuine `Autodesk.AutoCAD.DatabaseServices.Table` entities (`position`, optional merged `title`, `headers`, `rows`, `row_height`, `column_width`/`column_widths`, `text_height`, existing `table_style`, `layer`, `color_index`) with `inspect_entities` round-trip verification and full `rollback_operations` support.
+- **Zero-Dependency 6-Sheet OOXML Excel + CSV + JSON Exporter (`scripts/export_takeoff_excel.py`):**
+  - Generates valid `.xlsx` workbooks with live Excel formulas (`SUM`, `SUMIF`, `IF(ISNUMBER(...))`) across `Phong`, `Cua`, `VatDung`, `Tuong_HoanThien`, `Can_XacNhan`, and `Nguon_QuyTac`, leaving missing 2D parameters blank and separating confirmed vs assumed quantities.
+
+### Fixed
+- **Vietnamese Unicode Preservation (`crates/geometry-core/src/vn_text.rs`):** Removed normal Latin-1 accented Vietnamese letters (`á, â, ã, ù`) from `looks_like_tcvn3` markers so valid UTF-8 strings (e.g. `"Mã phòng"`) are never misclassified and corrupted as TCVN3.
+- **C# `Table` Fingerprint Ordering (`bridges/autocad-dotnet/Handlers/WriteHandlers.cs`):** Ordered `case Table` before `case BlockReference` in `ComputeEntityFingerprint` (since `AcDbTable` inherits `AcDbBlockReference`).
+- **Live & Unseen Generalization Verification (`docs/TEST_REPORT_v0.3.0-alpha.md`):** 49/49 Rust tests + live AutoCAD 2026 verification across 3 real architectural DWG corpora (including honest unseen zero-shot failure reporting & post-diagnostic follow-up).
+
 ## [0.2.4] - 2026-12-27
 
 ### Fixed (Geometry Accuracy, Block Affine Conics, Disclosure & Aligned DBText Rollback)
