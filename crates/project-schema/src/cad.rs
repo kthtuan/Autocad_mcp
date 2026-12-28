@@ -710,6 +710,40 @@ pub struct EntityModification {
     pub set_vertices: Option<Vec<PolylineVertex>>,
 }
 
+/// Specification for creating a native AutoCAD `AcDbTable` entity.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct TableSpec {
+    /// Upper-left insertion point in WCS.
+    pub position: Point3D,
+    /// Optional merged title row text (row 0). When omitted, row 0 is the header row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Column header strings (1..=32 columns).
+    pub headers: Vec<String>,
+    /// Data rows; each row should have `<= headers.len()` cells.
+    #[serde(default)]
+    pub rows: Vec<Vec<String>>,
+    /// Uniform row height in drawing units (default 350.0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row_height: Option<f64>,
+    /// Uniform column width in drawing units (default 1800.0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub column_width: Option<f64>,
+    /// Optional per-column widths in drawing units (overrides `column_width` per column).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub column_widths: Option<Vec<f64>>,
+    /// Cell text height in drawing units (default 150.0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_height: Option<f64>,
+    /// Optional existing AutoCAD TableStyle name (defaults to active `CTABLESTYLE`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table_style: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_index: Option<i32>,
+}
+
 /// Typed, whitelisted CAD mutation operation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -724,6 +758,7 @@ pub enum CadOperation {
     CreateMTexts { mtexts: Vec<MTextSpec> },
     CreateHatches { hatches: Vec<HatchSpec> },
     CreateDimensions { dimensions: Vec<DimensionSpec> },
+    CreateTables { tables: Vec<TableSpec> },
     InsertBlocks { blocks: Vec<BlockInsertSpec> },
     ManageLayers { layers: Vec<LayerMutationSpec> },
     ModifyEntities { modifications: Vec<EntityModification> },

@@ -16,6 +16,7 @@ chrono.workspace = true
 geometry-core = { path = "../geometry-core" }
 planner = { path = "../planner" }
 project-schema = { path = "../project-schema" }
+recognition = { path = "../recognition" }
 rmcp.workspace = true
 schemars.workspace = true
 serde.workspace = true

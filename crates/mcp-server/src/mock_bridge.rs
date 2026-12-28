@@ -501,7 +501,7 @@ impl BridgeTransport for MockAutoCadBridge {
                     .map(|d| d.info.name.clone());
                 let out = RemoteStatusResult {
                     connected: true,
-                    bridge_version: "0.2.4-mock".into(),
+                    bridge_version: "0.3.0-alpha.1-mock".into(),
                     protocol_version: BRIDGE_PROTOCOL_VERSION,
                     autocad_version: "25.1-simulated".into(),
                     autocad_product: "AutoCAD Mock Simulator".into(),
@@ -1064,6 +1064,88 @@ impl BridgeTransport for MockAutoCadBridge {
                                         dim.point2,
                                         dim.dim_line_point,
                                     ]),
+                                    geometry: geom,
+                                    source_entity_handle: None,
+                                    parent_block_handle: None,
+                                    parent_block_name: None,
+                                    block_instance_path: vec![],
+                                    block_name_path: vec![],
+                                    block_depth: None,
+                                    metadata: BTreeMap::new(),
+                                };
+                                tx_drawing.entities.insert(handle.clone(), ent);
+                                created_handles.push(handle);
+                            }
+                        }
+                        CadOperation::CreateTables { tables } => {
+                            for tbl in tables {
+                                let layer = tx_drawing.ensure_layer(tbl.layer.as_deref().unwrap_or("0"))?;
+                                let handle = tx_drawing.alloc_handle();
+                                let mut cells: Vec<Vec<String>> = Vec::new();
+                                if let Some(title) = &tbl.title {
+                                    if !title.trim().is_empty() {
+                                        let mut title_row = vec![String::new(); tbl.headers.len()];
+                                        if !title_row.is_empty() {
+                                            title_row[0] = title.clone();
+                                        }
+                                        cells.push(title_row);
+                                    }
+                                }
+                                cells.push(tbl.headers.clone());
+                                for row in &tbl.rows {
+                                    let mut padded = vec![String::new(); tbl.headers.len()];
+                                    for (i, c) in row.iter().enumerate() {
+                                        if i < padded.len() {
+                                            padded[i] = c.clone();
+                                        }
+                                    }
+                                    cells.push(padded);
+                                }
+                                let n_rows = cells.len();
+                                let n_cols = tbl.headers.len();
+                                let rh = tbl.row_height.unwrap_or(350.0);
+                                let cw = tbl.column_width.unwrap_or(1800.0);
+                                let total_w: f64 = if let Some(cws) = &tbl.column_widths {
+                                    (0..n_cols)
+                                        .map(|i| cws.get(i).copied().unwrap_or(cw))
+                                        .sum()
+                                } else {
+                                    cw * n_cols as f64
+                                };
+                                let total_h = rh * n_rows as f64;
+                                let geom = EntityGeometry::Table {
+                                    position: tbl.position,
+                                    rows: n_rows,
+                                    columns: n_cols,
+                                    cells,
+                                };
+                                let ent = CadEntity {
+                                    handle: handle.clone(),
+                                    persistent_id: Some(format!(
+                                        "dwg:{}:{}",
+                                        tx_drawing.info.drawing_id, handle
+                                    )),
+                                    kts_object_id: None,
+                                    entity_type: EntityKind::Table,
+                                    layer,
+                                    color_index: tbl.color_index,
+                                    linetype: Some("ByLayer".into()),
+                                    lineweight: Some(-1),
+                                    space: DrawingSpace::ModelSpace,
+                                    is_from_xref: false,
+                                    is_on_locked_layer: false,
+                                    bounds: Some(project_schema::BoundingBox3D {
+                                        min: Point3D::new(
+                                            tbl.position.x,
+                                            tbl.position.y - total_h,
+                                            tbl.position.z,
+                                        ),
+                                        max: Point3D::new(
+                                            tbl.position.x + total_w,
+                                            tbl.position.y,
+                                            tbl.position.z,
+                                        ),
+                                    }),
                                     geometry: geom,
                                     source_entity_handle: None,
                                     parent_block_handle: None,

@@ -1,0 +1,279 @@
+use project_schema::{BoundingBox3D, CadUnit, Point3D};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// Input options controlling scoped architectural recognition and Pass A / Pass B blinding.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct RecognitionOptions {
+    #[serde(default)]
+    pub source_drawing_name: String,
+    #[serde(default)]
+    pub floor_label: String,
+    #[serde(default)]
+    pub option_label: String,
+    #[serde(default = "default_mm")]
+    pub units: CadUnit,
+    #[serde(default)]
+    pub scope_window: Option<BoundingBox3D>,
+    /// Pass B mode: strips ALL text, MText, MLeader, Table text, and BlockReference attributes before recognition.
+    #[serde(default)]
+    pub blind_mode: bool,
+    /// Strict stress test: also anonymizes all block names in addition to stripping all text/attributes.
+    #[serde(default)]
+    pub strip_block_names: bool,
+    /// When true (default), subdivides large continuous open-plan interiors along structural column bays
+    /// and flags those virtual boundaries for architect confirmation.
+    #[serde(default = "default_true")]
+    pub subdivide_open_plan_by_columns: bool,
+}
+
+fn default_mm() -> CadUnit {
+    CadUnit::Millimeters
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for RecognitionOptions {
+    fn default() -> Self {
+        Self {
+            source_drawing_name: String::new(),
+            floor_label: String::new(),
+            option_label: String::new(),
+            units: CadUnit::Millimeters,
+            scope_window: None,
+            blind_mode: false,
+            strip_block_names: false,
+            subdivide_open_plan_by_columns: true,
+        }
+    }
+}
+
+/// Traceable provenance link back to the source DWG entity and nested block/Xref path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProvenanceRef {
+    pub handle: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_entity_handle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub block_instance_path: Vec<String>,
+    pub layer: String,
+    #[serde(default)]
+    pub is_from_xref: bool,
+}
+
+/// Statistics proving what text/attribute inputs were stripped in Pass B (`blind_mode = true`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct BlindFilterStats {
+    pub blind_mode_active: bool,
+    pub block_names_stripped: bool,
+    pub stripped_text_entities: usize,
+    pub stripped_block_attributes: usize,
+    pub stripped_leader_texts: usize,
+    pub stripped_table_cells: usize,
+}
+
+/// Recognized structural column (e.g. 200x200 RC column, including anonymous blocks).
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct RecognizedColumn {
+    pub column_id: String,
+    pub center: Point3D,
+    pub bounds: BoundingBox3D,
+    pub width_mm: f64,
+    pub depth_mm: f64,
+    pub area_m2: f64,
+    pub evidence: Vec<String>,
+    pub provenance: ProvenanceRef,
+    /// Model confidence in [0.0, 1.0] (distinct from measured accuracy against ground truth).
+    pub confidence: f64,
+}
+
+/// Recognized cut wall segment (height and volume intentionally left None unless present in source).
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct RecognizedWall {
+    pub wall_id: String,
+    pub bounds: BoundingBox3D,
+    pub length_mm: f64,
+    pub thickness_mm: f64,
+    pub footprint_area_m2: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_m3: Option<f64>,
+    pub evidence: Vec<String>,
+    pub provenance: ProvenanceRef,
+    pub confidence: f64,
+    #[serde(default)]
+    pub uncertainties: Vec<String>,
+}
+
+/// Opening classification for doors and windows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum OpeningKind {
+    SingleSwingDoor,
+    DoubleSwingDoor,
+    SlidingOrFoldingDoor,
+    Window,
+    UnclassifiedOpening,
+}
+
+/// Recognized door or window opening with width, source block/attributes, and adjacent rooms.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct RecognizedOpening {
+    pub opening_id: String,
+    pub opening_kind: OpeningKind,
+    pub center: Point3D,
+    pub bounds: BoundingBox3D,
+    pub width_mm: f64,
+    pub depth_mm: f64,
+    #[serde(default)]
+    pub adjacent_space_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_name: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub attributes: BTreeMap<String, String>,
+    pub evidence: Vec<String>,
+    pub provenance: ProvenanceRef,
+    pub confidence: f64,
+    #[serde(default)]
+    pub uncertainties: Vec<String>,
+}
+
+/// Architectural fixture / furniture / circulation equipment category.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FixtureCategory {
+    Staircase,
+    Elevator,
+    Toilet,
+    Lavabo,
+    SanitarySet,
+    ShowerOrBathtub,
+    Cooktop,
+    KitchenSink,
+    KitchenCounter,
+    Refrigerator,
+    SofaSet,
+    DiningSet,
+    Bed,
+    WardrobeOrCabinet,
+    TvUnit,
+    DeskOrStudy,
+    WashingMachine,
+    GreeneryOrCourt,
+    UnclassifiedFixture,
+}
+
+/// Recognized fixture, furniture, or vertical circulation element.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct RecognizedFixture {
+    pub fixture_id: String,
+    pub category: FixtureCategory,
+    pub label: String,
+    pub center: Point3D,
+    pub bounds: BoundingBox3D,
+    pub width_mm: f64,
+    pub depth_mm: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space_id: Option<String>,
+    /// Explicitly records whether recognition relied purely on geometry or also block/layer hints.
+    pub detection_basis: String,
+    pub evidence: Vec<String>,
+    pub provenance: ProvenanceRef,
+    pub confidence: f64,
+    pub needs_confirmation: bool,
+}
+
+/// Whether a space boundary is enclosed by physical walls/doors or subdivided across an open-plan bay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SpaceBoundaryKind {
+    WallEnclosed,
+    OpenPlanBaySubdivision,
+}
+
+/// Recognized architectural space / room with traceable boundary, evidence, confidence, and uncertainties.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct RecognizedSpace {
+    pub space_id: String,
+    pub floor_label: String,
+    pub option_label: String,
+    pub boundary_polygon: Vec<Point3D>,
+    pub bounds: BoundingBox3D,
+    pub boundary_kind: SpaceBoundaryKind,
+    pub area_m2: f64,
+    pub perimeter_m: f64,
+    pub measurement_rule: String,
+    /// Existing room label read from drawing text/attributes (always `None` in Pass B blind mode!).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub existing_name: Option<String>,
+    /// Human-readable proposed architectural function (or `"Chưa xác định"` when evidence is insufficient).
+    pub proposed_function: String,
+    /// Canonical machine-readable function code (`phong_khach`, `bep_an`, `wc`, `phong_ngu`, `san_truoc`, `san_sau`, `sanh_thang`, `chua_xac_dinh`, ...).
+    pub proposed_function_code: String,
+    pub evidence: Vec<String>,
+    pub source_handles: Vec<String>,
+    pub source_refs: Vec<ProvenanceRef>,
+    #[serde(default)]
+    pub contained_fixture_ids: Vec<String>,
+    #[serde(default)]
+    pub adjacent_opening_ids: Vec<String>,
+    #[serde(default)]
+    pub adjacent_space_ids: Vec<String>,
+    /// Model confidence in [0.0, 1.0] — explicitly distinct from verified ground-truth accuracy.
+    pub confidence: f64,
+    #[serde(default)]
+    pub uncertainties: Vec<String>,
+    pub needs_confirmation: bool,
+    pub confirmation_status: String,
+}
+
+/// Explicit item requiring architect review before using in formal BOQ/takeoff.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct NeedsConfirmationItem {
+    pub item_id: String,
+    pub category: String,
+    pub severity: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_id: Option<String>,
+    pub message: String,
+    #[serde(default)]
+    pub source_handles: Vec<String>,
+}
+
+/// Ready-to-insert table payload compatible with native AutoCAD `create_tables` (`AcDbTable`).
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct TakeoffTablePayload {
+    pub title: String,
+    pub headers: Vec<String>,
+    pub rows: Vec<Vec<String>>,
+}
+
+/// Complete structured output of `recognize_architectural_plan`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct RecognitionReport {
+    pub source_drawing_name: String,
+    pub floor_label: String,
+    pub option_label: String,
+    pub units: CadUnit,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_window: Option<BoundingBox3D>,
+    pub blind_stats: BlindFilterStats,
+    pub input_top_entity_count: usize,
+    pub input_expanded_entity_count: usize,
+    pub data_truncated: bool,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    pub columns: Vec<RecognizedColumn>,
+    pub walls: Vec<RecognizedWall>,
+    pub openings: Vec<RecognizedOpening>,
+    pub fixtures: Vec<RecognizedFixture>,
+    pub spaces: Vec<RecognizedSpace>,
+    pub needs_confirmation: Vec<NeedsConfirmationItem>,
+    pub autocad_tables: Vec<TakeoffTablePayload>,
+}

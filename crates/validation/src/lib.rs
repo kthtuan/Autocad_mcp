@@ -6,7 +6,7 @@ use project_schema::{
     ArcSpec, BlockInsertSpec, CadEntity, CadOperation, CircleSpec, DimensionSpec,
     EntityModification, ErrorCode, HatchSpec, LayerInfo, LayerMutationAction, LayerMutationSpec,
     LineSpec, MTextSpec, PermissionMode, Point3D, PolylineSpec, SplineSpec, StructuredError,
-    TextSpec,
+    TableSpec, TextSpec,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -154,6 +154,14 @@ pub fn assess_operation_risk(
                 total_affected += dimensions.len();
                 for d in dimensions {
                     if let Some(layer) = &d.layer {
+                        layers.insert(layer.to_lowercase());
+                    }
+                }
+            }
+            CadOperation::CreateTables { tables } => {
+                total_affected += tables.len();
+                for t in tables {
+                    if let Some(layer) = &t.layer {
                         layers.insert(layer.to_lowercase());
                     }
                 }
@@ -957,6 +965,107 @@ fn validate_dimension(
     validate_color_index(d.color_index, op_idx, diags);
 }
 
+fn validate_table(
+    t: &TableSpec,
+    op_idx: usize,
+    policy: &ValidationPolicy,
+    ctx: Option<&LiveValidationContext>,
+    diags: &mut Vec<ValidationDiagnostic>,
+) {
+    validate_point(t.position, "table.position", op_idx, policy, diags);
+    if t.headers.is_empty() || t.headers.len() > 32 {
+        diags.push(ValidationDiagnostic {
+            severity: DiagnosticSeverity::Error,
+            code: ErrorCode::InvalidParameters,
+            operation_index: op_idx,
+            message: format!(
+                "table.headers must have 1..=32 columns (got {}).",
+                t.headers.len()
+            ),
+            handle: None,
+            layer: t.layer.clone(),
+        });
+    }
+    if t.rows.len() > 500 {
+        diags.push(ValidationDiagnostic {
+            severity: DiagnosticSeverity::Error,
+            code: ErrorCode::InvalidParameters,
+            operation_index: op_idx,
+            message: format!("table.rows exceeds limit of 500 rows (got {}).", t.rows.len()),
+            handle: None,
+            layer: t.layer.clone(),
+        });
+    }
+    for (r_idx, row) in t.rows.iter().enumerate() {
+        if row.len() > t.headers.len() {
+            diags.push(ValidationDiagnostic {
+                severity: DiagnosticSeverity::Error,
+                code: ErrorCode::InvalidParameters,
+                operation_index: op_idx,
+                message: format!(
+                    "table.rows[{r_idx}] has {} cells which exceeds header column count ({}).",
+                    row.len(),
+                    t.headers.len()
+                ),
+                handle: None,
+                layer: t.layer.clone(),
+            });
+        }
+    }
+    if let Some(rh) = t.row_height {
+        if !rh.is_finite() || rh <= 1e-4 {
+            diags.push(ValidationDiagnostic {
+                severity: DiagnosticSeverity::Error,
+                code: ErrorCode::InvalidGeometry,
+                operation_index: op_idx,
+                message: format!("table.row_height ({rh}) must be finite and > 0.0001."),
+                handle: None,
+                layer: t.layer.clone(),
+            });
+        }
+    }
+    if let Some(cw) = t.column_width {
+        if !cw.is_finite() || cw <= 1e-4 {
+            diags.push(ValidationDiagnostic {
+                severity: DiagnosticSeverity::Error,
+                code: ErrorCode::InvalidGeometry,
+                operation_index: op_idx,
+                message: format!("table.column_width ({cw}) must be finite and > 0.0001."),
+                handle: None,
+                layer: t.layer.clone(),
+            });
+        }
+    }
+    if let Some(cws) = &t.column_widths {
+        for (i, &w) in cws.iter().enumerate() {
+            if !w.is_finite() || w <= 1e-4 {
+                diags.push(ValidationDiagnostic {
+                    severity: DiagnosticSeverity::Error,
+                    code: ErrorCode::InvalidGeometry,
+                    operation_index: op_idx,
+                    message: format!("table.column_widths[{i}] ({w}) must be finite and > 0.0001."),
+                    handle: None,
+                    layer: t.layer.clone(),
+                });
+            }
+        }
+    }
+    if let Some(th) = t.text_height {
+        if !th.is_finite() || th <= 1e-4 {
+            diags.push(ValidationDiagnostic {
+                severity: DiagnosticSeverity::Error,
+                code: ErrorCode::InvalidGeometry,
+                operation_index: op_idx,
+                message: format!("table.text_height ({th}) must be finite and > 0.0001."),
+                handle: None,
+                layer: t.layer.clone(),
+            });
+        }
+    }
+    validate_layer_name(t.layer.as_deref(), op_idx, ctx, diags);
+    validate_color_index(t.color_index, op_idx, diags);
+}
+
 fn validate_block_insert(
     b: &BlockInsertSpec,
     op_idx: usize,
@@ -1449,6 +1558,24 @@ pub fn validate_operations(
                 }
                 for d in dimensions {
                     validate_dimension(d, op_idx, policy, ctx, &mut diags);
+                }
+            }
+            CadOperation::CreateTables { tables } => {
+                if tables.is_empty() || tables.len() > 25 {
+                    diags.push(ValidationDiagnostic {
+                        severity: DiagnosticSeverity::Error,
+                        code: ErrorCode::InvalidParameters,
+                        operation_index: op_idx,
+                        message: format!(
+                            "create_tables requires 1..=25 tables per operation (got {}).",
+                            tables.len()
+                        ),
+                        handle: None,
+                        layer: None,
+                    });
+                }
+                for t in tables {
+                    validate_table(t, op_idx, policy, ctx, &mut diags);
                 }
             }
             CadOperation::InsertBlocks { blocks } => {

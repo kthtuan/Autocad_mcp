@@ -170,8 +170,12 @@ fn looks_like_tcvn3(s: &str) -> bool {
     if s.chars().any(|c| ('\u{0102}'..='\u{1EFF}').contains(&c)) {
         return false;
     }
-    // Common TCVN3 codepoints in Latin-1 extended range used for Vietnamese vowels/đ
-    let tcvn_markers = ['®', '§', 'µ', '¸', '¶', '·', '¹', '¨', '»', '¾', '¼', '½', 'Æ', '©', 'Ç', 'Ê', 'È', 'É', 'Ë', 'ß', 'ã', 'á', 'â', 'ä', '­', 'ø', 'ù', 'û', 'ü', 'þ'];
+    // TCVN3-exclusive punctuation/symbol codepoints in Latin-1 that NEVER appear in normal Unicode Vietnamese words.
+    // (Do NOT include real Latin-1 Vietnamese letters like á, â, ã, ò, ó, ù, ú, é, ê, ì, í!)
+    let tcvn_markers = [
+        '®', '§', 'µ', '¸', '¶', '·', '¹', '¨', '»', '¾', '¼', '½', 'Æ', '©', 'ª', '«', '¬',
+        '¡', '¢', '£', '¤', '¥', '¦', 'ß', 'Þ', 'þ', '÷', '×', 'ø',
+    ];
     s.chars().any(|c| tcvn_markers.contains(&c))
 }
 

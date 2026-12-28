@@ -3,7 +3,8 @@
 use crate::service::{
     AnalyzeGeometryQualityResult, AutoCadMcpService, DetectDrawingClustersResult,
     DirectMutationOutcome, GeometryOperationRequest, GeometryOperationResult,
-    MeasureGeometryResult, SpatialAccuracyMode, SpatialQueryResult,
+    MeasureGeometryResult, RecognizeArchitecturalPlanResult, SpatialAccuracyMode,
+    SpatialQueryResult,
 };
 use planner::{ExecutionReport, OperationPlan};
 use project_schema::{
@@ -12,7 +13,7 @@ use project_schema::{
     EntityQueryFilter, HatchSpec, InspectBlockDefinitionResult, InspectEntitiesResult,
     LayerMutationSpec, LayersResult, LineSpec, ListLayoutsResult, MTextSpec, OpenDrawingsResult,
     Point3D, PolylineSpec, QueryEntitiesResult, RemoteStatusResult, RollbackResult,
-    SaveDrawingResult, SelectionResult, SplineSpec, StructuredError, TextSpec,
+    SaveDrawingResult, SelectionResult, SplineSpec, StructuredError, TableSpec, TextSpec,
 };
 use rmcp::{
     handler::server::{
@@ -402,6 +403,53 @@ fn default_capture_width() -> u32 {
 }
 fn default_capture_height() -> u32 {
     1200
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct CreateTablesArgs {
+    #[serde(default)]
+    pub drawing_token: Option<String>,
+    /// 1..=25 native AutoCAD `AcDbTable` specifications.
+    pub tables: Vec<TableSpec>,
+    #[serde(default)]
+    pub dry_run: bool,
+    #[serde(default)]
+    pub confirm_high_risk: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct RecognizeArchitecturalPlanArgs {
+    /// Scoped 2D WCS bounding window of the target floor plan / option (strongly recommended on multi-plan drawings).
+    #[serde(default)]
+    pub window: Option<BoundingBox3D>,
+    /// Optional layer filter restricting recognition scope.
+    #[serde(default)]
+    pub layers: Option<Vec<String>>,
+    /// Human-readable floor label attached to every output row for provenance (e.g. `"Tầng 1"`).
+    #[serde(default)]
+    pub floor_label: Option<String>,
+    /// Human-readable design option label attached to output rows (e.g. `"Phương án 1"`).
+    #[serde(default)]
+    pub option_label: Option<String>,
+    /// Pass B blind test mode: strips ALL text, MText, MLeader, Table cells, and BlockReference attributes before recognition.
+    #[serde(default)]
+    pub blind_mode: bool,
+    /// Strict stress test: also anonymizes block names in addition to stripping all text and attributes.
+    #[serde(default)]
+    pub strip_block_names: bool,
+    /// When true (default), subdivides continuous open-plan interiors along paired structural columns and flags those virtual edges for confirmation.
+    #[serde(default = "default_true")]
+    pub subdivide_open_plan_by_columns: bool,
+    /// Safety cap on entities read per pass (default 20000).
+    #[serde(default = "default_recognition_max_entities")]
+    pub max_entities: usize,
+    /// Maximum nested block expansion depth (1..=5, default 3).
+    #[serde(default)]
+    pub max_block_depth: Option<u8>,
+}
+
+fn default_recognition_max_entities() -> usize {
+    20_000
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1048,6 +1096,51 @@ impl AutoCadMcpServer {
                 args.layout_name,
                 args.width_px,
                 args.height_px,
+            )
+            .await
+            .map(Json)
+            .map_err(to_mcp_error)
+    }
+
+    #[tool(
+        name = "create_tables",
+        description = "Create 1..=25 native AutoCAD AcDbTable entities (title, headers, rows, widths, heights, TableStyle, layer) via the validated transactional pipeline with rollback support."
+    )]
+    async fn create_tables(
+        &self,
+        Parameters(args): Parameters<CreateTablesArgs>,
+    ) -> Result<Json<DirectMutationOutcome>, ErrorData> {
+        self.service
+            .create_tables(
+                args.drawing_token,
+                args.tables,
+                args.dry_run,
+                args.confirm_high_risk,
+            )
+            .await
+            .map(Json)
+            .map_err(to_mcp_error)
+    }
+
+    #[tool(
+        name = "recognize_architectural_plan",
+        description = "Read-only scoped architectural recognition & quantity takeoff engine: detects walls, columns, doors/windows, fixtures (including anonymous blocks & exploded polylines), room boundaries, Pass B blind nameless-room inference, explicit needs-confirmation items, and AcDbTable-ready payloads without mutating the DWG."
+    )]
+    async fn recognize_architectural_plan(
+        &self,
+        Parameters(args): Parameters<RecognizeArchitecturalPlanArgs>,
+    ) -> Result<Json<RecognizeArchitecturalPlanResult>, ErrorData> {
+        self.service
+            .recognize_architectural_plan(
+                args.window,
+                args.layers,
+                args.floor_label,
+                args.option_label,
+                args.blind_mode,
+                args.strip_block_names,
+                args.subdivide_open_plan_by_columns,
+                args.max_entities,
+                args.max_block_depth,
             )
             .await
             .map(Json)

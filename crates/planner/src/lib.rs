@@ -59,6 +59,8 @@ pub struct PlanPreview {
     #[serde(default)]
     pub dimensions_to_create: usize,
     #[serde(default)]
+    pub tables_to_create: usize,
+    #[serde(default)]
     pub blocks_to_insert: usize,
     #[serde(default)]
     pub layers_to_manage: usize,
@@ -186,6 +188,7 @@ pub fn build_preview(operations: &[CadOperation]) -> PlanPreview {
     let mut mtexts_to_create = 0usize;
     let mut hatches_to_create = 0usize;
     let mut dimensions_to_create = 0usize;
+    let mut tables_to_create = 0usize;
     let mut blocks_to_insert = 0usize;
     let mut layers_to_manage = 0usize;
     let mut entities_to_modify = 0usize;
@@ -266,6 +269,14 @@ pub fn build_preview(operations: &[CadOperation]) -> PlanPreview {
                     }
                 }
             }
+            CadOperation::CreateTables { tables } => {
+                tables_to_create += tables.len();
+                for t in tables {
+                    if let Some(layer) = &t.layer {
+                        layer_set.insert(layer.clone());
+                    }
+                }
+            }
             CadOperation::InsertBlocks { blocks } => {
                 blocks_to_insert += blocks.len();
                 for b in blocks {
@@ -300,7 +311,7 @@ pub fn build_preview(operations: &[CadOperation]) -> PlanPreview {
     let destructive = entities_to_delete > 0;
 
     let summary = format!(
-        "Create {} line(s), {} polyline(s), {} circle(s), {} arc(s), {} spline(s), {} text(s), {} mtext(s), {} hatch(es), {} dimension(s), insert {} block(s); manage {} layer(s); modify {} entity(ies); delete {} entity(ies).",
+        "Create {} line(s), {} polyline(s), {} circle(s), {} arc(s), {} spline(s), {} text(s), {} mtext(s), {} hatch(es), {} dimension(s), {} table(s), insert {} block(s); manage {} layer(s); modify {} entity(ies); delete {} entity(ies).",
         lines_to_create,
         polylines_to_create,
         circles_to_create,
@@ -310,6 +321,7 @@ pub fn build_preview(operations: &[CadOperation]) -> PlanPreview {
         mtexts_to_create,
         hatches_to_create,
         dimensions_to_create,
+        tables_to_create,
         blocks_to_insert,
         layers_to_manage,
         entities_to_modify,
@@ -326,6 +338,7 @@ pub fn build_preview(operations: &[CadOperation]) -> PlanPreview {
         mtexts_to_create,
         hatches_to_create,
         dimensions_to_create,
+        tables_to_create,
         blocks_to_insert,
         layers_to_manage,
         entities_to_modify,

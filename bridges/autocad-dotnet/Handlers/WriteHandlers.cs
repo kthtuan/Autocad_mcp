@@ -106,6 +106,9 @@ public static class WriteHandlers
                     case "create_dimensions":
                         HandleCreateDimensions(db, tr, ms, opElem, createdHandles, postFingerprints, ctx);
                         break;
+                    case "create_tables":
+                        HandleCreateTables(db, tr, ms, opElem, createdHandles, postFingerprints, ctx);
+                        break;
                     case "insert_blocks":
                         HandleInsertBlocks(db, tr, ms, opElem, createdHandles, postFingerprints, ctx);
                         break;
@@ -408,6 +411,10 @@ public static class WriteHandlers
             case Dimension dim:
                 sb.Append("|dim=").Append(dim.DimensionText)
                   .Append("|m=").Append(dim.Measurement.ToString("R", ci));
+                break;
+            case Table tb:
+                sb.Append("|tbl=").Append(tb.Rows.Count.ToString(ci)).Append('x').Append(tb.Columns.Count.ToString(ci))
+                  .Append("|p=").Append(tb.Position.X.ToString("R", ci)).Append(',').Append(tb.Position.Y.ToString("R", ci));
                 break;
             case BlockReference br:
                 sb.Append("|blk=").Append(br.Name)
@@ -985,6 +992,162 @@ public static class WriteHandlers
             var h = br.Handle.ToString();
             createdHandles.Add(h);
             postFingerprints[h] = ComputeEntityFingerprint(br);
+        }
+    }
+
+    private static void HandleCreateTables(
+        Database db,
+        Transaction tr,
+        BlockTableRecord ms,
+        JsonElement opElem,
+        List<string> createdHandles,
+        Dictionary<string, string> postFingerprints,
+        RequestExecutionContext ctx)
+    {
+        if (!opElem.TryGetProperty("tables", out var arr) || arr.ValueKind != JsonValueKind.Array)
+            throw new BridgeException("INVALID_PARAMETERS", "create_tables missing 'tables' array.");
+
+        var tsDict = (DBDictionary)tr.GetObject(db.TableStyleDictionaryId, OpenMode.ForRead);
+
+        foreach (var item in arr.EnumerateArray())
+        {
+            ctx.ThrowIfCancelledOrExpired();
+            var pos = ReadPoint(item, "position");
+            var title = ReadOptionalString(item, "title");
+            var headers = new List<string>();
+            if (item.TryGetProperty("headers", out var hdrArr) && hdrArr.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var hElem in hdrArr.EnumerateArray())
+                {
+                    headers.Add(hElem.ValueKind == JsonValueKind.String ? (hElem.GetString() ?? string.Empty) : hElem.ToString());
+                }
+            }
+            if (headers.Count == 0 || headers.Count > 32)
+                throw new BridgeException("INVALID_PARAMETERS", "create_tables requires 1..=32 column headers.");
+
+            var rows = new List<List<string>>();
+            if (item.TryGetProperty("rows", out var rowsArr) && rowsArr.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var rowElem in rowsArr.EnumerateArray())
+                {
+                    var rowCells = new List<string>();
+                    if (rowElem.ValueKind == JsonValueKind.Array)
+                    {
+                        foreach (var cellElem in rowElem.EnumerateArray())
+                        {
+                            rowCells.Add(cellElem.ValueKind == JsonValueKind.String ? (cellElem.GetString() ?? string.Empty) : cellElem.ToString());
+                        }
+                    }
+                    rows.Add(rowCells);
+                }
+            }
+
+            double rowHeight = item.TryGetProperty("row_height", out var rhP) && rhP.ValueKind == JsonValueKind.Number
+                ? rhP.GetDouble() : 350.0;
+            double colWidth = item.TryGetProperty("column_width", out var cwP) && cwP.ValueKind == JsonValueKind.Number
+                ? cwP.GetDouble() : 1800.0;
+            double textHeight = item.TryGetProperty("text_height", out var thP) && thP.ValueKind == JsonValueKind.Number
+                ? thP.GetDouble() : 150.0;
+
+            var colWidths = new List<double>();
+            if (item.TryGetProperty("column_widths", out var cwsArr) && cwsArr.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var wElem in cwsArr.EnumerateArray())
+                {
+                    if (wElem.ValueKind == JsonValueKind.Number) colWidths.Add(wElem.GetDouble());
+                }
+            }
+
+            bool hasTitle = !string.IsNullOrWhiteSpace(title);
+            int totalRows = (hasTitle ? 1 : 0) + 1 + rows.Count;
+            int totalCols = headers.Count;
+
+            var table = new Table();
+            table.SetDatabaseDefaults(db);
+
+            var requestedStyle = ReadOptionalString(item, "table_style");
+            if (!string.IsNullOrWhiteSpace(requestedStyle))
+            {
+                ObjectId styleId = ObjectId.Null;
+                foreach (DBDictionaryEntry entry in tsDict)
+                {
+                    if (string.Equals(entry.Key, requestedStyle.Trim(), StringComparison.OrdinalIgnoreCase))
+                    {
+                        styleId = entry.Value;
+                        break;
+                    }
+                }
+                if (styleId.IsNull)
+                    throw new BridgeException("INVALID_PARAMETERS", $"TableStyle '{requestedStyle}' was not found in the active drawing.");
+                table.TableStyle = styleId;
+            }
+            else
+            {
+                table.TableStyle = db.Tablestyle;
+            }
+
+            table.SetSize(totalRows, totalCols);
+            table.Position = pos;
+            table.SetRowHeight(rowHeight);
+            table.SetColumnWidth(colWidth);
+
+            for (int c = 0; c < totalCols; c++)
+            {
+                if (c < colWidths.Count && colWidths[c] > 1e-4)
+                {
+                    table.Columns[c].Width = colWidths[c];
+                }
+            }
+
+            int rowOffset = 0;
+            if (hasTitle)
+            {
+                if (totalCols > 1)
+                {
+                    table.MergeCells(CellRange.Create(table, 0, 0, 0, totalCols - 1));
+                }
+                table.Cells[0, 0].TextString = title!;
+                table.Cells[0, 0].TextHeight = textHeight * 1.25;
+                table.Cells[0, 0].Alignment = CellAlignment.MiddleCenter;
+                table.Rows[0].Height = rowHeight * 1.35;
+                rowOffset = 1;
+            }
+
+            // Header row
+            for (int c = 0; c < totalCols; c++)
+            {
+                table.Cells[rowOffset, c].TextString = headers[c];
+                table.Cells[rowOffset, c].TextHeight = textHeight;
+                table.Cells[rowOffset, c].Alignment = CellAlignment.MiddleCenter;
+            }
+            table.Rows[rowOffset].Height = rowHeight * 1.15;
+
+            // Data rows
+            for (int r = 0; r < rows.Count; r++)
+            {
+                int targetRow = rowOffset + 1 + r;
+                var rowData = rows[r];
+                for (int c = 0; c < totalCols; c++)
+                {
+                    string val = c < rowData.Count ? rowData[c] : string.Empty;
+                    table.Cells[targetRow, c].TextString = val;
+                    table.Cells[targetRow, c].TextHeight = textHeight;
+                    table.Cells[targetRow, c].Alignment = CellAlignment.MiddleLeft;
+                }
+                table.Rows[targetRow].Height = rowHeight;
+            }
+
+            var layer = EnsureWritableLayer(db, tr, ReadOptionalString(item, "layer"));
+            if (layer is not null) table.Layer = layer;
+            if (ReadOptionalInt(item, "color_index") is { } aci) table.ColorIndex = aci;
+
+            table.GenerateLayout();
+            ms.AppendEntity(table);
+            tr.AddNewlyCreatedDBObject(table, true);
+
+            var h = table.Handle.ToString();
+            createdHandles.Add(h);
+            postFingerprints[h] = ComputeEntityFingerprint(table);
         }
     }
 

@@ -23,8 +23,9 @@ use project_schema::{
     InspectEntitiesResult, LayerMutationSpec, LayersResult, LineSpec, ListLayoutsResult, MTextSpec,
     OpenDrawingsResult, PermissionMode, Point3D, PolylineSpec, QueryEntitiesResult,
     RemoteStatusResult, RollbackParams, RollbackResult, SaveDrawingResult, SelectionResult,
-    SplineSpec, StageTimings, StructuredError, TextSpec, BRIDGE_PROTOCOL_VERSION,
+    SplineSpec, StageTimings, StructuredError, TableSpec, TextSpec, BRIDGE_PROTOCOL_VERSION,
 };
+use recognition::{recognize_plan, RecognitionOptions, RecognitionReport};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use spatial_index::{SpatialEntry, SpatialIndex};
@@ -1940,6 +1941,112 @@ impl AutoCadMcpService {
         res.timings = Some(timings);
         Ok(res)
     }
+
+    // -------------------------------------------------------------------------
+    // 36..37 v0.3.0-alpha.1 Architectural Recognition & Native AutoCAD Tables
+    // -------------------------------------------------------------------------
+
+    pub async fn create_tables(
+        &self,
+        drawing_token: Option<String>,
+        tables: Vec<TableSpec>,
+        dry_run: bool,
+        confirm_high_risk: bool,
+    ) -> Result<DirectMutationOutcome, StructuredError> {
+        self.run_direct_mutation(
+            drawing_token,
+            "Direct create_tables",
+            CadOperation::CreateTables { tables },
+            dry_run,
+            confirm_high_risk,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn recognize_architectural_plan(
+        &self,
+        window: Option<BoundingBox3D>,
+        layers: Option<Vec<String>>,
+        floor_label: Option<String>,
+        option_label: Option<String>,
+        blind_mode: bool,
+        strip_block_names: bool,
+        subdivide_open_plan_by_columns: bool,
+        max_entities: usize,
+        max_block_depth: Option<u8>,
+    ) -> Result<RecognizeArchitecturalPlanResult, StructuredError> {
+        let info = self.drawing_info().await?;
+        let top = self
+            .fetch_entities_for_analysis(layers.clone(), window, max_entities, false, None)
+            .await?;
+        let expanded = self
+            .fetch_entities_for_analysis(
+                layers,
+                window,
+                max_entities,
+                true,
+                Some(max_block_depth.unwrap_or(3).clamp(1, 5)),
+            )
+            .await?;
+
+        let mut warnings = top.warnings;
+        for w in expanded.warnings {
+            if !warnings.contains(&w) {
+                warnings.push(w);
+            }
+        }
+        let data_truncated = top.data_truncated || expanded.data_truncated;
+
+        let opts = RecognitionOptions {
+            source_drawing_name: info.name.clone(),
+            floor_label: floor_label.unwrap_or_default(),
+            option_label: option_label.unwrap_or_default(),
+            units: info.units,
+            scope_window: window,
+            blind_mode,
+            strip_block_names,
+            subdivide_open_plan_by_columns,
+        };
+
+        let t0 = Instant::now();
+        let report = recognize_plan(
+            &top.entities,
+            &expanded.entities,
+            &opts,
+            data_truncated,
+            warnings,
+        );
+        let analysis_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        Ok(RecognizeArchitecturalPlanResult {
+            drawing_token: info.drawing_token,
+            source_drawing_name: info.name,
+            units: info.units,
+            ucs_is_wcs: info.ucs.kind == project_schema::CoordinateSystemKind::Wcs,
+            top_entities_scanned: top.entities.len(),
+            expanded_entities_scanned: expanded.entities.len(),
+            total_available_top_entities: top.total_available_entities,
+            total_available_expanded_entities: expanded.total_available_entities,
+            analysis_ms,
+            report,
+        })
+    }
+}
+
+/// Result of `recognize_architectural_plan`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct RecognizeArchitecturalPlanResult {
+    pub drawing_token: String,
+    pub source_drawing_name: String,
+    pub units: project_schema::CadUnit,
+    pub ucs_is_wcs: bool,
+    pub top_entities_scanned: usize,
+    pub expanded_entities_scanned: usize,
+    pub total_available_top_entities: usize,
+    pub total_available_expanded_entities: usize,
+    pub analysis_ms: f64,
+    pub report: RecognitionReport,
 }
 
 /// Result of `detect_drawing_clusters`.

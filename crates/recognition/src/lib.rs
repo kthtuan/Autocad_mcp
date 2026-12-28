@@ -1,0 +1,413 @@
+//! Architectural Intelligence & Quantity Takeoff Engine (`v0.3.0-alpha.1`).
+//!
+//! Geometry-first recognition of walls, columns, doors/windows, fixtures/furniture,
+//! room boundaries, Pass B blind nameless-room inference, explicit needs-confirmation
+//! registers, and structured AutoCAD `AcDbTable` / Excel takeoff datasets.
+
+pub mod blind;
+pub mod elements;
+pub mod model;
+pub mod spaces;
+
+pub use model::*;
+
+use blind::apply_blind_filter;
+use elements::extract_elements;
+use project_schema::{CadEntity, CadUnit};
+use spaces::extract_and_infer_spaces;
+
+/// Execute full scoped architectural recognition + quantity takeoff preparation.
+pub fn recognize_plan(
+    top_entities: &[CadEntity],
+    expanded_entities: &[CadEntity],
+    opts: &RecognitionOptions,
+    data_truncated: bool,
+    input_warnings: Vec<String>,
+) -> RecognitionReport {
+    let (proc_top, proc_exp, blind_stats) = apply_blind_filter(
+        top_entities,
+        expanded_entities,
+        opts.blind_mode,
+        opts.strip_block_names,
+    );
+
+    let mut extracted = extract_elements(&proc_top, &proc_exp, opts);
+    let spaces = extract_and_infer_spaces(&mut extracted, opts);
+
+    let mut needs_confirmation: Vec<NeedsConfirmationItem> = Vec::new();
+    let mut nc_idx = 0usize;
+    let mut push_nc = |cat: &str, sev: &str, target: Option<String>, msg: String, handles: Vec<String>| {
+        nc_idx += 1;
+        needs_confirmation.push(NeedsConfirmationItem {
+            item_id: format!("NC-{nc_idx:03}"),
+            category: cat.to_string(),
+            severity: sev.to_string(),
+            target_id: target,
+            message: msg,
+            source_handles: handles,
+        });
+    };
+
+    if data_truncated {
+        push_nc(
+            "partial_coverage",
+            "high",
+            None,
+            "Dữ liệu đầu vào bị giới hạn/cắt bớt (data_truncated=true); không sử dụng kết quả như thống kê toàn bộ hồ sơ."
+                .into(),
+            vec![],
+        );
+    }
+
+    if opts.units != CadUnit::Millimeters {
+        push_nc(
+            "unit_mismatch",
+            "high",
+            None,
+            format!(
+                "Bản vẽ có đơn vị INSUNITS={:?} (không phải Millimeters); đã quy đổi sang mm theo hệ số chuẩn nhưng cần kiểm tra chéo với các bộ môn khác.",
+                opts.units
+            ),
+            vec![],
+        );
+    }
+
+    if !extracted.walls.is_empty() {
+        push_nc(
+            "missing_parameter",
+            "high",
+            None,
+            format!(
+                "Đã đo được chiều dài & diện tích mặt bằng của {} đoạn tường cắt, nhưng mặt bằng 2D thiếu chiều cao tường và quy tắc trừ ô mở — để trống khối tích (m³) và diện tích trát/sơn hoàn thiện.",
+                extracted.walls.len()
+            ),
+            extracted.walls.iter().take(10).map(|w| w.provenance.handle.clone()).collect(),
+        );
+    }
+
+    for sp in &spaces {
+        if sp.boundary_kind == SpaceBoundaryKind::OpenPlanBaySubdivision {
+            push_nc(
+                "open_boundary",
+                "medium",
+                Some(sp.space_id.clone()),
+                format!(
+                    "{} ({}): ranh phòng không gian mở được chia theo lưới trục cột kết cấu, không có tường ngăn thực.",
+                    sp.space_id, sp.proposed_function
+                ),
+                sp.source_handles.clone(),
+            );
+        }
+        if sp.proposed_function_code == "chua_xac_dinh" {
+            push_nc(
+                "uncertain_function",
+                "high",
+                Some(sp.space_id.clone()),
+                format!(
+                    "{}: không đủ bằng chứng hình học/vật dụng để suy luận công năng.",
+                    sp.space_id
+                ),
+                sp.source_handles.clone(),
+            );
+        }
+    }
+
+    for f in &extracted.fixtures {
+        if f.needs_confirmation {
+            push_nc(
+                "uncertain_function",
+                "low",
+                Some(f.fixture_id.clone()),
+                format!(
+                    "{} ({}): mức tin cậy mô hình {:.2} < 0.75 — cần KTS kiểm tra.",
+                    f.fixture_id, f.label, f.confidence
+                ),
+                vec![f.provenance.handle.clone()],
+            );
+        }
+    }
+
+    // Prepare native AutoCAD AcDbTable payloads directly from the same verified source dataset
+    let room_table = TakeoffTablePayload {
+        title: format!(
+            "BANG THONG KE PHONG - {} {}",
+            opts.floor_label, opts.option_label
+        )
+        .trim()
+        .to_string(),
+        headers: vec![
+            "Ma phong".into(),
+            "Ten hien co".into(),
+            "Cong nang de xuat".into(),
+            "Dien tich (m2)".into(),
+            "Chu vi (m)".into(),
+            "Trang thai".into(),
+        ],
+        rows: spaces
+            .iter()
+            .map(|s| {
+                vec![
+                    s.space_id.clone(),
+                    s.existing_name.clone().unwrap_or_else(|| "-".into()),
+                    s.proposed_function.clone(),
+                    format!("{:.2}", s.area_m2),
+                    format!("{:.2}", s.perimeter_m),
+                    s.confirmation_status.clone(),
+                ]
+            })
+            .collect(),
+    };
+
+    let door_table = TakeoffTablePayload {
+        title: format!(
+            "BANG THONG KE CUA - {} {}",
+            opts.floor_label, opts.option_label
+        )
+        .trim()
+        .to_string(),
+        headers: vec![
+            "Ma cua".into(),
+            "Loai".into(),
+            "Rong (mm)".into(),
+            "Block nguon".into(),
+            "Phong lien quan".into(),
+            "Handle".into(),
+        ],
+        rows: extracted
+            .openings
+            .iter()
+            .map(|o| {
+                vec![
+                    o.opening_id.clone(),
+                    format!("{:?}", o.opening_kind),
+                    format!("{:.0}", o.width_mm),
+                    o.block_name.clone().unwrap_or_else(|| "-".into()),
+                    o.adjacent_space_ids.join(", "),
+                    o.provenance.handle.clone(),
+                ]
+            })
+            .collect(),
+    };
+
+    RecognitionReport {
+        source_drawing_name: opts.source_drawing_name.clone(),
+        floor_label: opts.floor_label.clone(),
+        option_label: opts.option_label.clone(),
+        units: opts.units,
+        scope_window: opts.scope_window,
+        blind_stats,
+        input_top_entity_count: top_entities.len(),
+        input_expanded_entity_count: expanded_entities.len(),
+        data_truncated,
+        warnings: input_warnings,
+        columns: extracted.columns,
+        walls: extracted.walls,
+        openings: extracted.openings,
+        fixtures: extracted.fixtures,
+        spaces,
+        needs_confirmation,
+        autocad_tables: vec![room_table, door_table],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use project_schema::{DrawingSpace, EntityGeometry, EntityKind, Point3D, PolylineVertex};
+    use std::collections::BTreeMap;
+
+    fn make_poly(handle: &str, layer: &str, pts: &[(f64, f64)], closed: bool) -> CadEntity {
+        let vertices: Vec<PolylineVertex> = pts
+            .iter()
+            .map(|&(x, y)| PolylineVertex {
+                x,
+                y,
+                bulge: 0.0,
+                start_width: None,
+                end_width: None,
+            })
+            .collect();
+        let geom = EntityGeometry::Polyline {
+            vertices,
+            closed,
+            elevation: 0.0,
+        };
+        CadEntity {
+            handle: handle.into(),
+            persistent_id: None,
+            kts_object_id: None,
+            entity_type: EntityKind::Polyline,
+            layer: layer.into(),
+            color_index: None,
+            linetype: None,
+            lineweight: None,
+            space: DrawingSpace::ModelSpace,
+            is_from_xref: false,
+            is_on_locked_layer: false,
+            bounds: geometry_core::compute_bounds(&geom),
+            geometry: geom,
+            source_entity_handle: None,
+            parent_block_handle: None,
+            parent_block_name: None,
+            block_instance_path: vec![],
+            block_name_path: vec![],
+            block_depth: None,
+            metadata: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn blind_mode_strips_all_text_and_attributes_and_infers_wc_from_anonymous_geometry() {
+        // Build a simple 2000 x 1500 mm enclosed WC room + anonymous *U8 toilet block + anonymous *U18 swing door + text label "WC"
+        let wall_outer = make_poly(
+            "W1",
+            "NLM- NET CAT",
+            &[
+                (0.0, 0.0),
+                (2000.0, 0.0),
+                (2000.0, 1500.0),
+                (0.0, 1500.0),
+            ],
+            true,
+        );
+        let text_wc = CadEntity {
+            handle: "T1".into(),
+            persistent_id: None,
+            kts_object_id: None,
+            entity_type: EntityKind::Text,
+            layer: "NLM- GHICHU".into(),
+            color_index: None,
+            linetype: None,
+            lineweight: None,
+            space: DrawingSpace::ModelSpace,
+            is_from_xref: false,
+            is_on_locked_layer: false,
+            bounds: Some(project_schema::BoundingBox3D {
+                min: Point3D::xy(900.0, 700.0),
+                max: Point3D::xy(1100.0, 820.0),
+            }),
+            geometry: EntityGeometry::Text {
+                content: "WC".into(),
+                plain_text: Some("WC".into()),
+                detected_encoding: None,
+                position: Point3D::xy(1000.0, 750.0),
+                height: 120.0,
+                rotation_rad: 0.0,
+            },
+            source_entity_handle: None,
+            parent_block_handle: None,
+            parent_block_name: None,
+            block_instance_path: vec![],
+            block_name_path: vec![],
+            block_depth: None,
+            metadata: BTreeMap::new(),
+        };
+        let mut attrs = BTreeMap::new();
+        attrs.insert("ROOM".into(), "WC".into());
+        let toilet_blk = CadEntity {
+            handle: "B1".into(),
+            persistent_id: None,
+            kts_object_id: None,
+            entity_type: EntityKind::BlockReference,
+            layer: "NLM- VAT DUNG CD".into(),
+            color_index: None,
+            linetype: None,
+            lineweight: None,
+            space: DrawingSpace::ModelSpace,
+            is_from_xref: false,
+            is_on_locked_layer: false,
+            bounds: Some(project_schema::BoundingBox3D {
+                min: Point3D::xy(400.0, 600.0),
+                max: Point3D::xy(1100.0, 1300.0),
+            }),
+            geometry: EntityGeometry::BlockReference {
+                block_name: "*U8".into(),
+                insertion: Point3D::xy(750.0, 950.0),
+                scale: Point3D::new(1.0, 1.0, 1.0),
+                rotation_rad: 0.0,
+                attributes: attrs,
+            },
+            source_entity_handle: None,
+            parent_block_handle: None,
+            parent_block_name: None,
+            block_instance_path: vec![],
+            block_name_path: vec![],
+            block_depth: None,
+            metadata: BTreeMap::new(),
+        };
+        let toilet_bowl = CadEntity {
+            handle: "B1:C1".into(),
+            persistent_id: None,
+            kts_object_id: None,
+            entity_type: EntityKind::Ellipse,
+            layer: "NLM- VAT DUNG CD".into(),
+            color_index: None,
+            linetype: None,
+            lineweight: None,
+            space: DrawingSpace::ModelSpace,
+            is_from_xref: false,
+            is_on_locked_layer: false,
+            bounds: Some(project_schema::BoundingBox3D {
+                min: Point3D::xy(550.0, 750.0),
+                max: Point3D::xy(950.0, 1150.0),
+            }),
+            geometry: EntityGeometry::Ellipse {
+                center: Point3D::xy(750.0, 950.0),
+                major_axis: Point3D::xy(200.0, 0.0),
+                radius_ratio: 0.75,
+                start_angle_rad: 0.0,
+                end_angle_rad: 2.0 * std::f64::consts::PI,
+                normal: Point3D::new(0.0, 0.0, 1.0),
+            },
+            source_entity_handle: Some("C1".into()),
+            parent_block_handle: Some("B1".into()),
+            parent_block_name: Some("*U8".into()),
+            block_instance_path: vec!["B1".into()],
+            block_name_path: vec!["*U8".into()],
+            block_depth: Some(1),
+            metadata: BTreeMap::new(),
+        };
+
+        let top = vec![wall_outer.clone(), text_wc, toilet_blk];
+        let exp = vec![wall_outer, toilet_bowl];
+
+        // Pass B (blind_mode=true, strip_block_names=true)
+        let opts_b = RecognitionOptions {
+            floor_label: "T1".into(),
+            blind_mode: true,
+            strip_block_names: true,
+            ..Default::default()
+        };
+        let rep_b = recognize_plan(&top, &exp, &opts_b, false, vec![]);
+        assert!(rep_b.blind_stats.blind_mode_active);
+        assert_eq!(rep_b.blind_stats.stripped_text_entities, 1);
+        assert_eq!(rep_b.blind_stats.stripped_block_attributes, 1);
+        assert_eq!(rep_b.spaces.len(), 1);
+        assert!(rep_b.spaces[0].existing_name.is_none());
+        assert_eq!(rep_b.spaces[0].proposed_function_code, "wc");
+        assert!((rep_b.spaces[0].area_m2 - 3.0).abs() < 0.35);
+    }
+
+    #[test]
+    fn empty_room_abstains_with_chua_xac_dinh() {
+        let empty_room = make_poly(
+            "W1",
+            "NLM- NET CAT",
+            &[
+                (0.0, 0.0),
+                (3000.0, 0.0),
+                (3000.0, 3000.0),
+                (0.0, 3000.0),
+            ],
+            true,
+        );
+        let opts = RecognitionOptions {
+            blind_mode: true,
+            ..Default::default()
+        };
+        let rep = recognize_plan(&[empty_room.clone()], &[empty_room], &opts, false, vec![]);
+        assert_eq!(rep.spaces.len(), 1);
+        assert_eq!(rep.spaces[0].proposed_function_code, "chua_xac_dinh");
+        assert!(rep.spaces[0].needs_confirmation);
+    }
+}
