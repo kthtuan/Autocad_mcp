@@ -63,4 +63,17 @@ Reopened Bounds  : [159778.5..169378.5, 33164.5..35142.5] (9600.0 x 1978.0 mm) |
 Margins (mm)     : left_border=387.99 | bottom_border=319.52 | top_to_grid=224.98 | right_to_title=225.01 (clearance=225.0 mm @ 1:75)
 Post-Reopen Check: VerifyAfterReopen=VALID | Collisions=0 | 6/6 rooms verified | Visual Full-Sheet Before/After + Close-up=PASS
 Separate Rollback: rolled_back=True | position_delta_mm=0.0 | bounds_delta_mm=0.0000 | layer_restored=True | cells_restored=True
+
+--- [POST-PR #8 P0 GOVERNANCE, P1 ARCHITECTURAL LAYOUT & 3-CORPUS LIVE VERIFICATION (2026-12-28T13:45Z)] ---
+Commit SHA       : 9ea321eedebfc5787b7d1e799ba536b170911ae2cca74934aadca155d66f5214 (tree=clean)
+Server Binary    : autocad-mcp-server.exe (SHA-256: 2E8D6C75B490EEE0699AE808657A05F426E73CB15AB5F2B0C1334A7A0CC2FDC4)
+Bridge Binary    : AutoCadMcpBridge.dll   (SHA-256: 0BA0D49AE95B0A644A8040F325AF74C2712E90B16935DBF928AF6F99492D73A6)
+AutoCAD Runtime  : AutoCAD 2026 (25.1.0.0, simulated=false)
+Rust Workspace   : cargo test --workspace -> 77/77 PASS (0 warnings) | C# Release -> 0 Warning(s), 0 Error(s)
+Corpus-A (EB17)  : frames=12 | plans=4 (Floor1/Floor2 x PA1/PA2, same_floor_other_option=[VIEW-03]) | P0/P1 checks=5/5 PASS (P0.1 sync, P0.2 PREFERRED_ZONE_INFEASIBLE no-switch, P0.3 live HIGH_RISK_CONFIRMATION_REQUIRED lock + override, P0.4 1/2 partial batch blocked, P1 template proposal requires_architect_approval=True)
+                   Geo=PASS (scan_complete=True, unmeas=0, Reopen=VALID, Collisions=0) | Arch=NEEDS_ARCHITECT_DECISION (69/100 in-sheet vs 90/100 dedicated GOOD) | Separate Rollback=PASS (PosDelta=0.0000 mm, BoundsDelta=0.0000 mm)
+Corpus-B (Flr1)  : frames=5 (vertical pitch 21389.5mm) | 2-table batch (Room + Door) in frame 11146E39 | P0.2 tiny-strip no-switch=PASS | learned_text_h=150mm | created=(1515437E, 151543BE)
+                   Geo=PASS (scan_complete=True, unmeas=0, Reopen=VALID/VALID, Collisions=0/0) | Arch=GOOD (85/100 in-sheet, confusion=False, ready=True vs 90/100 dedicated GOOD)
+Corpus-C (Mezz)  : 37833 ents | frames=19 (horizontal adjacent Ground/Mezzanine/Floor2, no false option tags) | P0.2+P0.4 oversized batch blocked (1/2 PARTIAL_BATCH_FIT_1_OF_2, guard=null)=PASS | balanced 140mm 2-table batch created=(2626C90F, 2626C94F)
+                   Geo=PASS (scan_complete=True, unmeas=0, Reopen=VALID/VALID, Collisions=0/0) | Arch=ACCEPTABLE_WITH_NOTES (Room=82/100 GOOD, Door=78/100 ACCEPTABLE_WITH_NOTES, confusion=False vs 87/100 dedicated GOOD)
 ========================================================================
