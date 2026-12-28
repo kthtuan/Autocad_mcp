@@ -29,6 +29,11 @@ async fn create_tables_and_rollback_roundtrip() {
         paper_margin_mm: Some(3.0),
         sheet_scale: Some(100.0),
         exclude_handles: vec![],
+        selected_zone_id: None,
+        expected_drawing_token: None,
+        risk_of_plan_confusion: false,
+        architect_confirmed_confusion_override: false,
+        confusion_warning: None,
     };
 
     let outcome = svc
@@ -426,7 +431,10 @@ async fn placement_guard_rejects_unverified_tables_paperspace_and_collisions() {
     let suggested_origin = preview.items[0]
         .proposed_position
         .expect("planner must suggest a safe empty spot");
-    let guard = preview.recommended_placement_guard.clone();
+    let guard = preview
+        .recommended_placement_guard
+        .clone()
+        .expect("recommended guard must exist for feasible placement");
 
     // 4. Attempting to write at the colliding spot MUST abort with PlacementCollision leaving DWG unchanged.
     let before_info = svc.drawing_info().await.unwrap();
@@ -658,6 +666,11 @@ async fn p0_and_p1_table_modify_guard_exclude_handles_unmeasurable_failclosed_an
         paper_margin_mm: Some(3.0),
         sheet_scale: Some(100.0),
         exclude_handles: vec![],
+        selected_zone_id: None,
+        expected_drawing_token: None,
+        risk_of_plan_confusion: false,
+        architect_confirmed_confusion_override: false,
+        confusion_warning: None,
     };
 
     // Create an obstacle line + a valid initial table
@@ -925,4 +938,197 @@ async fn p0_and_p1_table_modify_guard_exclude_handles_unmeasurable_failclosed_an
         .await
         .expect_err("P0.3 must block write when unmeasurable potentially-affecting entity exists");
     assert_eq!(unm_write_err.code, ErrorCode::PlacementCollision);
+}
+
+#[tokio::test]
+async fn p0_sync_no_silent_zone_switch_confusion_lock_and_full_batch_candidate_zones() {
+    let bridge = Arc::new(MockAutoCadBridge::new());
+    let svc = AutoCadMcpService::new(bridge, ValidationPolicy::default());
+
+    let sheet_zone = BoundingBox3D {
+        min: Point3D::xy(20000.0, 20000.0),
+        max: Point3D::xy(46000.0, 42000.0),
+    };
+    let one_table_only_zone = BoundingBox3D {
+        min: Point3D::xy(50000.0, 20000.0),
+        max: Point3D::xy(54500.0, 22500.0),
+    };
+    let tiny_infeasible_zone = BoundingBox3D {
+        min: Point3D::xy(56000.0, 20000.0),
+        max: Point3D::xy(57500.0, 21000.0),
+    };
+    let dedicated_zone = BoundingBox3D {
+        min: Point3D::xy(65000.0, 20000.0),
+        max: Point3D::xy(92000.0, 42000.0),
+    };
+
+    let make_tbl = |title: &str| TableSpec {
+        position: Point3D::xy(21000.0, 24000.0),
+        title: Some(title.into()),
+        headers: vec!["Mã".into(), "Giá trị".into()],
+        rows: vec![vec!["SP-01".into(), "15.00".into()]],
+        row_height: Some(300.0),
+        column_width: Some(1500.0),
+        column_widths: None,
+        column_alignments: None,
+        text_height: Some(150.0),
+        table_style: None,
+        layer: Some("A-ANNO".into()),
+        color_index: None,
+        placement_guard: None,
+    };
+
+    let zones = vec![
+        recognition::NamedPlacementZone {
+            zone_id: "tiny_infeasible".into(),
+            label: "Quá nhỏ".into(),
+            bounds: tiny_infeasible_zone,
+            is_dedicated_sheet: false,
+        },
+        recognition::NamedPlacementZone {
+            zone_id: "fits_one_only".into(),
+            label: "Chỉ vừa 1 bảng".into(),
+            bounds: one_table_only_zone,
+            is_dedicated_sheet: false,
+        },
+        recognition::NamedPlacementZone {
+            zone_id: "dedicated_sheet".into(),
+            label: "Tờ thống kê riêng".into(),
+            bounds: dedicated_zone,
+            is_dedicated_sheet: true,
+        },
+    ];
+
+    // P0.1 + P0.4: 2-table batch with preferred_zone_id="dedicated_sheet"
+    // - fits_one_only MUST be marked infeasible (`placed_count=1/2`, `PARTIAL_BATCH_FIT_1_OF_2`)!
+    // - dedicated_sheet MUST fit 2/2 and synchronize BOTH items + approved_zone + guard + drawing_token!
+    let batch_preview = svc
+        .plan_object_placement_with_layout(
+            sheet_zone,
+            vec![
+                PlacementTargetSpec {
+                    label: Some("t1".into()),
+                    table: Some(make_tbl("BẢNG PHÒNG – Tầng 1 – PA1")),
+                    existing_table_handle: None,
+                    relocating_handle: None,
+                    table_update: None,
+                    translate: None,
+                    footprint_bounds: None,
+                    requested_position: None,
+                },
+                PlacementTargetSpec {
+                    label: Some("t2".into()),
+                    table: Some(make_tbl("BẢNG CỬA – Tầng 1 – PA1")),
+                    existing_table_handle: None,
+                    relocating_handle: None,
+                    table_update: None,
+                    translate: None,
+                    footprint_bounds: None,
+                    requested_position: None,
+                },
+            ],
+            Some(3.0),
+            Some(100.0),
+            Some(300.0),
+            0.0,
+            DrawingSpace::ModelSpace,
+            vec![],
+            Some("Tầng 1".into()),
+            Some("Phương án 1".into()),
+            zones.clone(),
+            Some("dedicated_sheet".into()),
+        )
+        .await
+        .expect("batch multi-zone preview succeeds");
+
+    let one_only = batch_preview
+        .candidate_zone_previews
+        .iter()
+        .find(|z| z.zone_id == "fits_one_only")
+        .unwrap();
+    assert!(!one_only.feasible, "P0.4: zone fitting only 1 of 2 tables MUST NOT be feasible");
+    assert_eq!(one_only.placed_count, 1);
+    assert_eq!(one_only.total_items_in_batch, 2);
+    assert_eq!(one_only.status, "PARTIAL_BATCH_FIT_1_OF_2");
+
+    // P0.1 Synchronization assertions: top-level items & guard MUST be inside dedicated_zone (`>= 65000`)!
+    assert_eq!(batch_preview.selected_zone_id.as_deref(), Some("dedicated_sheet"));
+    assert_eq!(batch_preview.selection_status, "SELECTED_PREFERRED_ZONE");
+    assert!(batch_preview.ready_to_execute);
+    assert_eq!(batch_preview.approved_zone, dedicated_zone);
+    let g = batch_preview.recommended_placement_guard.as_ref().unwrap();
+    assert_eq!(g.approved_zone, dedicated_zone);
+    assert_eq!(g.selected_zone_id.as_deref(), Some("dedicated_sheet"));
+    assert_eq!(g.expected_drawing_token.as_deref(), Some(batch_preview.drawing_token.as_str()));
+    for it in &batch_preview.items {
+        let pb = it.proposed_bounds.expect("both items placed inside dedicated_zone");
+        assert!(pb.min.x >= dedicated_zone.min.x + 299.0 && pb.max.x <= dedicated_zone.max.x - 299.0);
+    }
+
+    // P0.2: Architect selects an infeasible preferred_zone_id ("tiny_infeasible") -> MUST NOT silently switch!
+    let infeasible_pref = svc
+        .plan_object_placement_with_layout(
+            sheet_zone,
+            vec![PlacementTargetSpec {
+                label: Some("t1".into()),
+                table: Some(make_tbl("BẢNG PHÒNG – Tầng 1 – PA1")),
+                existing_table_handle: None,
+                relocating_handle: None,
+                table_update: None,
+                translate: None,
+                footprint_bounds: None,
+                requested_position: None,
+            }],
+            Some(3.0),
+            Some(100.0),
+            Some(300.0),
+            0.0,
+            DrawingSpace::ModelSpace,
+            vec![],
+            Some("Tầng 1".into()),
+            Some("Phương án 1".into()),
+            zones,
+            Some("tiny_infeasible".into()),
+        )
+        .await
+        .expect("infeasible preferred zone returns structured rejection without switching");
+    assert_eq!(infeasible_pref.selected_zone_id.as_deref(), Some("tiny_infeasible"));
+    assert_eq!(infeasible_pref.selection_status, "PREFERRED_ZONE_INFEASIBLE");
+    assert!(!infeasible_pref.ready_to_execute);
+    assert!(infeasible_pref.recommended_placement_guard.is_none());
+    assert!(infeasible_pref.items[0].proposed_position.is_none());
+    assert!(infeasible_pref.execution_blocked_reason.is_some());
+
+    // P0.3: Confusion Write-Lock -> guard with risk_of_plan_confusion=true & override=false MUST block create_tables!
+    let mut confused_guard = g.clone();
+    confused_guard.risk_of_plan_confusion = true;
+    confused_guard.architect_confirmed_confusion_override = false;
+    confused_guard.confusion_warning = Some("Near Floor 2 instead of Floor 1".into());
+    let mut blocked_tbl = make_tbl("BẢNG PHÒNG – Tầng 1 – PA1");
+    blocked_tbl.position = batch_preview.items[0].proposed_position.unwrap();
+    blocked_tbl.placement_guard = Some(confused_guard.clone());
+    let blocked_out = svc
+        .create_tables(None, vec![blocked_tbl.clone()], false, false)
+        .await
+        .expect("validation rejects unconfirmed confusion risk cleanly");
+    match blocked_out {
+        DirectMutationOutcome::DryRun { plan } => {
+            assert!(!plan.validation.valid);
+            assert!(plan
+                .validation
+                .diagnostics
+                .iter()
+                .any(|d| d.code == ErrorCode::HighRiskConfirmationRequired && d.message.contains("P0.3")));
+        }
+        other => panic!("expected rejected DryRun for P0.3 confusion lock, got {other:?}"),
+    }
+
+    // Explicit architect override unlocks write cleanly!
+    confused_guard.architect_confirmed_confusion_override = true;
+    blocked_tbl.placement_guard = Some(confused_guard);
+    let ok_out = svc
+        .create_tables(None, vec![blocked_tbl], false, false)
+        .await
+        .expect("explicit architect override allows guarded write");
+    assert!(matches!(ok_out, DirectMutationOutcome::Executed { .. }));
 }

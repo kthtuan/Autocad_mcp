@@ -66,14 +66,19 @@ impl Rect {
     }
 
     pub fn inside(self, area: Self) -> bool {
-        self.left >= area.left
-            && self.right <= area.right
-            && self.bottom >= area.bottom
-            && self.top <= area.top
+        const EPS: f64 = 1e-6;
+        self.left >= area.left - EPS
+            && self.right <= area.right + EPS
+            && self.bottom >= area.bottom - EPS
+            && self.top <= area.top + EPS
     }
 
     pub fn overlaps(self, r: Self) -> bool {
-        self.left < r.right && self.right > r.left && self.bottom < r.top && self.top > r.bottom
+        const EPS: f64 = 1e-6;
+        self.left < r.right - EPS
+            && self.right > r.left + EPS
+            && self.bottom < r.top - EPS
+            && self.top > r.bottom + EPS
     }
 }
 
@@ -450,5 +455,30 @@ mod tests {
         let (rx, ry) = world_to_sheet_2d(wx, wy, ang);
         assert!((rx - dx_s).abs() < 1e-9);
         assert!((ry - dy_s).abs() < 1e-9);
+    }
+
+    #[test]
+    fn flush_clearance_roundtrip_tolerates_ieee754_ulp() {
+        let obs = [r(
+            50150.00000000001,
+            20463.27366428209,
+            61400.00000000001,
+            22484.27366428209,
+        )];
+        let s = Scene {
+            zone: Some(r(34200.0, 500.0, 61700.0, 23800.0)),
+            occupied: &obs,
+            complete: true,
+            clearance: 300.0,
+        };
+        let t1_flush = r(
+            42450.000000000015,
+            20463.27366428209,
+            49850.000000000015,
+            22150.038048092913,
+        );
+        assert_eq!(s.validate(t1_flush), Ok(()));
+        let t1_bad = r(42450.01, 20463.27, 49850.01, 22150.04);
+        assert_eq!(s.validate(t1_bad), Err(Stop::Collision(0)));
     }
 }

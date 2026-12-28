@@ -1996,6 +1996,7 @@ public static class ReadHandlers
 
         ScanPlacementObstaclesResultDto result;
         using (doc.LockDocument())
+        using (router.BeginDryRunReadOnly(db))
         using (var tr = db.TransactionManager.StartTransaction())
         {
             result = CollectObstaclesInTransaction(db, tr, approvedZone, scanWindow, excludeHandles, ctx);

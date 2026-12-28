@@ -2199,20 +2199,18 @@ impl AutoCadMcpService {
             sw
         };
 
-        // 1b. P1 Architectural Sheet Context Analysis (floor plans, drawing titles, scale, text heights)
-        let primary_title = items
-            .first()
-            .and_then(|it| {
-                it.table_update
-                    .as_ref()
-                    .and_then(|u| u.title.clone())
-                    .or_else(|| it.table.as_ref().and_then(|t| t.title.clone()))
-                    .or_else(|| {
-                        it.existing_table_handle
-                            .as_ref()
-                            .and_then(|h| existing_table_titles.get(&h.to_uppercase()).cloned())
-                    })
-            });
+        // 1b. P1 Architectural Sheet Context Analysis (sheet + broader drawing for multi-frame, multi-option & convention learning)
+        let primary_title = items.first().and_then(|it| {
+            it.table_update
+                .as_ref()
+                .and_then(|u| u.title.clone())
+                .or_else(|| it.table.as_ref().and_then(|t| t.title.clone()))
+                .or_else(|| {
+                    it.existing_table_handle
+                        .as_ref()
+                        .and_then(|h| existing_table_titles.get(&h.to_uppercase()).cloned())
+                })
+        });
         let primary_text_height = items.first().and_then(|it| {
             it.table_update
                 .as_ref()
@@ -2224,9 +2222,15 @@ impl AutoCadMcpService {
             .await
             .map(|r| r.entities)
             .unwrap_or_default();
-        let sheet_context = recognition::analyze_sheet_context(
+        let drawing_entities = self
+            .fetch_entities_for_analysis(None, None, 5000, false, None)
+            .await
+            .map(|r| r.entities)
+            .unwrap_or_else(|_| sheet_entities.clone());
+        let sheet_context = recognition::analyze_sheet_context_with_drawing(
             approved_zone,
             &sheet_entities,
+            &drawing_entities,
             primary_title.as_deref(),
             target_floor.as_deref(),
             target_option.as_deref(),
@@ -2247,6 +2251,38 @@ impl AutoCadMcpService {
                 None,
             )
             .await?;
+        let base_token = scan.drawing_token.clone();
+
+        // Helper: compute minimum 2D gap from a placed rect to all obstacles in sheet coordinates
+        let min_gap_to_obstacles =
+            |r: geometry_core::Rect, obs: &[geometry_core::Rect]| -> Option<f64> {
+                let mut best = f64::INFINITY;
+                for o in obs {
+                    let dx = if r.right < o.left {
+                        o.left - r.right
+                    } else if o.right < r.left {
+                        r.left - o.right
+                    } else {
+                        0.0
+                    };
+                    let dy = if r.top < o.bottom {
+                        o.bottom - r.top
+                    } else if o.top < r.bottom {
+                        r.bottom - o.top
+                    } else {
+                        0.0
+                    };
+                    let d = (dx * dx + dy * dy).sqrt();
+                    if d < best {
+                        best = d;
+                    }
+                }
+                if best.is_finite() {
+                    Some(best)
+                } else {
+                    None
+                }
+            };
 
         let zone_rect = geometry_core::Rect::from_bbox_2d(&approved_zone);
         let mut occupied_rects: Vec<geometry_core::Rect> = scan
@@ -2271,40 +2307,9 @@ impl AutoCadMcpService {
             })
             .collect();
 
-        // Helper: compute minimum 2D gap from a placed rect to all obstacles in sheet coordinates
-        let min_gap_to_obstacles = |r: geometry_core::Rect, obs: &[geometry_core::Rect]| -> Option<f64> {
-            let mut best = f64::INFINITY;
-            for o in obs {
-                let dx = if r.right < o.left {
-                    o.left - r.right
-                } else if o.right < r.left {
-                    r.left - o.right
-                } else {
-                    0.0
-                };
-                let dy = if r.top < o.bottom {
-                    o.bottom - r.top
-                } else if o.top < r.bottom {
-                    r.bottom - o.top
-                } else {
-                    0.0
-                };
-                let d = (dx * dx + dy * dy).sqrt();
-                if d < best {
-                    best = d;
-                }
-            }
-            if best.is_finite() {
-                Some(best)
-            } else {
-                None
-            }
-        };
-
         let mut planned_items = Vec::with_capacity(items.len());
 
-        // 3. Validate and plan each item sequentially, prioritizing proximity to its matching floor plan
-        //    and reserving approved placements in the batch!
+        // 3. Validate and plan each item sequentially inside default approved_zone (reserving batch slots)
         for (idx, (item, (measured_pos, measured_bounds, measured_meta))) in
             items.iter().zip(measured_items.iter()).enumerate()
         {
@@ -2353,10 +2358,6 @@ impl AutoCadMcpService {
                 Err(geometry_core::Stop::InvalidGeometry) => "INVALID_GEOMETRY".to_string(),
             };
 
-            // P1 Proximity-Prioritized Search:
-            // If a matching source plan was recognized and sheet is unrotated, try anchors near the
-            // source plan FIRST, alongside the default request-anchored suggestion, and choose the
-            // collision-free candidate with the best architectural score (avoiding confusion with other plans!).
             let mut best_prop: Option<(
                 geometry_core::Rect,
                 recognition::ArchitecturalPlacementEvaluation,
@@ -2427,7 +2428,6 @@ impl AutoCadMcpService {
                         let is_better = match &best_prop {
                             None => true,
                             Some((_, cur_eval, _, _, _)) => {
-                                // Strictly prefer non-confusing locations over confusing ones, then higher overall score!
                                 (!eval.plan_association.risk_of_plan_confusion
                                     && cur_eval.plan_association.risk_of_plan_confusion)
                                     || (eval.plan_association.risk_of_plan_confusion
@@ -2460,7 +2460,6 @@ impl AutoCadMcpService {
                 rejection_reason,
                 arch_eval,
             ) = if let Some((prop_rect, eval, new_pos, new_bounds, delta_wcs)) = best_prop {
-                // Reserve this item's safe footprint for any subsequent items in the same batch!
                 occupied_rects.push(prop_rect);
                 obstacle_meta.push(PlacementObstacleMeta {
                     handle: format!("PENDING_BATCH_ITEM_{idx}"),
@@ -2551,25 +2550,30 @@ impl AutoCadMcpService {
             });
         }
 
-        // 4. P1 Architect Candidate-Zone Side-by-Side Preview (`candidate_zones[]` & `preferred_zone_id`)
+        // 4. P0.4 Full-Batch Evaluation Across EVERY Candidate Zone + P0.1/P0.2/P0.3 Strict Synchronization
         let mut candidate_zone_previews: Vec<CandidateZonePreview> = Vec::new();
-        let mut selected_guard = project_schema::PlacementGuardSpec {
-            approved_zone,
-            clearance: eff_clearance,
-            owner_space,
-            sheet_rotation_deg,
-            paper_margin_mm,
-            sheet_scale,
-            exclude_handles: all_excludes.clone(),
-        };
+        let mut effective_approved_zone = approved_zone;
         let mut selected_zone_id: Option<String> = None;
+        let selection_status: String;
+        let mut execution_blocked_reason: Option<String> = None;
+        let selected_guard: Option<project_schema::PlacementGuardSpec>;
 
         if !candidate_zones.is_empty() {
-            let (m0_pos, m0_bounds, _) = measured_items[0];
-            let m0_rect = geometry_core::world_rect_to_sheet_rect(
-                geometry_core::Rect::from_bbox_2d(&m0_bounds),
-                sheet_rotation_deg,
-            );
+            // Validate preferred_zone_id exists in candidate_zones when supplied
+            if let Some(pid) = &preferred_zone_id {
+                if !candidate_zones
+                    .iter()
+                    .any(|z| z.zone_id.eq_ignore_ascii_case(pid))
+                {
+                    return Err(StructuredError::new(
+                        ErrorCode::InvalidParameters,
+                        format!(
+                            "preferred_zone_id '{pid}' was not found in candidate_zones[]. Supply a valid zone_id from candidate_zones."
+                        ),
+                    ));
+                }
+            }
+
             for cz in &candidate_zones {
                 let cz_scan_win = compute_scan_window(cz.bounds, false);
                 let (cz_scan, _): (ScanPlacementObstaclesResult, _) = self
@@ -2584,7 +2588,18 @@ impl AutoCadMcpService {
                         None,
                     )
                     .await?;
-                let cz_obs: Vec<geometry_core::Rect> = cz_scan
+                // P0.1 Token Consistency Guard: abort if DWG mutated mid-preview!
+                if cz_scan.drawing_token != base_token {
+                    return Err(StructuredError::new(
+                        ErrorCode::DrawingTokenMismatch,
+                        format!(
+                            "P0.1: Drawing changed during candidate zone scan '{}' (expected token '{}', observed '{}'); re-run preview.",
+                            cz.zone_id, base_token, cz_scan.drawing_token
+                        ),
+                    ));
+                }
+
+                let mut cz_obs: Vec<geometry_core::Rect> = cz_scan
                     .obstacles
                     .iter()
                     .map(|o| {
@@ -2594,86 +2609,209 @@ impl AutoCadMcpService {
                         )
                     })
                     .collect();
-                let cz_scene = geometry_core::Scene {
-                    zone: Some(geometry_core::Rect::from_bbox_2d(&cz.bounds)),
-                    occupied: &cz_obs,
-                    complete: cz_scan.complete,
-                    clearance: eff_clearance,
-                };
-                // Anchor near top-left of candidate zone (natural reading order inside the chosen zone)
-                let m0_w = m0_rect.right - m0_rect.left;
-                let m0_h = m0_rect.top - m0_rect.bottom;
-                let cz_anchor = geometry_core::Rect {
-                    left: cz.bounds.min.x + eff_clearance,
-                    bottom: cz.bounds.max.y - eff_clearance - m0_h,
-                    right: cz.bounds.min.x + eff_clearance + m0_w,
-                    top: cz.bounds.max.y - eff_clearance,
-                };
-                match cz_scene.suggest(cz_anchor) {
-                    Ok(prop) => {
-                        let dx_req = prop.bounds.left - m0_rect.left;
-                        let dy_req = prop.bounds.bottom - m0_rect.bottom;
-                        let (dx_w, dy_w) = geometry_core::sheet_vec_to_world_2d(
-                            dx_req,
-                            dy_req,
-                            sheet_rotation_deg,
-                        );
-                        let new_pos =
-                            Point3D::new(m0_pos.x + dx_w, m0_pos.y + dy_w, m0_pos.z);
-                        let new_bounds = BoundingBox3D {
-                            min: Point3D::new(
-                                m0_bounds.min.x + dx_w,
-                                m0_bounds.min.y + dy_w,
-                                m0_bounds.min.z,
-                            ),
-                            max: Point3D::new(
-                                m0_bounds.max.x + dx_w,
-                                m0_bounds.max.y + dy_w,
-                                m0_bounds.max.z,
-                            ),
-                        };
-                        let gap = min_gap_to_obstacles(prop.bounds, &cz_obs);
-                        let eval = recognition::evaluate_placement_layout(
+
+                // P0.4: Evaluate ALL items[0..N] in the batch sequentially inside `cz` with reservation!
+                let mut cz_item_previews: Vec<CandidateZoneItemPreview> =
+                    Vec::with_capacity(items.len());
+                let mut placed_count = 0usize;
+                let mut first_fail_status = "SAFE".to_string();
+                let mut any_confusion = false;
+                let mut first_confusion_msg: Option<String> = None;
+
+                for (idx, (item, (m_pos, m_bounds, _))) in
+                    items.iter().zip(measured_items.iter()).enumerate()
+                {
+                    let m_pos = *m_pos;
+                    let m_bounds = *m_bounds;
+                    let m_rect = geometry_core::world_rect_to_sheet_rect(
+                        geometry_core::Rect::from_bbox_2d(&m_bounds),
+                        sheet_rotation_deg,
+                    );
+                    let item_text_h = item
+                        .table_update
+                        .as_ref()
+                        .and_then(|u| u.text_height)
+                        .or_else(|| item.table.as_ref().and_then(|t| t.text_height))
+                        .or(primary_text_height);
+                    let m_w = m_rect.right - m_rect.left;
+                    let m_h = m_rect.top - m_rect.bottom;
+
+                    let cz_scene = geometry_core::Scene {
+                        zone: Some(geometry_core::Rect::from_bbox_2d(&cz.bounds)),
+                        occupied: &cz_obs,
+                        complete: cz_scan.complete,
+                        clearance: eff_clearance,
+                    };
+
+                    // Try source-plan anchors (for in-sheet zones) + top-left reading-order anchor
+                    let mut anchors: Vec<geometry_core::Rect> = Vec::new();
+                    if !cz.is_dedicated_sheet && sheet_rotation_deg.abs() < 1e-9 {
+                        for (ax, ay) in recognition::preferred_anchors_for_source_plan(
                             &sheet_context,
-                            cz.bounds,
-                            Some(new_bounds),
+                            m_w,
+                            m_h,
                             eff_clearance,
-                            eff_scale,
-                            primary_text_height,
-                            gap,
-                            cz.is_dedicated_sheet,
-                        );
-                        let cz_guard = project_schema::PlacementGuardSpec {
-                            approved_zone: cz.bounds,
-                            clearance: eff_clearance,
-                            owner_space,
-                            sheet_rotation_deg,
-                            paper_margin_mm,
-                            sheet_scale,
-                            exclude_handles: all_excludes.clone(),
-                        };
-                        candidate_zone_previews.push(CandidateZonePreview {
-                            zone_id: cz.zone_id.clone(),
-                            label: cz.label.clone(),
-                            is_dedicated_sheet: cz.is_dedicated_sheet,
-                            zone_bounds: cz.bounds,
+                        ) {
+                            anchors.push(geometry_core::Rect {
+                                left: ax,
+                                bottom: ay,
+                                right: ax + m_w,
+                                top: ay + m_h,
+                            });
+                        }
+                    }
+                    anchors.push(geometry_core::Rect {
+                        left: cz.bounds.min.x + eff_clearance,
+                        bottom: cz.bounds.max.y - eff_clearance - m_h,
+                        right: cz.bounds.min.x + eff_clearance + m_w,
+                        top: cz.bounds.max.y - eff_clearance,
+                    });
+
+                    let mut best_cz_item: Option<(
+                        geometry_core::Rect,
+                        recognition::ArchitecturalPlacementEvaluation,
+                        Point3D,
+                        BoundingBox3D,
+                        Point3D,
+                    )> = None;
+                    let mut fail_stop: Option<geometry_core::Stop> = None;
+
+                    for anc in anchors {
+                        match cz_scene.suggest(anc) {
+                            Ok(prop) => {
+                                let dx_req = prop.bounds.left - m_rect.left;
+                                let dy_req = prop.bounds.bottom - m_rect.bottom;
+                                let (dx_w, dy_w) = geometry_core::sheet_vec_to_world_2d(
+                                    dx_req,
+                                    dy_req,
+                                    sheet_rotation_deg,
+                                );
+                                let new_pos =
+                                    Point3D::new(m_pos.x + dx_w, m_pos.y + dy_w, m_pos.z);
+                                let new_bounds = BoundingBox3D {
+                                    min: Point3D::new(
+                                        m_bounds.min.x + dx_w,
+                                        m_bounds.min.y + dy_w,
+                                        m_bounds.min.z,
+                                    ),
+                                    max: Point3D::new(
+                                        m_bounds.max.x + dx_w,
+                                        m_bounds.max.y + dy_w,
+                                        m_bounds.max.z,
+                                    ),
+                                };
+                                let gap = min_gap_to_obstacles(prop.bounds, &cz_obs);
+                                let eval = recognition::evaluate_placement_layout(
+                                    &sheet_context,
+                                    cz.bounds,
+                                    Some(new_bounds),
+                                    eff_clearance,
+                                    eff_scale,
+                                    item_text_h,
+                                    gap,
+                                    cz.is_dedicated_sheet,
+                                );
+                                let better = match &best_cz_item {
+                                    None => true,
+                                    Some((_, cur_e, _, _, _)) => {
+                                        (!eval.plan_association.risk_of_plan_confusion
+                                            && cur_e.plan_association.risk_of_plan_confusion)
+                                            || (eval.plan_association.risk_of_plan_confusion
+                                                == cur_e.plan_association.risk_of_plan_confusion
+                                                && eval.scorecard.overall_score
+                                                    > cur_e.scorecard.overall_score + 1e-3)
+                                    }
+                                };
+                                if better {
+                                    best_cz_item = Some((
+                                        prop.bounds,
+                                        eval,
+                                        new_pos,
+                                        new_bounds,
+                                        Point3D::new(dx_w, dy_w, 0.0),
+                                    ));
+                                }
+                            }
+                            Err(st) => {
+                                fail_stop = Some(st);
+                            }
+                        }
+                    }
+
+                    if let Some((prop_rect, eval, new_pos, new_bounds, delta_wcs)) = best_cz_item {
+                        cz_obs.push(prop_rect); // Reserve this table's slot before solving the next table in batch!
+                        placed_count += 1;
+                        if eval.plan_association.risk_of_plan_confusion {
+                            any_confusion = true;
+                            if first_confusion_msg.is_none() {
+                                first_confusion_msg = Some(eval.plan_association.summary.clone());
+                            }
+                        }
+                        cz_item_previews.push(CandidateZoneItemPreview {
+                            item_index: idx,
+                            label: item.label.clone(),
                             feasible: true,
                             status: "SAFE".into(),
-                            obstacle_scan_complete: cz_scan.complete,
                             proposed_position: Some(new_pos),
                             proposed_bounds: Some(new_bounds),
-                            translation_wcs: Some(Point3D::new(dx_w, dy_w, 0.0)),
+                            translation_wcs: Some(delta_wcs),
+                            rejection_code: None,
+                            rejection_reason: None,
                             architectural_evaluation: eval,
-                            recommended_placement_guard: Some(cz_guard),
                         });
-                    }
-                    Err(stop) => {
-                        let st_code = match stop {
+                    } else {
+                        let st = fail_stop.unwrap_or(geometry_core::Stop::NoSpace);
+                        let st_code = match st {
                             geometry_core::Stop::IncompleteScan => "INCOMPLETE_SCAN",
                             geometry_core::Stop::NoSpace => "NO_SAFE_TABLE_LOCATION",
                             _ => "REJECTED",
                         };
+                        if first_fail_status == "SAFE" {
+                            first_fail_status = st_code.to_string();
+                        }
                         let eval = recognition::evaluate_placement_layout(
+                            &sheet_context,
+                            cz.bounds,
+                            None,
+                            eff_clearance,
+                            eff_scale,
+                            item_text_h,
+                            None,
+                            cz.is_dedicated_sheet,
+                        );
+                        cz_item_previews.push(CandidateZoneItemPreview {
+                            item_index: idx,
+                            label: item.label.clone(),
+                            feasible: false,
+                            status: st_code.into(),
+                            proposed_position: None,
+                            proposed_bounds: None,
+                            translation_wcs: None,
+                            rejection_code: Some(st_code.into()),
+                            rejection_reason: Some(format!(
+                                "Bảng #{idx} không đặt vừa trong vùng '{}' ({st_code}); tổng đạt {placed_count}/{}.",
+                                cz.zone_id,
+                                items.len()
+                            )),
+                            architectural_evaluation: eval,
+                        });
+                    }
+                }
+
+                let all_fit = placed_count == items.len() && cz_scan.complete;
+                let zone_status = if all_fit {
+                    "SAFE".to_string()
+                } else if placed_count > 0 && placed_count < items.len() {
+                    format!("PARTIAL_BATCH_FIT_{placed_count}_OF_{}", items.len())
+                } else {
+                    first_fail_status
+                };
+
+                let primary_eval = cz_item_previews
+                    .first()
+                    .map(|p| p.architectural_evaluation.clone())
+                    .unwrap_or_else(|| {
+                        recognition::evaluate_placement_layout(
                             &sheet_context,
                             cz.bounds,
                             None,
@@ -2682,51 +2820,278 @@ impl AutoCadMcpService {
                             primary_text_height,
                             None,
                             cz.is_dedicated_sheet,
+                        )
+                    });
+                let geom_verdict = if all_fit { "PASS" } else { "BLOCKED" }.to_string();
+                let arch_verdict = if !all_fit {
+                    "INFEASIBLE".to_string()
+                } else if any_confusion
+                    || cz_item_previews
+                        .iter()
+                        .any(|i| i.architectural_evaluation.architectural_layout_verdict == "NEEDS_ARCHITECT_DECISION")
+                {
+                    "NEEDS_ARCHITECT_DECISION".to_string()
+                } else if cz_item_previews
+                    .iter()
+                    .all(|i| i.architectural_evaluation.architectural_layout_verdict == "GOOD")
+                {
+                    "GOOD".to_string()
+                } else {
+                    "ACCEPTABLE_WITH_NOTES".to_string()
+                };
+
+                let cz_guard = if all_fit {
+                    Some(project_schema::PlacementGuardSpec {
+                        approved_zone: cz.bounds,
+                        clearance: eff_clearance,
+                        owner_space,
+                        sheet_rotation_deg,
+                        paper_margin_mm,
+                        sheet_scale,
+                        exclude_handles: all_excludes.clone(),
+                        selected_zone_id: Some(cz.zone_id.clone()),
+                        expected_drawing_token: Some(base_token.clone()),
+                        risk_of_plan_confusion: any_confusion,
+                        architect_confirmed_confusion_override: false,
+                        confusion_warning: first_confusion_msg.clone(),
+                    })
+                } else {
+                    None
+                };
+
+                let first_pos = cz_item_previews.first().and_then(|p| p.proposed_position);
+                let first_bounds = cz_item_previews.first().and_then(|p| p.proposed_bounds);
+                let first_tr = cz_item_previews.first().and_then(|p| p.translation_wcs);
+
+                candidate_zone_previews.push(CandidateZonePreview {
+                    zone_id: cz.zone_id.clone(),
+                    label: cz.label.clone(),
+                    is_dedicated_sheet: cz.is_dedicated_sheet,
+                    zone_bounds: cz.bounds,
+                    feasible: all_fit,
+                    placed_count,
+                    total_items_in_batch: items.len(),
+                    status: zone_status,
+                    obstacle_scan_complete: cz_scan.complete,
+                    geometric_safety_verdict: geom_verdict,
+                    architectural_layout_verdict: arch_verdict,
+                    proposed_position: if all_fit { first_pos } else { None },
+                    proposed_bounds: if all_fit { first_bounds } else { None },
+                    translation_wcs: if all_fit { first_tr } else { None },
+                    items: cz_item_previews,
+                    architectural_evaluation: primary_eval,
+                    recommended_placement_guard: cz_guard,
+                });
+            }
+
+            // P0.1 + P0.2 Strict Selection & Synchronization:
+            // - If architect specified `preferred_zone_id`: HONOR IT STRICTLY; NEVER silently switch if infeasible!
+            // - Synchronize ALL top-level fields + `items[]` + `recommended_placement_guard` + `drawing_token` to that exact single plan!
+            if let Some(pid) = &preferred_zone_id {
+                let chosen = candidate_zone_previews
+                    .iter()
+                    .find(|p| p.zone_id.eq_ignore_ascii_case(pid))
+                    .expect("validated preferred_zone_id exists");
+                selected_zone_id = Some(chosen.zone_id.clone());
+                effective_approved_zone = chosen.zone_bounds;
+                if chosen.feasible {
+                    selection_status = "SELECTED_PREFERRED_ZONE".into();
+                    selected_guard = chosen.recommended_placement_guard.clone();
+                    // Synchronize every planned item to the EXACT coordinates computed in `chosen`!
+                    for (pl, cz_it) in planned_items.iter_mut().zip(chosen.items.iter()) {
+                        pl.proposed_position = cz_it.proposed_position;
+                        pl.proposed_bounds = cz_it.proposed_bounds;
+                        pl.translation_wcs = cz_it.translation_wcs;
+                        pl.rejection_code = cz_it.rejection_code.clone();
+                        pl.rejection_reason = cz_it.rejection_reason.clone();
+                        pl.architectural_evaluation = Some(cz_it.architectural_evaluation.clone());
+                    }
+                } else {
+                    // P0.2: Preferred zone is infeasible -> DO NOT switch zones! Block execution & ask architect to pick again.
+                    selection_status = "PREFERRED_ZONE_INFEASIBLE".into();
+                    selected_guard = None;
+                    let reason = format!(
+                        "P0.2: Vùng kiến trúc sư chọn ('{}' — {}) không khả thi ({}): đặt được {}/{} bảng trong batch. Vui lòng chọn lại vùng khả thi khác trong candidate_zone_previews; hệ thống KHÔNG tự ý chuyển vùng để ghi DWG.",
+                        chosen.zone_id, chosen.label, chosen.status, chosen.placed_count, chosen.total_items_in_batch
+                    );
+                    execution_blocked_reason = Some(reason.clone());
+                    for (pl, cz_it) in planned_items.iter_mut().zip(chosen.items.iter()) {
+                        pl.proposed_position = None;
+                        pl.proposed_bounds = None;
+                        pl.translation_wcs = None;
+                        pl.rejection_code = Some(
+                            cz_it
+                                .rejection_code
+                                .clone()
+                                .unwrap_or_else(|| chosen.status.clone()),
                         );
-                        candidate_zone_previews.push(CandidateZonePreview {
-                            zone_id: cz.zone_id.clone(),
-                            label: cz.label.clone(),
-                            is_dedicated_sheet: cz.is_dedicated_sheet,
-                            zone_bounds: cz.bounds,
-                            feasible: false,
-                            status: st_code.into(),
-                            obstacle_scan_complete: cz_scan.complete,
-                            proposed_position: None,
-                            proposed_bounds: None,
-                            translation_wcs: None,
-                            architectural_evaluation: eval,
-                            recommended_placement_guard: None,
-                        });
+                        pl.rejection_reason = Some(
+                            cz_it
+                                .rejection_reason
+                                .clone()
+                                .unwrap_or_else(|| reason.clone()),
+                        );
+                        pl.architectural_evaluation = Some(cz_it.architectural_evaluation.clone());
+                    }
+                }
+            } else {
+                // No preferred_zone_id: pick best feasible zone (strictly preferring no confusion first, then highest average score)
+                let best_opt = candidate_zone_previews
+                    .iter()
+                    .filter(|p| p.feasible)
+                    .max_by(|a, b| {
+                        let a_conf = a
+                            .items
+                            .iter()
+                            .any(|i| i.architectural_evaluation.plan_association.risk_of_plan_confusion);
+                        let b_conf = b
+                            .items
+                            .iter()
+                            .any(|i| i.architectural_evaluation.plan_association.risk_of_plan_confusion);
+                        (!a_conf).cmp(&!b_conf).then_with(|| {
+                            let a_avg: f64 = a
+                                .items
+                                .iter()
+                                .map(|i| i.architectural_evaluation.scorecard.overall_score)
+                                .sum::<f64>()
+                                / (a.items.len().max(1) as f64);
+                            let b_avg: f64 = b
+                                .items
+                                .iter()
+                                .map(|i| i.architectural_evaluation.scorecard.overall_score)
+                                .sum::<f64>()
+                                / (b.items.len().max(1) as f64);
+                            a_avg.total_cmp(&b_avg)
+                        })
+                    });
+                if let Some(best_cz) = best_opt {
+                    selected_zone_id = Some(best_cz.zone_id.clone());
+                    effective_approved_zone = best_cz.zone_bounds;
+                    selection_status = "AUTO_RANKED_BEST_CANDIDATE".into();
+                    selected_guard = best_cz.recommended_placement_guard.clone();
+                    for (pl, cz_it) in planned_items.iter_mut().zip(best_cz.items.iter()) {
+                        pl.proposed_position = cz_it.proposed_position;
+                        pl.proposed_bounds = cz_it.proposed_bounds;
+                        pl.translation_wcs = cz_it.translation_wcs;
+                        pl.rejection_code = cz_it.rejection_code.clone();
+                        pl.rejection_reason = cz_it.rejection_reason.clone();
+                        pl.architectural_evaluation = Some(cz_it.architectural_evaluation.clone());
+                    }
+                } else {
+                    selection_status = "NO_FEASIBLE_CANDIDATE_ZONE".into();
+                    selected_guard = None;
+                    execution_blocked_reason = Some(
+                        "Không có vùng ứng viên nào đặt vừa toàn bộ batch bảng; đề xuất sử dụng tờ thống kê riêng theo template hiện hữu.".into(),
+                    );
+                    for pl in &mut planned_items {
+                        pl.proposed_position = None;
+                        pl.proposed_bounds = None;
+                        pl.translation_wcs = None;
                     }
                 }
             }
-
-            // Pick architect's preferred_zone_id if feasible, otherwise highest-scoring feasible zone
-            let chosen = preferred_zone_id
-                .as_ref()
-                .and_then(|pid| {
-                    candidate_zone_previews
-                        .iter()
-                        .find(|p| p.zone_id.eq_ignore_ascii_case(pid) && p.feasible)
+        } else {
+            // Single approved_zone mode (no candidate_zones supplied)
+            let all_placed = scan.complete && planned_items.iter().all(|it| it.proposed_position.is_some());
+            let any_confusion = planned_items.iter().any(|it| {
+                it.architectural_evaluation
+                    .as_ref()
+                    .is_some_and(|e| e.plan_association.risk_of_plan_confusion)
+            });
+            let first_conf_msg = planned_items.iter().find_map(|it| {
+                it.architectural_evaluation.as_ref().and_then(|e| {
+                    if e.plan_association.risk_of_plan_confusion {
+                        Some(e.plan_association.summary.clone())
+                    } else {
+                        None
+                    }
                 })
-                .or_else(|| {
-                    candidate_zone_previews
-                        .iter()
-                        .filter(|p| p.feasible)
-                        .max_by(|a, b| {
-                            a.architectural_evaluation
-                                .scorecard
-                                .overall_score
-                                .total_cmp(&b.architectural_evaluation.scorecard.overall_score)
-                        })
+            });
+            if all_placed {
+                selection_status = "APPROVED_ZONE_FEASIBLE".into();
+                selected_guard = Some(project_schema::PlacementGuardSpec {
+                    approved_zone,
+                    clearance: eff_clearance,
+                    owner_space,
+                    sheet_rotation_deg,
+                    paper_margin_mm,
+                    sheet_scale,
+                    exclude_handles: all_excludes.clone(),
+                    selected_zone_id: None,
+                    expected_drawing_token: Some(base_token.clone()),
+                    risk_of_plan_confusion: any_confusion,
+                    architect_confirmed_confusion_override: false,
+                    confusion_warning: first_conf_msg,
                 });
-            if let Some(best_cz) = chosen {
-                selected_zone_id = Some(best_cz.zone_id.clone());
-                if let Some(g) = &best_cz.recommended_placement_guard {
-                    selected_guard = g.clone();
-                }
+            } else {
+                selection_status = if !scan.complete {
+                    "INCOMPLETE_SCAN".into()
+                } else {
+                    "APPROVED_ZONE_INFEASIBLE".into()
+                };
+                selected_guard = Some(project_schema::PlacementGuardSpec {
+                    approved_zone,
+                    clearance: eff_clearance,
+                    owner_space,
+                    sheet_rotation_deg,
+                    paper_margin_mm,
+                    sheet_scale,
+                    exclude_handles: all_excludes.clone(),
+                    selected_zone_id: None,
+                    expected_drawing_token: Some(base_token.clone()),
+                    risk_of_plan_confusion: any_confusion,
+                    architect_confirmed_confusion_override: false,
+                    confusion_warning: first_conf_msg,
+                });
+                execution_blocked_reason = Some(
+                    "Vùng approved_zone không thể đặt an toàn toàn bộ batch bảng.".into(),
+                );
             }
         }
+
+        // Compute top-level synchronized P0.3 & dual-verdict statuses
+        let any_plan_confusion = planned_items.iter().any(|it| {
+            it.architectural_evaluation
+                .as_ref()
+                .is_some_and(|e| e.plan_association.risk_of_plan_confusion)
+        });
+        let all_proposed =
+            scan.complete && planned_items.iter().all(|it| it.proposed_position.is_some());
+        let geometric_safety_verdict = if all_proposed && selected_guard.is_some() {
+            "PASS".to_string()
+        } else {
+            "BLOCKED".to_string()
+        };
+        let architectural_layout_verdict = if !all_proposed {
+            "INFEASIBLE".to_string()
+        } else if any_plan_confusion
+            || planned_items.iter().any(|it| {
+                it.architectural_evaluation
+                    .as_ref()
+                    .is_some_and(|e| e.architectural_layout_verdict == "NEEDS_ARCHITECT_DECISION")
+            })
+        {
+            "NEEDS_ARCHITECT_DECISION".to_string()
+        } else if planned_items.iter().all(|it| {
+            it.architectural_evaluation
+                .as_ref()
+                .is_some_and(|e| e.architectural_layout_verdict == "GOOD")
+        }) {
+            "GOOD".to_string()
+        } else {
+            "ACCEPTABLE_WITH_NOTES".to_string()
+        };
+
+        let requires_architect_confirmation = any_plan_confusion
+            || architectural_layout_verdict == "NEEDS_ARCHITECT_DECISION"
+            || selection_status == "PREFERRED_ZONE_INFEASIBLE";
+        if any_plan_confusion && execution_blocked_reason.is_none() {
+            execution_blocked_reason = Some(
+                "P0.3: Vị trí có risk_of_plan_confusion=true — hệ thống khóa ghi tự động vào DWG. Đề xuất chọn vùng gần mặt bằng nguồn, dùng tờ thống kê riêng theo template, hoặc kiến trúc sư xác nhận rõ architect_confirmed_confusion_override=true sau khi xem trước.".into(),
+            );
+        }
+        let ready_to_execute =
+            all_proposed && selected_guard.is_some() && !any_plan_confusion && execution_blocked_reason.is_none();
 
         let recommend_dedicated = planned_items.iter().any(|it| {
             it.architectural_evaluation
@@ -2736,10 +3101,10 @@ impl AutoCadMcpService {
 
         Ok(PlanObjectPlacementResult {
             preview_only: true,
-            drawing_token: scan.drawing_token,
+            drawing_token: base_token,
             owner_space,
             units: scan.units,
-            approved_zone,
+            approved_zone: effective_approved_zone,
             clearance: eff_clearance,
             paper_margin_mm,
             sheet_scale,
@@ -2751,6 +3116,12 @@ impl AutoCadMcpService {
             expanded_enclosing_blocks: scan.expanded_enclosing_blocks,
             warnings: scan.warnings,
             sheet_context: Some(sheet_context),
+            geometric_safety_verdict,
+            architectural_layout_verdict,
+            selection_status,
+            ready_to_execute,
+            requires_architect_confirmation,
+            execution_blocked_reason,
             recommend_dedicated_schedule_sheet: recommend_dedicated,
             selected_zone_id,
             candidate_zone_previews,
@@ -2997,7 +3368,28 @@ pub struct PlannedObjectPlacement {
     pub architectural_evaluation: Option<recognition::ArchitecturalPlacementEvaluation>,
 }
 
-/// Side-by-side preview for one architect-selectable candidate zone.
+/// Per-item batch placement preview inside one candidate zone (P0.4 full-batch check).
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct CandidateZoneItemPreview {
+    pub item_index: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    pub feasible: bool,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposed_position: Option<Point3D>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposed_bounds: Option<BoundingBox3D>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub translation_wcs: Option<Point3D>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejection_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejection_reason: Option<String>,
+    pub architectural_evaluation: recognition::ArchitecturalPlacementEvaluation,
+}
+
+/// Side-by-side preview for one architect-selectable candidate zone (evaluates ALL items in batch).
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct CandidateZonePreview {
     pub zone_id: String,
@@ -3005,14 +3397,19 @@ pub struct CandidateZonePreview {
     pub is_dedicated_sheet: bool,
     pub zone_bounds: BoundingBox3D,
     pub feasible: bool,
+    pub placed_count: usize,
+    pub total_items_in_batch: usize,
     pub status: String,
     pub obstacle_scan_complete: bool,
+    pub geometric_safety_verdict: String,
+    pub architectural_layout_verdict: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proposed_position: Option<Point3D>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proposed_bounds: Option<BoundingBox3D>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub translation_wcs: Option<Point3D>,
+    pub items: Vec<CandidateZoneItemPreview>,
     pub architectural_evaluation: recognition::ArchitecturalPlacementEvaluation,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recommended_placement_guard: Option<project_schema::PlacementGuardSpec>,
@@ -3040,11 +3437,24 @@ pub struct PlanObjectPlacementResult {
     pub warnings: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sheet_context: Option<recognition::SheetContextReport>,
+    /// Separate geometric safety verdict (`"PASS"` | `"BLOCKED"`). Never sole acceptance criterion!
+    pub geometric_safety_verdict: String,
+    /// Separate architectural layout verdict (`"GOOD"` | `"ACCEPTABLE_WITH_NOTES"` | `"NEEDS_ARCHITECT_DECISION"` | `"INFEASIBLE"`).
+    pub architectural_layout_verdict: String,
+    /// Selection status (`SELECTED_PREFERRED_ZONE`, `PREFERRED_ZONE_INFEASIBLE`, `AUTO_RANKED_BEST_CANDIDATE`, `APPROVED_ZONE_FEASIBLE`, etc.).
+    pub selection_status: String,
+    /// True ONLY when all items fit safely, preferred zone (if any) is feasible, AND no unconfirmed plan-confusion lock applies.
+    pub ready_to_execute: bool,
+    /// True when architect must explicitly confirm an exception or choose another zone before writing DWG.
+    pub requires_architect_confirmation: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_blocked_reason: Option<String>,
     pub recommend_dedicated_schedule_sheet: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selected_zone_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub candidate_zone_previews: Vec<CandidateZonePreview>,
-    pub recommended_placement_guard: project_schema::PlacementGuardSpec,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommended_placement_guard: Option<project_schema::PlacementGuardSpec>,
     pub items: Vec<PlannedObjectPlacement>,
 }

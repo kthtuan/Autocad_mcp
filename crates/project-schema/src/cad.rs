@@ -752,6 +752,21 @@ pub struct PlacementGuardSpec {
     /// Entity handles explicitly excluded from obstacle collision checks (ONLY the verified table/entity being relocated).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exclude_handles: Vec<String>,
+    /// Selected candidate zone identifier synchronized with the preview plan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_zone_id: Option<String>,
+    /// Drawing token captured when this placement guard was planned (synchronized with preview).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_drawing_token: Option<String>,
+    /// True when placement evaluation detected risk of confusion with another floor plan or design option.
+    #[serde(default)]
+    pub risk_of_plan_confusion: bool,
+    /// Explicit architect override required before committing any placement with `risk_of_plan_confusion == true`.
+    #[serde(default)]
+    pub architect_confirmed_confusion_override: bool,
+    /// Human-readable plan-confusion warning recorded at preview time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confusion_warning: Option<String>,
 }
 
 /// In-place content/presentation update for an existing `AcDbTable` (preserves Handle & rollback snapshot).
