@@ -1632,8 +1632,10 @@ fn classify_block_fixture(
             && !u.contains("GIAT")
             && !u.contains("WASH"))
     {
-        let basis = if is_greenery_layer(layer) || (!anon && (u.contains("TREE") || u.contains("CAY"))) {
+        let basis = if !anon && (u.contains("TREE") || u.contains("CAY")) {
             "geometry_plus_name"
+        } else if is_greenery_layer(layer) {
+            "geometry_plus_layer"
         } else {
             "geometry_signature"
         };
@@ -2336,12 +2338,12 @@ fn extract_layer_independent_structure(
     let n_segs = segs.len().min(600);
     for i in 0..n_segs {
         let s1 = &segs[i];
-        if s1.from_small_closed_box || s1.from_door_layer || s1.is_stair_tread {
+        if s1.from_small_closed_box || s1.is_stair_tread {
             continue;
         }
         for j in (i + 1)..n_segs {
             let s2 = &segs[j];
-            if s2.from_small_closed_box || s2.from_door_layer || s2.is_stair_tread {
+            if s2.from_small_closed_box || s2.is_stair_tread {
                 continue;
             }
             if s1.from_cut_layer && s2.from_cut_layer {
@@ -2384,6 +2386,14 @@ fn extract_layer_independent_structure(
             let z = 0.5 * (s1.elevation_mm + s2.elevation_mm);
             let c1 = Point3D::new(ov_min * s1.ux + mid_v * nx, ov_min * s1.uy + mid_v * ny, z);
             let c2 = Point3D::new(ov_max * s1.ux + mid_v * nx, ov_max * s1.uy + mid_v * ny, z);
+            // If either side is on a door/glazing layer (`NCUA`), keep the barrier segments for room/bath shell closure
+            // ONLY — NEVER emit door/glazing lines as structural masonry walls (`out.walls`)!
+            if s1.from_door_layer || s2.from_door_layer {
+                out.wall_segments.push((s1.a, s1.b));
+                out.wall_segments.push((s2.a, s2.b));
+                out.wall_segments.push((c1, c2));
+                continue;
+            }
             let (v_lo, v_hi) = if v1 <= v2 { (v1, v2) } else { (v2, v1) };
             let quad = vec![
                 Point3D::new(ov_min * s1.ux + v_lo * nx, ov_min * s1.uy + v_lo * ny, z),
@@ -2925,27 +2935,44 @@ fn validate_closed_wall_cross_section(poly: &[Point3D], est_t: f64) -> CrossSect
     }
 }
 
-/// Build an approximate 4-corner strip polygon around an open wall polyline (for geometric overlap checking).
+/// Build an approximate footprint polygon for an open wall polyline (for geometric overlap checking).
+/// Handles both straight open strips AND nearly-closed multi-vertex unclosed wall loops (`closed=false` with coincident ends)!
 fn make_open_wall_strip_polygon(pts: &[Point3D], thickness_mm: f64) -> Vec<Point3D> {
     if pts.len() < 2 {
         return vec![];
     }
-    let a = pts[0];
-    let b = *pts.last().unwrap();
-    let dx = b.x - a.x;
-    let dy = b.y - a.y;
-    let len = dx.hypot(dy);
-    if len < 1.0 {
+    // If multi-vertex open polyline encloses real area (e.g. unclosed CAD wall boundary loop), use its cleaned polygon!
+    if pts.len() >= 4 {
+        let cleaned = simplify_wall_polygon_pts(pts, true);
+        if cleaned.len() >= 3 && polygon_signed_area_2d(&cleaned).abs() >= 10_000.0 {
+            return cleaned;
+        }
+    }
+    // Otherwise build an oriented strip around its longest span (or bbox fallback if endpoints coincide)
+    let mut best_a = pts[0];
+    let mut best_b = *pts.last().unwrap();
+    let mut best_len = distance_2d(best_a, best_b);
+    for w in pts.windows(2) {
+        let d = distance_2d(w[0], w[1]);
+        if d > best_len {
+            best_len = d;
+            best_a = w[0];
+            best_b = w[1];
+        }
+    }
+    if best_len < 1.0 {
         return vec![];
     }
+    let dx = best_b.x - best_a.x;
+    let dy = best_b.y - best_a.y;
     let half = 0.5 * thickness_mm;
-    let nx = -dy / len * half;
-    let ny = dx / len * half;
+    let nx = -dy / best_len * half;
+    let ny = dx / best_len * half;
     vec![
-        Point3D::new(a.x - nx, a.y - ny, a.z),
-        Point3D::new(b.x - nx, b.y - ny, b.z),
-        Point3D::new(b.x + nx, b.y + ny, b.z),
-        Point3D::new(a.x + nx, a.y + ny, a.z),
+        Point3D::new(best_a.x - nx, best_a.y - ny, best_a.z),
+        Point3D::new(best_b.x - nx, best_b.y - ny, best_b.z),
+        Point3D::new(best_b.x + nx, best_b.y + ny, best_b.z),
+        Point3D::new(best_a.x + nx, best_a.y + ny, best_a.z),
     ]
 }
 

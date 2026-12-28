@@ -237,7 +237,7 @@ def write_xlsx(path: str, sheets: list):
         )
         root_rels = (
             '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-            '<Relationships xmlns="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
             '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>'
             "</Relationships>"
         )
@@ -251,7 +251,7 @@ def write_xlsx(path: str, sheets: list):
         )
         workbook_rels = (
             '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-            '<Relationships xmlns="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
             + "".join(wb_rels)
             + "</Relationships>"
         )
