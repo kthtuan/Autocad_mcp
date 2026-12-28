@@ -1,0 +1,1649 @@
+use crate::elements::{point_to_box_dist_2d, ExtractedElements};
+use crate::model::{
+    FixtureCategory, MeasurementKind, OpeningKind, ProvenanceRef, RecognitionOptions,
+    RecognizedFixture, RecognizedSpace, SpaceBoundaryKind, SpaceCategory,
+};
+use project_schema::{BoundingBox3D, Point3D};
+use std::collections::{BTreeSet, VecDeque};
+
+/// Extract enclosed and open-plan architectural spaces from walls, openings, and structural columns,
+/// then link openings/fixtures and infer room functions (Pass A with labels vs Pass B blind).
+pub fn extract_and_infer_spaces(
+    elems: &mut ExtractedElements,
+    opts: &RecognitionOptions,
+) -> Vec<RecognizedSpace> {
+    // 1. Determine tight building envelope (in mm) from walls, columns, and openings
+    let mut env_pts = Vec::new();
+    for (a, b) in &elems.wall_segments {
+        env_pts.push(*a);
+        env_pts.push(*b);
+    }
+    for c in &elems.columns {
+        env_pts.push(c.bounds.min);
+        env_pts.push(c.bounds.max);
+    }
+    for o in &elems.openings {
+        env_pts.push(o.bounds.min);
+        env_pts.push(o.bounds.max);
+    }
+    let Some(env) = BoundingBox3D::from_points(&env_pts) else {
+        return vec![];
+    };
+
+    let env_w = env.max.x - env.min.x;
+    let env_h = env.max.y - env.min.y;
+    if env_w < 1000.0 || env_h < 1000.0 {
+        return vec![];
+    }
+
+    // Adaptive high-precision grid resolution (25 mm typical — halves small-room quantization error!)
+    let cell_mm = ((env_w.max(env_h) / 900.0).max(25.0)).ceil();
+    let pad = 3usize; // 3-cell exterior margin around building envelope
+    let nx = ((env_w / cell_mm).ceil() as usize) + pad * 2 + 1;
+    let ny = ((env_h / cell_mm).ceil() as usize) + pad * 2 + 1;
+    if nx * ny > 1_200_000 {
+        return vec![];
+    }
+
+    let x0 = env.min.x - (pad as f64) * cell_mm;
+    let y0 = env.min.y - (pad as f64) * cell_mm;
+
+    let to_gx = |x: f64| -> isize { ((x - x0) / cell_mm).floor() as isize };
+    let to_gy = |y: f64| -> isize { ((y - y0) / cell_mm).floor() as isize };
+
+    // 0 = empty, 1 = wall/door barrier, 2 = exterior
+    let mut grid = vec![0u8; nx * ny];
+    let set_barrier = |grid: &mut [u8], gx: isize, gy: isize| {
+        if gx >= 0 && gy >= 0 && (gx as usize) < nx && (gy as usize) < ny {
+            grid[(gy as usize) * nx + (gx as usize)] = 1;
+        }
+    };
+
+    let rasterize_segment = |grid: &mut [u8], a: Point3D, b: Point3D, radius_cells: isize| {
+        let len = (b.x - a.x).hypot(b.y - a.y);
+        let steps = ((len / (cell_mm * 0.4)).ceil() as usize).max(1);
+        for s in 0..=steps {
+            let t = s as f64 / steps as f64;
+            let px = a.x + (b.x - a.x) * t;
+            let py = a.y + (b.y - a.y) * t;
+            let gx = to_gx(px);
+            let gy = to_gy(py);
+            for dy in -radius_cells..=radius_cells {
+                for dx in -radius_cells..=radius_cells {
+                    set_barrier(grid, gx + dx, gy + dy);
+                }
+            }
+        }
+    };
+
+    // Rasterize all wall/glazing segments with 1-cell half-thickness (~50..75 mm total bridges tiny CAD snap gaps without eating small rooms!)
+    for (a, b) in &elems.wall_segments {
+        rasterize_segment(&mut grid, *a, *b, 1);
+    }
+
+    // Rasterize columns as solid barriers
+    for c in &elems.columns {
+        let gx1 = to_gx(c.bounds.min.x);
+        let gx2 = to_gx(c.bounds.max.x);
+        let gy1 = to_gy(c.bounds.min.y);
+        let gy2 = to_gy(c.bounds.max.y);
+        for gy in gy1..=gy2 {
+            for gx in gx1..=gx2 {
+                set_barrier(&mut grid, gx, gy);
+            }
+        }
+    }
+
+    // Rasterize door/window closure bars along each opening's true oriented closure_line (if rotated) or wall-snapped axis
+    for o in &elems.openings {
+        if let Some((cp1, cp2)) = o.closure_line {
+            let dx = cp2.x - cp1.x;
+            let dy = cp2.y - cp1.y;
+            let l = dx.hypot(dy).max(1.0);
+            let ext = cell_mm * 3.0;
+            let ep1 = Point3D::xy(cp1.x - (dx / l) * ext, cp1.y - (dy / l) * ext);
+            let ep2 = Point3D::xy(cp2.x + (dx / l) * ext, cp2.y + (dy / l) * ext);
+            rasterize_segment(&mut grid, ep1, ep2, 1);
+            continue;
+        }
+        let bw = o.bounds.max.x - o.bounds.min.x;
+        let bh = o.bounds.max.y - o.bounds.min.y;
+        let cx = 0.5 * (o.bounds.min.x + o.bounds.max.x);
+        let cy = 0.5 * (o.bounds.min.y + o.bounds.max.y);
+        if o.opening_kind == OpeningKind::SingleSwingDoor
+            || o.opening_kind == OpeningKind::DoubleSwingDoor
+        {
+            let candidates = [
+                (
+                    Point3D::xy(o.bounds.min.x, o.bounds.min.y),
+                    Point3D::xy(o.bounds.min.x, o.bounds.max.y),
+                ),
+                (
+                    Point3D::xy(o.bounds.max.x, o.bounds.min.y),
+                    Point3D::xy(o.bounds.max.x, o.bounds.max.y),
+                ),
+                (
+                    Point3D::xy(o.bounds.min.x, o.bounds.min.y),
+                    Point3D::xy(o.bounds.max.x, o.bounds.min.y),
+                ),
+                (
+                    Point3D::xy(o.bounds.min.x, o.bounds.max.y),
+                    Point3D::xy(o.bounds.max.x, o.bounds.max.y),
+                ),
+            ];
+            let mut best = candidates[0];
+            let mut best_score = i32::MIN;
+            let search_r = (170.0 / cell_mm).ceil() as isize;
+            let wall_hug_r = (110.0 / cell_mm).ceil() as isize;
+            for cand in candidates {
+                let mut hits = 0i32;
+                for ep in [cand.0, cand.1] {
+                    let gx = to_gx(ep.x);
+                    let gy = to_gy(ep.y);
+                    'outer: for dy in -search_r..=search_r {
+                        for dx in -search_r..=search_r {
+                            let xx = gx + dx;
+                            let yy = gy + dy;
+                            if xx >= 0
+                                && yy >= 0
+                                && (xx as usize) < nx
+                                && (yy as usize) < ny
+                                && grid[(yy as usize) * nx + (xx as usize)] == 1
+                            {
+                                hits += 1;
+                                break 'outer;
+                            }
+                        }
+                    }
+                }
+                // CRITICAL FIX for Room-WC separation:
+                // A genuine doorway threshold connects TWO wall jambs (`hits == 2`) across EMPTY OPEN AIR!
+                // Sample strictly in the middle (`t = 0.25..0.75`) so jamb walls at `t=0,1` don't penalize a real doorway,
+                // while an edge hugging a side wall (e.g. WC02/WC03 vertical wall 100 mm away) has `wall_mid == 5`!
+                let mut empty_mid = 0i32;
+                let mut wall_mid = 0i32;
+                for k in 0..5 {
+                    let t = 0.25 + (k as f64) * 0.125;
+                    let mx = cand.0.x + (cand.1.x - cand.0.x) * t;
+                    let my = cand.0.y + (cand.1.y - cand.0.y) * t;
+                    let gx = to_gx(mx);
+                    let gy = to_gy(my);
+                    let mut near_wall = false;
+                    'mid: for dy in -wall_hug_r..=wall_hug_r {
+                        for dx in -wall_hug_r..=wall_hug_r {
+                            let xx = gx + dx;
+                            let yy = gy + dy;
+                            if xx >= 0
+                                && yy >= 0
+                                && (xx as usize) < nx
+                                && (yy as usize) < ny
+                                && grid[(yy as usize) * nx + (xx as usize)] == 1
+                            {
+                                near_wall = true;
+                                break 'mid;
+                            }
+                        }
+                    }
+                    if near_wall {
+                        wall_mid += 1;
+                    } else {
+                        empty_mid += 1;
+                    }
+                }
+                let score = hits * 100 + empty_mid * 12 - wall_mid * 24;
+                if score > best_score {
+                    best_score = score;
+                    best = cand;
+                }
+            }
+            // Extend swing-door jamb bar by 140 mm (standard frame/jamb clearance) to seal wall-jamb snap gaps
+            let dx = best.1.x - best.0.x;
+            let dy = best.1.y - best.0.y;
+            let l = dx.hypot(dy).max(1.0);
+            let ext = (cell_mm * 5.5).max(140.0);
+            rasterize_segment(
+                &mut grid,
+                Point3D::xy(best.0.x - (dx / l) * ext, best.0.y - (dy / l) * ext),
+                Point3D::xy(best.1.x + (dx / l) * ext, best.1.y + (dy / l) * ext),
+                1,
+            );
+        } else if bh >= bw {
+            let candidates = [o.bounds.min.x, cx, o.bounds.max.x];
+            let mut best_x = snap_x_to_nearest_wall_or_col(cx, o.bounds.min.x, o.bounds.max.x, elems);
+            let mut best_hits = -1i32;
+            let search_r = (200.0 / cell_mm).ceil() as isize;
+            for cand_x in candidates {
+                let mut hits = 0i32;
+                for ey in [o.bounds.min.y, o.bounds.max.y] {
+                    let gx = to_gx(cand_x);
+                    let gy = to_gy(ey);
+                    'vout: for dy in -search_r..=search_r {
+                        for dx in -search_r..=search_r {
+                            let xx = gx + dx;
+                            let yy = gy + dy;
+                            if xx >= 0
+                                && yy >= 0
+                                && (xx as usize) < nx
+                                && (yy as usize) < ny
+                                && grid[(yy as usize) * nx + (xx as usize)] == 1
+                            {
+                                hits += 1;
+                                break 'vout;
+                            }
+                        }
+                    }
+                }
+                if hits > best_hits {
+                    best_hits = hits;
+                    best_x = cand_x;
+                }
+            }
+            rasterize_segment(
+                &mut grid,
+                Point3D::xy(best_x, o.bounds.min.y - cell_mm * 3.0),
+                Point3D::xy(best_x, o.bounds.max.y + cell_mm * 3.0),
+                1,
+            );
+        } else {
+            let candidates = [o.bounds.min.y, cy, o.bounds.max.y];
+            let mut best_y = snap_y_to_nearest_wall_or_col(cy, o.bounds.min.y, o.bounds.max.y, elems);
+            let mut best_hits = -1i32;
+            let search_r = (200.0 / cell_mm).ceil() as isize;
+            for cand_y in candidates {
+                let mut hits = 0i32;
+                for ex in [o.bounds.min.x, o.bounds.max.x] {
+                    let gx = to_gx(ex);
+                    let gy = to_gy(cand_y);
+                    'hout: for dy in -search_r..=search_r {
+                        for dx in -search_r..=search_r {
+                            let xx = gx + dx;
+                            let yy = gy + dy;
+                            if xx >= 0
+                                && yy >= 0
+                                && (xx as usize) < nx
+                                && (yy as usize) < ny
+                                && grid[(yy as usize) * nx + (xx as usize)] == 1
+                            {
+                                hits += 1;
+                                break 'hout;
+                            }
+                        }
+                    }
+                }
+                if hits > best_hits {
+                    best_hits = hits;
+                    best_y = cand_y;
+                }
+            }
+            rasterize_segment(
+                &mut grid,
+                Point3D::xy(o.bounds.min.x - cell_mm * 3.0, best_y),
+                Point3D::xy(o.bounds.max.x + cell_mm * 3.0, best_y),
+                1,
+            );
+        }
+    }
+
+    // Flood-fill exterior starting from (0, 0)
+    let mut queue = VecDeque::new();
+    grid[0] = 2;
+    queue.push_back((0usize, 0usize));
+    while let Some((cx, cy)) = queue.pop_front() {
+        for (dx, dy) in [(-1isize, 0), (1, 0), (0, -1), (0, 1)] {
+            let nx_i = cx as isize + dx;
+            let ny_i = cy as isize + dy;
+            if nx_i >= 0 && ny_i >= 0 && (nx_i as usize) < nx && (ny_i as usize) < ny {
+                let idx = (ny_i as usize) * nx + (nx_i as usize);
+                if grid[idx] == 0 {
+                    grid[idx] = 2;
+                    queue.push_back((nx_i as usize, ny_i as usize));
+                }
+            }
+        }
+    }
+
+    // Connected components of interior cells (grid == 0)
+    let mut comp_id = vec![0u32; nx * ny];
+    let mut next_comp = 1u32;
+    struct RawComp {
+        cells: Vec<(usize, usize)>,
+        min_gx: usize,
+        max_gx: usize,
+        min_gy: usize,
+        max_gy: usize,
+        subdivided: bool,
+        semi_open: bool,
+    }
+    let mut raw_comps: Vec<RawComp> = Vec::new();
+
+    for gy in 0..ny {
+        for gx in 0..nx {
+            let idx = gy * nx + gx;
+            if grid[idx] == 0 && comp_id[idx] == 0 {
+                let cid = next_comp;
+                next_comp += 1;
+                let mut cells = Vec::new();
+                let mut q = VecDeque::new();
+                comp_id[idx] = cid;
+                q.push_back((gx, gy));
+                let (mut min_x, mut max_x, mut min_y, mut max_y) = (gx, gx, gy, gy);
+                while let Some((x, y)) = q.pop_front() {
+                    cells.push((x, y));
+                    min_x = min_x.min(x);
+                    max_x = max_x.max(x);
+                    min_y = min_y.min(y);
+                    max_y = max_y.max(y);
+                    for (dx, dy) in [(-1isize, 0), (1, 0), (0, -1), (0, 1)] {
+                        let xx = x as isize + dx;
+                        let yy = y as isize + dy;
+                        if xx >= 0 && yy >= 0 && (xx as usize) < nx && (yy as usize) < ny {
+                            let nidx = (yy as usize) * nx + (xx as usize);
+                            if grid[nidx] == 0 && comp_id[nidx] == 0 {
+                                comp_id[nidx] = cid;
+                                q.push_back((xx as usize, yy as usize));
+                            }
+                        }
+                    }
+                }
+                let area_m2 = (cells.len() as f64) * cell_mm * cell_mm / 1_000_000.0;
+                let span_x_mm = ((max_x - min_x + 1) as f64) * cell_mm;
+                let span_y_mm = ((max_y - min_y + 1) as f64) * cell_mm;
+                // Reject narrow hollow double-wall cavities (<= 380 mm wide); keep wardrobes (>= 420 mm) for fixture extraction
+                if area_m2 >= 0.65 && span_x_mm.min(span_y_mm) >= 380.0 {
+                    raw_comps.push(RawComp {
+                        cells,
+                        min_gx: min_x,
+                        max_gx: max_x,
+                        min_gy: min_y,
+                        max_gy: max_y,
+                        subdivided: false,
+                        semi_open: false,
+                    });
+                }
+            }
+        }
+    }
+
+    // Semi-open 3-sided exterior bay detection (e.g. Garage open on street edge, sheltered terrace open on 1 side):
+    // Close ONLY straight vertical chords at the outer left/right building envelope where two walls extend out
+    // into exterior space, flood-fill again, and extract newly-enclosed sheltered bays >= 4.0 m² as `SemiOpenBoundary`!
+    {
+        let mut grid_so = grid.clone();
+        // Reset previous exterior (2) back to 0 so we can re-flood with outer envelope chords closed
+        for v in &mut grid_so {
+            if *v == 2 {
+                *v = 0;
+            }
+        }
+        // Mark already-found enclosed rooms as barriers (3) so we don't duplicate them
+        for rc in &raw_comps {
+            for &(gx, gy) in &rc.cells {
+                grid_so[gy * nx + gx] = 3;
+            }
+        }
+        // Scan right-side & left-side wall endpoints near outer building envelope (within 1100 mm of env.max.x / env.min.x)
+        let mut right_end_ys: Vec<(f64, f64)> = Vec::new();
+        let mut left_end_ys: Vec<(f64, f64)> = Vec::new();
+        for (a, b) in &elems.wall_segments {
+            for p in [*a, *b] {
+                if env.max.x - p.x <= 1100.0 && (b.x - a.x).abs() >= 600.0 {
+                    right_end_ys.push((p.x, p.y));
+                }
+                if p.x - env.min.x <= 1100.0 && (b.x - a.x).abs() >= 600.0 {
+                    left_end_ys.push((p.x, p.y));
+                }
+            }
+        }
+        let close_outer_chord = |g: &mut [u8], pts: &[(f64, f64)]| {
+            if pts.len() < 2 {
+                return;
+            }
+            let min_p = pts.iter().min_by(|a, b| a.1.total_cmp(&b.1)).copied().unwrap();
+            let max_p = pts.iter().max_by(|a, b| a.1.total_cmp(&b.1)).copied().unwrap();
+            let dy = max_p.1 - min_p.1;
+            let dx = (max_p.0 - min_p.0).abs();
+            if (2200.0..=6000.0).contains(&dy) && dx <= 1200.0 {
+                rasterize_segment(
+                    g,
+                    Point3D::xy(min_p.0, min_p.1),
+                    Point3D::xy(max_p.0, max_p.1),
+                    1,
+                );
+            }
+        };
+        close_outer_chord(&mut grid_so, &right_end_ys);
+        close_outer_chord(&mut grid_so, &left_end_ys);
+
+        // Re-flood exterior from (0, 0)
+        let mut q2 = VecDeque::new();
+        grid_so[0] = 2;
+        q2.push_back((0usize, 0usize));
+        while let Some((cx, cy)) = q2.pop_front() {
+            for (dx, dy) in [(-1isize, 0), (1, 0), (0, -1), (0, 1)] {
+                let nx_i = cx as isize + dx;
+                let ny_i = cy as isize + dy;
+                if nx_i >= 0 && ny_i >= 0 && (nx_i as usize) < nx && (ny_i as usize) < ny {
+                    let idx = (ny_i as usize) * nx + (nx_i as usize);
+                    if grid_so[idx] == 0 {
+                        grid_so[idx] = 2;
+                        q2.push_back((nx_i as usize, ny_i as usize));
+                    }
+                }
+            }
+        }
+        let mut so_vis = vec![false; nx * ny];
+        for gy in 0..ny {
+            for gx in 0..nx {
+                let idx = gy * nx + gx;
+                if grid_so[idx] == 0 && !so_vis[idx] {
+                    let mut cells = Vec::new();
+                    let mut q = VecDeque::new();
+                    so_vis[idx] = true;
+                    q.push_back((gx, gy));
+                    let (mut min_x, mut max_x, mut min_y, mut max_y) = (gx, gx, gy, gy);
+                    while let Some((x, y)) = q.pop_front() {
+                        cells.push((x, y));
+                        min_x = min_x.min(x);
+                        max_x = max_x.max(x);
+                        min_y = min_y.min(y);
+                        max_y = max_y.max(y);
+                        for (dx, dy) in [(-1isize, 0), (1, 0), (0, -1), (0, 1)] {
+                            let xx = x as isize + dx;
+                            let yy = y as isize + dy;
+                            if xx >= 0 && yy >= 0 && (xx as usize) < nx && (yy as usize) < ny {
+                                let nidx = (yy as usize) * nx + (xx as usize);
+                                if grid_so[nidx] == 0 && !so_vis[nidx] {
+                                    so_vis[nidx] = true;
+                                    q.push_back((xx as usize, yy as usize));
+                                }
+                            }
+                        }
+                    }
+                    let area_m2 = (cells.len() as f64) * cell_mm * cell_mm / 1_000_000.0;
+                    let bb_so = BoundingBox3D {
+                        min: Point3D::xy(x0 + (min_x as f64) * cell_mm, y0 + (min_y as f64) * cell_mm),
+                        max: Point3D::xy(x0 + ((max_x + 1) as f64) * cell_mm, y0 + ((max_y + 1) as f64) * cell_mm),
+                    };
+                    // Require a real physical cue (e.g. car/vehicle, greenery, outdoor furniture) inside the semi-open bay
+                    // so empty exterior corners NEVER become phantom spaces!
+                    let has_cue = elems.fixtures.iter().any(|f| {
+                        f.center.x >= bb_so.min.x
+                            && f.center.x <= bb_so.max.x
+                            && f.center.y >= bb_so.min.y
+                            && f.center.y <= bb_so.max.y
+                    });
+                    if area_m2 >= 4.0 && area_m2 <= 35.0 && has_cue {
+                        raw_comps.push(RawComp {
+                            cells,
+                            min_gx: min_x,
+                            max_gx: max_x,
+                            min_gy: min_y,
+                            max_gy: max_y,
+                            subdivided: false,
+                            semi_open: true,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // Optional open-plan structural column bay subdivision:
+    // If a wall-enclosed interior spans > 6500 mm along X (or Y) and has paired structural columns
+    // defining interior grid lines, split cleanly along those interior column grid lines!
+    let mut final_comps: Vec<RawComp> = Vec::new();
+    let col_grid_xs = find_paired_column_lines(&elems.columns, true);
+    let col_grid_ys = find_paired_column_lines(&elems.columns, false);
+
+    for comp in raw_comps {
+        let span_x = ((comp.max_gx - comp.min_gx + 1) as f64) * cell_mm;
+        let span_y = ((comp.max_gy - comp.min_gy + 1) as f64) * cell_mm;
+        let comp_min_x = x0 + (comp.min_gx as f64) * cell_mm;
+        let comp_max_x = x0 + ((comp.max_gx + 1) as f64) * cell_mm;
+        let comp_min_y = y0 + (comp.min_gy as f64) * cell_mm;
+        let comp_max_y = y0 + ((comp.max_gy + 1) as f64) * cell_mm;
+
+        if opts.subdivide_open_plan_by_columns && span_x > 6500.0 && span_x >= span_y * 1.4 {
+            let splits: Vec<f64> = col_grid_xs
+                .iter()
+                .copied()
+                .filter(|&cx| cx > comp_min_x + 1200.0 && cx < comp_max_x - 1200.0)
+                .collect();
+            if !splits.is_empty() {
+                let mut bounds_x = vec![comp_min_x - 1.0];
+                bounds_x.extend(splits);
+                bounds_x.push(comp_max_x + 1.0);
+                for pair in bounds_x.windows(2) {
+                    let sub_cells: Vec<(usize, usize)> = comp
+                        .cells
+                        .iter()
+                        .copied()
+                        .filter(|&(gx, _)| {
+                            let wx = x0 + (gx as f64 + 0.5) * cell_mm;
+                            wx >= pair[0] && wx < pair[1]
+                        })
+                        .collect();
+                    let sub_area = (sub_cells.len() as f64) * cell_mm * cell_mm / 1_000_000.0;
+                    if sub_area >= 1.5 {
+                        let (mut mnx, mut mxx, mut mny, mut mxy) =
+                            (usize::MAX, 0, usize::MAX, 0);
+                        for &(gx, gy) in &sub_cells {
+                            mnx = mnx.min(gx);
+                            mxx = mxx.max(gx);
+                            mny = mny.min(gy);
+                            mxy = mxy.max(gy);
+                        }
+                        final_comps.push(RawComp {
+                            cells: sub_cells,
+                            min_gx: mnx,
+                            max_gx: mxx,
+                            min_gy: mny,
+                            max_gy: mxy,
+                            subdivided: true,
+                            semi_open: comp.semi_open,
+                        });
+                    }
+                }
+                continue;
+            }
+        } else if opts.subdivide_open_plan_by_columns && span_y > 6500.0 && span_y > span_x * 1.4 {
+            let splits: Vec<f64> = col_grid_ys
+                .iter()
+                .copied()
+                .filter(|&cy| cy > comp_min_y + 1200.0 && cy < comp_max_y - 1200.0)
+                .collect();
+            if !splits.is_empty() {
+                let mut bounds_y = vec![comp_min_y - 1.0];
+                bounds_y.extend(splits);
+                bounds_y.push(comp_max_y + 1.0);
+                for pair in bounds_y.windows(2) {
+                    let sub_cells: Vec<(usize, usize)> = comp
+                        .cells
+                        .iter()
+                        .copied()
+                        .filter(|&(_, gy)| {
+                            let wy = y0 + (gy as f64 + 0.5) * cell_mm;
+                            wy >= pair[0] && wy < pair[1]
+                        })
+                        .collect();
+                    let sub_area = (sub_cells.len() as f64) * cell_mm * cell_mm / 1_000_000.0;
+                    if sub_area >= 1.5 {
+                        let (mut mnx, mut mxx, mut mny, mut mxy) =
+                            (usize::MAX, 0, usize::MAX, 0);
+                        for &(gx, gy) in &sub_cells {
+                            mnx = mnx.min(gx);
+                            mxx = mxx.max(gx);
+                            mny = mny.min(gy);
+                            mxy = mxy.max(gy);
+                        }
+                        final_comps.push(RawComp {
+                            cells: sub_cells,
+                            min_gx: mnx,
+                            max_gx: mxx,
+                            min_gy: mny,
+                            max_gy: mxy,
+                            subdivided: true,
+                            semi_open: comp.semi_open,
+                        });
+                    }
+                }
+                continue;
+            }
+        }
+        final_comps.push(comp);
+    }
+
+    // Filter out thin hollow wall-ring cavities (mean hydraulic width < 240 mm) BEFORE building `cell_to_space`
+    // so `cell_to_space` indices stay 100% aligned with `spaces`!
+    {
+        let mut tmp_map = vec![0usize; nx * ny];
+        for (idx_s, comp) in final_comps.iter().enumerate() {
+            for &(gx, gy) in &comp.cells {
+                tmp_map[gy * nx + gx] = idx_s + 1;
+            }
+        }
+        let mut keep_flags = Vec::with_capacity(final_comps.len());
+        for (idx_s, comp) in final_comps.iter().enumerate() {
+            let my_id = idx_s + 1;
+            let mut edges = 0usize;
+            for &(gx, gy) in &comp.cells {
+                for (dx, dy) in [(-1isize, 0), (1, 0), (0, -1), (0, 1)] {
+                    let xx = gx as isize + dx;
+                    let yy = gy as isize + dy;
+                    let neigh = if xx >= 0 && yy >= 0 && (xx as usize) < nx && (yy as usize) < ny {
+                        tmp_map[(yy as usize) * nx + (xx as usize)]
+                    } else {
+                        0
+                    };
+                    if neigh != my_id {
+                        edges += 1;
+                    }
+                }
+            }
+            let raw_a = (comp.cells.len() as f64) * cell_mm * cell_mm / 1_000_000.0;
+            let raw_p = (edges as f64) * cell_mm / 1000.0;
+            let hw = if raw_p > 0.1 { 2.0 * raw_a / raw_p } else { 0.0 };
+            keep_flags.push(hw >= 0.24);
+        }
+        let mut keep_iter = keep_flags.into_iter();
+        final_comps.retain(|_| keep_iter.next().unwrap_or(false));
+    }
+
+    // Sort spaces left-to-right, then top-to-bottom for deterministic SP-01..SP-NN IDs
+    final_comps.sort_by(|a, b| a.min_gx.cmp(&b.min_gx).then_with(|| b.max_gy.cmp(&a.max_gy)));
+
+    // Build cell-to-space lookup map for fast fixture/opening/adjacency assignment
+    let mut cell_to_space = vec![0usize; nx * ny];
+    for (idx_s, comp) in final_comps.iter().enumerate() {
+        for &(gx, gy) in &comp.cells {
+            cell_to_space[gy * nx + gx] = idx_s + 1;
+        }
+    }
+
+    let lookup_space_at = |p: Point3D| -> Option<usize> {
+        let gx = to_gx(p.x);
+        let gy = to_gy(p.y);
+        for rad in 0..=4isize {
+            for dy in -rad..=rad {
+                for dx in -rad..=rad {
+                    let xx = gx + dx;
+                    let yy = gy + dy;
+                    if xx >= 0 && yy >= 0 && (xx as usize) < nx && (yy as usize) < ny {
+                        let sid = cell_to_space[(yy as usize) * nx + (xx as usize)];
+                        if sid > 0 {
+                            return Some(sid - 1);
+                        }
+                    }
+                }
+            }
+        }
+        None
+    };
+
+    // Construct initial RecognizedSpace list with exact cell-area + perimeter
+    let mut spaces: Vec<RecognizedSpace> = Vec::with_capacity(final_comps.len());
+    for (i, comp) in final_comps.iter().enumerate() {
+        let sid = format!("SP-{:02}", i + 1);
+        // Compensate 1-cell half-barrier erosion on wall-adjacent boundary cells:
+        // Count boundary faces where neighbor != this space
+        let mut boundary_edges = 0usize;
+        let my_id = i + 1;
+        for &(gx, gy) in &comp.cells {
+            for (dx, dy) in [(-1isize, 0), (1, 0), (0, -1), (0, 1)] {
+                let xx = gx as isize + dx;
+                let yy = gy as isize + dy;
+                let neigh = if xx >= 0 && yy >= 0 && (xx as usize) < nx && (yy as usize) < ny {
+                    cell_to_space[(yy as usize) * nx + (xx as usize)]
+                } else {
+                    0
+                };
+                if neigh != my_id {
+                    boundary_edges += 1;
+                }
+            }
+        }
+        let raw_area_m2 = (comp.cells.len() as f64) * cell_mm * cell_mm / 1_000_000.0;
+        let perimeter_m = (boundary_edges as f64) * cell_mm / 1000.0;
+        // Compensate 0.5*cell_mm inward erosion along rasterized barrier edges (only on wall faces, not virtual splits)
+        let erosion_comp_m2 = (perimeter_m * (cell_mm * 0.5 / 1000.0)).min(raw_area_m2 * 0.15);
+        let area_m2 = ((raw_area_m2 + erosion_comp_m2) * 100.0).round() / 100.0;
+        let perimeter_rounded = (perimeter_m * 100.0).round() / 100.0;
+
+        let bb = BoundingBox3D {
+            min: Point3D::xy(
+                x0 + (comp.min_gx as f64) * cell_mm,
+                y0 + (comp.min_gy as f64) * cell_mm,
+            ),
+            max: Point3D::xy(
+                x0 + ((comp.max_gx + 1) as f64) * cell_mm,
+                y0 + ((comp.max_gy + 1) as f64) * cell_mm,
+            ),
+        };
+        let poly = vec![
+            Point3D::xy(bb.min.x, bb.min.y),
+            Point3D::xy(bb.max.x, bb.min.y),
+            Point3D::xy(bb.max.x, bb.max.y),
+            Point3D::xy(bb.min.x, bb.max.y),
+        ];
+
+        let boundary_kind = if comp.semi_open {
+            SpaceBoundaryKind::SemiOpenBoundary
+        } else if comp.subdivided {
+            SpaceBoundaryKind::OpenPlanBaySubdivision
+        } else {
+            SpaceBoundaryKind::WallEnclosed
+        };
+        let measurement_kind = match boundary_kind {
+            SpaceBoundaryKind::WallEnclosed => MeasurementKind::GridEstimate,
+            SpaceBoundaryKind::OpenPlanBaySubdivision | SpaceBoundaryKind::SemiOpenBoundary => {
+                MeasurementKind::OpenBoundaryEstimate
+            }
+        };
+        let rule = match boundary_kind {
+            SpaceBoundaryKind::WallEnclosed => {
+                format!(
+                    "Diện tích phân khu ước lượng trên lưới {:.0}mm trong ranh tường/vách kính/cửa (tách biệt với diện tích hoàn thiện; cần KTS xác nhận)",
+                    cell_mm
+                )
+            }
+            SpaceBoundaryKind::OpenPlanBaySubdivision => {
+                "Diện tích phân khu ước lượng không gian mở chia theo lưới trục cột kết cấu (không có tường ngăn thực — không tính vào KL đã xác nhận)".into()
+            }
+            SpaceBoundaryKind::SemiOpenBoundary => {
+                "Diện tích phân khu ước lượng không gian bán mở (khép dây cung biên ngoài tại cạnh hở — không tính vào KL đã xác nhận)".into()
+            }
+        };
+
+        // Gather touching walls/columns as boundary provenance
+        let mut src_handles = BTreeSet::new();
+        let mut src_refs: Vec<ProvenanceRef> = Vec::new();
+        for w in &elems.walls {
+            if box_expanded_intersects(&w.bounds, &bb, 250.0)
+                && src_handles.insert(w.provenance.handle.clone())
+            {
+                src_refs.push(w.provenance.clone());
+            }
+        }
+        for c in &elems.columns {
+            if box_expanded_intersects(&c.bounds, &bb, 250.0)
+                && src_handles.insert(c.provenance.handle.clone())
+            {
+                src_refs.push(c.provenance.clone());
+            }
+        }
+
+        spaces.push(RecognizedSpace {
+            space_id: sid,
+            floor_label: opts.floor_label.clone(),
+            option_label: opts.option_label.clone(),
+            space_category: SpaceCategory::Room,
+            boundary_polygon: poly,
+            bounds: bb,
+            boundary_kind,
+            measurement_kind,
+            area_m2,
+            perimeter_m: perimeter_rounded,
+            measurement_rule: rule,
+            existing_name: None,
+            proposed_function: "Chưa xác định".into(),
+            proposed_function_code: "chua_xac_dinh".into(),
+            evidence: vec![],
+            conflict_evidences: vec![],
+            source_handles: src_handles.into_iter().collect(),
+            source_refs: src_refs,
+            contained_fixture_ids: vec![],
+            adjacent_opening_ids: vec![],
+            adjacent_space_ids: vec![],
+            confidence: 0.0,
+            uncertainties: vec![],
+            needs_confirmation: true,
+            confirmation_status: "chờ_xác_nhận".into(),
+        });
+    }
+
+    // Assign fixtures to containing spaces
+    for fix in &mut elems.fixtures {
+        if let Some(sidx) = lookup_space_at(fix.center) {
+            let sid = spaces[sidx].space_id.clone();
+            fix.space_id = Some(sid);
+            spaces[sidx].contained_fixture_ids.push(fix.fixture_id.clone());
+            if !spaces[sidx]
+                .source_handles
+                .contains(&fix.provenance.handle)
+            {
+                spaces[sidx].source_handles.push(fix.provenance.handle.clone());
+                spaces[sidx].source_refs.push(fix.provenance.clone());
+            }
+        }
+    }
+
+    // Assign openings to adjacent spaces (sample 4 points offset around opening center)
+    for open in &mut elems.openings {
+        let mut adj = BTreeSet::new();
+        let off = 450.0;
+        for pt in [
+            Point3D::xy(open.bounds.min.x - off, open.center.y),
+            Point3D::xy(open.bounds.max.x + off, open.center.y),
+            Point3D::xy(open.center.x, open.bounds.min.y - off),
+            Point3D::xy(open.center.x, open.bounds.max.y + off),
+            open.center,
+        ] {
+            if let Some(sidx) = lookup_space_at(pt) {
+                adj.insert(sidx);
+            }
+        }
+        for &sidx in &adj {
+            open.adjacent_space_ids.push(spaces[sidx].space_id.clone());
+            spaces[sidx].adjacent_opening_ids.push(open.opening_id.clone());
+        }
+        let adj_vec: Vec<usize> = adj.into_iter().collect();
+        for a_i in 0..adj_vec.len() {
+            for b_i in (a_i + 1)..adj_vec.len() {
+                let sa = adj_vec[a_i];
+                let sb = adj_vec[b_i];
+                let id_b = spaces[sb].space_id.clone();
+                let id_a = spaces[sa].space_id.clone();
+                if !spaces[sa].adjacent_space_ids.contains(&id_b) {
+                    spaces[sa].adjacent_space_ids.push(id_b);
+                }
+                if !spaces[sb].adjacent_space_ids.contains(&id_a) {
+                    spaces[sb].adjacent_space_ids.push(id_a);
+                }
+            }
+        }
+    }
+
+    // Also link adjacent open-plan spaces across shared bounding edges
+    for i in 0..spaces.len() {
+        for j in (i + 1)..spaces.len() {
+            if box_expanded_intersects(&spaces[i].bounds, &spaces[j].bounds, 300.0) {
+                let id_j = spaces[j].space_id.clone();
+                let id_i = spaces[i].space_id.clone();
+                if !spaces[i].adjacent_space_ids.contains(&id_j) {
+                    spaces[i].adjacent_space_ids.push(id_j);
+                }
+                if !spaces[j].adjacent_space_ids.contains(&id_i) {
+                    spaces[j].adjacent_space_ids.push(id_i);
+                }
+            }
+        }
+    }
+
+    // Pass A: Attach existing room labels (empty in Pass B blind mode!)
+    if !opts.blind_mode {
+        for lbl in &elems.room_labels {
+            // Skip furniture-item callouts (like "TỦ GIÀY", "KỆ TIVI", "TƯỜNG TRANG TRÍ") from overwriting room names
+            let lu = lbl.text.to_uppercase();
+            if lu.contains("TỦ GIÀY")
+                || lu.contains("KỆ TIVI")
+                || lu.contains("TƯỜNG TRANG TRÍ")
+                || lu.contains("TỶ LỆ")
+                || lu.contains("MẶT BẰNG")
+            {
+                continue;
+            }
+            if let Some(sidx) = lookup_space_at(lbl.position) {
+                let sp = &mut spaces[sidx];
+                match &mut sp.existing_name {
+                    None => sp.existing_name = Some(lbl.text.clone()),
+                    Some(cur) if !cur.to_uppercase().contains(&lu) => {
+                        cur.push_str(" / ");
+                        cur.push_str(&lbl.text);
+                    }
+                    _ => {}
+                }
+                if !sp.source_handles.contains(&lbl.handle) {
+                    sp.source_handles.push(lbl.handle.clone());
+                }
+            }
+        }
+    }
+
+    // Built-In Wardrobe / Closet Filter:
+    // Narrow cabinet/wardrobe niches (e.g. 525x1700 mm tủ áo = 0.95 m²) MUST NOT be counted as rooms
+    // to inflate recognized space counts! Move them to `elems.fixtures` as `WardrobeOrCabinet`.
+    let mut kept_spaces: Vec<RecognizedSpace> = Vec::with_capacity(spaces.len());
+    let mut removed_ids: BTreeSet<String> = BTreeSet::new();
+    let mut next_fix_num = elems.fixtures.len();
+    for sp in spaces {
+        let sw = sp.bounds.max.x - sp.bounds.min.x;
+        let sh = sp.bounds.max.y - sp.bounds.min.y;
+        let min_d = sw.min(sh);
+        let max_d = sw.max(sh);
+        let sp_fixtures: Vec<_> = elems
+            .fixtures
+            .iter()
+            .filter(|f| f.space_id.as_deref() == Some(sp.space_id.as_str()))
+            .collect();
+        let has_room_equip = sp_fixtures.iter().any(|f| {
+            matches!(
+                f.category,
+                FixtureCategory::Toilet
+                    | FixtureCategory::SanitarySet
+                    | FixtureCategory::Lavabo
+                    | FixtureCategory::ShowerOrBathtub
+                    | FixtureCategory::Staircase
+                    | FixtureCategory::Elevator
+                    | FixtureCategory::WashingMachine
+                    | FixtureCategory::Cooktop
+                    | FixtureCategory::KitchenSink
+                    | FixtureCategory::Bed
+                    | FixtureCategory::SofaSet
+            )
+        });
+        let has_wardrobe_only = !sp_fixtures.is_empty()
+            && sp_fixtures.iter().all(|f| {
+                matches!(
+                    f.category,
+                    FixtureCategory::WardrobeOrCabinet | FixtureCategory::UnclassifiedFixture
+                ) && f.width_mm.min(f.depth_mm) <= 550.0
+            });
+        let lbl_u = sp
+            .existing_name
+            .as_deref()
+            .unwrap_or("")
+            .to_uppercase();
+        let is_non_closet_label = lbl_u.contains("BAN CÔNG")
+            || lbl_u.contains("SÂN")
+            || lbl_u.contains("BATH")
+            || lbl_u.contains("WC")
+            || lbl_u.contains("GIẶT")
+            || lbl_u.contains("THANG")
+            || lbl_u.contains("KHO")
+            || lbl_u.contains("VK");
+        let is_builtin_closet = !has_room_equip
+            && !is_non_closet_label
+            && ((min_d <= 740.0 && sp.area_m2 <= 1.45 && max_d <= 2600.0)
+                || (has_wardrobe_only && min_d <= 850.0 && sp.area_m2 <= 1.65));
+
+        if is_builtin_closet {
+            removed_ids.insert(sp.space_id.clone());
+            next_fix_num += 1;
+            let prov = sp.source_refs.first().cloned().unwrap_or(ProvenanceRef {
+                handle: sp.source_handles.first().cloned().unwrap_or_default(),
+                source_entity_handle: None,
+                block_name: None,
+                block_instance_path: vec![],
+                layer: "BUILT_IN_FIXTURE".into(),
+                is_from_xref: false,
+            });
+            elems.fixtures.push(RecognizedFixture {
+                fixture_id: format!("FIX-{next_fix_num:02}"),
+                category: FixtureCategory::WardrobeOrCabinet,
+                label: format!(
+                    "Tủ áo / Hộc tủ âm tường ({:.0}x{:.0} mm — vật dụng, không tính là phòng)",
+                    max_d, min_d
+                ),
+                center: Point3D::xy(
+                    0.5 * (sp.bounds.min.x + sp.bounds.max.x),
+                    0.5 * (sp.bounds.min.y + sp.bounds.max.y),
+                ),
+                bounds: sp.bounds,
+                width_mm: max_d,
+                depth_mm: min_d,
+                space_id: None,
+                detection_basis: "built_in_niche_filtered_from_spaces".into(),
+                evidence: vec![format!(
+                    "Hộc tủ hẹp {:.0}x{:.0} mm (DT={:.2} m²) không có thiết bị phòng — tách sang Vật dụng để không làm tăng số phòng nhận diện.",
+                    max_d, min_d, sp.area_m2
+                )],
+                provenance: prov,
+                confidence: 0.85,
+                needs_confirmation: false,
+            });
+        } else if sp.area_m2 >= 0.85 {
+            kept_spaces.push(sp);
+        } else {
+            removed_ids.insert(sp.space_id.clone());
+        }
+    }
+
+    // Re-index remaining spaces cleanly (SP-01..SP-NN) and remap fixture/opening/adjacency references
+    let mut id_remap: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for (idx, sp) in kept_spaces.iter_mut().enumerate() {
+        let new_id = format!("SP-{:02}", idx + 1);
+        id_remap.insert(sp.space_id.clone(), new_id.clone());
+        sp.space_id = new_id;
+    }
+    for sp in &mut kept_spaces {
+        sp.adjacent_space_ids = sp
+            .adjacent_space_ids
+            .iter()
+            .filter_map(|old| id_remap.get(old).cloned())
+            .collect();
+    }
+    for fix in &mut elems.fixtures {
+        if let Some(old) = &fix.space_id {
+            fix.space_id = id_remap.get(old).cloned();
+        }
+    }
+    for open in &mut elems.openings {
+        open.adjacent_space_ids = open
+            .adjacent_space_ids
+            .iter()
+            .filter_map(|old| id_remap.get(old).cloned())
+            .collect();
+    }
+
+    // Run evidence-based function inference + conflicting-evidence merge guard + SpaceCategory taxonomy
+    let env_min_x = env.min.x;
+    let env_max_x = env.max.x;
+    let env_min_y = env.min.y;
+    let env_max_y = env.max.y;
+    for sp in &mut kept_spaces {
+        infer_space_function(
+            sp,
+            elems,
+            env_min_x,
+            env_max_x,
+            env_min_y,
+            env_max_y,
+            opts.blind_mode,
+        );
+    }
+
+    kept_spaces
+}
+
+#[allow(clippy::too_many_arguments)]
+fn infer_space_function(
+    sp: &mut RecognizedSpace,
+    elems: &ExtractedElements,
+    env_min_x: f64,
+    env_max_x: f64,
+    env_min_y: f64,
+    env_max_y: f64,
+    blind_mode: bool,
+) {
+    let mut scores: Vec<(&'static str, &'static str, SpaceCategory, f64, Vec<String>)> = Vec::new();
+    let my_fixtures: Vec<_> = elems
+        .fixtures
+        .iter()
+        .filter(|f| f.space_id.as_deref() == Some(sp.space_id.as_str()))
+        .collect();
+    let my_openings: Vec<_> = elems
+        .openings
+        .iter()
+        .filter(|o| o.adjacent_space_ids.contains(&sp.space_id))
+        .collect();
+
+    let count_cat = |cat: FixtureCategory| -> usize {
+        my_fixtures.iter().filter(|f| f.category == cat).count()
+    };
+
+    let has_toilet = count_cat(FixtureCategory::Toilet) > 0
+        || count_cat(FixtureCategory::SanitarySet) > 0;
+    let has_lavabo = count_cat(FixtureCategory::Lavabo) > 0;
+    let has_shower = count_cat(FixtureCategory::ShowerOrBathtub) > 0;
+    let has_cooktop = count_cat(FixtureCategory::Cooktop) > 0;
+    let has_sink = count_cat(FixtureCategory::KitchenSink) > 0;
+    let has_counter = count_cat(FixtureCategory::KitchenCounter) > 0;
+    let has_fridge = count_cat(FixtureCategory::Refrigerator) > 0;
+    let has_dining = count_cat(FixtureCategory::DiningSet) > 0;
+    let has_sofa = count_cat(FixtureCategory::SofaSet) > 0;
+    let has_tv = count_cat(FixtureCategory::TvUnit) > 0;
+    let has_bed = count_cat(FixtureCategory::Bed) > 0;
+    let has_wardrobe = count_cat(FixtureCategory::WardrobeOrCabinet) > 0;
+    let has_stair = count_cat(FixtureCategory::Staircase) > 0;
+    let has_elev = count_cat(FixtureCategory::Elevator) > 0;
+    let has_wash = count_cat(FixtureCategory::WashingMachine) > 0;
+    let greenery_cnt = count_cat(FixtureCategory::GreeneryOrCourt);
+    let has_car = my_fixtures
+        .iter()
+        .any(|f| f.label.to_uppercase().contains("XE Ô TÔ") || f.label.to_uppercase().contains("GARAGE"));
+
+    let sw = sp.bounds.max.x - sp.bounds.min.x;
+    let sh = sp.bounds.max.y - sp.bounds.min.y;
+    let min_dim = sw.min(sh);
+    let max_dim = sw.max(sh);
+
+    let at_left_edge = (sp.bounds.min.x - env_min_x).abs() <= 550.0;
+    let at_right_edge = (env_max_x - sp.bounds.max.x).abs() <= 550.0;
+    let at_bottom_edge = (sp.bounds.min.y - env_min_y).abs() <= 550.0;
+    let at_top_edge = (env_max_y - sp.bounds.max.y).abs() <= 550.0;
+    let at_any_outer_edge = at_left_edge || at_right_edge || at_bottom_edge || at_top_edge;
+
+    let wide_gate = my_openings
+        .iter()
+        .any(|o| o.width_mm >= 2200.0 && matches!(o.opening_kind, OpeningKind::SlidingOrFoldingDoor | OpeningKind::DoubleSwingDoor));
+    let small_door = my_openings
+        .iter()
+        .any(|o| o.width_mm <= 850.0 && o.opening_kind == OpeningKind::SingleSwingDoor);
+
+    // -------------------------------------------------------------------------
+    // MANDATORY CONFLICTING-EVIDENCE GUARD:
+    // If a single region contains mutually-exclusive functional evidence (e.g. Bedroom + WC,
+    // Sofa/Living + WC, Kitchen + WC, or two distinct conflicting room labels in Pass A),
+    // NEVER silently pick a winner — return `"Vùng gộp / cần kiểm tra"` (`MergedNeedsReview`)!
+    // -------------------------------------------------------------------------
+    let ex_upper = if !blind_mode {
+        sp.existing_name.as_deref().unwrap_or("").to_uppercase()
+    } else {
+        String::new()
+    };
+    let mut conflict_groups: Vec<(&'static str, String)> = Vec::new();
+    let label_has_wc = ex_upper.contains("WC") || ex_upper.contains("VỆ SINH");
+    let label_has_bed = ex_upper.contains("NGỦ");
+    let label_has_living = ex_upper.contains("KHÁCH") || ex_upper.contains("ĐA NĂNG") || ex_upper.contains("THỜ");
+    let label_has_kitchen = ex_upper.contains("BẾP");
+    let label_has_dressing = ex_upper.contains("THAY ĐỒ");
+    let label_has_void = ex_upper.contains("THÔNG TẦNG") || ex_upper.contains("SÀN KÍNH");
+
+    if has_toilet || label_has_wc {
+        let mut detail = Vec::new();
+        if has_toilet {
+            detail.push("Bàn cầu/TBVS");
+        }
+        if label_has_wc {
+            detail.push("nhãn WC");
+        }
+        conflict_groups.push(("WC / Vệ sinh", detail.join(" + ")));
+    }
+    if has_bed || label_has_bed {
+        let mut detail = Vec::new();
+        if has_bed {
+            detail.push("Giường ngủ");
+        }
+        if label_has_bed {
+            detail.push("nhãn P.Ngủ");
+        }
+        conflict_groups.push(("Phòng Ngủ", detail.join(" + ")));
+    }
+    if label_has_void && (has_bed || label_has_bed || has_sofa || label_has_living) {
+        conflict_groups.push(("Thông tầng / Sàn kính", "nhãn Thông tầng/Sàn kính".into()));
+    }
+    if (has_sofa && !has_bed && !label_has_bed) || label_has_living {
+        let mut detail = Vec::new();
+        if has_sofa {
+            detail.push("Bộ Sofa");
+        }
+        if label_has_living {
+            detail.push("nhãn Khách/Đa năng/Thờ");
+        }
+        conflict_groups.push(("Phòng Khách / Đa năng", detail.join(" + ")));
+    }
+    if has_cooktop || has_sink || label_has_kitchen {
+        let mut detail = Vec::new();
+        if has_cooktop || has_sink {
+            detail.push("Bếp/Chậu rửa bếp");
+        }
+        if label_has_kitchen {
+            detail.push("nhãn Bếp");
+        }
+        conflict_groups.push(("Phòng Bếp", detail.join(" + ")));
+    }
+    if label_has_dressing && (has_toilet || label_has_wc || label_has_bed) {
+        conflict_groups.push(("Phòng Thay đồ", "nhãn Thay đồ".into()));
+    }
+
+    if conflict_groups.len() >= 2 {
+        let summary: Vec<String> = conflict_groups
+            .iter()
+            .map(|(g, d)| format!("{g} ({d})"))
+            .collect();
+        sp.space_category = SpaceCategory::MergedNeedsReview;
+        sp.proposed_function_code = "vung_gop_can_kiem_tra".into();
+        sp.proposed_function = "Vùng gộp / cần kiểm tra".into();
+        sp.confidence = 0.0;
+        sp.conflict_evidences = summary.clone();
+        sp.evidence = vec![format!(
+            "Phát hiện bằng chứng công năng xung đột trong cùng một vùng ({:.2} m²): {}",
+            sp.area_m2,
+            summary.join(" VS ")
+        )];
+        sp.uncertainties.push(format!(
+            "Vùng nghi bị gộp ranh giữa {} — không gán công năng đơn lẻ và loại khỏi khối lượng đã xác nhận.",
+            summary.join(" & ")
+        ));
+        sp.needs_confirmation = true;
+        sp.confirmation_status = "vùng_gộp_cần_kiểm_tra".into();
+        return;
+    }
+
+    // 1. WC / Bathroom / Bath / Massage
+    if has_toilet || has_shower || (has_lavabo && greenery_cnt < 2) {
+        let is_bathtub_or_shower_only = has_shower && !has_toilet && !has_lavabo;
+        let has_jacuzzi = my_fixtures
+            .iter()
+            .any(|f| f.category == FixtureCategory::ShowerOrBathtub && f.width_mm.max(f.depth_mm) >= 1100.0);
+        if is_bathtub_or_shower_only {
+            let (code, lbl) = if has_jacuzzi {
+                ("massage", "Phòng tắm / Massage")
+            } else {
+                ("phong_tam", "Khu tắm đứng / Bath")
+            };
+            scores.push((
+                code,
+                lbl,
+                SpaceCategory::Room,
+                0.86,
+                vec![format!("Có thiết bị tắm / bồn sục trong vùng {:.2} m²", sp.area_m2)],
+            ));
+        } else if has_lavabo && !has_toilet && !has_shower && sp.boundary_kind != SpaceBoundaryKind::WallEnclosed {
+            scores.push((
+                "khu_lavabo",
+                "Khu vực Lavabo",
+                SpaceCategory::FunctionalZone,
+                0.80,
+                vec!["Có chậu rửa mặt (lavabo) ở vùng bán mở / không có bàn cầu".into()],
+            ));
+        } else {
+            let mut s: f64 = 0.0;
+            let mut ev = Vec::new();
+            if has_toilet {
+                s += 0.68;
+                ev.push("Có bàn cầu/thiết bị vệ sinh nhận diện hình học".into());
+            }
+            if has_lavabo {
+                s += 0.28;
+                ev.push("Có chậu rửa mặt (lavabo)".into());
+            }
+            if has_shower {
+                s += 0.14;
+                ev.push("Có vòi sen / khu tắm".into());
+            }
+            if sp.area_m2 <= 8.5 {
+                s += 0.12;
+                ev.push(format!("Diện tích gọn ({:.2} m²) phù hợp WC", sp.area_m2));
+            }
+            if small_door {
+                s += 0.08;
+                ev.push("Cửa đi mở quay hẹp (<=850 mm)".into());
+            }
+            scores.push(("wc", "Phòng vệ sinh (WC)", SpaceCategory::Room, s.min(0.96), ev));
+        }
+    }
+
+    // 2. Kitchen / Dining
+    if has_cooktop || has_sink || has_counter || has_dining {
+        let is_kitchen = has_cooktop || has_sink || has_counter;
+        let mut s: f64 = 0.0;
+        let mut ev = Vec::new();
+        if has_cooktop {
+            s += 0.45;
+            ev.push("Có bếp nấu (nhận diện vòng tròn bếp)".into());
+        }
+        if has_sink {
+            s += 0.30;
+            ev.push("Có chậu rửa bếp".into());
+        }
+        if has_counter {
+            s += 0.15;
+            ev.push("Có hệ tủ/quầy bếp liền kề".into());
+        }
+        if has_fridge {
+            s += 0.10;
+            ev.push("Có tủ lạnh kề quầy bếp".into());
+        }
+        if has_dining {
+            s += 0.40;
+            ev.push("Có bộ bàn ghế ăn".into());
+        }
+        let (code, lbl) = if is_kitchen && has_dining {
+            ("bep_an", "Phòng Bếp & Phòng Ăn")
+        } else if is_kitchen {
+            ("bep", "Phòng Bếp")
+        } else {
+            ("phong_an", "Phòng Ăn")
+        };
+        let cat = if sp.boundary_kind == SpaceBoundaryKind::OpenPlanBaySubdivision {
+            SpaceCategory::FunctionalZone
+        } else {
+            SpaceCategory::Room
+        };
+        scores.push((code, lbl, cat, s.min(0.96), ev));
+    }
+
+    // 3. Living Room (require Sofa — a TV alone can belong to a Bedroom or Living Room, so do NOT misclassify TV-only rooms as Living Room!)
+    if has_sofa {
+        let mut s: f64 = 0.0;
+        let mut ev = Vec::new();
+        s += 0.65;
+        ev.push("Có cụm ghế Sofa phòng khách".into());
+        if has_tv {
+            s += 0.18;
+            ev.push("Có Tivi / kệ Tivi đối diện".into());
+        }
+        if wide_gate {
+            s += 0.08;
+            ev.push("Tiếp cận trực tiếp cửa chính rộng (>=2200 mm)".into());
+        }
+        let cat = if sp.boundary_kind == SpaceBoundaryKind::OpenPlanBaySubdivision {
+            SpaceCategory::FunctionalZone
+        } else {
+            SpaceCategory::Room
+        };
+        scores.push(("phong_khach", "Phòng Khách", cat, s.min(0.91), ev));
+    }
+
+    // 4. Bedroom
+    if has_bed {
+        let mut s: f64 = 0.72;
+        let mut ev = vec!["Có giường ngủ nhận diện từ hình học".into()];
+        if has_wardrobe {
+            s += 0.16;
+            ev.push("Có tủ quần áo trong phòng".into());
+        }
+        if has_tv {
+            s += 0.06;
+            ev.push("Có Tivi trong phòng ngủ".into());
+        }
+        scores.push(("phong_ngu", "Phòng Ngủ", SpaceCategory::Room, s.min(0.95), ev));
+    }
+
+    // 5. Stair Void vs Stair Hall
+    if has_stair || has_elev {
+        let mut s: f64 = 0.0;
+        let mut ev = Vec::new();
+        if has_stair {
+            s += 0.60;
+            ev.push("Có cầu thang bộ (nhận diện bậc thang song song)".into());
+        }
+        if has_elev {
+            s += 0.35;
+            ev.push("Có hố thang máy".into());
+        }
+        if greenery_cnt > 0 {
+            s += 0.05;
+            ev.push("Kết hợp tiểu cảnh / thông tầng cạnh thang".into());
+        }
+        let is_compact_shaft = sp.area_m2 <= 9.5 && !has_dining && !has_sofa && !has_cooktop;
+        if is_compact_shaft {
+            scores.push((
+                "o_thang",
+                "Ô cầu thang",
+                SpaceCategory::StairVoid,
+                s.min(0.95),
+                ev,
+            ));
+        } else {
+            scores.push((
+                "sanh_thang",
+                "Sảnh tầng / Giao thông thang",
+                SpaceCategory::FunctionalZone,
+                s.min(0.95),
+                ev,
+            ));
+        }
+    }
+
+    // 6. Laundry / Utility
+    if has_wash && !has_toilet && !has_cooktop {
+        scores.push((
+            "giat_phoi",
+            "Khu Giặt phơi / Máy giặt",
+            SpaceCategory::Room,
+            0.84,
+            vec!["Có máy giặt nhận diện hình học".into()],
+        ));
+    }
+
+    // 7. Garage / Vehicle Bay (semi-open or perimeter bay with vehicle footprint!)
+    if has_car {
+        scores.push((
+            "garage",
+            "Garage / Sân để xe",
+            SpaceCategory::FunctionalZone,
+            0.86,
+            vec!["Có hình học xe ô tô trong khoang bán mở tiếp giáp cửa chính/cửa cuốn".into()],
+        ));
+    }
+
+    // 8. Balcony / Exterior Strip / Courtyard / Garden (NO interior furniture)
+    let has_interior_furn =
+        has_sofa || has_bed || has_cooktop || has_sink || has_dining || has_stair || has_toilet || has_car;
+    if !has_interior_furn && at_any_outer_edge {
+        if greenery_cnt >= 3 {
+            scores.push((
+                "san_vuon",
+                "Sân vườn / Tiểu cảnh ngoài trời",
+                SpaceCategory::BalconyTerrace,
+                0.86,
+                vec![format!("Vùng ngoài trời có {greenery_cnt} cụm cây xanh")],
+            ));
+        } else if min_dim <= 1250.0 && max_dim >= 2000.0 && (at_bottom_edge || at_top_edge || at_right_edge) {
+            let mut ev = vec![format!(
+                "Dải hẹp ngoài biên công trình ({:.0}x{:.0} mm) — đặc trưng ban công/lô gia",
+                max_dim, min_dim
+            )];
+            if greenery_cnt > 0 {
+                ev.push(format!("Có {greenery_cnt} cụm cây xanh ban công"));
+            }
+            scores.push((
+                "ban_cong",
+                "Ban công / Lô gia",
+                SpaceCategory::BalconyTerrace,
+                0.72,
+                ev,
+            ));
+        } else if at_left_edge && (greenery_cnt >= 2 || (wide_gate && sp.area_m2 >= 3.0)) {
+            let mut s: f64 = 0.52;
+            let mut ev = vec!["Nằm ở biên ngoài công trình, không có nội thất trong nhà".into()];
+            if greenery_cnt >= 2 {
+                s += 0.32;
+                ev.push(format!("Có {greenery_cnt} cụm cây xanh / tiểu cảnh"));
+            }
+            if wide_gate {
+                s += 0.25;
+                ev.push("Tiếp giáp cửa rộng (>=2200 mm)".into());
+            }
+            scores.push((
+                "san_sau",
+                "Sân / Khoảng thông thoáng ngoài trời",
+                SpaceCategory::BalconyTerrace,
+                s.min(0.88),
+                ev,
+            ));
+        } else if at_right_edge && (wide_gate || greenery_cnt >= 2) {
+            let mut s: f64 = 0.50;
+            let mut ev = vec!["Nằm ở biên mặt tiền công trình, không có nội thất trong nhà".into()];
+            if wide_gate {
+                s += 0.28;
+                ev.push("Tiếp giáp cửa mặt tiền rộng (>=2200 mm)".into());
+            }
+            if greenery_cnt > 0 {
+                s += 0.14;
+                ev.push(format!("Có {greenery_cnt} cụm cây xanh"));
+            }
+            scores.push((
+                "ban_cong",
+                "Ban công / Sân mặt tiền",
+                SpaceCategory::BalconyTerrace,
+                s.min(0.88),
+                ev,
+            ));
+        }
+    }
+
+    // Pass A ONLY: boost with explicit drawing text label if present
+    if !blind_mode {
+        if let Some(ex) = &sp.existing_name {
+            let eu = ex.to_uppercase();
+            let mapped: Option<(&'static str, &'static str, SpaceCategory)> = if eu.contains("KHÁCH") {
+                Some(("phong_khach", "Phòng Khách", SpaceCategory::Room))
+            } else if eu.contains("BẾP") && eu.contains("ĂN") {
+                Some(("bep_an", "Phòng Bếp & Phòng Ăn", SpaceCategory::Room))
+            } else if eu.contains("BẾP") {
+                Some(("bep", "Phòng Bếp", SpaceCategory::Room))
+            } else if eu.contains("ĂN") {
+                Some(("phong_an", "Phòng Ăn", SpaceCategory::Room))
+            } else if eu.contains("WC") || eu.contains("VỆ SINH") {
+                Some(("wc", "Phòng vệ sinh (WC)", SpaceCategory::Room))
+            } else if eu.contains("MASSAGE") {
+                Some(("massage", "Phòng Massage / Tắm", SpaceCategory::Room))
+            } else if eu.contains("BATH") {
+                Some(("phong_tam", "Khu tắm đứng (Bath)", SpaceCategory::Room))
+            } else if eu.contains("THAY ĐỒ") {
+                Some(("thay_do", "Phòng Thay đồ", SpaceCategory::Room))
+            } else if eu.contains("MÁY GIẶT") || eu.contains("GIẶT") {
+                Some(("giat_phoi", "Khu Giặt phơi / Máy giặt", SpaceCategory::Room))
+            } else if eu.contains("NGỦ") {
+                Some(("phong_ngu", "Phòng Ngủ", SpaceCategory::Room))
+            } else if eu.contains("ĐA NĂNG") {
+                Some(("phong_da_nang", "Phòng Đa năng / Thờ", SpaceCategory::Room))
+            } else if eu.contains("THỜ") {
+                Some(("phong_tho", "Phòng Thờ", SpaceCategory::Room))
+            } else if eu.contains("GARAGE") {
+                Some(("garage", "Garage / Sân để xe", SpaceCategory::FunctionalZone))
+            } else if eu.contains("SẢNH THANG") || eu.contains("SẢNH") {
+                Some(("sanh_thang", "Sảnh tầng / Giao thông thang", SpaceCategory::FunctionalZone))
+            } else if eu.contains("THÔNG TẦNG") || eu.contains("SÀN KÍNH") || eu.contains("CẦU THANG") {
+                Some(("o_thang", "Ô cầu thang / Thông tầng", SpaceCategory::StairVoid))
+            } else if eu.contains("BAN CÔNG") {
+                Some(("ban_cong", "Ban công", SpaceCategory::BalconyTerrace))
+            } else if eu.contains("SÂN VƯỜN") {
+                Some(("san_vuon", "Sân vườn", SpaceCategory::BalconyTerrace))
+            } else if eu.contains("SÂN TRƯỚC") {
+                Some(("san_truoc", "Sân trước", SpaceCategory::BalconyTerrace))
+            } else if eu.contains("SÂN SAU") {
+                Some(("san_sau", "Sân sau", SpaceCategory::BalconyTerrace))
+            } else if eu.contains("SÂN THƯỢNG") {
+                Some(("san_thuong", "Sân thượng", SpaceCategory::BalconyTerrace))
+            } else if eu.contains("KHOẢNG TRỐNG") || eu.contains("S1") || eu.contains("S2") {
+                Some(("ban_cong", "Ban công / Khoảng trống ngoài trời", SpaceCategory::BalconyTerrace))
+            } else if eu.contains("KHO") {
+                Some(("kho", "Phòng Kho", SpaceCategory::Room))
+            } else {
+                None
+            };
+            if let Some((code, lbl, cat)) = mapped {
+                if let Some(entry) = scores.iter_mut().find(|e| e.0 == code) {
+                    entry.3 = (entry.3 + 0.18).min(0.99);
+                    entry
+                        .4
+                        .push(format!("Khớp nhãn chữ trực tiếp trên bản vẽ: '{ex}'"));
+                } else {
+                    scores.push((
+                        code,
+                        lbl,
+                        cat,
+                        0.96,
+                        vec![format!("Nhãn chữ trực tiếp trên bản vẽ: '{ex}'")],
+                    ));
+                }
+            }
+        }
+    }
+
+    // Pick highest-scoring function if >= 0.45 threshold; else explicitly abstain ("Chưa xác định")!
+    scores.sort_by(|a, b| b.3.total_cmp(&a.3));
+    if let Some((code, lbl, cat, conf, ev)) = scores.first() {
+        if *conf >= 0.45 {
+            sp.proposed_function_code = (*code).to_string();
+            sp.proposed_function = (*lbl).to_string();
+            sp.space_category = match sp.boundary_kind {
+                SpaceBoundaryKind::OpenPlanBaySubdivision | SpaceBoundaryKind::SemiOpenBoundary
+                    if *cat == SpaceCategory::Room =>
+                {
+                    SpaceCategory::FunctionalZone
+                }
+                _ => *cat,
+            };
+            sp.confidence = (*conf * 100.0).round() / 100.0;
+            sp.evidence = ev.clone();
+            if sp.boundary_kind == SpaceBoundaryKind::OpenPlanBaySubdivision {
+                sp.uncertainties.push(
+                    "Ranh không gian mở (chia theo lưới trục cột, không có tường ngăn thực) — ước lượng, không tính vào KL đã xác nhận."
+                        .into(),
+                );
+                sp.needs_confirmation = true;
+            } else if sp.boundary_kind == SpaceBoundaryKind::SemiOpenBoundary {
+                sp.uncertainties.push(
+                    "Ranh bán mở (khép dây cung biên ngoài tại cạnh hở) — ước lượng, không tính vào KL đã xác nhận."
+                        .into(),
+                );
+                sp.needs_confirmation = true;
+            } else if blind_mode {
+                sp.uncertainties.push(
+                    "Công năng suy luận ở chế độ ẩn tên phòng (Pass B) — chưa tự ghi vào DWG khi chưa duyệt."
+                        .into(),
+                );
+                sp.needs_confirmation = true;
+            } else {
+                sp.needs_confirmation = *conf < 0.85;
+            }
+            sp.confirmation_status = if sp.needs_confirmation {
+                "chờ_xác_nhận".into()
+            } else {
+                "đủ_bằng_chứng_sơ_bộ".into()
+            };
+            return;
+        }
+    }
+
+    // Abstention when evidence is missing/insufficient (still distinguish exterior strip / open bay taxonomy!)
+    sp.space_category = if sp.boundary_kind != SpaceBoundaryKind::WallEnclosed {
+        SpaceCategory::FunctionalZone
+    } else if at_any_outer_edge && min_dim <= 1250.0 && max_dim >= 2000.0 {
+        SpaceCategory::BalconyTerrace
+    } else {
+        SpaceCategory::Room
+    };
+    sp.proposed_function_code = "chua_xac_dinh".into();
+    sp.proposed_function = "Chưa xác định".into();
+    sp.confidence = 0.0;
+    sp.evidence = vec!["Thiếu vật dụng/thiết bị đặc trưng và nhãn định danh trong vùng phòng.".into()];
+    sp.uncertainties
+        .push("Không đủ bằng chứng nhận diện công năng — giữ trạng thái Chưa xác định.".into());
+    sp.needs_confirmation = true;
+    sp.confirmation_status = "chưa_xác_định".into();
+}
+
+fn find_paired_column_lines(
+    columns: &[crate::model::RecognizedColumn],
+    by_x: bool,
+) -> Vec<f64> {
+    let mut vals: Vec<f64> = columns
+        .iter()
+        .map(|c| if by_x { c.center.x } else { c.center.y })
+        .collect();
+    vals.sort_by(|a, b| a.total_cmp(b));
+    let mut lines = Vec::new();
+    let mut i = 0;
+    while i < vals.len() {
+        let mut j = i + 1;
+        let mut sum = vals[i];
+        while j < vals.len() && (vals[j] - vals[i]).abs() <= 250.0 {
+            sum += vals[j];
+            j += 1;
+        }
+        let count = j - i;
+        if count >= 2 {
+            lines.push(sum / count as f64);
+        }
+        i = j;
+    }
+    lines
+}
+
+fn snap_x_to_nearest_wall_or_col(
+    cx: f64,
+    min_x: f64,
+    max_x: f64,
+    elems: &ExtractedElements,
+) -> f64 {
+    let mut best_x = cx;
+    let mut best_d = f64::INFINITY;
+    for c in &elems.columns {
+        if c.center.x >= min_x - 250.0 && c.center.x <= max_x + 250.0 {
+            let d = (c.center.x - cx).abs();
+            if d < best_d {
+                best_d = d;
+                best_x = c.center.x;
+            }
+        }
+    }
+    best_x
+}
+
+fn snap_y_to_nearest_wall_or_col(
+    cy: f64,
+    min_y: f64,
+    max_y: f64,
+    elems: &ExtractedElements,
+) -> f64 {
+    let mut best_y = cy;
+    let mut best_d = f64::INFINITY;
+    for c in &elems.columns {
+        if c.center.y >= min_y - 250.0 && c.center.y <= max_y + 250.0 {
+            let d = (c.center.y - cy).abs();
+            if d < best_d {
+                best_d = d;
+                best_y = c.center.y;
+            }
+        }
+    }
+    best_y
+}
+
+fn box_expanded_intersects(a: &BoundingBox3D, b: &BoundingBox3D, pad: f64) -> bool {
+    a.min.x - pad <= b.max.x
+        && a.max.x + pad >= b.min.x
+        && a.min.y - pad <= b.max.y
+        && a.max.y + pad >= b.min.y
+}
+
+#[allow(dead_code)]
+fn _unused_helper_check(p: Point3D, b: &BoundingBox3D) -> f64 {
+    point_to_box_dist_2d(p, b)
+}

@@ -1,0 +1,15 @@
+[package]
+name = "recognition"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Architectural intelligence: geometry-first room, wall, column, opening, fixture recognition, blind nameless-room inference, and auditable quantity takeoff for MCP_AutoCAD"
+
+[dependencies]
+geometry-core = { path = "../geometry-core" }
+project-schema = { path = "../project-schema" }
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+spatial-index = { path = "../spatial-index" }

@@ -275,6 +275,8 @@ pub enum EntityGeometry {
         insertion: Point3D,
         scale: Point3D,
         rotation_rad: f64,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        attributes: BTreeMap<String, String>,
     },
     Generic {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -478,6 +480,203 @@ fn default_spline_degree() -> u32 {
     3
 }
 
+/// Single-line DBText alignment preset.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TextAlignment {
+    #[default]
+    Left,
+    Center,
+    Right,
+    Middle,
+    MiddleCenter,
+    TopLeft,
+    TopCenter,
+    TopRight,
+    MiddleLeft,
+    MiddleRight,
+    BottomLeft,
+    BottomCenter,
+    BottomRight,
+}
+
+/// Specification for creating a single-line `DBText` entity (reusing existing drawing TextStyle).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct TextSpec {
+    pub content: String,
+    pub position: Point3D,
+    pub height: f64,
+    #[serde(default)]
+    pub rotation_rad: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_style: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alignment: Option<TextAlignment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_index: Option<i32>,
+}
+
+/// Multi-line MText attachment point.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MTextAttachment {
+    #[default]
+    TopLeft,
+    TopCenter,
+    TopRight,
+    MiddleLeft,
+    MiddleCenter,
+    MiddleRight,
+    BottomLeft,
+    BottomCenter,
+    BottomRight,
+}
+
+/// Specification for creating a multi-line `MText` entity (reusing existing drawing TextStyle).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct MTextSpec {
+    pub content: String,
+    pub position: Point3D,
+    pub height: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<f64>,
+    #[serde(default)]
+    pub rotation_rad: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_style: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachment: Option<MTextAttachment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_index: Option<i32>,
+}
+
+/// Specification for creating a `Hatch` entity bound to closed boundary handles.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct HatchSpec {
+    /// Standard AutoCAD hatch pattern name (e.g. `"ANSI31"`, `"SOLID"`, `"AR-B816"`).
+    pub pattern_name: String,
+    #[serde(default = "default_one_f64")]
+    pub scale: f64,
+    #[serde(default)]
+    pub angle_rad: f64,
+    /// Hexadecimal DWG handles forming the outermost closed boundary loop.
+    pub outer_boundary_handles: Vec<String>,
+    /// Optional inner island boundary loops (each loop is a list of closed curve handles).
+    #[serde(default)]
+    pub island_boundary_handles: Vec<Vec<String>>,
+    #[serde(default = "default_true_bool")]
+    pub associative: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_index: Option<i32>,
+}
+
+fn default_one_f64() -> f64 {
+    1.0
+}
+
+fn default_true_bool() -> bool {
+    true
+}
+
+/// Dimension primitive type supported by `create_dimensions`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DimensionKind {
+    /// Horizontal, vertical, or rotated linear dimension (`AcDbRotatedDimension`).
+    #[default]
+    Linear,
+    /// Point-to-point aligned dimension (`AcDbAlignedDimension`).
+    Aligned,
+}
+
+/// Specification for creating a geometric `Dimension` (reusing existing drawing DimStyle).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct DimensionSpec {
+    #[serde(default)]
+    pub dim_kind: DimensionKind,
+    /// First extension-line origin point in WCS.
+    pub point1: Point3D,
+    /// Second extension-line origin point in WCS.
+    pub point2: Point3D,
+    /// Point through which the dimension line passes in WCS.
+    pub dim_line_point: Point3D,
+    /// Dimension line rotation in radians (used for `linear` dimensions: `0.0` = horizontal, `PI/2` = vertical).
+    #[serde(default)]
+    pub rotation_rad: f64,
+    /// Existing drawing DimStyle name to reuse (defaults to active `DIMSTYLE`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dim_style: Option<String>,
+    /// Optional explicit text override; leave `None` so AutoCAD measures directly from geometry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_override: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_index: Option<i32>,
+}
+
+/// Specification for inserting an existing block definition (`BlockReference`) with optional attributes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct BlockInsertSpec {
+    pub block_name: String,
+    pub insertion: Point3D,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale: Option<Point3D>,
+    #[serde(default)]
+    pub rotation_rad: f64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub attributes: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_index: Option<i32>,
+}
+
+/// Action kind for scoped `manage_layers` operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LayerMutationAction {
+    Create,
+    Modify,
+}
+
+/// Specification for creating or modifying a single non-Xref AutoCAD layer.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct LayerMutationSpec {
+    pub action: LayerMutationAction,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_index: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linetype: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lineweight: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_off: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_frozen: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_locked: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_plottable: Option<bool>,
+}
+
+/// In-place vertex coordinate update for an existing `LWPOLYLINE` (preserves Handle, XDATA, and KTS_DATA_ID).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct VertexMoveSpec {
+    pub index: usize,
+    pub x: f64,
+    pub y: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bulge: Option<f64>,
+}
+
 /// Specification for modifying an existing entity by handle.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct EntityModification {
@@ -503,6 +702,46 @@ pub struct EntityModification {
     /// Optional text string override for DBText / MText entities.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text_content: Option<String>,
+    /// In-place Polyline vertex coordinate edits by 0-based index (preserves Handle, XDATA, KTS_DATA_ID, and rollback).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub move_vertices: Option<Vec<VertexMoveSpec>>,
+    /// In-place Polyline full vertex replacement (preserves Handle, XDATA, KTS_DATA_ID, and rollback).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set_vertices: Option<Vec<PolylineVertex>>,
+}
+
+/// Specification for creating a native AutoCAD `AcDbTable` entity.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct TableSpec {
+    /// Upper-left insertion point in WCS.
+    pub position: Point3D,
+    /// Optional merged title row text (row 0). When omitted, row 0 is the header row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Column header strings (1..=32 columns).
+    pub headers: Vec<String>,
+    /// Data rows; each row should have `<= headers.len()` cells.
+    #[serde(default)]
+    pub rows: Vec<Vec<String>>,
+    /// Uniform row height in drawing units (default 350.0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row_height: Option<f64>,
+    /// Uniform column width in drawing units (default 1800.0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub column_width: Option<f64>,
+    /// Optional per-column widths in drawing units (overrides `column_width` per column).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub column_widths: Option<Vec<f64>>,
+    /// Cell text height in drawing units (default 150.0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_height: Option<f64>,
+    /// Optional existing AutoCAD TableStyle name (defaults to active `CTABLESTYLE`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table_style: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_index: Option<i32>,
 }
 
 /// Typed, whitelisted CAD mutation operation.
@@ -514,6 +753,14 @@ pub enum CadOperation {
     CreateCircles { circles: Vec<CircleSpec> },
     CreateArcs { arcs: Vec<ArcSpec> },
     CreateSplines { splines: Vec<SplineSpec> },
+    CreateTexts { texts: Vec<TextSpec> },
+    #[serde(rename = "create_mtexts")]
+    CreateMTexts { mtexts: Vec<MTextSpec> },
+    CreateHatches { hatches: Vec<HatchSpec> },
+    CreateDimensions { dimensions: Vec<DimensionSpec> },
+    CreateTables { tables: Vec<TableSpec> },
+    InsertBlocks { blocks: Vec<BlockInsertSpec> },
+    ManageLayers { layers: Vec<LayerMutationSpec> },
     ModifyEntities { modifications: Vec<EntityModification> },
     DeleteEntities { handles: Vec<String> },
 }

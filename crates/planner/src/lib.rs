@@ -50,6 +50,20 @@ pub struct PlanPreview {
     pub arcs_to_create: usize,
     #[serde(default)]
     pub splines_to_create: usize,
+    #[serde(default)]
+    pub texts_to_create: usize,
+    #[serde(default)]
+    pub mtexts_to_create: usize,
+    #[serde(default)]
+    pub hatches_to_create: usize,
+    #[serde(default)]
+    pub dimensions_to_create: usize,
+    #[serde(default)]
+    pub tables_to_create: usize,
+    #[serde(default)]
+    pub blocks_to_insert: usize,
+    #[serde(default)]
+    pub layers_to_manage: usize,
     pub entities_to_modify: usize,
     pub entities_to_delete: usize,
     pub target_layers: Vec<String>,
@@ -104,6 +118,10 @@ pub struct ExecutionReport {
     pub created_handles: Vec<String>,
     pub modified_handles: Vec<String>,
     pub deleted_handles: Vec<String>,
+    #[serde(default)]
+    pub created_layers: Vec<String>,
+    #[serde(default)]
+    pub modified_layers: Vec<String>,
     pub verification: VerificationSummary,
     #[serde(default)]
     pub verified_entities: Vec<CadEntity>,
@@ -135,6 +153,24 @@ pub fn collect_referenced_handles(operations: &[CadOperation]) -> Vec<String> {
                     }
                 }
             }
+            CadOperation::CreateHatches { hatches } => {
+                for hatch in hatches {
+                    for h in &hatch.outer_boundary_handles {
+                        let key = h.to_uppercase();
+                        if set.insert(key) {
+                            ordered.push(h.clone());
+                        }
+                    }
+                    for loop_h in &hatch.island_boundary_handles {
+                        for h in loop_h {
+                            let key = h.to_uppercase();
+                            if set.insert(key) {
+                                ordered.push(h.clone());
+                            }
+                        }
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -148,6 +184,13 @@ pub fn build_preview(operations: &[CadOperation]) -> PlanPreview {
     let mut circles_to_create = 0usize;
     let mut arcs_to_create = 0usize;
     let mut splines_to_create = 0usize;
+    let mut texts_to_create = 0usize;
+    let mut mtexts_to_create = 0usize;
+    let mut hatches_to_create = 0usize;
+    let mut dimensions_to_create = 0usize;
+    let mut tables_to_create = 0usize;
+    let mut blocks_to_insert = 0usize;
+    let mut layers_to_manage = 0usize;
     let mut entities_to_modify = 0usize;
     let mut entities_to_delete = 0usize;
     let mut layer_set = HashSet::new();
@@ -194,6 +237,60 @@ pub fn build_preview(operations: &[CadOperation]) -> PlanPreview {
                     }
                 }
             }
+            CadOperation::CreateTexts { texts } => {
+                texts_to_create += texts.len();
+                for t in texts {
+                    if let Some(layer) = &t.layer {
+                        layer_set.insert(layer.clone());
+                    }
+                }
+            }
+            CadOperation::CreateMTexts { mtexts } => {
+                mtexts_to_create += mtexts.len();
+                for t in mtexts {
+                    if let Some(layer) = &t.layer {
+                        layer_set.insert(layer.clone());
+                    }
+                }
+            }
+            CadOperation::CreateHatches { hatches } => {
+                hatches_to_create += hatches.len();
+                for h in hatches {
+                    if let Some(layer) = &h.layer {
+                        layer_set.insert(layer.clone());
+                    }
+                }
+            }
+            CadOperation::CreateDimensions { dimensions } => {
+                dimensions_to_create += dimensions.len();
+                for d in dimensions {
+                    if let Some(layer) = &d.layer {
+                        layer_set.insert(layer.clone());
+                    }
+                }
+            }
+            CadOperation::CreateTables { tables } => {
+                tables_to_create += tables.len();
+                for t in tables {
+                    if let Some(layer) = &t.layer {
+                        layer_set.insert(layer.clone());
+                    }
+                }
+            }
+            CadOperation::InsertBlocks { blocks } => {
+                blocks_to_insert += blocks.len();
+                for b in blocks {
+                    if let Some(layer) = &b.layer {
+                        layer_set.insert(layer.clone());
+                    }
+                }
+            }
+            CadOperation::ManageLayers { layers } => {
+                layers_to_manage += layers.len();
+                for l in layers {
+                    layer_set.insert(l.name.clone());
+                }
+            }
             CadOperation::ModifyEntities { modifications } => {
                 entities_to_modify += modifications.len();
                 for m in modifications {
@@ -214,12 +311,19 @@ pub fn build_preview(operations: &[CadOperation]) -> PlanPreview {
     let destructive = entities_to_delete > 0;
 
     let summary = format!(
-        "Create {} line(s), {} polyline(s), {} circle(s), {} arc(s), {} spline(s); modify {} entity(ies); delete {} entity(ies).",
+        "Create {} line(s), {} polyline(s), {} circle(s), {} arc(s), {} spline(s), {} text(s), {} mtext(s), {} hatch(es), {} dimension(s), {} table(s), insert {} block(s); manage {} layer(s); modify {} entity(ies); delete {} entity(ies).",
         lines_to_create,
         polylines_to_create,
         circles_to_create,
         arcs_to_create,
         splines_to_create,
+        texts_to_create,
+        mtexts_to_create,
+        hatches_to_create,
+        dimensions_to_create,
+        tables_to_create,
+        blocks_to_insert,
+        layers_to_manage,
         entities_to_modify,
         entities_to_delete
     );
@@ -230,6 +334,13 @@ pub fn build_preview(operations: &[CadOperation]) -> PlanPreview {
         circles_to_create,
         arcs_to_create,
         splines_to_create,
+        texts_to_create,
+        mtexts_to_create,
+        hatches_to_create,
+        dimensions_to_create,
+        tables_to_create,
+        blocks_to_insert,
+        layers_to_manage,
         entities_to_modify,
         entities_to_delete,
         target_layers,

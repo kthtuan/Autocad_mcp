@@ -1118,6 +1118,7 @@ mod tests {
             insertion: Point3D::xy(0.0, 0.0),
             scale: Point3D::new(1.0, 1.0, 1.0),
             rotation_rad: 0.0,
+            attributes: std::collections::BTreeMap::new(),
         };
         let b_win = check_entity_window_intersection_2d(&blk, &inner_box);
         assert_eq!(b_win.intersects, None);

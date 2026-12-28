@@ -49,6 +49,18 @@ public sealed class EntitySnapshot
     public string? TextContent { get; init; }
 }
 
+public sealed class LayerSnapshot
+{
+    public string Name { get; init; } = string.Empty;
+    public short ColorIndex { get; init; }
+    public ObjectId LinetypeObjectId { get; init; }
+    public LineWeight LineWeight { get; init; }
+    public bool IsOff { get; init; }
+    public bool IsFrozen { get; init; }
+    public bool IsLocked { get; init; }
+    public bool IsPlottable { get; init; }
+}
+
 public sealed class ExecutionJournal
 {
     public string ExecutionId { get; init; } = string.Empty;
@@ -56,6 +68,8 @@ public sealed class ExecutionJournal
     public List<string> CreatedHandles { get; init; } = new();
     public List<EntitySnapshot> ModifiedSnapshots { get; init; } = new();
     public List<string> DeletedHandles { get; init; } = new();
+    public List<string> CreatedLayers { get; init; } = new();
+    public List<LayerSnapshot> ModifiedLayerSnapshots { get; init; } = new();
     /// <summary>
     /// Canonical post-execution fingerprint per handle (used to detect external edits / ROLLBACK_CONFLICT).
     /// </summary>
@@ -102,7 +116,8 @@ public sealed class DocumentRouter : IDisposable
         "execute_batch",
         "rollback_execution",
         "assign_kts_ids",
-        "save_drawing"
+        "save_drawing",
+        "capture_view"
     };
 
     public DocumentRouter(MainThreadDispatcher dispatcher)
@@ -269,6 +284,7 @@ public sealed class DocumentRouter : IDisposable
                 "rollback_execution" => WriteHandlers.RollbackExecution(this, request.Params, ctx),
                 "assign_kts_ids" => WriteHandlers.AssignKtsIds(this, request.Params, ctx),
                 "save_drawing" => WriteHandlers.SaveDrawing(this, request.Params, ctx),
+                "capture_view" => WriteHandlers.CaptureView(this, request.Params, ctx),
                 _ => throw new BridgeException(
                     "INVALID_PARAMETERS",
                     $"Unsupported bridge method '{request.Method}'. Arbitrary code/command execution is disabled.")

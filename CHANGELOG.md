@@ -3,6 +3,47 @@
 All notable changes to `MCP_AutoCAD` will be documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [0.3.0-alpha.1] - 2026-12-28
+
+### Added (Architectural Recognition, Blind Inference, Native `AcDbTable` & 6-Sheet Takeoff — 37 MCP Tools Total)
+- **Architectural Recognition Engine (`crates/recognition` + MCP tool `recognize_architectural_plan`):**
+  - Read-only scoped architectural recognition of cut walls, structural columns (anonymous blocks & closed rectangular polylines on any non-overlay layer), doors/windows, fixtures/equipment (anonymous blocks, named blocks, exploded polylines, ModelSpace exploded staircases, and blocks synthesized from `expanded_entities` when top-level `GeometricExtents` misses the scope window), and 2D room boundaries (25 mm adaptive flood-fill with diagonal opening closure + optional open-plan structural column-bay subdivision explicitly flagged for architect confirmation).
+  - **Layer-Independent Structural & Glazing Detection (`crates/recognition/src/elements.rs`):** Detects parallel wall pairs (`85–360 mm` gap, any angle, any non-overlay layer), concentric double-rectangle glazing frames (`25–130 mm` outer + inner glass pane regardless of layer name), closed rectangular column polylines on `"0"`/unlabeled layers, and raw ModelSpace exploded staircase flights.
+  - **True Geometric Dimensioning (OBB) & Strict Bed-vs-Door Separation (`crates/recognition/src/elements.rs`, `model.rs`):** Measures rotated doors, walls, and fixtures along Oriented Bounding Box (OBB) local principal axes instead of distorted AABBs (e.g. 45° rotated corner slider measured at exact `2550×472 mm` with rotated `closure_line`); prevents furniture/bed blocks containing curved blanket arcs (`> 6` arcs or furniture layers) from ever being misclassified as swing doors.
+  - **Room–WC Threshold Separation, Glass/Semi-Open Boundaries & Conflicting-Evidence Guard (`crates/recognition/src/elements.rs`, `spaces.rs`, `model.rs`):**
+    - Scores swing-door threshold edges by jamb hits across open interior air (eliminating wall-hugging misses on WC doors) with `140 mm` jamb clearance and exact Arbitrary Axis Algorithm OCS arc sampling (fixing mirrored door OBB inflation from `1400/1634 mm` to true `800/1003 mm`).
+    - Unblocks `NETTHAY` visible parapet/curb layers, bridges collinear glazing frames (`<= 750 mm`), detects wall-to-wall single-line glass partitions, excludes ModelSpace stair treads on `NCUA` from solid barriers, and detects 3-sided semi-open exterior bays (`SemiOpenBoundary`).
+    - Introduces explicit `SpaceCategory` taxonomy (`Room` / `FunctionalZone` / `BalconyTerrace` / `StairVoid` / `MergedNeedsReview`) and `MeasurementKind` (`DirectMeasurement` / `GridEstimate` / `OpenBoundaryEstimate`). Moves narrow built-in wardrobes (`Tủ áo`) out of `spaces` into `fixtures` (`WardrobeOrCabinet`) so closets never inflate recognized room counts. Automatically flags regions with conflicting functional evidence as `Vùng gộp / cần kiểm tra` (`MergedNeedsReview`).
+  - **Pass B Nameless-Room Blind Mode (`blind_mode: true`, optional `strip_block_names: true`):** Strips all `Text`, `MText`, `Leader`/`MLeader`, `Table` cells, `Dimension.text_override`, and `BlockReference.attributes` before recognition, reporting exact `BlindFilterStats` and abstaining honestly (`chua_xac_dinh`) whenever geometric/fixture evidence is insufficient.
+  - **Explicit Needs-Confirmation Register & Scope Guards:** Surfaces `needs_confirmation[]` for missing 2D parameters (wall heights, opening deductions, finish materials), merged functional conflicts (`merged_conflict`), open/semi-open boundaries, `INSUNITS != millimeters`, and `data_truncated = true` partial reads.
+- **Native AutoCAD `AcDbTable` Tool (`create_tables`):**
+  - Transactional creation of genuine `Autodesk.AutoCAD.DatabaseServices.Table` entities (`position`, optional merged `title`, `headers`, `rows`, `row_height`, `column_width`/`column_widths`, `text_height`, existing `table_style`, `layer`, `color_index`) with `inspect_entities` round-trip verification and full `rollback_operations` support.
+- **Zero-Dependency 6-Sheet OOXML Excel + CSV + JSON Exporter (`scripts/export_takeoff_excel.py`):**
+  - Generates valid `.xlsx` workbooks with live Excel formulas (`SUM`, `SUMIF`, `SUMIFS`, `IF(AND(...))`) across `Phong`, `Cua`, `VatDung`, `Tuong_HoanThien`, `Can_XacNhan`, and `Nguon_QuyTac`.
+  - **Strict Zone-vs-Finish Separation & Direct-vs-Estimated Gating:** Separates Zone Reference Area (`DT phân khu`) completely from Actual Measured Floor Finish Area (`DT hoàn thiện thực đo`, left blank by default); separates totals by category & unit via `SUMIFS`; **never defaults missing opening deduction area to `0`**; and strictly requires BOTH `"Đã xác nhận"` AND `"Đo trực tiếp"` (blocking all `Ước lượng*` and `"Vùng gộp / cần kiểm tra"` rows from confirmed totals). Verified live in Microsoft Excel 16.0 (`COM`) via separate test-copy input → recalculate → save → close → fresh re-open round-trip.
+
+### Fixed
+- **Vietnamese Unicode Preservation (`crates/geometry-core/src/vn_text.rs`):** Removed normal Latin-1 accented Vietnamese letters (`á, â, ã, ù`) from `looks_like_tcvn3` markers so valid UTF-8 strings (e.g. `"Mã phòng"`) are never misclassified and corrupted as TCVN3.
+- **C# `Table` Fingerprint Ordering (`bridges/autocad-dotnet/Handlers/WriteHandlers.cs`):** Ordered `case Table` before `case BlockReference` in `ComputeEntityFingerprint` (since `AcDbTable` inherits `AcDbBlockReference`).
+- **Live & ID-Indexed Generalization Verification (`docs/TEST_REPORT_v0.3.0-alpha.md`):** 54/54 Rust tests + synchronized single-run live AutoCAD 2026 verification (`6d0c666`, `tree=clean`, `RunID=20261228_124703`) with ID-indexed per-room reconciliation across 37 reference objects (4 floors) + separate live Microsoft Excel 16.0 recalculation round-trip verification.
+
+## [0.2.4] - 2026-12-27
+
+### Fixed (Geometry Accuracy, Block Affine Conics, Disclosure & Aligned DBText Rollback)
+- **Analytical Conic Arc Bounds (`crates/geometry-core/src/metrics.rs`, `bridges/autocad-dotnet/Handlers/ReadHandlers.cs`):** Replaced 9-point arc sampling with exact closed-form critical-angle extrema (`P(t) = C + u·cos(t) + v·sin(t)`, `t = atan2(v_i, u_i)` ± `π` + endpoints) for `Circle`, `Arc`, `Ellipse`, and bulged `Polyline` segments (fixes R-tree peak misses such as `Arc(r=1000 mm, 10°–150°)` at `Y=1000`).
+- **Non-Uniformly Scaled Block `Circle`/`Arc` & `Ellipse` (`ReadHandlers.cs`):** Removed `radius * max(sx, sy)` circle fabrication; affine-transformed OCS axes `(u, v)` with `|u| ≠ |v|` or `u·v ≠ 0` (including rotation & mirror) are now diagonalized via exact 2×2 Gram decomposition into true `entity_type: "ellipse"` (`verification_accuracy: "approximate"`, strictly excluded by `required_accuracy: "exact_only"`), or `generic` (`unsupported`) if degenerate.
+- **Explicit Truncation & Incomplete-Read Disclosure (`service.rs`, `ReadHandlers.cs`, `protocol.rs`):** Added `total_available_entities`, `data_truncated`, and `warnings` to `SpatialQueryResult`, `AnalyzeGeometryQualityResult`, and `DetectDrawingClustersResult`, plus `truncated_by_safety_cap` on `QueryEntitiesResult`.
+- **Aligned `DBText` Rollback Stability (`WriteHandlers.cs`):** Anchored `DBText` rollback fingerprints on invariant `AlignmentPoint` for non-left-baseline text and invoked `AdjustAlignment(db)` on edit/restore to prevent false `ROLLBACK_CONFLICT` after `Regen()`.
+
+### Added (7 Architectural Drafting Tools — 35 MCP Tools Total)
+- **P0 `create_texts` & `create_mtexts`:** Single-line `DBText` (style reuse, height, rotation, 13 alignments with `AdjustAlignment`) and multi-line `MText` (style reuse, width, attachment, rotation) with full transactional rollback.
+- **P0 In-Place Polyline Vertex Editing (`modify_entities`):** Added `move_vertices` and `set_vertices` mutating existing `LWPOLYLINE` entities in-place while preserving exact DWG Handle, XDATA, `KTS_DATA_ID`, layer, elevation, and full vertex-level rollback.
+- **P0 `create_hatches`:** Pattern, scale, angle, outer (`HatchLoopTypes.External`) and island loops, `associative` flag, and rollback.
+- **P1 `create_dimensions`:** `linear` (`RotatedDimension`) and `aligned` (`AlignedDimension`) reusing existing drawing `DimStyle` and deriving exact measurements directly from live geometry.
+- **P1 `insert_blocks`:** Insert existing block definitions with scale, rotation, and `AttributeReference` population (also surfaced in `inspect_entities` `BlockReference.attributes`).
+- **P2 `capture_view` & `manage_layers`:** Native AutoCAD `.NET` `PlotEngine` PNG visual-proof export (`PublishToWeb PNG.pc3`, zero command-line/LISP execution) and scoped rollback-capable non-Xref layer create/modify.
+- **Live Verification & Real-Corpus Acceptance (`docs/TEST_REPORT_v0.2.4.md`):** 44/44 Rust tests + 12/12 clean-tree live AutoCAD 2026 tests + 3-source real architectural corpus verification + end-to-end fresh-reopen acceptance task (`Δ = 0.0000 mm`).
+
 ## [0.2.3] - 2026-12-27
 
 ### Added & Fixed (Tilted OCS Exact Scope, Accuracy Modes & Build Provenance)

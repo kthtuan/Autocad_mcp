@@ -16,14 +16,16 @@ use planner::{
     PlanStore, WorkflowStage,
 };
 use project_schema::{
-    ArcSpec, AssignPersistentIdsResult, BlocksResult, BoundingBox3D, BridgeRequest, CadEntity,
-    CadOperation, CircleSpec, DrawingInfo, EntityGeometry, EntityModification, EntityQueryFilter,
-    ErrorCode, ExecuteBatchParams, ExecuteBatchResult, InspectBlockDefinitionResult,
-    InspectEntitiesResult, LayersResult, LineSpec, ListLayoutsResult, OpenDrawingsResult,
-    PermissionMode, Point3D, PolylineSpec, QueryEntitiesResult, RemoteStatusResult, RollbackParams,
-    RollbackResult, SaveDrawingResult, SelectionResult, SplineSpec, StageTimings, StructuredError,
-    BRIDGE_PROTOCOL_VERSION,
+    ArcSpec, AssignPersistentIdsResult, BlockInsertSpec, BlocksResult, BoundingBox3D,
+    BridgeRequest, CadEntity, CadOperation, CaptureViewResult, CircleSpec, DimensionSpec,
+    DrawingInfo, EntityGeometry, EntityModification, EntityQueryFilter, ErrorCode,
+    ExecuteBatchParams, ExecuteBatchResult, HatchSpec, InspectBlockDefinitionResult,
+    InspectEntitiesResult, LayerMutationSpec, LayersResult, LineSpec, ListLayoutsResult, MTextSpec,
+    OpenDrawingsResult, PermissionMode, Point3D, PolylineSpec, QueryEntitiesResult,
+    RemoteStatusResult, RollbackParams, RollbackResult, SaveDrawingResult, SelectionResult,
+    SplineSpec, StageTimings, StructuredError, TableSpec, TextSpec, BRIDGE_PROTOCOL_VERSION,
 };
+use recognition::{recognize_plan, RecognitionOptions, RecognitionReport};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use spatial_index::{SpatialEntry, SpatialIndex};
@@ -125,6 +127,13 @@ pub struct SpatialQueryResult {
     /// Effective accuracy filter applied to `window_matches` and `nearest_matches`.
     pub applied_accuracy_mode: SpatialAccuracyMode,
     pub indexed_entity_count: usize,
+    /// Total matching entities available in AutoCAD before applying `max_entities` cap (or safety cap).
+    pub total_available_entities: usize,
+    /// True when the indexed dataset was capped/truncated by `max_entities`, frame budget, or safety cap.
+    pub data_truncated: bool,
+    /// Explicit disclosure warnings (e.g., partial/truncated read).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     pub broad_phase_window_count: usize,
     /// Count of window hits confirmed with `verification_accuracy == "exact"`.
     pub exact_window_match_count: usize,
@@ -148,6 +157,10 @@ pub struct SpatialQueryResult {
 pub struct AnalyzeGeometryQualityResult {
     pub drawing_token: String,
     pub analyzed_entity_count: usize,
+    pub total_available_entities: usize,
+    pub data_truncated: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     pub analysis_ms: f64,
     pub report: SpatialQualityReport,
 }
@@ -227,6 +240,16 @@ struct CachedEntitySnapshot {
     expand_blocks: bool,
     max_block_depth: u8,
     entities: Vec<CadEntity>,
+    total_available_entities: usize,
+    truncated_by_safety_cap: bool,
+}
+
+struct FetchedAnalysisEntities {
+    drawing_token: String,
+    entities: Vec<CadEntity>,
+    total_available_entities: usize,
+    data_truncated: bool,
+    warnings: Vec<String>,
 }
 
 /// Thread-safe application service orchestrating validation, planning,
@@ -640,7 +663,27 @@ impl AutoCadMcpService {
         }
 
         let t_verify_rust = Instant::now();
-        let verification = verify_execution_state(&batch_res, &verified_entities, &missing_handles);
+        let mut verification = verify_execution_state(&batch_res, &verified_entities, &missing_handles);
+        if !batch_res.created_layers.is_empty() || !batch_res.modified_layers.is_empty() {
+            let live_layers = self.list_layers().await?;
+            let live_names: std::collections::HashSet<String> = live_layers
+                .layers
+                .iter()
+                .map(|l| l.name.to_lowercase())
+                .collect();
+            for l in batch_res
+                .created_layers
+                .iter()
+                .chain(batch_res.modified_layers.iter())
+            {
+                if !live_names.contains(&l.to_lowercase()) {
+                    verification.discrepancies.push(format!(
+                        "Layer '{l}' was not found during post-execution verification."
+                    ));
+                    verification.verified = false;
+                }
+            }
+        }
         timings.rust_processing_ms += t_verify_rust.elapsed().as_secs_f64() * 1000.0;
         let _total_elapsed_ms = t_rust_begin.elapsed().as_secs_f64() * 1000.0;
 
@@ -686,6 +729,8 @@ impl AutoCadMcpService {
             created_handles: batch_res.created_handles,
             modified_handles: batch_res.modified_handles,
             deleted_handles: batch_res.deleted_handles,
+            created_layers: batch_res.created_layers,
+            modified_layers: batch_res.modified_layers,
             verification,
             verified_entities,
             warnings,
@@ -916,7 +961,7 @@ impl AutoCadMcpService {
         max_entities: usize,
         expand_blocks: bool,
         max_block_depth: Option<u8>,
-    ) -> Result<(String, Vec<CadEntity>), StructuredError> {
+    ) -> Result<FetchedAnalysisEntities, StructuredError> {
         let cap = max_entities.clamp(1, 100_000);
         let depth = max_block_depth.unwrap_or(3).clamp(1, 5);
 
@@ -930,12 +975,33 @@ impl AutoCadMcpService {
                             && cached.expand_blocks == expand_blocks
                             && cached.max_block_depth == depth
                         {
-                            let slice = if cached.entities.len() > cap {
+                            let mut warnings = Vec::new();
+                            let capped = cached.entities.len() > cap;
+                            let slice = if capped {
                                 cached.entities[..cap].to_vec()
                             } else {
                                 cached.entities.clone()
                             };
-                            return Ok((cached.drawing_token.clone(), slice));
+                            let data_truncated = capped || cached.truncated_by_safety_cap;
+                            if capped {
+                                warnings.push(format!(
+                                    "Analysis input truncated to max_entities={} out of {} available entities.",
+                                    cap, cached.total_available_entities
+                                ));
+                            }
+                            if cached.truncated_by_safety_cap {
+                                warnings.push(
+                                    "Expanded block entities reached the bridge safety cap (25,000); results reflect a partial read."
+                                        .to_string(),
+                                );
+                            }
+                            return Ok(FetchedAnalysisEntities {
+                                drawing_token: cached.drawing_token.clone(),
+                                entities: slice,
+                                total_available_entities: cached.total_available_entities,
+                                data_truncated,
+                                warnings,
+                            });
                         }
                     }
                 }
@@ -946,6 +1012,8 @@ impl AutoCadMcpService {
         let mut cursor: Option<String> = None;
         let mut drawing_token = String::new();
         let mut hit_eof = false;
+        let mut total_available = 0usize;
+        let mut hit_safety_cap = false;
 
         loop {
             let remaining = cap.saturating_sub(all.len());
@@ -967,12 +1035,35 @@ impl AutoCadMcpService {
                 })
                 .await?;
             drawing_token = page.drawing_token;
+            total_available = total_available.max(page.total_matched);
+            if page.truncated_by_safety_cap {
+                hit_safety_cap = true;
+            }
             all.extend(page.entities);
             if !page.has_more || page.next_cursor.is_none() {
                 hit_eof = true;
                 break;
             }
             cursor = page.next_cursor;
+        }
+
+        total_available = total_available.max(all.len());
+        let capped = !hit_eof || all.len() < total_available;
+        let data_truncated = capped || hit_safety_cap;
+        let mut warnings = Vec::new();
+        if capped {
+            warnings.push(format!(
+                "Analysis input truncated to {} entities (max_entities={}) out of {} total matching entities in the drawing.",
+                all.len(),
+                cap,
+                total_available
+            ));
+        }
+        if hit_safety_cap {
+            warnings.push(
+                "Expanded block entities reached the bridge safety cap (25,000); results reflect a partial read."
+                    .to_string(),
+            );
         }
 
         // Populate cache if we read the full unfiltered ModelSpace snapshot
@@ -983,10 +1074,18 @@ impl AutoCadMcpService {
                     expand_blocks,
                     max_block_depth: depth,
                     entities: all.clone(),
+                    total_available_entities: total_available,
+                    truncated_by_safety_cap: hit_safety_cap,
                 });
             }
         }
-        Ok((drawing_token, all))
+        Ok(FetchedAnalysisEntities {
+            drawing_token,
+            entities: all,
+            total_available_entities: total_available,
+            data_truncated,
+            warnings,
+        })
     }
 
     pub async fn measure_geometry(
@@ -1074,12 +1173,12 @@ impl AutoCadMcpService {
         expand_blocks: bool,
         max_entities: usize,
     ) -> Result<AnalyzeGeometryQualityResult, StructuredError> {
-        let (drawing_token, entities) = self
+        let fetched = self
             .fetch_entities_for_analysis(layers, window, max_entities, expand_blocks, None)
             .await?;
         let t0 = Instant::now();
         let report = analyze_spatial_quality_with_options(
-            &entities,
+            &fetched.entities,
             snap_tolerance.max(1e-6),
             max_gap_distance.max(snap_tolerance),
             self.policy.large_coordinate_warning,
@@ -1087,8 +1186,11 @@ impl AutoCadMcpService {
         );
         let analysis_ms = t0.elapsed().as_secs_f64() * 1000.0;
         Ok(AnalyzeGeometryQualityResult {
-            drawing_token,
-            analyzed_entity_count: entities.len(),
+            drawing_token: fetched.drawing_token,
+            analyzed_entity_count: fetched.entities.len(),
+            total_available_entities: fetched.total_available_entities,
+            data_truncated: fetched.data_truncated,
+            warnings: fetched.warnings,
             analysis_ms,
             report,
         })
@@ -1110,9 +1212,14 @@ impl AutoCadMcpService {
             None if exact_geometry_only => SpatialAccuracyMode::ExactOnly,
             None => SpatialAccuracyMode::Any,
         };
-        let (drawing_token, mut entities) = self
+        let fetched = self
             .fetch_entities_for_analysis(layers, None, max_entities, expand_blocks, None)
             .await?;
+        let drawing_token = fetched.drawing_token;
+        let total_available_entities = fetched.total_available_entities;
+        let data_truncated = fetched.data_truncated;
+        let warnings = fetched.warnings;
+        let mut entities = fetched.entities;
         let mut by_handle: HashMap<String, &CadEntity> = HashMap::with_capacity(entities.len());
         for e in &mut entities {
             if e.bounds.is_none() {
@@ -1272,6 +1379,9 @@ impl AutoCadMcpService {
             index_dimensions: "2d_xy".into(),
             applied_accuracy_mode,
             indexed_entity_count: rtree.len(),
+            total_available_entities,
+            data_truncated,
+            warnings,
             broad_phase_window_count,
             exact_window_match_count,
             approximate_window_match_count,
@@ -1652,14 +1762,18 @@ impl AutoCadMcpService {
         min_cluster_entities: usize,
         max_entities: usize,
     ) -> Result<DetectDrawingClustersResult, StructuredError> {
-        let (drawing_token, entities) = self
+        let fetched = self
             .fetch_entities_for_analysis(None, None, max_entities, false, None)
             .await?;
         let t0 = Instant::now();
-        let report = detect_drawing_clusters(&entities, cluster_gap_distance, min_cluster_entities);
+        let report =
+            detect_drawing_clusters(&fetched.entities, cluster_gap_distance, min_cluster_entities);
         let analysis_ms = t0.elapsed().as_secs_f64() * 1000.0;
         Ok(DetectDrawingClustersResult {
-            drawing_token,
+            drawing_token: fetched.drawing_token,
+            total_available_entities: fetched.total_available_entities,
+            data_truncated: fetched.data_truncated,
+            warnings: fetched.warnings,
             analysis_ms,
             report,
         })
@@ -1689,12 +1803,260 @@ impl AutoCadMcpService {
         res.timings = Some(timings);
         Ok(res)
     }
+
+    // -------------------------------------------------------------------------
+    // 29..35 v0.2.4 Architectural Drafting Tools (P0 / P1 / P2)
+    // -------------------------------------------------------------------------
+
+    pub async fn create_texts(
+        &self,
+        drawing_token: Option<String>,
+        texts: Vec<TextSpec>,
+        dry_run: bool,
+        confirm_high_risk: bool,
+    ) -> Result<DirectMutationOutcome, StructuredError> {
+        self.run_direct_mutation(
+            drawing_token,
+            "Direct create_texts",
+            CadOperation::CreateTexts { texts },
+            dry_run,
+            confirm_high_risk,
+        )
+        .await
+    }
+
+    pub async fn create_mtexts(
+        &self,
+        drawing_token: Option<String>,
+        mtexts: Vec<MTextSpec>,
+        dry_run: bool,
+        confirm_high_risk: bool,
+    ) -> Result<DirectMutationOutcome, StructuredError> {
+        self.run_direct_mutation(
+            drawing_token,
+            "Direct create_mtexts",
+            CadOperation::CreateMTexts { mtexts },
+            dry_run,
+            confirm_high_risk,
+        )
+        .await
+    }
+
+    pub async fn create_hatches(
+        &self,
+        drawing_token: Option<String>,
+        hatches: Vec<HatchSpec>,
+        dry_run: bool,
+        confirm_high_risk: bool,
+    ) -> Result<DirectMutationOutcome, StructuredError> {
+        self.run_direct_mutation(
+            drawing_token,
+            "Direct create_hatches",
+            CadOperation::CreateHatches { hatches },
+            dry_run,
+            confirm_high_risk,
+        )
+        .await
+    }
+
+    pub async fn create_dimensions(
+        &self,
+        drawing_token: Option<String>,
+        dimensions: Vec<DimensionSpec>,
+        dry_run: bool,
+        confirm_high_risk: bool,
+    ) -> Result<DirectMutationOutcome, StructuredError> {
+        self.run_direct_mutation(
+            drawing_token,
+            "Direct create_dimensions",
+            CadOperation::CreateDimensions { dimensions },
+            dry_run,
+            confirm_high_risk,
+        )
+        .await
+    }
+
+    pub async fn insert_blocks(
+        &self,
+        drawing_token: Option<String>,
+        blocks: Vec<BlockInsertSpec>,
+        dry_run: bool,
+        confirm_high_risk: bool,
+    ) -> Result<DirectMutationOutcome, StructuredError> {
+        self.run_direct_mutation(
+            drawing_token,
+            "Direct insert_blocks",
+            CadOperation::InsertBlocks { blocks },
+            dry_run,
+            confirm_high_risk,
+        )
+        .await
+    }
+
+    pub async fn manage_layers(
+        &self,
+        drawing_token: Option<String>,
+        layers: Vec<LayerMutationSpec>,
+        dry_run: bool,
+        confirm_high_risk: bool,
+    ) -> Result<DirectMutationOutcome, StructuredError> {
+        self.run_direct_mutation(
+            drawing_token,
+            "Direct manage_layers",
+            CadOperation::ManageLayers { layers },
+            dry_run,
+            confirm_high_risk,
+        )
+        .await
+    }
+
+    pub async fn capture_view(
+        &self,
+        output_path: String,
+        window: Option<BoundingBox3D>,
+        layout_name: Option<String>,
+        width_px: u32,
+        height_px: u32,
+    ) -> Result<CaptureViewResult, StructuredError> {
+        let trimmed = output_path.trim();
+        if trimmed.is_empty() || !trimmed.to_ascii_lowercase().ends_with(".png") {
+            return Err(StructuredError::new(
+                ErrorCode::InvalidParameters,
+                "capture_view requires output_path ending with '.png'.",
+            ));
+        }
+        let (mut res, timings): (CaptureViewResult, StageTimings) = self
+            .bridge_call_timed(
+                "capture_view",
+                serde_json::json!({
+                    "output_path": trimmed,
+                    "window": window,
+                    "layout_name": layout_name,
+                    "width_px": width_px.clamp(320, 4096),
+                    "height_px": height_px.clamp(240, 4096)
+                }),
+                Some(60_000),
+            )
+            .await?;
+        res.timings = Some(timings);
+        Ok(res)
+    }
+
+    // -------------------------------------------------------------------------
+    // 36..37 v0.3.0-alpha.1 Architectural Recognition & Native AutoCAD Tables
+    // -------------------------------------------------------------------------
+
+    pub async fn create_tables(
+        &self,
+        drawing_token: Option<String>,
+        tables: Vec<TableSpec>,
+        dry_run: bool,
+        confirm_high_risk: bool,
+    ) -> Result<DirectMutationOutcome, StructuredError> {
+        self.run_direct_mutation(
+            drawing_token,
+            "Direct create_tables",
+            CadOperation::CreateTables { tables },
+            dry_run,
+            confirm_high_risk,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn recognize_architectural_plan(
+        &self,
+        window: Option<BoundingBox3D>,
+        layers: Option<Vec<String>>,
+        floor_label: Option<String>,
+        option_label: Option<String>,
+        blind_mode: bool,
+        strip_block_names: bool,
+        subdivide_open_plan_by_columns: bool,
+        max_entities: usize,
+        max_block_depth: Option<u8>,
+    ) -> Result<RecognizeArchitecturalPlanResult, StructuredError> {
+        let info = self.drawing_info().await?;
+        let top = self
+            .fetch_entities_for_analysis(layers.clone(), window, max_entities, false, None)
+            .await?;
+        let expanded = self
+            .fetch_entities_for_analysis(
+                layers,
+                window,
+                max_entities,
+                true,
+                Some(max_block_depth.unwrap_or(3).clamp(1, 5)),
+            )
+            .await?;
+
+        let mut warnings = top.warnings;
+        for w in expanded.warnings {
+            if !warnings.contains(&w) {
+                warnings.push(w);
+            }
+        }
+        let data_truncated = top.data_truncated || expanded.data_truncated;
+
+        let opts = RecognitionOptions {
+            source_drawing_name: info.name.clone(),
+            floor_label: floor_label.unwrap_or_default(),
+            option_label: option_label.unwrap_or_default(),
+            units: info.units,
+            scope_window: window,
+            blind_mode,
+            strip_block_names,
+            subdivide_open_plan_by_columns,
+        };
+
+        let t0 = Instant::now();
+        let report = recognize_plan(
+            &top.entities,
+            &expanded.entities,
+            &opts,
+            data_truncated,
+            warnings,
+        );
+        let analysis_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        Ok(RecognizeArchitecturalPlanResult {
+            drawing_token: info.drawing_token,
+            source_drawing_name: info.name,
+            units: info.units,
+            ucs_is_wcs: info.ucs.kind == project_schema::CoordinateSystemKind::Wcs,
+            top_entities_scanned: top.entities.len(),
+            expanded_entities_scanned: expanded.entities.len(),
+            total_available_top_entities: top.total_available_entities,
+            total_available_expanded_entities: expanded.total_available_entities,
+            analysis_ms,
+            report,
+        })
+    }
+}
+
+/// Result of `recognize_architectural_plan`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct RecognizeArchitecturalPlanResult {
+    pub drawing_token: String,
+    pub source_drawing_name: String,
+    pub units: project_schema::CadUnit,
+    pub ucs_is_wcs: bool,
+    pub top_entities_scanned: usize,
+    pub expanded_entities_scanned: usize,
+    pub total_available_top_entities: usize,
+    pub total_available_expanded_entities: usize,
+    pub analysis_ms: f64,
+    pub report: RecognitionReport,
 }
 
 /// Result of `detect_drawing_clusters`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct DetectDrawingClustersResult {
     pub drawing_token: String,
+    pub total_available_entities: usize,
+    pub data_truncated: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     pub analysis_ms: f64,
     pub report: DrawingClustersReport,
 }

@@ -7,7 +7,7 @@ public static class ProtocolJson
 {
     public const uint ProtocolVersion = 1;
     public const int MaxFrameBytes = 32 * 1024 * 1024;
-    public const string BridgeVersion = "0.2.3";
+    public const string BridgeVersion = "0.3.0-alpha.1";
 
     public static readonly JsonSerializerOptions Options = new()
     {
@@ -466,6 +466,12 @@ public sealed class ExecuteBatchResultDto
     [JsonPropertyName("deleted_handles")]
     public List<string> DeletedHandles { get; set; } = new();
 
+    [JsonPropertyName("created_layers")]
+    public List<string> CreatedLayers { get; set; } = new();
+
+    [JsonPropertyName("modified_layers")]
+    public List<string> ModifiedLayers { get; set; } = new();
+
     [JsonPropertyName("transaction_committed")]
     public bool TransactionCommitted { get; set; }
 
@@ -501,6 +507,12 @@ public sealed class RollbackResultDto
 
     [JsonPropertyName("restored_deleted_handles")]
     public List<string> RestoredDeletedHandles { get; set; } = new();
+
+    [JsonPropertyName("restored_layers")]
+    public List<string> RestoredLayers { get; set; } = new();
+
+    [JsonPropertyName("removed_created_layers")]
+    public List<string> RemovedCreatedLayers { get; set; } = new();
 
     [JsonPropertyName("conflicts_overridden")]
     public List<string> ConflictsOverridden { get; set; } = new();
@@ -558,4 +570,31 @@ public sealed class AssignPersistentIdsResultDto
 
     [JsonPropertyName("reminted_count")]
     public int RemintedCount { get; set; }
+}
+
+public sealed class CaptureViewResultDto
+{
+    [JsonPropertyName("drawing_token")]
+    public string DrawingToken { get; set; } = string.Empty;
+
+    [JsonPropertyName("output_path")]
+    public string OutputPath { get; set; } = string.Empty;
+
+    [JsonPropertyName("layout_name")]
+    public string LayoutName { get; set; } = string.Empty;
+
+    [JsonPropertyName("width_px")]
+    public int WidthPx { get; set; }
+
+    [JsonPropertyName("height_px")]
+    public int HeightPx { get; set; }
+
+    [JsonPropertyName("size_bytes")]
+    public long SizeBytes { get; set; }
+
+    [JsonPropertyName("capture_method")]
+    public string CaptureMethod { get; set; } = "autocad_plot_png";
+
+    [JsonPropertyName("window")]
+    public BoundingBox3DDto? Window { get; set; }
 }

@@ -243,9 +243,15 @@ public static class ReadHandlers
 
             var allExpanded = new List<CadEntityDto>(Math.Min(spaceIdsExp.Length * 4, 4096));
             const int MaxExpandedSafetyCap = 25_000;
+            bool hitSafetyCap = false;
 
-            for (int i = 0; i < spaceIdsExp.Length && allExpanded.Count < MaxExpandedSafetyCap; i++)
+            for (int i = 0; i < spaceIdsExp.Length; i++)
             {
+                if (allExpanded.Count >= MaxExpandedSafetyCap)
+                {
+                    hitSafetyCap = true;
+                    break;
+                }
                 if ((i & 0xFF) == 0) ctx.ThrowIfCancelledOrExpired();
                 var id = spaceIdsExp[i];
                 if (id.IsErased) continue;
@@ -319,6 +325,7 @@ public static class ReadHandlers
                 ["next_offset"] = nextOffExp,
                 ["next_cursor"] = nextOffExp.HasValue ? $"idx:{nextOffExp.Value}" : null,
                 ["truncated_for_frame_budget"] = truncatedForFrameBudget,
+                ["truncated_by_safety_cap"] = hitSafetyCap || allExpanded.Count >= MaxExpandedSafetyCap,
                 ["filter"] = new Dictionary<string, object?>
                 {
                     ["limit"] = limit,
@@ -1102,23 +1109,31 @@ public static class ReadHandlers
             var bounds = TryComputeFastBounds(child, xf) ?? TransformBounds(TryGetBounds(child), xf);
             if (window is not null && (bounds is null || !Intersects2D(bounds, window))) continue;
 
-            object entityType = child switch
+            // Match entity_type to the actual transformed geometry payload (e.g., a non-uniformly
+            // scaled Circle/Arc inside a block becomes an exact Ellipse, or Generic if degenerate).
+            string geomKind = geom.TryGetValue("kind", out var kObj) && kObj is string ks ? ks : string.Empty;
+            object entityType = geomKind switch
             {
-                Line => "line",
-                Polyline => "polyline",
-                Circle => "circle",
-                Arc => "arc",
-                Spline => "spline",
-                Table => "table",
-                DBText => "text",
-                MText => "m_text",
-                Dimension => "dimension",
-                Hatch => "hatch",
-                Ellipse => "ellipse",
-                Leader => "leader",
-                MLeader => "m_leader",
-                Solid => "solid",
-                _ => new Dictionary<string, string> { ["other"] = child.GetType().Name }
+                "ellipse" => "ellipse",
+                "generic" when child is Circle or Arc or Ellipse => new Dictionary<string, string> { ["other"] = "DegenerateCurve" },
+                _ => child switch
+                {
+                    Line => "line",
+                    Polyline => "polyline",
+                    Circle => "circle",
+                    Arc => "arc",
+                    Spline => "spline",
+                    Table => "table",
+                    DBText => "text",
+                    MText => "m_text",
+                    Dimension => "dimension",
+                    Hatch => "hatch",
+                    Ellipse => "ellipse",
+                    Leader => "leader",
+                    MLeader => "m_leader",
+                    Solid => "solid",
+                    _ => new Dictionary<string, string> { ["other"] = child.GetType().Name }
+                }
             };
 
             var childHandle = child.Handle.ToString();
@@ -1184,6 +1199,216 @@ public static class ReadHandlers
             : null;
     }
 
+    /// <summary>
+    /// AutoCAD Arbitrary Axis Algorithm: computes exact orthonormal OCS (Ax, Ay, Az) from extrusion normal.
+    /// </summary>
+    private static (Vector3d Ax, Vector3d Ay, Vector3d Az) ComputeOcsBasis(Vector3d normal)
+    {
+        var az = normal.Length > 1e-12 ? normal.GetNormal() : Vector3d.ZAxis;
+        const double Bound = 1.0 / 64.0;
+        var refAxis = (Math.Abs(az.X) < Bound && Math.Abs(az.Y) < Bound)
+            ? Vector3d.YAxis
+            : Vector3d.ZAxis;
+        var ax = refAxis.CrossProduct(az).GetNormal();
+        var ay = az.CrossProduct(ax).GetNormal();
+        return (ax, ay, az);
+    }
+
+    private static double NormalizeAngleTau(double a)
+    {
+        const double Tau = Math.PI * 2.0;
+        double r = a % Tau;
+        return r < 0.0 ? r + Tau : r;
+    }
+
+    private static double ArcSweepRad(double startAngle, double endAngle)
+    {
+        const double Tau = Math.PI * 2.0;
+        double delta = NormalizeAngleTau(endAngle - startAngle);
+        return delta <= 1e-9 ? Tau : delta;
+    }
+
+    /// <summary>
+    /// Exact analytical 3D bounding box for any parametric conic curve
+    /// P(t) = center + u*cos(t) + v*sin(t), t in [startAngle, startAngle + sweep].
+    /// Zero discretization error for arcs, circles, ellipses, and affine-transformed block conics.
+    /// </summary>
+    private static BoundingBox3DDto? ComputeAnalyticalConicBounds(
+        Point3d center,
+        Vector3d u,
+        Vector3d v,
+        double startAngle,
+        double sweep)
+    {
+        const double Tau = Math.PI * 2.0;
+        if (!double.IsFinite(center.X) || !double.IsFinite(center.Y) || !double.IsFinite(center.Z) ||
+            !double.IsFinite(u.X) || !double.IsFinite(u.Y) || !double.IsFinite(u.Z) ||
+            !double.IsFinite(v.X) || !double.IsFinite(v.Y) || !double.IsFinite(v.Z))
+        {
+            return null;
+        }
+
+        if (sweep >= Tau - 1e-9)
+        {
+            double hx = Math.Sqrt(u.X * u.X + v.X * v.X);
+            double hy = Math.Sqrt(u.Y * u.Y + v.Y * v.Y);
+            double hz = Math.Sqrt(u.Z * u.Z + v.Z * v.Z);
+            return new BoundingBox3DDto
+            {
+                Min = new Point3DDto { X = center.X - hx, Y = center.Y - hy, Z = center.Z - hz },
+                Max = new Point3DDto { X = center.X + hx, Y = center.Y + hy, Z = center.Z + hz }
+            };
+        }
+
+        Point3d Eval(double t)
+        {
+            double c = Math.Cos(t), s = Math.Sin(t);
+            return new Point3d(
+                center.X + u.X * c + v.X * s,
+                center.Y + u.Y * c + v.Y * s,
+                center.Z + u.Z * c + v.Z * s);
+        }
+
+        var pts = new List<Point3d>(8)
+        {
+            Eval(startAngle),
+            Eval(startAngle + sweep)
+        };
+
+        double s0 = NormalizeAngleTau(startAngle);
+        void AddCritical(double ui, double vi)
+        {
+            if (ui * ui + vi * vi <= 1e-24) return;
+            double tCrit = Math.Atan2(vi, ui);
+            foreach (double cand in new[] { tCrit, tCrit + Math.PI })
+            {
+                double rel = NormalizeAngleTau(cand - s0);
+                if (rel <= sweep + 1e-9)
+                {
+                    pts.Add(Eval(cand));
+                }
+            }
+        }
+
+        AddCritical(u.X, v.X);
+        AddCritical(u.Y, v.Y);
+        AddCritical(u.Z, v.Z);
+        return BoundsFromPoints(pts);
+    }
+
+    /// <summary>
+    /// Converts an affine-transformed circle/arc/ellipse P'(t) = ctr + u*cos(t) + v*sin(t)
+    /// into either an exact Circle/Arc (only if |u| == |v| and u ⟂ v), an exact Ellipse via
+    /// 2x2 Gram principal-axis diagonalization (if non-uniformly scaled/sheared), or a Generic
+    /// unsupported fallback (if degenerate).
+    /// </summary>
+    private static Dictionary<string, object?> BuildTransformedConicPayload(
+        Point3d ctr,
+        Vector3d u,
+        Vector3d v,
+        double startAngle,
+        double sweep,
+        bool isFull)
+    {
+        const double Tau = Math.PI * 2.0;
+        double lu = u.Length;
+        double lv = v.Length;
+        double maxL = Math.Max(lu, lv);
+        if (!double.IsFinite(maxL) || lu <= 1e-9 || lv <= 1e-9)
+        {
+            return new Dictionary<string, object?>
+            {
+                ["kind"] = "generic",
+                ["summary"] = "degenerate_transformed_conic"
+            };
+        }
+
+        var cross = u.CrossProduct(v);
+        double crossLen = cross.Length;
+        if (crossLen <= 1e-12 * lu * lv)
+        {
+            return new Dictionary<string, object?>
+            {
+                ["kind"] = "generic",
+                ["summary"] = "collinear_degenerate_transformed_conic"
+            };
+        }
+
+        double dot = u.DotProduct(v);
+        bool isUniformCircle = Math.Abs(lu - lv) <= 1e-6 * maxL && Math.Abs(dot) <= 1e-6 * lu * lv;
+        if (isUniformCircle)
+        {
+            double rad = 0.5 * (lu + lv);
+            var norm = cross.GetNormal();
+            if (isFull)
+            {
+                return new Dictionary<string, object?>
+                {
+                    ["kind"] = "circle",
+                    ["center"] = ToDto(ctr),
+                    ["radius"] = rad,
+                    ["normal"] = ToDto(norm)
+                };
+            }
+            // Express transformed u,v in the canonical OCS basis of norm so start/end angles match AutoCAD OCS exactly!
+            var (ax, ay, _) = ComputeOcsBasis(norm);
+            double theta0 = Math.Atan2(u.DotProduct(ay), u.DotProduct(ax));
+            double sa = NormalizeAngleTau(startAngle + theta0);
+            double ea = NormalizeAngleTau(sa + sweep);
+            return new Dictionary<string, object?>
+            {
+                ["kind"] = "arc",
+                ["center"] = ToDto(ctr),
+                ["radius"] = rad,
+                ["start_angle_rad"] = sa,
+                ["end_angle_rad"] = ea,
+                ["normal"] = ToDto(norm)
+            };
+        }
+
+        // Non-uniform scaling / shear: diagonalize the 2x2 Gram matrix to obtain exact orthogonal principal semi-axes!
+        double phi = 0.5 * Math.Atan2(2.0 * dot, lu * lu - lv * lv);
+        double cp = Math.Cos(phi), sp = Math.Sin(phi);
+        var aVec = u * cp + v * sp;
+        var bVec = -u * sp + v * cp;
+        if (bVec.Length > aVec.Length)
+        {
+            phi += Math.PI * 0.5;
+            cp = Math.Cos(phi);
+            sp = Math.Sin(phi);
+            aVec = u * cp + v * sp;
+            bVec = -u * sp + v * cp;
+        }
+
+        double aLen = aVec.Length;
+        double bLen = bVec.Length;
+        if (aLen <= 1e-9 || bLen <= 1e-9)
+        {
+            return new Dictionary<string, object?>
+            {
+                ["kind"] = "generic",
+                ["summary"] = "degenerate_transformed_ellipse"
+            };
+        }
+
+        double ratio = Math.Clamp(bLen / aLen, 1e-9, 1.0);
+        var eCross = aVec.CrossProduct(bVec);
+        var eNorm = eCross.Length > 1e-12 ? eCross.GetNormal() : Vector3d.ZAxis;
+        double eStart = isFull ? 0.0 : NormalizeAngleTau(startAngle - phi);
+        double eEnd = isFull ? Tau : eStart + sweep;
+
+        return new Dictionary<string, object?>
+        {
+            ["kind"] = "ellipse",
+            ["center"] = ToDto(ctr),
+            ["major_axis"] = ToDto(aVec),
+            ["radius_ratio"] = ratio,
+            ["start_angle_rad"] = eStart,
+            ["end_angle_rad"] = eEnd,
+            ["normal"] = ToDto(eNorm)
+        };
+    }
+
     private static BoundingBox3DDto? TryComputeFastBounds(Entity ent, Matrix3d xf)
     {
         bool isId = xf == Matrix3d.Identity;
@@ -1197,40 +1422,59 @@ public static class ReadHandlers
             }
             case Circle c:
             {
-                var norm = isId ? c.Normal : c.Normal.TransformBy(xf).GetNormal();
-                if (Math.Abs(norm.Z) < 0.999999) return null; // Tilted 3D circle: use AutoCAD GeometricExtents
+                var (ax, ay, _) = ComputeOcsBasis(c.Normal);
                 var ctr = isId ? c.Center : c.Center.TransformBy(xf);
-                double r = c.Radius * UniformScaleApprox(xf);
-                return new BoundingBox3DDto
-                {
-                    Min = new Point3DDto { X = ctr.X - r, Y = ctr.Y - r, Z = ctr.Z },
-                    Max = new Point3DDto { X = ctr.X + r, Y = ctr.Y + r, Z = ctr.Z }
-                };
+                var u = isId ? ax * c.Radius : (ax * c.Radius).TransformBy(xf);
+                var v = isId ? ay * c.Radius : (ay * c.Radius).TransformBy(xf);
+                return ComputeAnalyticalConicBounds(ctr, u, v, 0.0, Math.PI * 2.0);
             }
             case Arc a:
             {
-                var norm = isId ? a.Normal : a.Normal.TransformBy(xf).GetNormal();
-                if (norm.Z < 0.999999) return null; // Flipped/tilted 3D arc: use AutoCAD GeometricExtents
+                var (ax, ay, _) = ComputeOcsBasis(a.Normal);
                 var ctr = isId ? a.Center : a.Center.TransformBy(xf);
-                double r = a.Radius * UniformScaleApprox(xf);
-                var pts = new List<Point3d>(9);
-                double sweep = a.EndAngle - a.StartAngle;
-                if (sweep <= 0) sweep += Math.PI * 2.0;
-                for (int k = 0; k <= 8; k++)
-                {
-                    double ang = a.StartAngle + sweep * (k / 8.0);
-                    var localPt = new Point3d(a.Center.X + a.Radius * Math.Cos(ang), a.Center.Y + a.Radius * Math.Sin(ang), a.Center.Z);
-                    pts.Add(isId ? localPt : localPt.TransformBy(xf));
-                }
-                return BoundsFromPoints(pts);
+                var u = isId ? ax * a.Radius : (ax * a.Radius).TransformBy(xf);
+                var v = isId ? ay * a.Radius : (ay * a.Radius).TransformBy(xf);
+                double sweep = ArcSweepRad(a.StartAngle, a.EndAngle);
+                return ComputeAnalyticalConicBounds(ctr, u, v, a.StartAngle, sweep);
             }
             case Polyline pl when pl.NumberOfVertices > 0:
             {
-                var pts = new List<Point3d>(pl.NumberOfVertices);
+                bool hasBulge = false;
+                for (int i = 0; i < pl.NumberOfVertices; i++)
+                {
+                    if (Math.Abs(pl.GetBulgeAt(i)) > 1e-9) { hasBulge = true; break; }
+                }
+                if (hasBulge && isId)
+                {
+                    return TryGetBounds(pl); // Use AutoCAD exact GeometricExtents for bulged polylines
+                }
+                var pts = new List<Point3d>(pl.NumberOfVertices * (hasBulge ? 4 : 1));
+                int segCount = pl.Closed ? pl.NumberOfVertices : Math.Max(0, pl.NumberOfVertices - 1);
                 for (int i = 0; i < pl.NumberOfVertices; i++)
                 {
                     var p = pl.GetPoint3dAt(i);
                     pts.Add(isId ? p : p.TransformBy(xf));
+                }
+                if (hasBulge)
+                {
+                    for (int i = 0; i < segCount; i++)
+                    {
+                        if (Math.Abs(pl.GetBulgeAt(i)) <= 1e-9) continue;
+                        var arcSeg = pl.GetArcSegmentAt(i);
+                        var ctrT = arcSeg.Center.TransformBy(xf);
+                        var refDir = arcSeg.ReferenceVector.GetNormal();
+                        var orthoDir = arcSeg.Normal.CrossProduct(refDir).GetNormal();
+                        var uT = (refDir * arcSeg.Radius).TransformBy(xf);
+                        var vT = (orthoDir * arcSeg.Radius).TransformBy(xf);
+                        double sa = arcSeg.StartAngle;
+                        double ea = arcSeg.EndAngle;
+                        var arcBb = ComputeAnalyticalConicBounds(ctrT, uT, vT, sa, ArcSweepRad(sa, ea));
+                        if (arcBb is not null)
+                        {
+                            pts.Add(new Point3d(arcBb.Min.X, arcBb.Min.Y, arcBb.Min.Z));
+                            pts.Add(new Point3d(arcBb.Max.X, arcBb.Max.Y, arcBb.Max.Z));
+                        }
+                    }
                 }
                 return BoundsFromPoints(pts);
             }
@@ -1247,19 +1491,14 @@ public static class ReadHandlers
             case Ellipse el:
             {
                 var ctr = isId ? el.Center : el.Center.TransformBy(xf);
-                var maj = isId ? el.MajorAxis : el.MajorAxis.TransformBy(xf);
-                var norm = isId ? el.Normal : el.Normal.TransformBy(xf).GetNormal();
-                double sign = norm.Z < 0.0 ? -1.0 : 1.0;
-                double ratio = Math.Abs(el.RadiusRatio);
-                double minX = -maj.Y * ratio * sign;
-                double minY = maj.X * ratio * sign;
-                double hx = Math.Sqrt(maj.X * maj.X + minX * minX);
-                double hy = Math.Sqrt(maj.Y * maj.Y + minY * minY);
-                return new BoundingBox3DDto
-                {
-                    Min = new Point3DDto { X = ctr.X - hx, Y = ctr.Y - hy, Z = ctr.Z },
-                    Max = new Point3DDto { X = ctr.X + hx, Y = ctr.Y + hy, Z = ctr.Z }
-                };
+                var u = isId ? el.MajorAxis : el.MajorAxis.TransformBy(xf);
+                var v = isId ? el.MinorAxis : el.MinorAxis.TransformBy(xf);
+                double rawDiff = el.EndAngle - el.StartAngle;
+                const double Tau = Math.PI * 2.0;
+                double sweep = (Math.Abs(rawDiff) < 1e-9 || Math.Abs(Math.Abs(rawDiff) - Tau) < 1e-6)
+                    ? Tau
+                    : ArcSweepRad(el.StartAngle, el.EndAngle);
+                return ComputeAnalyticalConicBounds(ctr, u, v, el.StartAngle, sweep);
             }
             case Leader ldr when ldr.NumVertices > 0:
             {
@@ -1381,57 +1620,66 @@ public static class ReadHandlers
             }
             case Circle c:
             {
-                var ctr = isId ? c.Center : c.Center.TransformBy(xf);
-                double rad = c.Radius * UniformScaleApprox(xf);
-                var norm = isId ? c.Normal : c.Normal.TransformBy(xf).GetNormal();
-                return new Dictionary<string, object?>
+                if (isId)
                 {
-                    ["kind"] = "circle",
-                    ["center"] = ToDto(ctr),
-                    ["radius"] = rad,
-                    ["normal"] = ToDto(norm)
-                };
+                    return new Dictionary<string, object?>
+                    {
+                        ["kind"] = "circle",
+                        ["center"] = ToDto(c.Center),
+                        ["radius"] = c.Radius,
+                        ["normal"] = ToDto(c.Normal)
+                    };
+                }
+                var (ax, ay, _) = ComputeOcsBasis(c.Normal);
+                var ctr = c.Center.TransformBy(xf);
+                var u = (ax * c.Radius).TransformBy(xf);
+                var v = (ay * c.Radius).TransformBy(xf);
+                return BuildTransformedConicPayload(ctr, u, v, 0.0, Math.PI * 2.0, isFull: true);
             }
             case Arc a:
             {
-                var ctr = isId ? a.Center : a.Center.TransformBy(xf);
-                double rad = a.Radius * UniformScaleApprox(xf);
-                double sa = a.StartAngle;
-                double ea = a.EndAngle;
-                if (!isId)
+                if (isId)
                 {
-                    var vS = new Vector3d(Math.Cos(sa), Math.Sin(sa), 0.0).TransformBy(xf);
-                    var vE = new Vector3d(Math.Cos(ea), Math.Sin(ea), 0.0).TransformBy(xf);
-                    sa = Math.Atan2(vS.Y, vS.X);
-                    ea = Math.Atan2(vE.Y, vE.X);
-                    if (IsMirrored2D(xf)) (sa, ea) = (ea, sa);
+                    return new Dictionary<string, object?>
+                    {
+                        ["kind"] = "arc",
+                        ["center"] = ToDto(a.Center),
+                        ["radius"] = a.Radius,
+                        ["start_angle_rad"] = a.StartAngle,
+                        ["end_angle_rad"] = a.EndAngle,
+                        ["normal"] = ToDto(a.Normal)
+                    };
                 }
-                var norm = isId ? a.Normal : a.Normal.TransformBy(xf).GetNormal();
-                return new Dictionary<string, object?>
-                {
-                    ["kind"] = "arc",
-                    ["center"] = ToDto(ctr),
-                    ["radius"] = rad,
-                    ["start_angle_rad"] = sa,
-                    ["end_angle_rad"] = ea,
-                    ["normal"] = ToDto(norm)
-                };
+                var (ax, ay, _) = ComputeOcsBasis(a.Normal);
+                var ctr = a.Center.TransformBy(xf);
+                var u = (ax * a.Radius).TransformBy(xf);
+                var v = (ay * a.Radius).TransformBy(xf);
+                double sweep = ArcSweepRad(a.StartAngle, a.EndAngle);
+                return BuildTransformedConicPayload(ctr, u, v, a.StartAngle, sweep, isFull: false);
             }
             case Ellipse el:
             {
-                var ctr = isId ? el.Center : el.Center.TransformBy(xf);
-                var maj = isId ? el.MajorAxis : el.MajorAxis.TransformBy(xf);
-                var norm = isId ? el.Normal : el.Normal.TransformBy(xf).GetNormal();
-                return new Dictionary<string, object?>
+                if (isId)
                 {
-                    ["kind"] = "ellipse",
-                    ["center"] = ToDto(ctr),
-                    ["major_axis"] = ToDto(maj),
-                    ["radius_ratio"] = el.RadiusRatio,
-                    ["start_angle_rad"] = el.StartAngle,
-                    ["end_angle_rad"] = el.EndAngle,
-                    ["normal"] = ToDto(norm)
-                };
+                    return new Dictionary<string, object?>
+                    {
+                        ["kind"] = "ellipse",
+                        ["center"] = ToDto(el.Center),
+                        ["major_axis"] = ToDto(el.MajorAxis),
+                        ["radius_ratio"] = el.RadiusRatio,
+                        ["start_angle_rad"] = el.StartAngle,
+                        ["end_angle_rad"] = el.EndAngle,
+                        ["normal"] = ToDto(el.Normal)
+                    };
+                }
+                var ctr = el.Center.TransformBy(xf);
+                var u = el.MajorAxis.TransformBy(xf);
+                var v = el.MinorAxis.TransformBy(xf);
+                const double Tau = Math.PI * 2.0;
+                double rawDiff = el.EndAngle - el.StartAngle;
+                bool isFull = Math.Abs(rawDiff) < 1e-9 || Math.Abs(Math.Abs(rawDiff) - Tau) < 1e-6;
+                double sweep = isFull ? Tau : ArcSweepRad(el.StartAngle, el.EndAngle);
+                return BuildTransformedConicPayload(ctr, u, v, el.StartAngle, sweep, isFull);
             }
             case Spline sp:
             {
@@ -1627,14 +1875,30 @@ public static class ReadHandlers
                 };
             }
             case BlockReference br:
+            {
+                var attrs = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                try
+                {
+                    foreach (ObjectId attId in br.AttributeCollection)
+                    {
+                        if (attId.IsNull || attId.IsErased) continue;
+                        if (tr.GetObject(attId, OpenMode.ForRead, false) is AttributeReference attRef && !attRef.IsErased)
+                        {
+                            attrs[attRef.Tag] = attRef.TextString ?? string.Empty;
+                        }
+                    }
+                }
+                catch { }
                 return new Dictionary<string, object?>
                 {
                     ["kind"] = "block_reference",
                     ["block_name"] = br.Name,
                     ["insertion"] = ToDto(isId ? br.Position : br.Position.TransformBy(xf)),
                     ["scale"] = new Point3DDto { X = br.ScaleFactors.X, Y = br.ScaleFactors.Y, Z = br.ScaleFactors.Z },
-                    ["rotation_rad"] = br.Rotation
+                    ["rotation_rad"] = br.Rotation,
+                    ["attributes"] = attrs
                 };
+            }
             default:
                 return new Dictionary<string, object?>
                 {

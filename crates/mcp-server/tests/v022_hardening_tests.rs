@@ -124,6 +124,8 @@ async fn v022_layouts_blocks_clusters_offset_side_modify_closed_and_save() {
                 radius: None,
                 closed: Some(true),
                 text_content: None,
+                move_vertices: None,
+                set_vertices: None,
             }],
             false,
             false,

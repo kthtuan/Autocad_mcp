@@ -141,6 +141,8 @@ pub struct QueryEntitiesResult {
     pub next_cursor: Option<String>,
     #[serde(default)]
     pub truncated_for_frame_budget: bool,
+    #[serde(default)]
+    pub truncated_by_safety_cap: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timings: Option<StageTimings>,
     pub filter: EntityQueryFilter,
@@ -178,6 +180,10 @@ pub struct ExecuteBatchResult {
     pub created_handles: Vec<String>,
     pub modified_handles: Vec<String>,
     pub deleted_handles: Vec<String>,
+    #[serde(default)]
+    pub created_layers: Vec<String>,
+    #[serde(default)]
+    pub modified_layers: Vec<String>,
     pub transaction_committed: bool,
     pub rollback_available: bool,
 }
@@ -201,6 +207,10 @@ pub struct RollbackResult {
     pub erased_created_handles: Vec<String>,
     pub restored_modified_handles: Vec<String>,
     pub restored_deleted_handles: Vec<String>,
+    #[serde(default)]
+    pub restored_layers: Vec<String>,
+    #[serde(default)]
+    pub removed_created_layers: Vec<String>,
     #[serde(default)]
     pub conflicts_overridden: Vec<String>,
     pub drawing_token_after: String,
@@ -302,6 +312,22 @@ pub struct SaveDrawingResult {
     pub size_bytes: u64,
     pub saved_as_copy: bool,
     pub drawing_token_after: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timings: Option<StageTimings>,
+}
+
+/// Result of `capture_view` (direct PNG visual verification image exported via AutoCAD .NET).
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct CaptureViewResult {
+    pub drawing_token: String,
+    pub output_path: String,
+    pub layout_name: String,
+    pub width_px: u32,
+    pub height_px: u32,
+    pub size_bytes: u64,
+    pub capture_method: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<crate::cad::BoundingBox3D>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timings: Option<StageTimings>,
 }

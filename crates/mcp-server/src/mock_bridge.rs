@@ -4,15 +4,16 @@
 
 use crate::transport::BridgeTransport;
 use async_trait::async_trait;
-use geometry_core::{compute_bounds, rotate_point_z, scale_point};
+use geometry_core::{compute_bounds, distance_2d, rotate_point_z, scale_point};
 use project_schema::{
     AssignPersistentIdsResult, AssignedPersistentId, BlockInfo, BlocksResult, BridgeRequest,
-    BridgeResponse, CadEntity, CadOperation, CadUnit, CoordinateSystem, DrawingInfo, DrawingSpace,
-    EntityGeometry, EntityKind, EntityQueryFilter, ErrorCode, ExecuteBatchParams,
-    ExecuteBatchResult, InspectBlockDefinitionResult, InspectEntitiesResult, LayerInfo,
-    LayersResult, LayoutInfo, ListLayoutsResult, OpenDrawingsResult, PermissionMode, Point3D,
-    QueryEntitiesResult, RemoteStatusResult, RollbackParams, RollbackResult, SaveDrawingResult,
-    SelectionResult, StructuredError, BRIDGE_PROTOCOL_VERSION,
+    BridgeResponse, CadEntity, CadOperation, CadUnit, CaptureViewResult, CoordinateSystem,
+    DrawingInfo, DrawingSpace, EntityGeometry, EntityKind, EntityQueryFilter, ErrorCode,
+    ExecuteBatchParams, ExecuteBatchResult, InspectBlockDefinitionResult, InspectEntitiesResult,
+    LayerInfo, LayerMutationAction, LayersResult, LayoutInfo, ListLayoutsResult,
+    OpenDrawingsResult, PermissionMode, Point3D, QueryEntitiesResult, RemoteStatusResult,
+    RollbackParams, RollbackResult, SaveDrawingResult, SelectionResult, StructuredError,
+    BRIDGE_PROTOCOL_VERSION,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::sync::RwLock;
@@ -25,6 +26,8 @@ struct RollbackRecord {
     modified_snapshots: Vec<CadEntity>,
     modified_post_states: HashMap<String, CadEntity>,
     deleted_snapshots: Vec<CadEntity>,
+    created_layers: Vec<String>,
+    modified_layer_snapshots: Vec<LayerInfo>,
 }
 
 #[derive(Debug, Clone)]
@@ -369,9 +372,33 @@ impl MockAutoCadBridge {
             }
             EntityGeometry::Polyline {
                 vertices,
+                closed,
                 elevation,
-                ..
             } => {
+                if let Some(new_verts) = &m.set_vertices {
+                    *vertices = new_verts.clone();
+                } else if let Some(moves) = &m.move_vertices {
+                    let vert_len = vertices.len();
+                    for mv in moves {
+                        let v = vertices.get_mut(mv.index).ok_or_else(|| {
+                            StructuredError::new(
+                                ErrorCode::InvalidParameters,
+                                format!(
+                                    "Vertex index {} out of range (len={}).",
+                                    mv.index, vert_len
+                                ),
+                            )
+                        })?;
+                        v.x = mv.x;
+                        v.y = mv.y;
+                        if let Some(b) = mv.bulge {
+                            v.bulge = b;
+                        }
+                    }
+                }
+                if let Some(cl) = m.closed {
+                    *closed = cl;
+                }
                 for v in vertices.iter_mut() {
                     let p = transform_pt(Point3D::new(v.x, v.y, *elevation));
                     v.x = p.x;
@@ -474,7 +501,7 @@ impl BridgeTransport for MockAutoCadBridge {
                     .map(|d| d.info.name.clone());
                 let out = RemoteStatusResult {
                     connected: true,
-                    bridge_version: "0.2.3-mock".into(),
+                    bridge_version: "0.3.0-alpha.1-mock".into(),
                     protocol_version: BRIDGE_PROTOCOL_VERSION,
                     autocad_version: "25.1-simulated".into(),
                     autocad_product: "AutoCAD Mock Simulator".into(),
@@ -497,6 +524,7 @@ impl BridgeTransport for MockAutoCadBridge {
                         "rollback_execution".into(),
                         "assign_persistent_ids".into(),
                         "save_drawing".into(),
+                        "capture_view".into(),
                     ],
                     simulated: true,
                     server_version: None,
@@ -623,6 +651,7 @@ impl BridgeTransport for MockAutoCadBridge {
                     next_offset,
                     next_cursor,
                     truncated_for_frame_budget: false,
+                    truncated_by_safety_cap: false,
                     timings: None,
                     filter,
                     entities: slice,
@@ -672,6 +701,9 @@ impl BridgeTransport for MockAutoCadBridge {
                 let mut created_handles = Vec::new();
                 let mut modified_handles = Vec::new();
                 let mut deleted_handles = Vec::new();
+                let mut created_layers = Vec::new();
+                let mut modified_layers = Vec::new();
+                let mut modified_layer_snapshots = Vec::new();
                 let mut modified_snapshots = Vec::new();
                 let mut deleted_snapshots = Vec::new();
 
@@ -869,6 +901,371 @@ impl BridgeTransport for MockAutoCadBridge {
                                 created_handles.push(handle);
                             }
                         }
+                        CadOperation::CreateTexts { texts } => {
+                            for t in texts {
+                                let layer = tx_drawing.ensure_layer(t.layer.as_deref().unwrap_or("0"))?;
+                                let handle = tx_drawing.alloc_handle();
+                                let geom = EntityGeometry::Text {
+                                    content: t.content.clone(),
+                                    plain_text: Some(t.content.clone()),
+                                    detected_encoding: None,
+                                    position: t.position,
+                                    height: t.height,
+                                    rotation_rad: t.rotation_rad,
+                                };
+                                let ent = CadEntity {
+                                    handle: handle.clone(),
+                                    persistent_id: Some(format!("dwg:{}:{}", tx_drawing.info.drawing_id, handle)),
+                                    kts_object_id: None,
+                                    entity_type: EntityKind::Text,
+                                    layer,
+                                    color_index: t.color_index,
+                                    linetype: Some("ByLayer".into()),
+                                    lineweight: Some(-1),
+                                    space: DrawingSpace::ModelSpace,
+                                    is_from_xref: false,
+                                    is_on_locked_layer: false,
+                                    bounds: compute_bounds(&geom),
+                                    geometry: geom,
+                                    source_entity_handle: None,
+                                    parent_block_handle: None,
+                                    parent_block_name: None,
+                                    block_instance_path: vec![],
+                                    block_name_path: vec![],
+                                    block_depth: None,
+                                    metadata: BTreeMap::new(),
+                                };
+                                tx_drawing.entities.insert(handle.clone(), ent);
+                                created_handles.push(handle);
+                            }
+                        }
+                        CadOperation::CreateMTexts { mtexts } => {
+                            for t in mtexts {
+                                let layer = tx_drawing.ensure_layer(t.layer.as_deref().unwrap_or("0"))?;
+                                let handle = tx_drawing.alloc_handle();
+                                let geom = EntityGeometry::Text {
+                                    content: t.content.clone(),
+                                    plain_text: Some(t.content.clone()),
+                                    detected_encoding: None,
+                                    position: t.position,
+                                    height: t.height,
+                                    rotation_rad: t.rotation_rad,
+                                };
+                                let ent = CadEntity {
+                                    handle: handle.clone(),
+                                    persistent_id: Some(format!("dwg:{}:{}", tx_drawing.info.drawing_id, handle)),
+                                    kts_object_id: None,
+                                    entity_type: EntityKind::MText,
+                                    layer,
+                                    color_index: t.color_index,
+                                    linetype: Some("ByLayer".into()),
+                                    lineweight: Some(-1),
+                                    space: DrawingSpace::ModelSpace,
+                                    is_from_xref: false,
+                                    is_on_locked_layer: false,
+                                    bounds: compute_bounds(&geom),
+                                    geometry: geom,
+                                    source_entity_handle: None,
+                                    parent_block_handle: None,
+                                    parent_block_name: None,
+                                    block_instance_path: vec![],
+                                    block_name_path: vec![],
+                                    block_depth: None,
+                                    metadata: BTreeMap::new(),
+                                };
+                                tx_drawing.entities.insert(handle.clone(), ent);
+                                created_handles.push(handle);
+                            }
+                        }
+                        CadOperation::CreateHatches { hatches } => {
+                            for h in hatches {
+                                let layer = tx_drawing.ensure_layer(h.layer.as_deref().unwrap_or("0"))?;
+                                let mut area = None;
+                                for bh in &h.outer_boundary_handles {
+                                    let b_ent = tx_drawing.entities.get(&bh.to_uppercase()).ok_or_else(|| {
+                                        StructuredError::new(
+                                            ErrorCode::HandleNotFound,
+                                            format!("Boundary handle '{bh}' not found."),
+                                        )
+                                        .with_handle(bh.clone())
+                                    })?;
+                                    if area.is_none() {
+                                        area = geometry_core::entity_area(&b_ent.geometry);
+                                    }
+                                }
+                                let handle = tx_drawing.alloc_handle();
+                                let geom = EntityGeometry::Hatch {
+                                    pattern_name: h.pattern_name.clone(),
+                                    area,
+                                    loop_count: 1 + h.island_boundary_handles.len(),
+                                };
+                                let ent = CadEntity {
+                                    handle: handle.clone(),
+                                    persistent_id: Some(format!("dwg:{}:{}", tx_drawing.info.drawing_id, handle)),
+                                    kts_object_id: None,
+                                    entity_type: EntityKind::Hatch,
+                                    layer,
+                                    color_index: h.color_index,
+                                    linetype: Some("ByLayer".into()),
+                                    lineweight: Some(-1),
+                                    space: DrawingSpace::ModelSpace,
+                                    is_from_xref: false,
+                                    is_on_locked_layer: false,
+                                    bounds: None,
+                                    geometry: geom,
+                                    source_entity_handle: None,
+                                    parent_block_handle: None,
+                                    parent_block_name: None,
+                                    block_instance_path: vec![],
+                                    block_name_path: vec![],
+                                    block_depth: None,
+                                    metadata: BTreeMap::new(),
+                                };
+                                tx_drawing.entities.insert(handle.clone(), ent);
+                                created_handles.push(handle);
+                            }
+                        }
+                        CadOperation::CreateDimensions { dimensions } => {
+                            for dim in dimensions {
+                                let layer = tx_drawing.ensure_layer(dim.layer.as_deref().unwrap_or("0"))?;
+                                let handle = tx_drawing.alloc_handle();
+                                let meas = match dim.dim_kind {
+                                    project_schema::DimensionKind::Aligned => {
+                                        distance_2d(dim.point1, dim.point2)
+                                    }
+                                    project_schema::DimensionKind::Linear => {
+                                        let dx = dim.point2.x - dim.point1.x;
+                                        let dy = dim.point2.y - dim.point1.y;
+                                        (dx * dim.rotation_rad.cos() + dy * dim.rotation_rad.sin()).abs()
+                                    }
+                                };
+                                let geom = EntityGeometry::Dimension {
+                                    measurement: Some(meas),
+                                    text_override: dim.text_override.clone(),
+                                    dim_type: match dim.dim_kind {
+                                        project_schema::DimensionKind::Linear => "RotatedDimension".into(),
+                                        project_schema::DimensionKind::Aligned => "AlignedDimension".into(),
+                                    },
+                                };
+                                let ent = CadEntity {
+                                    handle: handle.clone(),
+                                    persistent_id: Some(format!("dwg:{}:{}", tx_drawing.info.drawing_id, handle)),
+                                    kts_object_id: None,
+                                    entity_type: EntityKind::Dimension,
+                                    layer,
+                                    color_index: dim.color_index,
+                                    linetype: Some("ByLayer".into()),
+                                    lineweight: Some(-1),
+                                    space: DrawingSpace::ModelSpace,
+                                    is_from_xref: false,
+                                    is_on_locked_layer: false,
+                                    bounds: project_schema::BoundingBox3D::from_points(&[
+                                        dim.point1,
+                                        dim.point2,
+                                        dim.dim_line_point,
+                                    ]),
+                                    geometry: geom,
+                                    source_entity_handle: None,
+                                    parent_block_handle: None,
+                                    parent_block_name: None,
+                                    block_instance_path: vec![],
+                                    block_name_path: vec![],
+                                    block_depth: None,
+                                    metadata: BTreeMap::new(),
+                                };
+                                tx_drawing.entities.insert(handle.clone(), ent);
+                                created_handles.push(handle);
+                            }
+                        }
+                        CadOperation::CreateTables { tables } => {
+                            for tbl in tables {
+                                let layer = tx_drawing.ensure_layer(tbl.layer.as_deref().unwrap_or("0"))?;
+                                let handle = tx_drawing.alloc_handle();
+                                let mut cells: Vec<Vec<String>> = Vec::new();
+                                if let Some(title) = &tbl.title {
+                                    if !title.trim().is_empty() {
+                                        let mut title_row = vec![String::new(); tbl.headers.len()];
+                                        if !title_row.is_empty() {
+                                            title_row[0] = title.clone();
+                                        }
+                                        cells.push(title_row);
+                                    }
+                                }
+                                cells.push(tbl.headers.clone());
+                                for row in &tbl.rows {
+                                    let mut padded = vec![String::new(); tbl.headers.len()];
+                                    for (i, c) in row.iter().enumerate() {
+                                        if i < padded.len() {
+                                            padded[i] = c.clone();
+                                        }
+                                    }
+                                    cells.push(padded);
+                                }
+                                let n_rows = cells.len();
+                                let n_cols = tbl.headers.len();
+                                let rh = tbl.row_height.unwrap_or(350.0);
+                                let cw = tbl.column_width.unwrap_or(1800.0);
+                                let total_w: f64 = if let Some(cws) = &tbl.column_widths {
+                                    (0..n_cols)
+                                        .map(|i| cws.get(i).copied().unwrap_or(cw))
+                                        .sum()
+                                } else {
+                                    cw * n_cols as f64
+                                };
+                                let total_h = rh * n_rows as f64;
+                                let geom = EntityGeometry::Table {
+                                    position: tbl.position,
+                                    rows: n_rows,
+                                    columns: n_cols,
+                                    cells,
+                                };
+                                let ent = CadEntity {
+                                    handle: handle.clone(),
+                                    persistent_id: Some(format!(
+                                        "dwg:{}:{}",
+                                        tx_drawing.info.drawing_id, handle
+                                    )),
+                                    kts_object_id: None,
+                                    entity_type: EntityKind::Table,
+                                    layer,
+                                    color_index: tbl.color_index,
+                                    linetype: Some("ByLayer".into()),
+                                    lineweight: Some(-1),
+                                    space: DrawingSpace::ModelSpace,
+                                    is_from_xref: false,
+                                    is_on_locked_layer: false,
+                                    bounds: Some(project_schema::BoundingBox3D {
+                                        min: Point3D::new(
+                                            tbl.position.x,
+                                            tbl.position.y - total_h,
+                                            tbl.position.z,
+                                        ),
+                                        max: Point3D::new(
+                                            tbl.position.x + total_w,
+                                            tbl.position.y,
+                                            tbl.position.z,
+                                        ),
+                                    }),
+                                    geometry: geom,
+                                    source_entity_handle: None,
+                                    parent_block_handle: None,
+                                    parent_block_name: None,
+                                    block_instance_path: vec![],
+                                    block_name_path: vec![],
+                                    block_depth: None,
+                                    metadata: BTreeMap::new(),
+                                };
+                                tx_drawing.entities.insert(handle.clone(), ent);
+                                created_handles.push(handle);
+                            }
+                        }
+                        CadOperation::InsertBlocks { blocks } => {
+                            for b in blocks {
+                                if !tx_drawing
+                                    .blocks
+                                    .iter()
+                                    .any(|def| def.name.eq_ignore_ascii_case(&b.block_name))
+                                {
+                                    return Err(StructuredError::new(
+                                        ErrorCode::HandleNotFound,
+                                        format!("Block definition '{}' was not found.", b.block_name),
+                                    ));
+                                }
+                                let layer = tx_drawing.ensure_layer(b.layer.as_deref().unwrap_or("0"))?;
+                                let handle = tx_drawing.alloc_handle();
+                                let geom = EntityGeometry::BlockReference {
+                                    block_name: b.block_name.clone(),
+                                    insertion: b.insertion,
+                                    scale: b.scale.unwrap_or(Point3D::new(1.0, 1.0, 1.0)),
+                                    rotation_rad: b.rotation_rad,
+                                    attributes: b.attributes.clone(),
+                                };
+                                let ent = CadEntity {
+                                    handle: handle.clone(),
+                                    persistent_id: Some(format!("dwg:{}:{}", tx_drawing.info.drawing_id, handle)),
+                                    kts_object_id: None,
+                                    entity_type: EntityKind::BlockReference,
+                                    layer,
+                                    color_index: b.color_index,
+                                    linetype: Some("ByLayer".into()),
+                                    lineweight: Some(-1),
+                                    space: DrawingSpace::ModelSpace,
+                                    is_from_xref: false,
+                                    is_on_locked_layer: false,
+                                    bounds: compute_bounds(&geom),
+                                    geometry: geom,
+                                    source_entity_handle: None,
+                                    parent_block_handle: None,
+                                    parent_block_name: None,
+                                    block_instance_path: vec![],
+                                    block_name_path: vec![],
+                                    block_depth: None,
+                                    metadata: BTreeMap::new(),
+                                };
+                                tx_drawing.entities.insert(handle.clone(), ent);
+                                created_handles.push(handle);
+                            }
+                        }
+                        CadOperation::ManageLayers { layers: lspecs } => {
+                            for ls in lspecs {
+                                let key = ls.name.trim().to_lowercase();
+                                match ls.action {
+                                    LayerMutationAction::Create => {
+                                        if let Some(ex) = tx_drawing.layers.get(&key).cloned() {
+                                            modified_layer_snapshots.push(ex);
+                                            let entry = tx_drawing.layers.get_mut(&key).unwrap();
+                                            if let Some(c) = ls.color_index { entry.color_index = c; }
+                                            if let Some(lt) = &ls.linetype { entry.linetype = lt.clone(); }
+                                            if let Some(lw) = ls.lineweight { entry.lineweight = lw; }
+                                            if let Some(v) = ls.is_off { entry.is_off = v; }
+                                            if let Some(v) = ls.is_frozen { entry.is_frozen = v; }
+                                            if let Some(v) = ls.is_locked { entry.is_locked = v; }
+                                            if let Some(v) = ls.is_plottable { entry.is_plottable = v; }
+                                            modified_layers.push(entry.name.clone());
+                                        } else {
+                                            let info = LayerInfo {
+                                                name: ls.name.trim().to_string(),
+                                                color_index: ls.color_index.unwrap_or(7),
+                                                linetype: ls.linetype.clone().unwrap_or_else(|| "Continuous".into()),
+                                                lineweight: ls.lineweight.unwrap_or(-3),
+                                                is_off: ls.is_off.unwrap_or(false),
+                                                is_frozen: ls.is_frozen.unwrap_or(false),
+                                                is_locked: ls.is_locked.unwrap_or(false),
+                                                is_plottable: ls.is_plottable.unwrap_or(true),
+                                                is_xref_dependent: false,
+                                                entity_count: 0,
+                                            };
+                                            created_layers.push(info.name.clone());
+                                            tx_drawing.layers.insert(key, info);
+                                        }
+                                    }
+                                    LayerMutationAction::Modify => {
+                                        let ex = tx_drawing.layers.get(&key).cloned().ok_or_else(|| {
+                                            StructuredError::new(
+                                                ErrorCode::InvalidParameters,
+                                                format!("Layer '{}' not found.", ls.name),
+                                            )
+                                        })?;
+                                        if ex.is_xref_dependent {
+                                            return Err(StructuredError::new(
+                                                ErrorCode::XrefReadOnly,
+                                                format!("Layer '{}' is Xref-dependent.", ex.name),
+                                            ));
+                                        }
+                                        modified_layer_snapshots.push(ex);
+                                        let entry = tx_drawing.layers.get_mut(&key).unwrap();
+                                        if let Some(c) = ls.color_index { entry.color_index = c; }
+                                        if let Some(lt) = &ls.linetype { entry.linetype = lt.clone(); }
+                                        if let Some(lw) = ls.lineweight { entry.lineweight = lw; }
+                                        if let Some(v) = ls.is_off { entry.is_off = v; }
+                                        if let Some(v) = ls.is_frozen { entry.is_frozen = v; }
+                                        if let Some(v) = ls.is_locked { entry.is_locked = v; }
+                                        if let Some(v) = ls.is_plottable { entry.is_plottable = v; }
+                                        modified_layers.push(entry.name.clone());
+                                    }
+                                }
+                            }
+                        }
                         CadOperation::ModifyEntities { modifications } => {
                             for m in modifications {
                                 let key = m.handle.to_uppercase();
@@ -981,6 +1378,8 @@ impl BridgeTransport for MockAutoCadBridge {
                         modified_snapshots,
                         modified_post_states,
                         deleted_snapshots,
+                        created_layers: created_layers.clone(),
+                        modified_layer_snapshots,
                     },
                 );
 
@@ -991,6 +1390,8 @@ impl BridgeTransport for MockAutoCadBridge {
                     created_handles,
                     modified_handles,
                     deleted_handles,
+                    created_layers,
+                    modified_layers,
                     transaction_committed: true,
                     rollback_available: true,
                 };
@@ -1082,6 +1483,17 @@ impl BridgeTransport for MockAutoCadBridge {
                     restored_deleted_handles.push(snap.handle.clone());
                     d.entities.insert(snap.handle.to_uppercase(), snap);
                 }
+                let mut restored_layers = Vec::new();
+                for lsnap in record.modified_layer_snapshots.into_iter().rev() {
+                    restored_layers.push(lsnap.name.clone());
+                    d.layers.insert(lsnap.name.to_lowercase(), lsnap);
+                }
+                let mut removed_created_layers = Vec::new();
+                for lname in record.created_layers {
+                    if d.layers.remove(&lname.to_lowercase()).is_some() {
+                        removed_created_layers.push(lname);
+                    }
+                }
                 d.bump_revision();
 
                 let out = RollbackResult {
@@ -1090,6 +1502,8 @@ impl BridgeTransport for MockAutoCadBridge {
                     erased_created_handles: record.created_handles,
                     restored_modified_handles,
                     restored_deleted_handles,
+                    restored_layers,
+                    removed_created_layers,
                     conflicts_overridden: conflicts,
                     drawing_token_after: d.info.drawing_token.clone(),
                     verified: true,
@@ -1253,6 +1667,45 @@ impl BridgeTransport for MockAutoCadBridge {
                         "Provide block_name or block_reference_handle.",
                     ))
                 }
+            }
+            "capture_view" => {
+                let d = Self::active_drawing(&st)?;
+                let output_path = request
+                    .params
+                    .get("output_path")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("mock_capture.png")
+                    .to_string();
+                let width_px = request
+                    .params
+                    .get("width_px")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(1600) as u32;
+                let height_px = request
+                    .params
+                    .get("height_px")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(1200) as u32;
+                let out = CaptureViewResult {
+                    drawing_token: d.info.drawing_token.clone(),
+                    output_path,
+                    layout_name: request
+                        .params
+                        .get("layout_name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Model")
+                        .to_string(),
+                    width_px,
+                    height_px,
+                    size_bytes: 1024,
+                    capture_method: "mock_simulated".into(),
+                    window: request
+                        .params
+                        .get("window")
+                        .and_then(|v| serde_json::from_value(v.clone()).ok()),
+                    timings: None,
+                };
+                Ok(serde_json::to_value(out).unwrap())
             }
             "save_drawing" => {
                 let d = Self::active_drawing(&st)?;
