@@ -2640,96 +2640,133 @@ public static class ReadHandlers
             {
                 case DBText dt:
                 {
-                    var txt = dt.TextString?.Trim() ?? string.Empty;
-                    if (!string.IsNullOrEmpty(txt))
+                    try
                     {
-                        dto.Texts.Add(new DossierTextItemDto
+                        var txt = dt.TextString?.Trim() ?? string.Empty;
+                        if (!string.IsNullOrEmpty(txt))
                         {
-                            Handle = handle,
-                            Layer = ent.Layer,
-                            Text = txt,
-                            Position = ToDto(dt.Position),
-                            Bounds = bb,
-                            Height = dt.Height,
-                            SourceKind = "text"
-                        });
-                        collected++;
+                            dto.Texts.Add(new DossierTextItemDto
+                            {
+                                Handle = handle,
+                                Layer = ent.Layer,
+                                Text = txt,
+                                Position = ToDto(dt.Position),
+                                Bounds = bb,
+                                Height = dt.Height,
+                                SourceKind = "text"
+                            });
+                            collected++;
+                        }
                     }
+                    catch { }
                     break;
                 }
                 case MText mt:
                 {
-                    var txt = mt.Text?.Trim() ?? string.Empty;
-                    if (!string.IsNullOrEmpty(txt))
+                    try
                     {
-                        dto.Texts.Add(new DossierTextItemDto
+                        var txt = (mt.Text ?? mt.Contents)?.Trim() ?? string.Empty;
+                        if (!string.IsNullOrEmpty(txt))
                         {
-                            Handle = handle,
-                            Layer = ent.Layer,
-                            Text = txt,
-                            Position = ToDto(mt.Location),
-                            Bounds = bb,
-                            Height = mt.TextHeight,
-                            SourceKind = "mtext"
-                        });
-                        collected++;
+                            dto.Texts.Add(new DossierTextItemDto
+                            {
+                                Handle = handle,
+                                Layer = ent.Layer,
+                                Text = txt,
+                                Position = ToDto(mt.Location),
+                                Bounds = bb,
+                                Height = mt.TextHeight,
+                                SourceKind = "mtext"
+                            });
+                            collected++;
+                        }
                     }
+                    catch { }
                     break;
                 }
                 case MLeader ml when ml.ContentType == ContentType.MTextContent:
                 {
-                    var txt = ml.MText?.Text?.Trim() ?? string.Empty;
-                    if (!string.IsNullOrEmpty(txt))
+                    try
                     {
-                        dto.Texts.Add(new DossierTextItemDto
+                        var mtxt = ml.MText;
+                        var txt = mtxt?.Text?.Trim() ?? string.Empty;
+                        if (!string.IsNullOrEmpty(txt))
                         {
-                            Handle = handle,
-                            Layer = ent.Layer,
-                            Text = txt,
-                            Position = ToDto(ml.TextLocation),
-                            Bounds = bb,
-                            Height = ml.MText?.TextHeight ?? 0.0,
-                            SourceKind = "mleader"
-                        });
-                        collected++;
+                            dto.Texts.Add(new DossierTextItemDto
+                            {
+                                Handle = handle,
+                                Layer = ent.Layer,
+                                Text = txt,
+                                Position = ToDto(ml.TextLocation),
+                                Bounds = bb,
+                                Height = mtxt?.TextHeight ?? 0.0,
+                                SourceKind = "mleader"
+                            });
+                            collected++;
+                        }
                     }
+                    catch { }
                     break;
                 }
                 case Table tb:
                 {
-                    var rows = new List<List<string>>();
-                    for (int r = 0; r < tb.Rows.Count; r++)
+                    try
                     {
-                        var row = new List<string>();
-                        for (int c = 0; c < tb.Columns.Count; c++)
+                        var rows = new List<List<string>>();
+                        for (int r = 0; r < tb.Rows.Count; r++)
                         {
-                            string cellTxt = string.Empty;
-                            try { cellTxt = tb.Cells[r, c].TextString ?? string.Empty; } catch { }
-                            row.Add(cellTxt.Trim());
+                            var row = new List<string>();
+                            for (int c = 0; c < tb.Columns.Count; c++)
+                            {
+                                string cellTxt = string.Empty;
+                                try { cellTxt = tb.Cells[r, c].TextString ?? string.Empty; } catch { }
+                                row.Add(cellTxt.Trim());
+                            }
+                            rows.Add(row);
                         }
-                        rows.Add(row);
+                        dto.Tables.Add(new DossierTableItemDto
+                        {
+                            Handle = handle,
+                            Layer = ent.Layer,
+                            Bounds = bb,
+                            Cells = rows
+                        });
+                        collected++;
                     }
-                    dto.Tables.Add(new DossierTableItemDto
-                    {
-                        Handle = handle,
-                        Layer = ent.Layer,
-                        Bounds = bb,
-                        Cells = rows
-                    });
-                    collected++;
+                    catch { }
                     break;
                 }
                 case Dimension dim:
                 {
-                    dto.Dimensions.Add(new DossierDimItemDto
+                    try
                     {
-                        Handle = handle,
-                        Layer = ent.Layer,
-                        Bounds = bb,
-                        Measurement = dim.Measurement,
-                        TextOverride = string.IsNullOrWhiteSpace(dim.DimensionText) ? null : dim.DimensionText.Trim()
-                    });
-                    collected++;
+                        double meas = 0.0;
+                        try
+                        {
+                            meas = dim.Measurement;
+                        }
+                        catch
+                        {
+                            if (bb is not null)
+                                meas = Math.Max(bb.Max.X - bb.Min.X, bb.Max.Y - bb.Min.Y);
+                        }
+                        string? ov = null;
+                        try
+                        {
+                            ov = string.IsNullOrWhiteSpace(dim.DimensionText) ? null : dim.DimensionText.Trim();
+                        }
+                        catch { }
+                        dto.Dimensions.Add(new DossierDimItemDto
+                        {
+                            Handle = handle,
+                            Layer = ent.Layer,
+                            Bounds = bb,
+                            Measurement = meas,
+                            TextOverride = ov
+                        });
+                        collected++;
+                    }
+                    catch { }
                     break;
                 }
                 case Polyline pl when bb is not null:

@@ -158,6 +158,7 @@ pub fn parse_door_or_glazing_mark(raw: &str, layer: &str) -> Option<(String, Str
 pub fn parse_floor_level_line(raw_line: &str) -> Option<(String, f64, String)> {
     let norm = normalize_cad_text(raw_line)
         .plain_text
+        .replace("+/-", "±")
         .replace("+-", "±")
         .replace("-+", "±");
     let line = norm.trim();

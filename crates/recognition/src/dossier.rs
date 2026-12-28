@@ -230,34 +230,41 @@ pub struct DossierSearchReport {
 }
 
 fn upper_vi_ascii_hint(raw: &str) -> String {
-    normalize_vn_door_or_cad_token(raw).to_uppercase()
+    normalize_vn_door_or_cad_token(raw)
+        .to_uppercase()
+        .chars()
+        .map(|c| match c {
+            'À' | 'Á' | 'Ả' | 'Ã' | 'Ạ' | 'Ă' | 'Ằ' | 'Ắ' | 'Ẳ' | 'Ẵ' | 'Ặ' | 'Â' | 'Ầ' | 'Ấ' | 'Ẩ' | 'Ẫ' | 'Ậ' => 'A',
+            'Đ' => 'D',
+            'È' | 'É' | 'Ẻ' | 'Ẽ' | 'Ẹ' | 'Ê' | 'Ề' | 'Ế' | 'Ể' | 'Ễ' | 'Ệ' => 'E',
+            'Ì' | 'Í' | 'Ỉ' | 'Ĩ' | 'Ị' => 'I',
+            'Ò' | 'Ó' | 'Ỏ' | 'Õ' | 'Ọ' | 'Ô' | 'Ồ' | 'Ố' | 'Ổ' | 'Ỗ' | 'Ộ' | 'Ơ' | 'Ờ' | 'Ớ' | 'Ở' | 'Ỡ' | 'Ợ' => 'O',
+            'Ù' | 'Ú' | 'Ủ' | 'Ũ' | 'Ụ' | 'Ư' | 'Ừ' | 'Ứ' | 'Ử' | 'Ữ' | 'Ự' => 'U',
+            'Ỳ' | 'Ý' | 'Ỷ' | 'Ỹ' | 'Ỵ' => 'Y',
+            other => other,
+        })
+        .collect()
 }
 
 fn detect_floor_hint(text: &str) -> Option<String> {
     let u = upper_vi_ascii_hint(text);
     for (pat, canon) in [
-        ("TẦNG TRỆT", "Tầng Trệt"),
-        ("MẶT BẰNG TRỆT", "Tầng Trệt"),
         ("TANG TRET", "Tầng Trệt"),
-        ("TẦNG LỬNG", "Tầng Lửng"),
-        ("MẶT BẰNG LỬNG", "Tầng Lửng"),
+        ("MAT BANG TRET", "Tầng Trệt"),
         ("TANG LUNG", "Tầng Lửng"),
-        ("LẦU 1", "Lầu 1"),
+        ("MAT BANG LUNG", "Tầng Lửng"),
         ("LAU 1", "Lầu 1"),
-        ("LẦU 2", "Lầu 2"),
         ("LAU 2", "Lầu 2"),
-        ("LẦU 3", "Lầu 3"),
-        ("TẦNG 1", "Tầng 1"),
+        ("LAU 3", "Lầu 3"),
         ("TANG 1", "Tầng 1"),
-        ("TẦNG 2", "Tầng 2"),
         ("TANG 2", "Tầng 2"),
-        ("TẦNG 3", "Tầng 3"),
-        ("TẦNG 4", "Tầng 4"),
-        ("TẦNG 5", "Tầng 5"),
-        ("TẦNG THƯỢNG", "Tầng Thượng"),
-        ("SÂN THƯỢNG", "Sân Thượng"),
-        ("TẦNG MÁI", "Tầng Mái"),
-        ("MẶT BẰNG MÁI", "Tầng Mái"),
+        ("TANG 3", "Tầng 3"),
+        ("TANG 4", "Tầng 4"),
+        ("TANG 5", "Tầng 5"),
+        ("TANG THUONG", "Tầng Thượng"),
+        ("SAN THUONG", "Sân Thượng"),
+        ("TANG MAI", "Tầng Mái"),
+        ("MAT BANG MAI", "Tầng Mái"),
     ] {
         if u.contains(pat) {
             return Some(canon.to_string());
@@ -454,21 +461,21 @@ fn segment_drawing_sheets(dwg: &DossierDrawingScan, sheet_seq: &mut usize) -> Ve
 
         for &ti in &text_buckets[fi] {
             let clean = normalize_vn_door_or_cad_token(&dwg.texts[ti].text);
-            let up = clean.to_uppercase();
+            let up = upper_vi_ascii_hint(&clean);
             combined_upper.push_str(&up);
             combined_upper.push('\n');
 
-            let score = if up.contains("BẢNG THỐNG KÊ CỬA") || up.contains("THỐNG KÊ CỬA") || up.contains("DOOR SCHEDULE") {
+            let score = if up.contains("BANG THONG KE CUA") || up.contains("THONG KE CUA") || up.contains("DOOR SCHEDULE") {
                 100
-            } else if up.contains("CHI TIẾT CỬA") || up.contains("CHI TIẾT VÁCH KÍNH") || up.contains("DOOR DETAIL") {
+            } else if up.contains("CHI TIET CUA") || up.contains("CHI TIET VACH KINH") || up.contains("DOOR DETAIL") {
                 95
-            } else if up.contains("MẶT CẮT") || up.contains("SECTION") {
+            } else if up.contains("MAT CAT") || up.contains("SECTION") {
                 90
-            } else if up.contains("MẶT ĐỨNG") || up.contains("ELEVATION") {
+            } else if up.contains("MAT DUNG") || up.contains("ELEVATION") {
                 88
-            } else if up.contains("GHI CHÚ CHUNG") || up.contains("QUY ƯỚC") || up.contains("GENERAL NOTES") {
+            } else if up.contains("GHI CHU CHUNG") || up.contains("QUY UOC") || up.contains("GENERAL NOTES") {
                 85
-            } else if up.contains("MẶT BẰNG") || up.contains("FLOOR PLAN") {
+            } else if up.contains("MAT BANG") || up.contains("FLOOR PLAN") {
                 82
             } else {
                 0
@@ -480,40 +487,41 @@ fn segment_drawing_sheets(dwg: &DossierDrawingScan, sheet_seq: &mut usize) -> Ve
         }
 
         let has_door_acdb_table = table_buckets[fi].iter().any(|&tbi| {
-            let flat = dwg.tables[tbi]
-                .cells
-                .iter()
-                .take(3)
-                .flatten()
-                .cloned()
-                .collect::<Vec<_>>()
-                .join(" ")
-                .to_uppercase();
-            flat.contains("CỬA") || flat.contains("CUA") || flat.contains("DOOR")
+            let flat = upper_vi_ascii_hint(
+                &dwg.tables[tbi]
+                    .cells
+                    .iter()
+                    .take(3)
+                    .flatten()
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            );
+            flat.contains("CUA") || flat.contains("DOOR")
         });
 
         let sheet_kind = if has_door_acdb_table
-            || combined_upper.contains("BẢNG THỐNG KÊ CỬA")
-            || combined_upper.contains("THỐNG KÊ CỬA")
+            || combined_upper.contains("BANG THONG KE CUA")
+            || combined_upper.contains("THONG KE CUA")
             || combined_upper.contains("DOOR SCHEDULE")
         {
             "door_schedule"
-        } else if combined_upper.contains("CHI TIẾT CỬA")
-            || combined_upper.contains("CHI TIẾT VÁCH KÍNH")
-            || combined_upper.contains("KÍCH THƯỚC CHI TIẾT")
+        } else if combined_upper.contains("CHI TIET CUA")
+            || combined_upper.contains("CHI TIET VACH KINH")
+            || combined_upper.contains("KICH THUOC CHI TIET")
             || combined_upper.contains("DOOR DETAIL")
         {
             "door_detail"
-        } else if combined_upper.contains("MẶT CẮT") || combined_upper.contains("SECTION") {
+        } else if combined_upper.contains("MAT CAT") || combined_upper.contains("SECTION") {
             "section"
-        } else if combined_upper.contains("MẶT ĐỨNG") || combined_upper.contains("ELEVATION") {
+        } else if combined_upper.contains("MAT DUNG") || combined_upper.contains("ELEVATION") {
             "elevation"
-        } else if combined_upper.contains("GHI CHÚ CHUNG")
-            || combined_upper.contains("QUY ƯỚC")
+        } else if combined_upper.contains("GHI CHU CHUNG")
+            || combined_upper.contains("QUY UOC")
             || combined_upper.contains("GENERAL NOTES")
         {
             "general_notes"
-        } else if combined_upper.contains("MẶT BẰNG") || combined_upper.contains("FLOOR PLAN") {
+        } else if combined_upper.contains("MAT BANG") || combined_upper.contains("FLOOR PLAN") {
             "floor_plan"
         } else {
             "other"
@@ -892,7 +900,7 @@ pub fn run_full_dossier_search(
                     marks_here.push(m);
                 } else {
                     let up = upper_vi_ascii_hint(&t.text);
-                    if up.contains("CHI TIẾT CỬA") || up.contains("CHI TIẾT VÁCH") || up.contains("VK2") {
+                    if up.contains("CHI TIET CUA") || up.contains("CHI TIET VACH") || up.contains("VK2") {
                         marks_here.extend(extract_marks_from_heading(&t.text));
                     }
                 }
@@ -929,7 +937,7 @@ pub fn run_full_dossier_search(
                     continue;
                 }
                 let clean = normalize_vn_door_or_cad_token(&other.text);
-                let up = clean.to_uppercase();
+                let up = upper_vi_ascii_hint(&clean);
                 if let Some(parsed) = parse_w_x_h_mm(&clean) {
                     if dist < best_wh_dist {
                         best_wh_dist = dist;
@@ -938,15 +946,15 @@ pub fn run_full_dossier_search(
                         excerpts.push(clean.chars().take(90).collect());
                     }
                 }
-                if qty.is_none() && (up.contains("SỐ LƯỢNG") || up.contains("SO LUONG")) {
+                if qty.is_none() && up.contains("SO LUONG") {
                     qty = Some(clean.lines().next().unwrap_or("").trim().to_string());
                     handles.push(other.handle.clone());
                 }
-                if loc.is_none() && (up.contains("VỊ TRÍ") || up.contains("VI TRI")) {
+                if loc.is_none() && up.contains("VI TRI") {
                     loc = Some(clean.lines().next().unwrap_or("").trim().to_string());
                     handles.push(other.handle.clone());
                 }
-                if mat.is_none() && (up.contains("VẬT LIỆU") || up.contains("VAT LIEU") || up.contains("KÍNH") || up.contains("GỖ") || up.contains("NHÔM") || up.contains("EUROWINDOW")) {
+                if mat.is_none() && (up.contains("VAT LIEU") || up.contains("KINH") || up.contains("GO") || up.contains("NHOM") || up.contains("EUROWINDOW")) {
                     mat = Some(clean.lines().take(2).collect::<Vec<_>>().join(" "));
                 }
             }

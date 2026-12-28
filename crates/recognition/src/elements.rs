@@ -3140,6 +3140,350 @@ fn extract_layer_independent_structure(
         }
     }
 
+    // 2.6e. Exploded ModelSpace Swing Doors (raw LINE leaf + 65°..110° ARC swing at hinge endpoint, e.g. L06/L12/exploded plans)
+    {
+        let mut raw_arcs: Vec<(&CadEntity, Point3D, f64, f64, f64, f64)> = Vec::new();
+        let mut raw_lines: Vec<(&CadEntity, Point3D, Point3D, f64)> = Vec::new();
+        for ent in top_entities {
+            if is_non_structural_overlay_layer(&ent.layer) || is_cut_wall_layer(&ent.layer) {
+                continue;
+            }
+            if let Some(bb) = entity_bounds_mm(ent, to_mm) {
+                if let Some(sw) = scope_mm {
+                    if !bb.intersects_2d(&sw) {
+                        continue;
+                    }
+                }
+            }
+            match &ent.geometry {
+                EntityGeometry::Arc {
+                    center,
+                    radius,
+                    start_angle_rad,
+                    end_angle_rad,
+                    ..
+                } => {
+                    let r = radius.abs() * to_mm;
+                    let sweep = arc_sweep_angle(*start_angle_rad, *end_angle_rad);
+                    if (550.0..=1350.0).contains(&r) && (1.10..=1.95).contains(&sweep) {
+                        raw_arcs.push((
+                            ent,
+                            Point3D::new(center.x * to_mm, center.y * to_mm, center.z * to_mm),
+                            r,
+                            *start_angle_rad,
+                            *end_angle_rad,
+                            sweep,
+                        ));
+                    }
+                }
+                EntityGeometry::Line { start, end } => {
+                    let p1 = Point3D::new(start.x * to_mm, start.y * to_mm, start.z * to_mm);
+                    let p2 = Point3D::new(end.x * to_mm, end.y * to_mm, end.z * to_mm);
+                    let ln = distance_2d(p1, p2);
+                    if (550.0..=1350.0).contains(&ln) {
+                        raw_lines.push((ent, p1, p2, ln));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut used_lines = vec![false; raw_lines.len()];
+        for (arc_ent, ctr, r, st_rad, en_rad, _sweep) in &raw_arcs {
+            // Skip if an existing opening already sits at this arc center
+            if out.openings.iter().any(|o| distance_2d(o.center, *ctr) <= *r * 0.85) {
+                continue;
+            }
+            let p_st = Point3D::new(ctr.x + r * st_rad.cos(), ctr.y + r * st_rad.sin(), ctr.z);
+            let p_en = Point3D::new(ctr.x + r * en_rad.cos(), ctr.y + r * en_rad.sin(), ctr.z);
+            let mut matched_li: Option<(usize, Point3D)> = None;
+            for (li, (_lent, l1, l2, llen)) in raw_lines.iter().enumerate() {
+                if used_lines[li] || (*llen - *r).abs() > 85.0 {
+                    continue;
+                }
+                let (hinge_ok, tip) = if distance_2d(*l1, *ctr) <= 65.0 {
+                    (true, *l2)
+                } else if distance_2d(*l2, *ctr) <= 65.0 {
+                    (true, *l1)
+                } else {
+                    (false, *l2)
+                };
+                if hinge_ok {
+                    // Latch point on threshold is the OTHER arc endpoint from the open leaf tip!
+                    let latch = if distance_2d(tip, p_st) <= distance_2d(tip, p_en) {
+                        p_en
+                    } else {
+                        p_st
+                    };
+                    matched_li = Some((li, latch));
+                    break;
+                }
+            }
+            if let Some((li, latch)) = matched_li {
+                used_lines[li] = true;
+                let (leaf_ent, _, _, _) = raw_lines[li];
+                let mid = Point3D::new(0.5 * (ctr.x + latch.x), 0.5 * (ctr.y + latch.y), ctr.z);
+                if let Some(obb) = BoundingBox3D::from_points(&[*ctr, latch, p_st, p_en]) {
+                    *open_idx += 1;
+                    out.wall_segments.push((*ctr, latch));
+                    out.openings.push(RecognizedOpening {
+                        opening_id: format!("OP-{:02}", *open_idx),
+                        stable_target_id: None,
+                        opening_kind: OpeningKind::SingleSwingDoor,
+                        opening_role: "door".into(),
+                        center: mid,
+                        bounds: obb,
+                        width_mm: (*r * 10.0).round() / 10.0,
+                        depth_mm: 100.0,
+                        measurement_kind: MeasurementKind::DirectMeasurement,
+                        closure_line: Some((*ctr, latch)),
+                        adjacent_space_ids: vec![],
+                        block_name: None,
+                        attributes: std::collections::BTreeMap::new(),
+                        project_mark: None,
+                        mark_source_handle: None,
+                        mark_status: "missing".into(),
+                        evidence_codes: vec!["leaf_and_swing".into(), "measured_gap".into()],
+                        is_rough_candidate: false,
+                        evidence: vec![format!(
+                            "Exploded swing door (arc {} + leaf {} on '{}'): width={:.0} mm",
+                            arc_ent.handle, leaf_ent.handle, arc_ent.layer, r
+                        )],
+                        provenance: make_provenance(arc_ent, Some(leaf_ent.handle.clone())),
+                        confidence: 0.90,
+                        uncertainties: vec![],
+                    });
+                }
+            }
+        }
+    }
+
+    // 2.6f. Exploded ModelSpace Furniture & Sanitary Fixtures on furniture/fixture layers (e.g. L10 & exploded plans)
+    {
+        struct FurnRect<'a> {
+            ent: &'a CadEntity,
+            bb: BoundingBox3D,
+            w: f64,
+            h: f64,
+        }
+        let mut f_rects: Vec<FurnRect<'_>> = Vec::new();
+        let mut f_circles: Vec<(&CadEntity, Point3D, f64)> = Vec::new();
+        let mut f_arcs: Vec<(&CadEntity, Point3D, f64)> = Vec::new();
+        for ent in top_entities {
+            if !is_furniture_or_fixture_layer(&ent.layer) {
+                continue;
+            }
+            let Some(bb) = entity_bounds_mm(ent, to_mm) else {
+                continue;
+            };
+            if let Some(sw) = scope_mm {
+                if !bb.intersects_2d(&sw) {
+                    continue;
+                }
+            }
+            match &ent.geometry {
+                EntityGeometry::Polyline { closed, .. } if *closed => {
+                    f_rects.push(FurnRect {
+                        ent,
+                        bb,
+                        w: bb.max.x - bb.min.x,
+                        h: bb.max.y - bb.min.y,
+                    });
+                }
+                EntityGeometry::Circle { center, radius, .. } => {
+                    f_circles.push((
+                        ent,
+                        Point3D::new(center.x * to_mm, center.y * to_mm, center.z * to_mm),
+                        radius.abs() * to_mm,
+                    ));
+                }
+                EntityGeometry::Arc { center, radius, .. } => {
+                    f_arcs.push((
+                        ent,
+                        Point3D::new(center.x * to_mm, center.y * to_mm, center.z * to_mm),
+                        radius.abs() * to_mm,
+                    ));
+                }
+                _ => {}
+            }
+        }
+        let mut used_frect = vec![false; f_rects.len()];
+        let box_contains_pt = |bb: &BoundingBox3D, p: Point3D, pad: f64| -> bool {
+            p.x >= bb.min.x - pad && p.x <= bb.max.x + pad && p.y >= bb.min.y - pad && p.y <= bb.max.y + pad
+        };
+        for (i, fr) in f_rects.iter().enumerate() {
+            if used_frect[i] {
+                continue;
+            }
+            let min_s = fr.w.min(fr.h);
+            let max_s = fr.w.max(fr.h);
+            let ctr = bounds_center(&fr.bb);
+            if out.fixtures.iter().any(|f| distance_2d(f.center, ctr) <= 150.0) {
+                continue;
+            }
+            let burners = f_circles
+                .iter()
+                .filter(|(_, p, r)| (35.0..=165.0).contains(r) && box_contains_pt(&fr.bb, *p, 30.0))
+                .count();
+            let drains = f_circles
+                .iter()
+                .filter(|(_, p, r)| (12.0..=65.0).contains(r) && box_contains_pt(&fr.bb, *p, 30.0))
+                .count();
+            // 1) Cooktop: 2+ burner circles inside 500..1100 x 320..650 mm rectangle
+            if burners >= 2 && (500.0..=1100.0).contains(&max_s) && (320.0..=650.0).contains(&min_s) {
+                used_frect[i] = true;
+                *fix_idx += 1;
+                out.fixtures.push(RecognizedFixture {
+                    fixture_id: format!("FIX-{:02}", *fix_idx),
+                    stable_target_id: None,
+                    category: FixtureCategory::Cooktop,
+                    label: "Bếp nấu (hình học rời)".into(),
+                    center: ctr,
+                    bounds: fr.bb,
+                    width_mm: fr.w,
+                    depth_mm: fr.h,
+                    space_id: None,
+                    detection_basis: "exploded_geometry".into(),
+                    evidence: vec![format!("Exploded cooktop: {burners} burner circles inside {:.0}x{:.0} mm polyline", fr.w, fr.h)],
+                    provenance: make_provenance(fr.ent, None),
+                    confidence: 0.90,
+                    needs_confirmation: false,
+                });
+                continue;
+            }
+            // 2) Kitchen sink vs Lavabo (drain circle inside basin rectangle)
+            if drains >= 1 && (340.0..=680.0).contains(&min_s) && (400.0..=1250.0).contains(&max_s) {
+                used_frect[i] = true;
+                *fix_idx += 1;
+                let is_kitchen_sink = max_s >= 720.0;
+                out.fixtures.push(RecognizedFixture {
+                    fixture_id: format!("FIX-{:02}", *fix_idx),
+                    stable_target_id: None,
+                    category: if is_kitchen_sink { FixtureCategory::KitchenSink } else { FixtureCategory::Lavabo },
+                    label: if is_kitchen_sink { "Chậu rửa bếp (hình học rời)".into() } else { "Lavabo (hình học rời)".into() },
+                    center: ctr,
+                    bounds: fr.bb,
+                    width_mm: fr.w,
+                    depth_mm: fr.h,
+                    space_id: None,
+                    detection_basis: "exploded_geometry".into(),
+                    evidence: vec![format!("Exploded basin with drain circle ({:.0}x{:.0} mm)", fr.w, fr.h)],
+                    provenance: make_provenance(fr.ent, None),
+                    confidence: 0.88,
+                    needs_confirmation: false,
+                });
+                continue;
+            }
+            // 3) Toilet: cistern rect (300..550 x 120..280 mm) adjacent to bowl arc (r=120..260 mm)
+            if (300.0..=550.0).contains(&max_s) && (120.0..=280.0).contains(&min_s) {
+                let near_bowl = f_arcs
+                    .iter()
+                    .find(|(_, p, r)| (120.0..=260.0).contains(r) && point_to_box_dist_2d(*p, &fr.bb) <= 280.0);
+                if let Some((_, bpt, br)) = near_bowl {
+                    used_frect[i] = true;
+                    *fix_idx += 1;
+                    let tbb = BoundingBox3D {
+                        min: Point3D::xy(fr.bb.min.x.min(bpt.x - br), fr.bb.min.y.min(bpt.y - br)),
+                        max: Point3D::xy(fr.bb.max.x.max(bpt.x + br), fr.bb.max.y.max(bpt.y + br)),
+                    };
+                    out.fixtures.push(RecognizedFixture {
+                        fixture_id: format!("FIX-{:02}", *fix_idx),
+                        stable_target_id: None,
+                        category: FixtureCategory::Toilet,
+                        label: "Bàn cầu WC (hình học rời)".into(),
+                        center: bounds_center(&tbb),
+                        bounds: tbb,
+                        width_mm: tbb.max.x - tbb.min.x,
+                        depth_mm: tbb.max.y - tbb.min.y,
+                        space_id: None,
+                        detection_basis: "exploded_geometry".into(),
+                        evidence: vec![format!("Exploded toilet: cistern {:.0}x{:.0} mm + bowl arc r={:.0} mm", fr.w, fr.h, br)],
+                        provenance: make_provenance(fr.ent, None),
+                        confidence: 0.88,
+                        needs_confirmation: false,
+                    });
+                    continue;
+                }
+            }
+            // 4) Double/Single Bed: 1350..2250 x 1800..2350 mm containing 1..2 pillow rectangles (400..900 x 250..550 mm)
+            if (1350.0..=2250.0).contains(&min_s) && (1800.0..=2350.0).contains(&max_s) {
+                let pillows = f_rects
+                    .iter()
+                    .enumerate()
+                    .filter(|(j, pr)| {
+                        *j != i
+                            && (250.0..=550.0).contains(&pr.w.min(pr.h))
+                            && (400.0..=900.0).contains(&pr.w.max(pr.h))
+                            && box_contains_pt(&fr.bb, bounds_center(&pr.bb), 20.0)
+                    })
+                    .count();
+                if pillows >= 1 {
+                    used_frect[i] = true;
+                    *fix_idx += 1;
+                    out.fixtures.push(RecognizedFixture {
+                        fixture_id: format!("FIX-{:02}", *fix_idx),
+                        stable_target_id: None,
+                        category: FixtureCategory::Bed,
+                        label: "Giường ngủ (hình học rời)".into(),
+                        center: ctr,
+                        bounds: fr.bb,
+                        width_mm: fr.w,
+                        depth_mm: fr.h,
+                        space_id: None,
+                        detection_basis: "exploded_geometry".into(),
+                        evidence: vec![format!("Exploded bed {:.0}x{:.0} mm containing {pillows} pillow rectangle(s)", fr.w, fr.h)],
+                        provenance: make_provenance(fr.ent, None),
+                        confidence: 0.90,
+                        needs_confirmation: false,
+                    });
+                    continue;
+                }
+            }
+            // 5) Sofa: 1700..3200 x 750..1150 mm on furniture layer
+            if (750.0..=1150.0).contains(&min_s) && (1700.0..=3200.0).contains(&max_s) {
+                used_frect[i] = true;
+                *fix_idx += 1;
+                out.fixtures.push(RecognizedFixture {
+                    fixture_id: format!("FIX-{:02}", *fix_idx),
+                    stable_target_id: None,
+                    category: FixtureCategory::SofaSet,
+                    label: "Bộ Sofa (hình học rời)".into(),
+                    center: ctr,
+                    bounds: fr.bb,
+                    width_mm: fr.w,
+                    depth_mm: fr.h,
+                    space_id: None,
+                    detection_basis: "exploded_geometry".into(),
+                    evidence: vec![format!("Exploded sofa footprint {:.0}x{:.0} mm on '{}'", fr.w, fr.h, fr.ent.layer)],
+                    provenance: make_provenance(fr.ent, None),
+                    confidence: 0.80,
+                    needs_confirmation: false,
+                });
+                continue;
+            }
+            // 6) Long counter/console polyline (1600..4500 x 350..720 mm) -> refined by kitchen/sofa post-pass!
+            if (350.0..=720.0).contains(&min_s) && (1600.0..=4500.0).contains(&max_s) {
+                used_frect[i] = true;
+                *fix_idx += 1;
+                out.fixtures.push(RecognizedFixture {
+                    fixture_id: format!("FIX-{:02}", *fix_idx),
+                    stable_target_id: None,
+                    category: FixtureCategory::WardrobeOrCabinet,
+                    label: format!("Tủ / Kệ / Bàn dài ({:.0}x{:.0} mm)", fr.w, fr.h),
+                    center: ctr,
+                    bounds: fr.bb,
+                    width_mm: fr.w,
+                    depth_mm: fr.h,
+                    space_id: None,
+                    detection_basis: "exploded_geometry".into(),
+                    evidence: vec![format!("Exploded counter/console polyline {:.0}x{:.0} mm on '{}'", fr.w, fr.h, fr.ent.layer)],
+                    provenance: make_provenance(fr.ent, None),
+                    confidence: 0.68,
+                    needs_confirmation: true,
+                });
+            }
+        }
+    }
+
     // 3. ModelSpace Exploded Staircase Flight Detection (raw Lines/Polylines!)
     let has_stair_already = out
         .fixtures
