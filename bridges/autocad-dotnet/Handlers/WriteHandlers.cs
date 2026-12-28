@@ -808,15 +808,19 @@ public static class WriteHandlers
             mt.Contents = content;
             mt.TextHeight = height;
             mt.TextStyleId = styleId;
+            mt.Width = 0.0;
             mt.Location = textPos;
             mt.Attachment = anchorRight ? AttachmentPoint.MiddleRight : AttachmentPoint.MiddleLeft;
             ml.MText = mt;
+            ml.TextAlignmentType = anchorRight ? TextAlignmentType.RightAlignment : TextAlignmentType.LeftAlignment;
 
             int ldrIdx = ml.AddLeader();
             int lineIdx = ml.AddLeaderLine(ldrIdx);
             ml.AddFirstVertex(lineIdx, arrowPt);
             double dogX = anchorRight ? (textPos.X + gap) : (textPos.X - gap);
             ml.AddLastVertex(lineIdx, new Point3d(dogX, textPos.Y, textPos.Z));
+            ml.SetDogleg(ldrIdx, anchorRight ? -Vector3d.XAxis : Vector3d.XAxis);
+            ml.SetLastVertex(lineIdx, new Point3d(dogX, textPos.Y, textPos.Z));
             ml.TextLocation = textPos;
 
             if (layer is not null) ml.Layer = layer;
