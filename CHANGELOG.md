@@ -5,6 +5,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [0.3.0-alpha.6] - 2026-12-28
 
+### Fixed & Added (Verified Empty-Zone Placement Engine, Universal Collision Guard & In-Place `AcDbTable` Relocation)
+- **Universal Verified Placement Engine (`crates/geometry-core/src/placement.rs`, `crates/mcp-server/src/service.rs`, `mcp.rs` — 38 MCP Tools):**
+  - Integrated deterministic 2D empty-zone detection, collision checking, and nearest-free-spot suggestion (`Rect`, `Stop`, `Scene::validate`, `Scene::suggest`) with rotated-sheet coordinate transforms (`sheet_rotation_deg`), scale-aware paper margin clearance (`paper_margin_mm * sheet_scale`), sequential multi-object batch reservation, and strict fail-closed handling (`NO_SAFE_TABLE_LOCATION`, `PLACEMENT_COLLISION`, `UNSUPPORTED_SPACE`).
+  - Added read-only preview tool **`plan_object_placement`** supporting new `AcDbTable` specs, in-place relocation of existing tables (`existing_table_handle` + `table_update`), and generic footprints for `TEXT`, `MTEXT`, `DIM`, symbols/blocks, and annotations.
+  - Made `placement_guard` **mandatory** on `create_tables` and switched `create_tables.dry_run` default to **`true`** (preview-first); hooked optional transactional `placement_guard` onto `create_texts`, `create_mtexts`, `create_dimensions`, `insert_blocks`, and `modify_entities`.
+- **AutoCAD .NET Bridge Post-Layout Measurement, Complete Obstacle Scan & Exact `AcDbTable` Relocation/Rollback (`bridges/autocad-dotnet`):**
+  - Added `measure_table_layout` (guaranteed `tr.Abort()` dry-run after real `GenerateLayout()` + `RecomputeTableBlock(true)`) and `scan_placement_obstacles` (rejects non-ModelSpace with `UNSUPPORTED_SPACE`, skips hidden/frozen layers while protecting locked/Xref layers, expands enclosing sheet-frame blocks & hollow frame polylines into real border edges + inner logos/titleblock/attributes).
+  - Enforced atomic in-transaction `EnforcePlacementGuardInTransaction` before `Commit()` so any collision, out-of-zone overhang, word-wrap overflow, or incomplete scan aborts cleanly with zero DWG mutation.
+  - Added in-place `table_update` on `modify_entities` (preserving exact DWG handle without duplicating tables), fixed AutoCAD `*T` anonymous block grid regeneration (`RecomputeTableBlock(true)` + modern `Columns`/`Rows` API + proportional cell margins), and upgraded `EntitySnapshot` / `RestoreEntitySnapshot` to preserve full `Table` XYZ position, dimensions, cell texts/heights/alignments, and cell margins (`0.0000 mm` exact rollback).
+  - Upgraded `crates/recognition` CAD table formatting to proper Vietnamese Unicode with human-readable statuses (`"Đủ bằng chứng sơ bộ"`, `"Chờ xác nhận"`), content-aware column widths, and column alignments (`center`/`left`/`right`).
+- **Verification (`docs/TEST_REPORT_v0.3.0-alpha.md`, commit `30bd6e6` `tree=clean`):** `72/72` Rust unit & integration tests + `10/10` live AutoCAD 2026 placement rejection & edge-case tests + live in-place `EB17` relocation on a copy of `Corpus-A` (`0` collisions, fresh AutoCAD 2026 reopen verified, full-sheet before/after & close-up visual inspection, and separate-copy rollback `PosDelta = 0.0 mm`, `BoundsDelta = 0.0000 mm`).
+
 ### Fixed & Added (P0.1 Takeoff Governance, P0.2 Wall Deduplication, P0.3 Strict Evaluator & Pass B-strict)
 - **P0.1 Anti-Tamper Takeoff Governance (`crates/recognition/src/model.rs`, `scripts/export_takeoff_excel.py`):**
   - Replaced unsafe `DirectMeasurement` serde/Python defaults with `MeasurementKind::Unknown` so missing measurement fields are always blocked.

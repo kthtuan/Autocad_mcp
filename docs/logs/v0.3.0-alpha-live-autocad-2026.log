@@ -50,4 +50,16 @@ POSITIVE_TEST (fresh Excel 16.0 reopen) : Phong Row4_NoRepl="" | PosRow6=3.14 (c
                                           Col C1=0.144 (cnt=1) | Finish F1(BlankJ)="" | F2(J=12.35)=12.35 (cnt=1)
 MCP_REIMPORT_POSITIVE_AUDIT             : governance_pass=true | accepted_approved_rows=[SP-04 row 6 = 3.14]
 ALL_P01_EXCEL_V3_ASSERTIONS             : PASS
+
+--- [VERIFIED EMPTY-ZONE PLACEMENT, COLLISION GUARD & IN-PLACE EB17 RELOCATION (2026-12-28T11:01Z)] ---
+Commit SHA       : 30bd6e6b96f30afe769e95e1562bf574eba5741d0a8141ff1c127950e2f26331 (tree=clean)
+Server/Bridge    : both embedded provenance = 30bd6e6b96f30afe769e95e1562bf574eba5741d0a8141ff1c127950e2f26331 (clean)
+AutoCAD Runtime  : AutoCAD 2026 (25.1.0.0, simulated=false)
+Rust Workspace   : cargo test --workspace -> 72/72 PASS (incl. 10 placement geometry tests + end-to-end placement guard integration test)
+Live Edge Cases  : R1(old EB17 rejected, 52 collisions)=PASS | R2(empty corner/opposite hit, abort)=PASS | R3(word-wrap 11436.4mm, abort)=PASS | R4(neighbor sheet OUTSIDE_ZONE)=PASS | R5(tiny zone NO_SAFE_TABLE_LOCATION)=PASS | R6(2-table batch reservation)=PASS | R7(1:50/1:100 scale + 15deg rotation)=PASS | R8(PaperSpace UNSUPPORTED_SPACE)=PASS | R9(missing placement_guard rejected)=PASS | R10(stale drawing_token rejected)=PASS
+EB17 Relocation  : Handle=EB17 preserved | TablesInDWG=1 | ModelSpaceEntities=1942->1942 | Layer=NLM- GHICHU (ACI 7)
+Reopened Bounds  : [159778.5..169378.5, 33164.5..35142.5] (9600.0 x 1978.0 mm) | Sheet=A512 [159390.5..185632.4, 32845.0..54241.7]
+Margins (mm)     : left_border=387.99 | bottom_border=319.52 | top_to_grid=224.98 | right_to_title=225.01 (clearance=225.0 mm @ 1:75)
+Post-Reopen Check: VerifyAfterReopen=VALID | Collisions=0 | 6/6 rooms verified | Visual Full-Sheet Before/After + Close-up=PASS
+Separate Rollback: rolled_back=True | position_delta_mm=0.0 | bounds_delta_mm=0.0000 | layer_restored=True | cells_restored=True
 ========================================================================

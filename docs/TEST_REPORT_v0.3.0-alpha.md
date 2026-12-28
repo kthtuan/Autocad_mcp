@@ -13,9 +13,10 @@
 | `alpha.1` | `b1dadb1` | `28DE1EA9...05326A` | `4EACB19E...0E3DF3` | Initial `crates/recognition` + native `AcDbTable` (`create_tables`) |
 | `alpha.2`–`alpha.4` | `cd06ed5`..`6d0c666` | — | `4EACB19E...0E3DF3` | Layer-independent walls/glazing, OBB dimensions, Room–WC separation, closet filter |
 | `alpha.5` | `3de78e0` | `F2453CAE...0A2C3D25` | `4EACB19E...0E3DF3` | True CCW `boundary_polygon` + `boundary_holes`, `HeuristicEstimate`, blind merge-conflict warnings |
-| **`alpha.6` (current PR #7)** | **`b4192eb`** | **`B1CB6E5252D12BF36CE11B1BF744D67ACC0B5C5514928FC793C29AEF89CD0F13`** | **`4EACB19ECFD36740275761213ACA57B8DCCFBE7113FDCA1943DF6F94930E3DF3`** | **P0.1 anti-tamper Excel governance & `MeasurementKind::Unknown` safe default + `--verify-excel` re-import audit; P0.2 door-layer wall exclusion, geometric strip deduplication (`0` `< 1 mm` unique dupes), per-attribute wall provenance & ray-cast multi-vertex cross-section validation; P0.3 strict evaluator across Pass A / B / B-strict (`chua_xac_dinh` separated from `CORRECT`, unrounded 3-decimal IoU, union merge-group evaluation, MAE + MAPE); unseen Corpus-C zero-shot validation; live `AcDbTable` save + fresh reopen verification** |
+| `alpha.6` (takeoff) | `b4192eb` | `B1CB6E52...89CD0F13` | `4EACB19E...0E3DF3` | P0.1 Excel governance + `--verify-excel`, P0.2 wall deduplication & cross-section audit, P0.3 strict evaluator + `Pass B-strict`, unseen `Corpus-C` zero-shot |
+| **`alpha.6` (placement + `EB17` fix, PR #7)** | **`30bd6e6`** | **`(clean release built on 30bd6e6)`** | **`(clean release built on 30bd6e6)`** | **Verified empty-zone & collision planner (`plan_object_placement`, 38 MCP tools), mandatory `placement_guard` + preview-first `create_tables`, universal `placement_guard` on `TEXT`/`MTEXT`/`DIM`/`blocks`/`modify_entities`, in-place `AcDbTable` relocation with `RecomputeTableBlock(true)` + cell-margin rollback, `10/10` live AutoCAD 2026 rejection/edge-case tests + `EB17` fix verified on fresh reopen & rollback (`0.0000 mm`)** |
 
-- **Automated Rust Tests (Simulated / Unit / Integration):** **`61/61` PASS** (`cargo test --workspace`), including new P0.1/P0.2/Section-2/interior-hole tests:
+- **Automated Rust Tests (Simulated / Unit / Integration):** **`72/72` PASS** (`cargo test --workspace`), including all `10` placement geometry tests in `geometry_core::placement::tests`, end-to-end `placement_guard_rejects_unverified_tables_paperspace_and_collisions`, and P0.1/P0.2/Section-2/interior-hole tests:
   1. `missing_measurement_kind_defaults_to_unknown_never_direct_measurement` (missing JSON field defaults strictly to `MeasurementKind::Unknown`).
   2. `p02_wall_shapes_deduplication_door_exclusion_and_multi_floor_z` (uniform L-wall, stepped thickness wall, T-wall, two distinct parallel walls, exact duplicate excluded at same Z, identical instance preserved at Z=3600 mm, partial collinear overlap flagged `OverlapConflictNeedsReview`, and `NCUA` door lines excluded from walls).
   3. `room_with_standalone_interior_column_subtracts_cw_hole_accurately` (verifies `boundary_holes.len() == 1`, CW negative area, exact shoelace net area subtraction, and `boundary_hash`).
@@ -109,7 +110,38 @@ Executed on two **separate** test copies of untouched `runs/20261228_164127/exce
 
 ---
 
-## 6. Remaining Known Limitations (Honest Alpha Disclosure)
+## 6. Verified Empty-Zone Placement, Collision Guard & Live `EB17` Fix (`commit 30bd6e6`, `tree=clean`, AutoCAD 2026 `25.1.0.0`)
+
+Following rejection of the initial unverified `EB17` placement (which overlapped the sheet's titleblock/logo and trespassed onto the neighboring sheet's grid bubbles and dimensions), a universal verified-placement pipeline (`plan_object_placement` + mandatory transactional `placement_guard`) was implemented and verified live in AutoCAD 2026 across 3 isolated sessions on separate copies of `Corpus-A`:
+
+### 6.1. Live AutoCAD 2026 Rejection & Edge-Case Suite (`10/10 PASS`)
+| Case | Scenario Verified Live on AutoCAD 2026 (`25.1.0.0`) | Outcome |
+|---|---|---|
+| `R1` | Repro old `EB17` position (`[186000..200400, 47174..51500]`) | **PASS** — rejected (`OUTSIDE_ZONE`, `52` exact colliding obstacles reported: titleblock logo hatch/lines/ellipses + neighboring border/grids/DIMs; enclosing frame block `A512` expanded cleanly) |
+| `R2` | Empty insertion corner while opposite corner hits floor title (`A88D`) | **PASS** — preview `COLLISION` (`A88D`), live `create_tables` aborted atomically (`PLACEMENT_COLLISION`), `model_space_entity_count` unchanged (`1942`) |
+| `R3` | Table growing taller after AutoCAD `GenerateLayout()` word-wrap (`1600 mm` naive → `11436.4 mm` actual) | **PASS** — preview measured exact wrapped height (`NO_SAFE_TABLE_LOCATION`), live `create_tables` aborted atomically, DWG unchanged |
+| `R4` | Empty spot belonging to neighboring sheet | **PASS** — rejected (`OUTSIDE_ZONE`), proposed position stays strictly inside target sheet `A512` |
+| `R5` | Approved zone too small (`3000 × 1500 mm`) | **PASS** — returns `NO_SAFE_TABLE_LOCATION` (`proposed_position = null`), zero DWG write |
+| `R6` | Two tables planned together in one batch | **PASS** — sequential reservation assigns distinct non-overlapping pockets separated by `>= 225 mm` clearance |
+| `R7` | Different sheet scales (`1:50` → `150 mm`, `1:100` → `300 mm`) & rotated sheet (`15°`) | **PASS** — scale-proportional clearance and rotated-sheet transform verified |
+| `R8` | `PaperSpace` placement request | **PASS** — rejected with `UNSUPPORTED_SPACE` (never silently falls back to `ModelSpace`) |
+| `R9` | `create_tables` without `placement_guard` | **PASS** — rejected by validator (`INVALID_PARAMETERS`), zero DWG write |
+| `R10` | Stale `drawing_token` after external DWG mutation between preview and write | **PASS** — rejected with `DRAWING_TOKEN_MISMATCH`, zero DWG write |
+
+### 6.2. Separate 7-Point Verification of Relocated `EB17` (Fresh AutoCAD 2026 Reopen + Separate Rollback Copy)
+| # | Criterion | Status | Measured Evidence (`Corpus-A` Copy, Sheet `A512`, `1:75`, `clearance = 225.0 mm`) |
+|---|---|---|---|
+| 1 | Table exists & exact handle preserved (no duplicate) | **PASS** | Handle `EB17` preserved, `total_tables_in_dwg = 1`, `model_space_entity_count = 1942 -> 1942` |
+| 2 | Data matches source 6 rooms + readable Vietnamese | **PASS** | All 6 rows (`SP-01`..`SP-06`) verified post-reopen; title `"BẢNG THỐNG KÊ PHÒNG – Tầng 1 – Phương án 1"`, statuses `"Đủ bằng chứng sơ bộ"` / `"Chờ xác nhận"` |
+| 3 | Located on the exact target sheet (`A512`) | **PASS** | Bounds `[159778.5..169378.5, 33164.5..35142.5]` (`9600 × 1978 mm`), strictly inside target sheet printable frame `[159390.5..185632.4, 32845.0..54241.7]` |
+| 4 | Inside authorized zone with verified clearances | **PASS** | Left border `388.0 mm`, bottom border `319.5 mm`, top to grid `225.0 mm`, right to title `225.0 mm` (all `>= 225 mm` = `3.0 mm` paper margin) |
+| 5 | Zero collision verified after fresh reopen | **PASS** | `plan_object_placement` post-reopen returns `VALID`, `collisions = 0` |
+| 6 | Readability, grid alignment & typography visual check | **PASS** | Verified via identical-scale full-sheet before/after PNGs & high-res close-up PNG (`RecomputeTableBlock(true)` + proportional cell margins; zero grid/text mismatch, zero clipping) |
+| 7 | Rollback on separate DWG copy | **PASS** | `rolled_back = true`, `position_delta_mm = 0.0`, `bounds_delta_mm = 0.0000`, `layer_restored = true`, `cells_restored = true` |
+
+---
+
+## 7. Remaining Known Limitations (Honest Alpha Disclosure)
 1. **Stair-shaft open landings & Lavabo Master (`MISS = 1`):** `GT-THUONG-04` (open Lavabo corridor) remains missed due to unenclosed open interior passageways; stair shafts without full door enclosures merge into adjacent halls (`5/6` merge groups flagged RED in Pass A/B, `4/6` in Pass B-strict).
 2. **`WC03`/`WC04` (-21% area vs preliminary manual):** Inner sanitary/counter polylines on wall-adjacent layers reduce rasterized clear floor footprint relative to wall-to-wall manual estimate; requires architect confirmation of measurement convention.
 3. **50 mm Evaluator Grid:** Ground-truth IoU uses a 50 mm raster approximation; exact vector polygon boolean IoU is deferred to a future evaluator upgrade.
