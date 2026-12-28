@@ -913,6 +913,9 @@ pub struct MLeaderSpec {
     /// Optional dogleg / landing gap length in drawing units.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub landing_gap: Option<f64>,
+    /// Optional explicit landing text anchor side (`"left"` -> text flows right from `text_position`; `"right"` -> text flows left from `text_position`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_anchor_side: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text_style: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

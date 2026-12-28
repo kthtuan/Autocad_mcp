@@ -341,6 +341,7 @@ async fn p0_stable_target_id_enforcement_verified_schedule_and_mleader_fallback_
                 content: "PHÒNG KHO RẤT HẸP".into(),
                 text_height: 220.0,
                 landing_gap: Some(180.0),
+                text_anchor_side: Some("left".into()),
                 text_style: None,
                 layer: Some("KTS_REVIEW_ANNO".into()),
                 color_index: Some(2),

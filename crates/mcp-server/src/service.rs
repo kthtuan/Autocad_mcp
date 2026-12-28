@@ -3619,10 +3619,11 @@ impl AutoCadMcpService {
                             .or(actions[a_idx].arrow_point)
                             .unwrap_or(req_pos);
                         let mid_y = 0.5 * (prop_r.bottom + prop_r.top);
-                        let text_anchor = if arrow_pt.x <= prop_r.left {
-                            Point3D::new(prop_r.left + th * 0.4, mid_y, p_pos.z)
+                        let from_right = arrow_pt.x > prop_r.right;
+                        let text_anchor = if from_right {
+                            Point3D::new(prop_r.right - th * 0.35, mid_y, p_pos.z)
                         } else {
-                            Point3D::new(prop_r.right - th * 0.4, mid_y, p_pos.z)
+                            Point3D::new(prop_r.left + th * 0.35, mid_y, p_pos.z)
                         };
                         actions[a_idx].placement_mode = "mleader_callout".into();
                         actions[a_idx].inside_target_room = Some(false);
@@ -3633,6 +3634,7 @@ impl AutoCadMcpService {
                             content: actions[a_idx].text_or_summary.clone(),
                             text_height: th,
                             landing_gap: Some((th * 0.8).max(80.0)),
+                            text_anchor_side: Some(if from_right { "right".into() } else { "left".into() }),
                             text_style: None,
                             layer: Some(actions[a_idx].target_layer.clone()),
                             color_index: Some(7),

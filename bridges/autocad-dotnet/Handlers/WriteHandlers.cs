@@ -795,19 +795,27 @@ public static class WriteHandlers
             ml.DoglegLength = gap;
             ml.LandingGap = Math.Max(height * 0.25, 20.0);
 
+            var anchorSide = ReadOptionalString(item, "text_anchor_side")?.Trim().ToLowerInvariant();
+            bool anchorRight = anchorSide switch
+            {
+                "right" => true,
+                "left" => false,
+                _ => arrowPt.X > textPos.X
+            };
+
             var mt = new MText();
             mt.SetDatabaseDefaults(db);
             mt.Contents = content;
             mt.TextHeight = height;
             mt.TextStyleId = styleId;
             mt.Location = textPos;
-            mt.Attachment = arrowPt.X <= textPos.X ? AttachmentPoint.MiddleLeft : AttachmentPoint.MiddleRight;
+            mt.Attachment = anchorRight ? AttachmentPoint.MiddleRight : AttachmentPoint.MiddleLeft;
             ml.MText = mt;
 
             int ldrIdx = ml.AddLeader();
             int lineIdx = ml.AddLeaderLine(ldrIdx);
             ml.AddFirstVertex(lineIdx, arrowPt);
-            double dogX = arrowPt.X <= textPos.X ? (textPos.X - gap) : (textPos.X + gap);
+            double dogX = anchorRight ? (textPos.X + gap) : (textPos.X - gap);
             ml.AddLastVertex(lineIdx, new Point3d(dogX, textPos.Y, textPos.Z));
             ml.TextLocation = textPos;
 
@@ -838,8 +846,8 @@ public static class WriteHandlers
                 if (textBoxBounds is null)
                 {
                     double estW = Math.Max(content.Length, 2) * height * 0.95 + height;
-                    double minX = arrowPt.X <= textPos.X ? textPos.X : (textPos.X - estW);
-                    double maxX = arrowPt.X <= textPos.X ? (textPos.X + estW) : textPos.X;
+                    double minX = anchorRight ? (textPos.X - estW) : textPos.X;
+                    double maxX = anchorRight ? textPos.X : (textPos.X + estW);
                     textBoxBounds = new BoundingBox3DDto
                     {
                         Min = new Point3DDto { X = minX, Y = textPos.Y - height * 0.8, Z = textPos.Z },
