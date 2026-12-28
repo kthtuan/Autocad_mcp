@@ -1,8 +1,8 @@
 # MCP_AutoCAD v0.3.0-alpha — Architectural Recognition & Quantity Takeoff Verification Report
 
-> **Privacy & Anonymization Notice:** All real architectural DWG corpus filenames, client names, host paths, and personal identifiers are anonymized (`Corpus-A`, `Corpus-B`, `Corpus-C`). Private DWG copies, synchronized single-run ZIP bundles, annotated visual proofs, and Excel workbooks remain strictly local outside the repository.
+> **Privacy & Anonymization Notice:** All real architectural DWG corpus filenames, client names, host paths, and personal identifiers are anonymized (`Corpus-A`, `Corpus-B`, `Corpus-C`). Private DWG copies, synchronized single-run ZIP bundles, true-polygon visual proofs, and Excel workbooks remain strictly local outside the repository.
 >
-> **Alpha & Ground-Truth Disclaimer:** This milestone remains **`v0.3.0-alpha`**. Preliminary manual reference objects have unique IDs (`GT-<FLOOR>-<NN>`) and are labeled **"preliminary cross-check — awaiting architect confirmation"**. Model confidence (`0.00–1.00`) is strictly separated from measured precision/recall, and estimated 2D grid/open-boundary areas are never admitted into confirmed quantities. `Skill_autocad #1` remains **DRAFT** and untouched.
+> **Alpha & Ground-Truth Disclaimer:** This milestone remains **`v0.3.0-alpha`**. Preliminary manual reference objects have unique IDs (`GT-<FLOOR>-<NN>`) with true non-rectangular reference polygons and are labeled **"preliminary cross-check — awaiting architect confirmation"**. Model confidence (`0.00–1.00`) is strictly separated from measured precision/recall, and no estimated/clamped quantity is ever admitted into confirmed BOQ totals. `Skill_autocad #1` remains **DRAFT** and untouched.
 
 ---
 
@@ -12,85 +12,71 @@
 |---|---|---|---|---|
 | `alpha.1` (frozen baseline) | `b1dadb1` | `28DE1EA9...05326A` | `4EACB19E...0E3DF3` | Initial `crates/recognition` + native `AcDbTable` (`create_tables`) |
 | `alpha.2` | `cd06ed5` | `CD50B0DC...1BAE51` | `4EACB19E...0E3DF3` | Door-layer polyline barrier rasterization + initial FP fixes |
-| `alpha.3` | `28c65f9` | `84EE4904...4C5C0` | `4EACB19E...0E3DF3` | Layer-independent parallel wall pairs & glazing double-frames, Bed-vs-Door separation, OBB measurement, 25 mm grid, ModelSpace stairs |
-| **`alpha.4` (current PR #6)** | **`6d0c666`** | **`6223D440BD407D56D1B882C9A4DE58663D4DB9A344BB2898675771BF971A77D4`** | **`4EACB19ECFD36740275761213ACA57B8DCCFBE7113FDCA1943DF6F94930E3DF3`** | **Room–WC swing-door threshold separation, mirrored OCS arc OBB fix, `NETTHAY` visible-wall/parapet unblocking, collinear glazing bridging & wall-to-wall glass partitions, conflicting-evidence `"Vùng gộp / cần kiểm tra"` guard, explicit `SpaceCategory` taxonomy (`Room` / `FunctionalZone` / `BalconyTerrace` / `StairVoid` / `MergedNeedsReview`) with built-in closets excluded from rooms, direct-vs-estimated & zone-vs-finish Excel gating** |
+| `alpha.3` | `28c65f9` | `84EE4904...4C5C0` | `4EACB19E...0E3DF3` | Layer-independent wall pairs & glazing, Bed-vs-Door separation, OBB measurement, 25 mm grid |
+| `alpha.4` | `6d0c666` | `6223D440...A77D4` | `4EACB19E...0E3DF3` | Room–WC swing-door threshold separation, mirrored OCS arc fix, closet exclusion, zone-vs-finish Excel gating |
+| **`alpha.5` (current PR #6)** | **`3de78e0`** | **`F2453CAEE960514A839CA559D7B2BFF936145071FAC81DD932355B7A0A2C3D25`** | **`4EACB19ECFD36740275761213ACA57B8DCCFBE7113FDCA1943DF6F94930E3DF3`** | **True traced CCW boundary polygons (`boundary_polygon` + `boundary_holes`) with exact shoelace area consistency (`max diff = 0.005 m²` across 72/72 spaces); strict `MeasurementKind::HeuristicEstimate` for clamped/open walls & fallback geometry; annotation-free physical block bounds (100% identical Pass A & Pass B geometry); pure-geometry Pass B blind merge-conflict warnings; independent geometry-only Pass A / Pass B 4-metric polygon IoU evaluation** |
 
-- **Automated Rust Tests (Simulated / Unit / Integration):** **`54/54` PASS** (`cargo test --workspace`), including new regression tests for:
-  1. Conflicting `Bed + Toilet` inside one region returning `SpaceCategory::MergedNeedsReview` (`vung_gop_can_kiem_tra`), never silently picking a winner.
-  2. Narrow built-in wardrobe niche (`550×1700 mm`, `0.94 m²`) moved to `fixtures` (`WardrobeOrCabinet`) and never counted in `spaces`.
-  3. Swing door (`780×800 mm`) sitting `100 mm` from a WC side wall sealing the open-air doorway threshold and splitting Bedroom vs WC cleanly into 2 spaces.
-- **Synchronized Single Live AutoCAD 2026 Run (`25.1.0.0`, `simulated=false`, `RunID=20261228_124703`):** Generated all base/annotated PNGs, Pass A & Pass B JSONs, untouched 6-sheet Excel/CSV exports, and ID-indexed reconciliation tables from ONE single run and packaged into one synchronized local `.zip` bundle (`MANIFEST.json` with SHA-256 of every file).
-- **Separate Live Microsoft Excel 16.0 (`COM`) Recalculation Verification:** Run strictly on a separate copy outside the single-run ZIP (`excel_recalc_test/`).
-
----
-
-## 2. Corpus-A (Schematic Townhouse — Floor 1, Option 1, Single Run `20261228_124703`)
-
-- **Scope:** WCS `X=[162000..184000], Y=[46000..52000]`, `INSUNITS=millimeters`, `UCS=WCS`, `data_truncated=false`, `analysis_ms=9.0 ms`.
-- **Result (`6d0c666`):** **6/6** spaces matched in both Pass A and Pass B (blind: 3 texts + 19 block attributes stripped); **4/4** doors; **12** columns; **21** cut walls; **22** fixtures.
+- **Automated Rust Tests (Simulated / Unit / Integration):** **`57/57` PASS** (`cargo test --workspace`), including new regression tests for:
+  1. True L-shaped boundary polygon (`>= 6` vertices, never 4-corner bbox) matching exact shoelace area (`<= 0.01 m²`) and perimeter (`<= 0.02 m`).
+  2. Open/clamped cut-wall polyline strictly classified `MeasurementKind::HeuristicEstimate` (never `DirectMeasurement`), while closed analytical wall polygons are `DirectMeasurement`.
+  3. Blind mode (`blind_mode = true, strip_block_names = true`) flagging merged `Kitchen + Staircase` and `Bed + Toilet` as `SpaceCategory::MergedNeedsReview` (`vung_gop_can_kiem_tra`) with zero text input.
+- **Synchronized Single Live AutoCAD 2026 Run (`25.1.0.0`, `simulated=false`, `RunID=20261228_152940`):** Single-run ZIP SHA-256 `A78CC6E9BAA866E3595B8C3A2ED6190E29A14694BCD50C68AAD1C64A31D68DE4` (containing true-polygon PNGs, Pass A & Pass B JSONs, untouched Excel/CSV exports, independent 4-metric ID reconciliation, and SHA-256 `MANIFEST.json`).
 
 ---
 
-## 3. Corpus-B (Independent Multi-Floor Residential DWG, `UCS != WCS`) — ID-Indexed Reconciliation (`RunID=20261228_124703`)
+## 2. Automated Audits (`RunID = 20261228_152940`)
 
-Every reference space across all 4 floors has a unique ID (`GT-TRET-01..06`, `GT-LAU1-01..11`, `GT-LAU2-01..11`, `GT-THUONG-01..09`; total **37 reference objects**). **Built-in wardrobes (`Tủ áo`) are strictly excluded from reference rooms and filtered out of `spaces` into `VatDung` (`4` wardrobe niches filtered across the 4 floors).**
+### 2.1. True Boundary Polygon Area Consistency Audit
+- **Method:** Every space exports exact CCW `boundary_polygon` + CW `boundary_holes` traced directly from the 4-connected 25 mm grid (exact integer collinear simplification, zero ad-hoc erosion discrepancy).
+- **Result:** **`72 / 72` spaces checked** across Pass A and Pass B of `Corpus-A` + `Corpus-B`; **`max |area_m2 - shoelace(boundary_polygon, holes)| = 0.00500 m²`** (`0` failures — purely 2-decimal rounding).
 
-### 3.1. Summary by Floor (Exact 1-to-1 Match vs Merge vs Split vs Miss vs Extra)
-
-| Floor (`Corpus-B`) | Ref IDs (Prelim.) | Match 1-to-1 | Merge Error (IDs / Groups) | Merge Flagged as Conflict | Split Error | Miss Error | Extra / FP | Wardrobes Moved to `VatDung` |
-|---|---:|---:|---|---:|---:|---:|---:|---:|
-| **Ground Floor (`GT-TRET-01..06`)** | 6 | **4** (`WC01`, `Rear Yard`, `Living`, `Garage` — all 4 matched in Pass A & Pass B blind!) | 2 IDs / 1 group (`Kitchen+Dining` + open `Stair Hall`) | 0 | **0** | **0** | **0** | 1 |
-| **Level 1 (`GT-LAU1-01..11`)** | 11 | **10** *(ALL 4 wet rooms `WC03`, `Bath03`, `WC02`, `Bath02` cleanly separated from `Bed1` & `Bed2`!)* | **0** | 0 | **0** | **1** (`GT-LAU1-06` stair shaft) | **0** | 1 |
-| **Level 2 (`GT-LAU2-01..11`)** | 11 | **6** *(`WC04`, `Bath04`, `WC-Spare`, `Laundry`, `Balc-L`, `Balc-R` — all 6 matched in Pass A & Pass B blind!)* | 5 IDs / 2 groups (`Bed3 + Stair/Hall`; `Flex + Worship` across 1-line glass `VK5`) | 0 | **0** | **0** | **0** | 0 |
-| **Roof / Master Level (`GT-THUONG-01..09`)** | 9 | **6** (`Balc VK6`, `Massage`, `Bath`, `WC 1.40 m² +0.0%`, `Dressing`, `Roof Garden 17.11 m²`) | 2 IDs / 1 group (`Master Bed` + `Glass Void`) | **1 (`Vùng gộp / cần kiểm tra`!)** | **0** | **1** (`GT-THUONG-04` open `Lavabo` zone) | **1** (`0.86 m²` corner pocket `K2`) | **2** (`0.95 m²` closets excluded from rooms!) |
-| **TOTAL (4 Floors)** | **37** | **26 / 37 (70.3%)** | **9 IDs (4 groups)** | **1** | **0** | **2** | **1** | **4** |
-
-### 3.2. Selected Per-ID Area & Dimension Verification Highlights (`6d0c666`)
-- **Mirrored Swing Doors Fixed (True OBB via Arbitrary Axis Algorithm):** `WC` doors `OP-02` & `OP-06` now measure exact **`800 × 780 mm`** (previously distorted to `1400 mm`); bedroom doors `OP-03` & `OP-05` now measure exact **`1003 × 910 mm`** (previously `1634 mm`); 45°-rotated corner slider `Đ4` remains exact **`2550 × 472 mm`**.
-- **Room–WC Separation (`Level 1` & `Level 2`):**
-  - `GT-LAU1-03` Bedroom 1: `14.52` vs `13.80 m²` (`+5.2%`) | `GT-LAU1-04` WC03: `1.78` vs `2.31 m²` (`-22.9%`, vanities/counter offset) | `GT-LAU1-05` Bath03: `1.04` vs `1.08 m²` (`-3.7%`).
-  - `GT-LAU1-10` Bedroom 2: `20.00` vs `19.86 m²` (`+0.7%`) | `GT-LAU1-08` WC02: `3.03` vs `3.14 m²` (`-3.5%`) | `GT-LAU1-09` Bath02: `1.58` vs `1.62 m²` (`-2.5%`).
-  - `GT-LAU2-07` WC-Spare: `1.91` vs `2.15 m²` (`-11.2%`) | `GT-LAU2-08` Laundry: `0.92` vs `0.96 m²` (`-4.2%`, `mgiat` FP fixed — matches Pass A & Pass B blind!).
-- **Roof Level Taxonomy & Conflict Guard:**
-  - `GT-THUONG-05` WC: `1.40` vs `1.40 m²` (`+0.0%`, Pass A & Pass B blind OK).
-  - `GT-THUONG-02` Massage: `3.34` vs `3.40 m²` (`-1.8%`, Pass A & Pass B blind OK).
-  - `GT-THUONG-06` Dressing: `2.90` vs `2.95 m²` (`-1.7%`, dressing-stool WC FP fixed!).
-  - `GT-THUONG-09` Roof Garden: `17.11` vs `14.50 m²` (`+18.0%`, Pass A & Pass B blind OK).
-  - `GT-THUONG-07 + GT-THUONG-08` (`SP-07 = 19.67 m²`): merged across 1-line glass wall → automatically flagged **`SpaceCategory::MergedNeedsReview` (`Vùng gộp / cần kiểm tra`)** and excluded from confirmed quantities!
-  - Both `0.95 m²` built-in wardrobes moved to `VatDung` (`FIX-28`, `FIX-29`) and excluded from `Phong`.
+### 2.2. Strict `MeasurementKind` Audit
+- **Walls:** `197` `DirectMeasurement` (closed analytical polygons & parallel wall pairs) | **`86` `HeuristicEstimate`** (open/clamped polylines strictly downgraded and blocked from confirmed BOQ totals).
+- **Openings:** `28` `DirectMeasurement` (2D plan OBB width; height intentionally left blank) | `0` `HeuristicEstimate`.
+- **Columns:** `54` `DirectMeasurement` | `0` `HeuristicEstimate`.
+- **Spaces:** **`0` `DirectMeasurement`** (100% of grid/open-boundary spaces explicitly labeled `GridEstimate` or `OpenBoundaryEstimate`).
 
 ---
 
-## 4. Direct-vs-Estimated & Zone-vs-Finish Excel Verification (Live Microsoft Excel 16.0 `COM`)
+## 3. Corpus-B (Independent Multi-Floor Residential DWG) — Independent Geometry-Only Pass A vs Pass B 4-Metric Results (`RunID = 20261228_152940`)
 
-`scripts/export_takeoff_excel.py` enforces strict accounting separation:
-1. **`Phong` (Zone Area — strictly NOT Finish Area):** Records `Phân loại không gian` (`Phòng` / `Vùng chức năng` / `Ban công / Sân` / `Ô thang` / `Vùng gộp / cần kiểm tra`) and `Tính chất đại lượng` (`Đo trực tiếp` vs `Ước lượng (lưới 25mm)` vs `Ước lượng (ranh mở)`). Formula `L = IF(AND(K="Đã xác nhận",G="Đo trực tiếp",F<>"Vùng gộp / cần kiểm tra",ISNUMBER(H)),H,"")` blocks EVERY estimated or conflict row from entering confirmed totals.
-2. **`Tuong_HoanThien` (Finish Area strictly separated from Zone Reference Area):**
-   - Column `H` (`DT mặt bằng / Phân khu tham khảo`) is NEVER auto-copied into finish quantities!
-   - Column `I` (`DT hoàn thiện thực đo`) starts **blank**; finish formula `O = IF(AND(P="Đã xác nhận",E="Đo trực tiếp",LEN(TRIM(L))>0,ISNUMBER(I)),I,"")` rejects both blank `I` and any `Ước lượng*` row.
-   - Wall opening deduction `K` starts **blank** and **never defaults to `0`**.
-   - All subtotals are separated by category and unit via `SUMIFS` (`Tường m³`, `Cột m³`, `Hoàn thiện sàn m²`).
+> **No `SP-xx` cross-pass string joining:** Pass A and Pass B are each matched **independently** to the 37 ID-indexed reference polygons (`GT-<FLOOR>-<NN>`, wardrobes excluded from rooms) via exact 2D polygon cell overlap (`50 mm`). Because annotation children (`Text`/`MText`) are excluded from physical block bounds, **Pass A and Pass B produce 100% identical physical room polygons (`mean IoU = 0.795`, `MAE = 8.9%`)**.
 
-### Live Microsoft Excel 16.0 (`COM`) Round-Trip Results (Kept in Separate `excel_recalc_test/` Copy)
-- **Initial untouched state (from single-run `s2_lau1_pass_a_takeoff.xlsx`):** `Phong_m2 = 0`, `Wall_m3 = 0`, `Col_m3 = 0`, `FloorFinish_m2 = 0`.
-- **After entering test inputs, `CalculateFullRebuild()`, Save, Close, and Re-Open in a fresh Excel 16.0 process:**
-  - `Phong` Row 3 (`Status = "Đã xác nhận"`, kept `"Ước lượng (lưới 25mm)"`): **`""` (BLOCKED — estimated value did NOT enter confirmed total!)**.
-  - `Phong` Row 4 (`Status = "Đã xác nhận"`, `"Đo trực tiếp"`): **`3.57 m²`**; Total = **`3.57 m²`**.
-  - `Cua` Row 3 (blank height, confirmed): **`""`**; Row 4 (`H = 2200 mm`, confirmed): **`1.7591 m²`**.
-  - `Tuong_HoanThien`:
-    - `Wall-1` (`H = 3.6`, `K = 0` explicit, confirmed) → **`0.2376 m³`**.
-    - `Wall-2` (`H = 3.6`, **`K = BLANK`**, confirmed) → **`""` (did NOT default to 0!)**.
-    - `Wall-3` (`H = 3.6`, `K = 1.8`, confirmed) → **`1.008 m³`** → `SubTotal_Wall_m3 = 1.2456 m³`.
-    - `Col-1` (`H = 3.6`, confirmed) → **`0.144 m³`** → `SubTotal_Col_m3 = 0.144 m³`.
-    - `Finish-1` (material entered + confirmed, kept `"Ước lượng (lưới 25mm)"` & blank `I`) → **`""` (BLOCKED — zone area did NOT leak into finish area!)**.
-    - `Finish-2` (`"Đo trực tiếp"`, direct finish area `I = 12.35 m²`, material entered, confirmed) → **`12.35 m²`** → `SubTotal_Floor_m2 = 12.35 m²`.
+### 3.1. Aggregate 4-Metric Comparison (4 Floors, 37 Reference Objects)
+
+| Metric Group | Pass A (Full Drawing Info) | Pass B (100% Blind — All Room Names Stripped) |
+|---|---|---|
+| **1. Object Match (`37` GT IDs)** | `26` 1-to-1 \| `6` Merge (`3` groups) \| `0` Split \| `5` Miss \| `1` Extra \| `6` Wardrobes moved to `VatDung` | `26` 1-to-1 \| `6` Merge (`3` groups) \| `0` Split \| `5` Miss \| `1` Extra \| `6` Wardrobes moved to `VatDung` |
+| **2. Boundary Accuracy (Polygon IoU)** | **`21` Good (`IoU >= 0.70`)** \| `4` Partial (`0.40..0.70`) \| `12` Fail/Merge/Miss \| **Mean IoU (1-1) = `0.795`** | **`21` Good (`IoU >= 0.70`)** \| `4` Partial (`0.40..0.70`) \| `12` Fail/Merge/Miss \| **Mean IoU (1-1) = `0.795`** |
+| **3. Function Accuracy (on 1-1) & Merge Alerts** | **`23/26` Correct, `0` Wrong**, `3` Abstain/Conflict \| **3 real merged regions flagged RED (`Vùng gộp / cần kiểm tra`)**: Ground Kitchen+Stair, Level 2 Bed+Hall, Roof Master Bed+Stair | **`20/26` Correct, `1` Wrong**, `5` Abstain/Conflict \| **ALL 3 same merged regions ALSO flagged RED (`Vùng gộp / cần kiểm tra`) with ZERO room names!** |
+| **4. Area Error (1-1 vs Prelim. GT)** | **MAE = `8.9%`** (excluding 1 partial lightwell `-72.5%`: typical room error `0.4%–6.0%`) | **MAE = `8.9%`** (identical true polygons) |
+
+### 3.2. Floor-by-Floor Breakdown (`RunID = 20261228_152940`)
+
+| Floor | Ref IDs | 1-1 Match | Merge / Split / Miss | Polygon IoU Good (`>=0.70`) / Mean IoU | Pass A Func OK / Wrong | Pass B Blind Func OK / Wrong / Abstain | Blind Merge-Conflict Alerts (`Vùng gộp`) |
+|---|---:|---:|---|---|---:|---|---|
+| **Ground Floor** | 6 | **5** | `0 / 0 / 1` | **5 / `0.914`** | `4 / 0` (+1 conflict) | `4 / 0 / 1` | **YES (`SP-03` Kitchen+Stair)** |
+| **Level 1** | 11 | **8** | `2(1g) / 0 / 1` | **6 / `0.761`** | `8 / 0` | `7 / 1 / 0` (`Sảnh thang` → `o_thang`) | `0/1` (`Bed1+Balc-L` unflagged) |
+| **Level 2** | 11 | **6** | `4(2g) / 0 / 1` | **5 / `0.797`** | `6 / 0` | **`6 / 0 / 0`** | **YES (`SP-01` Bed3+Stair/Hall)**; `Flex+Worship` unflagged |
+| **Roof / Master** | 9 | **7** | `0 / 0 / 2` | **5 / `0.746`** | `5 / 0` (+2 abstain/conflict) | `3 / 0 / 4` | **YES (`SP-07` Master Bed+Stair)** |
+
+- **Corpus-A Floor 1 Option 1 Regression (`RunID = 20261228_152940`):** `6/6` spaces in both Pass A & Pass B (`7.8 ms`), `0` polygon consistency failures.
 
 ---
 
-## 5. Remaining Known Alpha Limitations (`v0.3.0-alpha`)
-1. **Stair shafts & open-plan stair transitions:** Level 1 stair shaft (`GT-LAU1-06`) is missed due to stair-well inner handrail opening; Ground Floor `Kitchen+Dining` merges into the adjacent open stair landing (`SP-03`), and Level 2 `Bed3` merges across the hall doorway (`SP-01`).
-2. **Single-line glass partitions drawn on non-glazing layers:** `VK5` (`Flex` vs `Worship` on Level 2) and the Roof Level `Master Bed` glass partition (`SP-07`, which is now honestly flagged in red as `Vùng gộp / cần kiểm tra`) still require either explicit glazing-layer metadata or interactive boundary confirmation.
-3. **Open `Lavabo` transition zone (`GT-THUONG-04`):** Because the open corridor between `Massage` and `Dressing` has an open glass-rail side, it was not closed as an isolated cell.
-4. **Pass A vs Pass B space-index alignment:** On Level 1, 1 tiny unlabeled exterior pocket (`0.99 m²`) shifts `SP-xx` numbering between Pass A (`10` spaces) and Pass B (`9` spaces); future evaluation should match Pass B directly by centroid/IoU rather than `SP-xx` string ID.
+## 4. Separate Live Microsoft Excel 16.0 (`COM`) Verification (`excel_recalc_test/`)
+
+Verified on a **separate test copy** of untouched `s2_lau1_pass_a_takeoff.xlsx` (input → `CalculateFullRebuild()` → Save → Close → Fresh Excel 16.0 Re-Open):
+- **Initial untouched totals:** `Phong = 0`, `Wall_m3 = 0`, `Col_m3 = 0`, `FloorFinish_m2 = 0`.
+- **Direct-vs-Estimated gate (`Phong`):** Row 3 (`"Đã xác nhận"`, kept `"Ước lượng (lưới 25mm)"`) → **`""` (BLOCKED)**; Row 4 (`"Đã xác nhận"`, `"Đo trực tiếp"`) → **`18.18 m²`**.
+- **Heuristic/Clamped Wall Block & No Zero-Default (`Tuong_HoanThien`):**
+  - `W1` (`Đo trực tiếp`, `H=3.6, K=0`) → **`0.2376 m³`**;
+  - `W2` (`Đo trực tiếp`, `H=3.6`, **`K=BLANK`**) → **`""` (did NOT default to 0)**;
+  - `W3` (`Đo trực tiếp`, `H=3.6, K=1.8`) → **`0.0576 m³`**;
+  - **`W_Heuristic` (`Ước lượng (suy đoán / giới hạn ngưỡng)`, even with `H=3.6, K=0, Confirmed`) → `""` (BLOCKED!)**;
+  - `SubTotal_Wall_m3 = 0.2952 m³` | `SubTotal_Col_m3 = 0.144 m³`.
+- **Zone-vs-Finish Separation (`Tuong_HoanThien`):**
+  - `F1` (material + `"Đã xác nhận"`, kept `"Ước lượng"` & blank `I`) → **`""` (zone area did NOT leak)**;
+  - `F2` (`"Đo trực tiếp"`, direct finish `I=12.35 m²`, material, `"Đã xác nhận"`) → **`12.35 m²`**.
 
 See anonymized live log: [docs/logs/v0.3.0-alpha-live-autocad-2026.log](file:///j:/My%20Drive/CONG%20VIEC/ANTIGRAVITY_CTY/MCP_AutoCAD/docs/logs/v0.3.0-alpha-live-autocad-2026.log).
