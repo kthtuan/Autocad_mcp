@@ -2574,44 +2574,99 @@ public static class WriteHandlers
                 var layout = (Layout)tr.GetObject(layoutId, OpenMode.ForRead);
                 resolvedLayout = layout.LayoutName;
 
-                using var ps = new PlotSettings(layout.ModelType);
-                ps.CopyFrom(layout);
                 var psv = PlotSettingsValidator.Current;
-                psv.SetPlotConfigurationName(ps, "PublishToWeb PNG.pc3", null);
+                using var ps = new PlotSettings(layout.ModelType);
+                bool copiedFromLayout = false;
+                try
+                {
+                    ps.CopyFrom(layout);
+                    psv.SetPlotConfigurationName(ps, "PublishToWeb PNG.pc3", null);
+                    copiedFromLayout = true;
+                }
+                catch
+                {
+                    // Raw minimal DXF files frequently carry uninitialized "None" PlotSettings on Model layout,
+                    // causing SetPlotConfigurationName(..., null) after CopyFrom(layout) to throw eInvalidInput.
+                    // Fall back cleanly to a fresh PlotSettings initialized directly against PublishToWeb PNG.pc3.
+                }
+
+                if (!copiedFromLayout)
+                {
+                    ps.CopyFrom(new PlotSettings(layout.ModelType));
+                    psv.RefreshLists(ps);
+                    psv.SetPlotConfigurationName(ps, "PublishToWeb PNG.pc3", null);
+                }
                 psv.RefreshLists(ps);
 
                 var mediaNames = psv.GetCanonicalMediaNameList(ps);
                 string? bestMedia = PickBestPngMedia(mediaNames, widthPx, heightPx, out actualW, out actualH);
                 if (bestMedia is not null)
-                    psv.SetCanonicalMediaName(ps, bestMedia);
-
-                psv.SetPlotCentered(ps, true);
-                psv.SetUseStandardScale(ps, true);
-                psv.SetStdScaleType(ps, StdScaleType.ScaleToFit);
-                psv.SetPlotRotation(ps, PlotRotation.Degrees000);
-
-                if (window is not null)
                 {
-                    double minX = Math.Min(window.Min.X, window.Max.X);
-                    double minY = Math.Min(window.Min.Y, window.Max.Y);
-                    double maxX = Math.Max(window.Min.X, window.Max.X);
-                    double maxY = Math.Max(window.Min.Y, window.Max.Y);
+                    try
+                    {
+                        psv.SetCanonicalMediaName(ps, bestMedia);
+                    }
+                    catch
+                    {
+                        psv.SetPlotConfigurationName(ps, "PublishToWeb PNG.pc3", bestMedia);
+                    }
+                }
+
+                // AutoCAD PlotSettingsValidator requires PlotWindowArea + PlotType BEFORE SetStdScaleType / SetPlotCentered!
+                BoundingBox3DDto? effectiveWin = window;
+                if (effectiveWin is null && layout.ModelType)
+                {
+                    try
+                    {
+                        db.UpdateExt(false);
+                        var emin = db.Extmin;
+                        var emax = db.Extmax;
+                        if (double.IsFinite(emin.X) && double.IsFinite(emax.X) && emax.X >= emin.X && emax.Y >= emin.Y &&
+                            (emax.X - emin.X > 1e-3 || emax.Y - emin.Y > 1e-3))
+                        {
+                            double padX = Math.Max((emax.X - emin.X) * 0.06, 100.0);
+                            double padY = Math.Max((emax.Y - emin.Y) * 0.06, 100.0);
+                            effectiveWin = new BoundingBox3DDto
+                            {
+                                Min = new Point3DDto { X = emin.X - padX, Y = emin.Y - padY, Z = 0.0 },
+                                Max = new Point3DDto { X = emax.X + padX, Y = emax.Y + padY, Z = 0.0 }
+                            };
+                        }
+                    }
+                    catch { }
+                }
+
+                if (effectiveWin is not null)
+                {
+                    double minX = Math.Min(effectiveWin.Min.X, effectiveWin.Max.X);
+                    double minY = Math.Min(effectiveWin.Min.Y, effectiveWin.Max.Y);
+                    double maxX = Math.Max(effectiveWin.Min.X, effectiveWin.Max.X);
+                    double maxY = Math.Max(effectiveWin.Min.Y, effectiveWin.Max.Y);
+                    if (maxX - minX < 1.0) { minX -= 50.0; maxX += 50.0; }
+                    if (maxY - minY < 1.0) { minY -= 50.0; maxY += 50.0; }
 
                     Extents2d plotWin;
                     if (layout.ModelType)
                     {
-                        // Convert WCS window corners into active viewport DCS coordinates required by SetPlotWindowArea
-                        using var view = doc.Editor.GetCurrentView();
-                        var dcsToWcs = Matrix3d.PlaneToWorld(view.ViewDirection);
-                        dcsToWcs = Matrix3d.Displacement(view.Target - Point3d.Origin) * dcsToWcs;
-                        dcsToWcs = Matrix3d.Rotation(-view.ViewTwist, view.ViewDirection, view.Target) * dcsToWcs;
-                        var wcsToDcs = dcsToWcs.Inverse();
+                        try
+                        {
+                            using var view = doc.Editor.GetCurrentView();
+                            var dir = view.ViewDirection.Length > 1e-9 ? view.ViewDirection : Vector3d.ZAxis;
+                            var dcsToWcs = Matrix3d.PlaneToWorld(dir);
+                            dcsToWcs = Matrix3d.Displacement(view.Target - Point3d.Origin) * dcsToWcs;
+                            dcsToWcs = Matrix3d.Rotation(-view.ViewTwist, dir, view.Target) * dcsToWcs;
+                            var wcsToDcs = dcsToWcs.Inverse();
 
-                        var p1 = new Point3d(minX, minY, 0.0).TransformBy(wcsToDcs);
-                        var p2 = new Point3d(maxX, maxY, 0.0).TransformBy(wcsToDcs);
-                        plotWin = new Extents2d(
-                            Math.Min(p1.X, p2.X), Math.Min(p1.Y, p2.Y),
-                            Math.Max(p1.X, p2.X), Math.Max(p1.Y, p2.Y));
+                            var p1 = new Point3d(minX, minY, 0.0).TransformBy(wcsToDcs);
+                            var p2 = new Point3d(maxX, maxY, 0.0).TransformBy(wcsToDcs);
+                            plotWin = new Extents2d(
+                                Math.Min(p1.X, p2.X), Math.Min(p1.Y, p2.Y),
+                                Math.Max(p1.X, p2.X), Math.Max(p1.Y, p2.Y));
+                        }
+                        catch
+                        {
+                            plotWin = new Extents2d(minX, minY, maxX, maxY);
+                        }
                     }
                     else
                     {
@@ -2624,6 +2679,11 @@ public static class WriteHandlers
                 {
                     psv.SetPlotType(ps, AcadPlotType.Extents);
                 }
+
+                psv.SetUseStandardScale(ps, true);
+                psv.SetStdScaleType(ps, StdScaleType.ScaleToFit);
+                psv.SetPlotCentered(ps, true);
+                psv.SetPlotRotation(ps, PlotRotation.Degrees000);
 
                 var pi = new PlotInfo
                 {

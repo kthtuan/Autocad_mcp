@@ -795,6 +795,10 @@ pub fn extract_and_infer_spaces(
             uncertainties: vec![],
             needs_confirmation: true,
             confirmation_status: "chờ_xác_nhận".into(),
+            floor_level_m: None,
+            floor_level_raw: None,
+            floor_level_surface: None,
+            floor_level_status: "unknown_missing_datum".into(),
         });
     }
 
@@ -907,8 +911,16 @@ pub fn extract_and_infer_spaces(
     // Pass A: Attach existing room labels (empty in Pass B blind mode!)
     if !opts.blind_mode {
         for lbl in &elems.room_labels {
+            let Some(cleaned_text) =
+                crate::rough_doors_levels::clean_room_label_excluding_tags_and_levels(
+                    &lbl.text,
+                    &lbl.layer,
+                )
+            else {
+                continue;
+            };
             // Skip furniture-item callouts (like "TỦ GIÀY", "KỆ TIVI", "TƯỜNG TRANG TRÍ") from overwriting room names
-            let lu = lbl.text.to_uppercase();
+            let lu = cleaned_text.to_uppercase();
             if lu.contains("TỦ GIÀY")
                 || lu.contains("KỆ TIVI")
                 || lu.contains("TƯỜNG TRANG TRÍ")
@@ -920,10 +932,10 @@ pub fn extract_and_infer_spaces(
             if let Some(sidx) = lookup_space_at(lbl.position) {
                 let sp = &mut spaces[sidx];
                 match &mut sp.existing_name {
-                    None => sp.existing_name = Some(lbl.text.clone()),
+                    None => sp.existing_name = Some(cleaned_text.clone()),
                     Some(cur) if !cur.to_uppercase().contains(&lu) => {
                         cur.push_str(" / ");
-                        cur.push_str(&lbl.text);
+                        cur.push_str(&cleaned_text);
                     }
                     _ => {}
                 }

@@ -7,7 +7,7 @@ use geometry_core::{arc_sweep_angle, compute_bounds, distance_2d, entity_area};
 use project_schema::{BoundingBox3D, CadEntity, EntityGeometry, Point3D};
 use std::collections::{HashMap, HashSet};
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct ExtractedElements {
     pub columns: Vec<RecognizedColumn>,
     pub walls: Vec<RecognizedWall>,
@@ -1078,6 +1078,11 @@ pub fn extract_elements(
                             adjacent_space_ids: vec![],
                             block_name: Some(block_name.clone()),
                             attributes: attributes.clone(),
+                            project_mark: None,
+                            mark_source_handle: None,
+                            mark_status: String::new(),
+                            evidence_codes: vec!["leaf_and_swing".into()],
+                            is_rough_candidate: false,
                             evidence: ev,
                             provenance: make_provenance(ent, Some(block_name.clone())),
                             confidence: conf,
@@ -2289,6 +2294,11 @@ fn extract_layer_independent_structure(
                         adjacent_space_ids: vec![],
                         block_name: None,
                         attributes: std::collections::BTreeMap::new(),
+                        project_mark: None,
+                        mark_source_handle: None,
+                        mark_status: String::new(),
+                        evidence_codes: vec!["opening_detail".into()],
+                        is_rough_candidate: false,
                         evidence: vec![format!(
                             "Layer-independent concentric glazing frame {:.0}x{:.0} mm on '{}'",
                             outer.long_mm, outer.short_mm, outer.layer

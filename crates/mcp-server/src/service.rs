@@ -3199,6 +3199,167 @@ impl AutoCadMcpService {
             report,
         })
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn plan_drawing_completion(
+        &self,
+        approved_zone: BoundingBox3D,
+        window: Option<BoundingBox3D>,
+        floor_label: Option<String>,
+        option_label: Option<String>,
+        include_review_overlay: bool,
+        approved_room_labels: std::collections::BTreeMap<String, String>,
+        approved_door_marks: std::collections::BTreeMap<String, String>,
+        approved_floor_levels: std::collections::BTreeMap<String, String>,
+        text_height_mm: Option<f64>,
+        paper_margin_mm: Option<f64>,
+        sheet_scale: Option<f64>,
+    ) -> Result<PlanDrawingCompletionResult, StructuredError> {
+        let scope_win = window.unwrap_or(approved_zone);
+        let rec = self
+            .recognize_architectural_plan(
+                Some(scope_win),
+                None,
+                floor_label.clone(),
+                option_label.clone(),
+                false,
+                false,
+                true,
+                20000,
+                Some(3),
+            )
+            .await?;
+        let existing = self
+            .fetch_entities_for_analysis(None, Some(approved_zone), 20000, false, None)
+            .await?;
+
+        let scale = sheet_scale.unwrap_or(100.0).max(1.0);
+        let th = text_height_mm.unwrap_or((scale * 1.4).clamp(100.0, 220.0));
+        let (mut actions, skipped_existing_items) =
+            recognition::build_idempotent_completion_proposals(
+                &rec.report,
+                &existing.entities,
+                include_review_overlay,
+                &approved_room_labels,
+                &approved_door_marks,
+                &approved_floor_levels,
+                th,
+            );
+
+        // Separate review overlay lines from text annotations that require collision-free placement_guard
+        let mut proposed_review_lines: Vec<LineSpec> = Vec::new();
+        let mut text_action_indices: Vec<usize> = Vec::new();
+        let mut placement_targets: Vec<PlacementTargetSpec> = Vec::new();
+
+        for (idx, act) in actions.iter().enumerate() {
+            if act.kind == "virtual_closure_overlay" {
+                proposed_review_lines.push(LineSpec {
+                    start: act.estimated_bounds.min,
+                    end: act.estimated_bounds.max,
+                    layer: Some(act.target_layer.clone()),
+                    color_index: Some(30),
+                });
+            } else {
+                text_action_indices.push(idx);
+                placement_targets.push(PlacementTargetSpec {
+                    label: Some(act.action_id.clone()),
+                    table: None,
+                    existing_table_handle: None,
+                    relocating_handle: None,
+                    table_update: None,
+                    translate: None,
+                    footprint_bounds: Some(act.estimated_bounds),
+                    requested_position: Some(act.position),
+                });
+            }
+        }
+
+        let mut proposed_texts: Vec<TextSpec> = Vec::new();
+        let mut obstacle_scan_complete = true;
+        let mut placement_guard_out: Option<project_schema::PlacementGuardSpec> = None;
+
+        if !placement_targets.is_empty() {
+            let margin = Some(paper_margin_mm.unwrap_or(1.5).max(0.5));
+            let pl = self
+                .plan_object_placement_with_layout(
+                    approved_zone,
+                    placement_targets,
+                    margin,
+                    Some(scale),
+                    None,
+                    0.0,
+                    project_schema::DrawingSpace::ModelSpace,
+                    vec![],
+                    floor_label,
+                    option_label,
+                    vec![],
+                    None,
+                )
+                .await?;
+            obstacle_scan_complete = pl.obstacle_scan_complete;
+            let mut guard = pl.recommended_placement_guard;
+            if let Some(ref mut g) = guard {
+                // Single-plan sync without cross-plan table confusion lock for local room/door markers inside their own plan
+                g.risk_of_plan_confusion = false;
+            }
+            placement_guard_out = guard.clone();
+
+            for (p_idx, &a_idx) in text_action_indices.iter().enumerate() {
+                if let Some(p_item) = pl.items.get(p_idx) {
+                    if let (Some(p_pos), Some(p_bb)) =
+                        (p_item.proposed_position, p_item.proposed_bounds)
+                    {
+                        actions[a_idx].position = p_pos;
+                        actions[a_idx].estimated_bounds = p_bb;
+                        proposed_texts.push(TextSpec {
+                            content: actions[a_idx].text_or_summary.clone(),
+                            position: p_pos,
+                            height: th,
+                            rotation_rad: 0.0,
+                            text_style: None,
+                            alignment: None,
+                            layer: Some(actions[a_idx].target_layer.clone()),
+                            color_index: Some(if actions[a_idx].is_review_only_overlay {
+                                1
+                            } else {
+                                7
+                            }),
+                            placement_guard: guard.clone(),
+                        });
+                    }
+                }
+            }
+        }
+
+        Ok(PlanDrawingCompletionResult {
+            preview_only: true,
+            drawing_token: rec.drawing_token,
+            approved_zone,
+            obstacle_scan_complete,
+            idempotent_no_new_items: actions.is_empty(),
+            skipped_existing_items,
+            proposed_actions: actions,
+            proposed_review_lines,
+            proposed_texts,
+            recommended_placement_guard: placement_guard_out,
+        })
+    }
+}
+
+/// Result of preview-first, idempotent `plan_drawing_completion`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct PlanDrawingCompletionResult {
+    pub preview_only: bool,
+    pub drawing_token: String,
+    pub approved_zone: BoundingBox3D,
+    pub obstacle_scan_complete: bool,
+    pub idempotent_no_new_items: bool,
+    pub skipped_existing_items: Vec<String>,
+    pub proposed_actions: Vec<recognition::ProposedCompletionAction>,
+    pub proposed_review_lines: Vec<LineSpec>,
+    pub proposed_texts: Vec<TextSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommended_placement_guard: Option<project_schema::PlacementGuardSpec>,
 }
 
 /// Result of `recognize_architectural_plan`.

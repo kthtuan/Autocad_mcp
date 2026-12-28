@@ -259,6 +259,20 @@ pub struct RecognizedOpening {
     pub block_name: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub attributes: BTreeMap<String, String>,
+    /// Extracted project door/window type mark (e.g. `"Đ4"`, `"D2"`, `"CĐ-01"`, `"VK8"`, `"S1"`), strictly distinct from `opening_id` (`"OP-01"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_mark: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mark_source_handle: Option<String>,
+    /// `"matched"` | `"conflict"` | `"missing"` | `"unknown_width_only"`
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub mark_status: String,
+    /// Standardized evidence codes (`"paired_break"`, `"jambs"`, `"leaf_and_swing"`, `"direct_mark"`, `"schedule_match"`, `"width_only"`, ...).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence_codes: Vec<String>,
+    /// True when detected from a rough paired wall-face break without a physical door block or swing arc.
+    #[serde(default)]
+    pub is_rough_candidate: bool,
     pub evidence: Vec<String>,
     pub provenance: ProvenanceRef,
     pub confidence: f64,
@@ -373,6 +387,17 @@ pub struct RecognizedSpace {
     pub uncertainties: Vec<String>,
     pub needs_confirmation: bool,
     pub confirmation_status: String,
+    /// Linked floor level in meters (e.g. `0.0`, `3.7`, `3.0`) ONLY when an explicit level datum/note is found inside the space. Never populated from 2D `Entity.Z`!
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub floor_level_m: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub floor_level_raw: Option<String>,
+    /// `"finished_floor"` | `"structural_slab"` | `"unspecified_surface"`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub floor_level_surface: Option<String>,
+    /// `"verified_note"` | `"conflict"` | `"unknown_missing_datum"`
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub floor_level_status: String,
 }
 
 /// Explicit item requiring architect review before using in formal BOQ/takeoff.
@@ -402,6 +427,149 @@ pub struct TakeoffTablePayload {
     pub recommended_column_widths: Vec<f64>,
 }
 
+/// L01: Collinear micro-gap along a wall face (e.g. `5.001 mm` break on outer face while inner face is continuous).
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct WallMicroGap {
+    pub gap_id: String,
+    pub handle_a: String,
+    pub handle_b: String,
+    pub point_a: Point3D,
+    pub point_b: Point3D,
+    pub gap_mm: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opposite_continuous_handle: Option<String>,
+    pub conflict: bool,
+    pub competing_interpretations: Vec<String>,
+}
+
+/// L01: Standalone single stroke lacking sufficient evidence to classify as a wall, column, or door.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct UnclassifiedStroke {
+    pub stroke_id: String,
+    pub handle: String,
+    pub layer: String,
+    pub start: Point3D,
+    pub end: Point3D,
+    pub length_mm: f64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nearest_wall_clearances_mm: Vec<f64>,
+    pub status: String,
+    pub competing_interpretations: Vec<String>,
+}
+
+/// Conditional zone inside a virtual closure scenario (`approved_for_boq` is always `false`).
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct VirtualScenarioZone {
+    pub zone_id: String,
+    pub area_m2: f64,
+    pub perimeter_m: f64,
+    pub boundary_polygon: Vec<Point3D>,
+}
+
+/// L01: Mutually exclusive virtual closure scenario for rough plans with unconfirmed openings.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct VirtualClosureScenario {
+    pub scenario_id: String,
+    pub description: String,
+    pub virtual_closures_applied: Vec<(Point3D, Point3D)>,
+    pub zones: Vec<VirtualScenarioZone>,
+    pub total_conditional_area_m2: f64,
+    pub approved_for_boq: bool,
+    pub mutually_exclusive: bool,
+}
+
+/// L02: Extracted door/window/glazing tag callout on the plan (preserving Vietnamese `D` vs `Đ`).
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct RecognizedDoorTag {
+    pub tag_id: String,
+    /// Exact normalized mark preserving `D` vs `Đ` (e.g. `"Đ4"`, `"D2"`, `"VK8"`, `"CĐ-01"`, `"S1"`).
+    pub raw_mark: String,
+    /// Tag family (`"door"`, `"window"`, `"glazing_partition"`, `"other"`).
+    pub tag_family: String,
+    pub position: Point3D,
+    pub source_handle: String,
+    pub layer: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_opening_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distance_to_opening_mm: Option<f64>,
+    /// `"matched"` | `"orphan"` | `"duplicate_conflict"`
+    pub status: String,
+}
+
+/// L02: Reconciliation between physical plan openings, plan door tags, and any schedule `AcDbTable`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct DoorScheduleReconciliation {
+    pub total_openings: usize,
+    pub rough_candidate_openings: usize,
+    pub tagged_openings: usize,
+    pub missing_mark_opening_ids: Vec<String>,
+    pub orphan_tag_ids: Vec<String>,
+    pub conflicting_marks: Vec<String>,
+    pub schedule_table_found: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub schedule_table_handles: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub schedule_matched_marks: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub schedule_missing_on_plan: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plan_unlisted_in_schedule: Vec<String>,
+}
+
+/// L03: Summary audit of room labels vs geometric/fixture evidence.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct RoomLabelAuditSummary {
+    pub total_spaces: usize,
+    pub labeled_and_consistent_ids: Vec<String>,
+    pub inferred_without_label_ids: Vec<String>,
+    pub merged_or_conflicting_ids: Vec<String>,
+    pub undetermined_space_ids: Vec<String>,
+}
+
+/// L04: Recognized architectural floor level annotation (`±0.000`, `+3.700`, `NT ±0.000`, ...).
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct RecognizedFloorLevel {
+    pub level_id: String,
+    pub raw_text: String,
+    pub elevation_m: f64,
+    /// `"finished_floor"` (`NT`/`FFL`) | `"structural_slab"` (`KC`/`SSL`) | `"unspecified_surface"`
+    pub surface_kind: String,
+    pub position: Point3D,
+    pub source_handle: String,
+    pub layer: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_space_id: Option<String>,
+    pub conflict: bool,
+}
+
+/// L04: Floor level audit enforcing that 2D `Entity.Z` never substitutes for a level datum.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct FloorLevelAuditSummary {
+    pub entity_z_used_as_floor_level: bool,
+    pub level_annotations_found: usize,
+    pub spaces_with_verified_level: Vec<String>,
+    pub spaces_with_conflicting_levels: Vec<String>,
+    pub spaces_missing_level: Vec<String>,
+}
+
+/// Proposed idempotent, preview-first drawing completion action (never executed without explicit approval & `placement_guard`).
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ProposedCompletionAction {
+    pub action_id: String,
+    /// `"virtual_closure_overlay"` | `"review_marker"` | `"room_label"` | `"door_mark"` | `"floor_level_note"` | `"schedule_table"`
+    pub kind: String,
+    pub target_id: String,
+    pub target_layer: String,
+    pub text_or_summary: String,
+    pub position: Point3D,
+    pub estimated_bounds: BoundingBox3D,
+    pub is_review_only_overlay: bool,
+    pub requires_architect_approval: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_handles: Vec<String>,
+}
+
 /// Complete structured output of `recognize_architectural_plan`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct RecognitionReport {
@@ -422,6 +590,22 @@ pub struct RecognitionReport {
     pub openings: Vec<RecognizedOpening>,
     pub fixtures: Vec<RecognizedFixture>,
     pub spaces: Vec<RecognizedSpace>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub micro_gaps: Vec<WallMicroGap>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unclassified_strokes: Vec<UnclassifiedStroke>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub virtual_closure_scenarios: Vec<VirtualClosureScenario>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub door_tags: Vec<RecognizedDoorTag>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub door_reconciliation: Option<DoorScheduleReconciliation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room_label_audit: Option<RoomLabelAuditSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub floor_levels: Vec<RecognizedFloorLevel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub floor_level_audit: Option<FloorLevelAuditSummary>,
     pub needs_confirmation: Vec<NeedsConfirmationItem>,
     pub autocad_tables: Vec<TakeoffTablePayload>,
 }
