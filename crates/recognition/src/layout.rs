@@ -381,16 +381,19 @@ fn infer_iso_paper_and_scale(w: f64, h: f64) -> (Option<String>, Option<f64>) {
     if short <= 100.0 || long / short < 1.15 || long / short > 1.85 {
         return (None, None);
     }
-    // Check common ISO paper ratios (~1.414) at architectural scales
+    // Check common ISO paper ratios (~1.414) at architectural scales.
+    // Because A4..A0 share the same sqrt(2) aspect ratio, give a small preference to A3/A2/A1
+    // at common architectural plan scales (1:50..1:200) over uncommon A0 @ 1:25 matches.
     let candidates = [
-        ("ISO A3 (420x297)", 420.0_f64, 297.0_f64),
-        ("ISO A2 (594x420)", 594.0_f64, 420.0_f64),
-        ("ISO A1 (841x594)", 841.0_f64, 594.0_f64),
-        ("ISO A0 (1189x841)", 1189.0_f64, 841.0_f64),
+        ("ISO A3 (420x297)", 420.0_f64, 297.0_f64, 0.00_f64),
+        ("ISO A2 (594x420)", 594.0_f64, 420.0_f64, 0.01_f64),
+        ("ISO A1 (841x594)", 841.0_f64, 594.0_f64, 0.02_f64),
+        ("ISO A4 (297x210)", 297.0_f64, 210.0_f64, 0.03_f64),
+        ("ISO A0 (1189x841)", 1189.0_f64, 841.0_f64, 0.05_f64),
     ];
     let std_scales = [25.0, 50.0, 75.0, 100.0, 125.0, 150.0, 200.0, 250.0, 500.0];
     let mut best: Option<(String, f64, f64)> = None;
-    for (name, pw, ph) in candidates {
+    for (name, pw, ph, paper_penalty) in candidates {
         let sx = long / pw;
         let sy = short / ph;
         let ratio_err = ((sx - sy).abs()) / sx.max(1.0);
@@ -404,7 +407,8 @@ fn infer_iso_paper_and_scale(w: f64, h: f64) -> (Option<String>, Option<f64>) {
         {
             let err = (s_avg - nearest_std).abs() / nearest_std;
             if err < 0.15 {
-                let score = err + ratio_err;
+                let scale_penalty = if (50.0..=200.0).contains(&nearest_std) { 0.0 } else { 0.04 };
+                let score = err + ratio_err + paper_penalty + scale_penalty;
                 if best.as_ref().is_none_or(|b| score < b.2) {
                     best = Some((format!("{name} @ ~1:{nearest_std:.0}"), nearest_std, score));
                 }
@@ -1007,9 +1011,8 @@ pub fn analyze_sheet_context_with_drawing(
     let pitch_x = pitch_xs.first().copied();
     let pitch_y = pitch_ys.first().copied();
 
-    let eff_scale = target_frame
-        .and_then(|f| f.inferred_scale)
-        .or(detected_sheet_scale)
+    let eff_scale = detected_sheet_scale
+        .or_else(|| target_frame.and_then(|f| f.inferred_scale))
         .unwrap_or(100.0);
     let rec_text_h = median_annotation_text_height_mm
         .map(|m| m.clamp(eff_scale * 1.4, eff_scale * 2.4))
