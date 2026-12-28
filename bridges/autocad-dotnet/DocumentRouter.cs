@@ -216,8 +216,8 @@ public sealed class DocumentRouter : IDisposable
         }
     }
 
-    private static bool IsNonGeometryBookkeepingObject(DBObject? obj) =>
-        obj is ViewportTableRecord or ViewTableRecord or PlotSettings;
+    private static bool IsDrawingContentObject(DBObject? obj) =>
+        obj is Entity or LayerTableRecord;
 
     private void OnDatabaseMutated(object sender, ObjectEventArgs e)
     {
@@ -225,7 +225,7 @@ public sealed class DocumentRouter : IDisposable
         {
             var state = GetRevisionState(db);
             if (state.IsDryRunSuppressed) return;
-            if (IsNonGeometryBookkeepingObject(e.DBObject)) return;
+            if (!IsDrawingContentObject(e.DBObject)) return;
             state.Increment();
         }
     }
@@ -236,7 +236,7 @@ public sealed class DocumentRouter : IDisposable
         {
             var state = GetRevisionState(db);
             if (state.IsDryRunSuppressed) return;
-            if (IsNonGeometryBookkeepingObject(e.DBObject)) return;
+            if (!IsDrawingContentObject(e.DBObject)) return;
             state.Increment();
         }
     }
