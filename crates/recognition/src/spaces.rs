@@ -196,11 +196,11 @@ pub fn extract_and_infer_spaces(
                     best = cand;
                 }
             }
-            // Extend swing-door jamb bar slightly to seal wall-jamb snap tolerance
+            // Extend swing-door jamb bar by 140 mm (standard frame/jamb clearance) to seal wall-jamb snap gaps
             let dx = best.1.x - best.0.x;
             let dy = best.1.y - best.0.y;
             let l = dx.hypot(dy).max(1.0);
-            let ext = cell_mm * 2.5;
+            let ext = (cell_mm * 5.5).max(140.0);
             rasterize_segment(
                 &mut grid,
                 Point3D::xy(best.0.x - (dx / l) * ext, best.0.y - (dy / l) * ext),
@@ -1107,6 +1107,7 @@ fn infer_space_function(
     let label_has_living = ex_upper.contains("KHÁCH") || ex_upper.contains("ĐA NĂNG") || ex_upper.contains("THỜ");
     let label_has_kitchen = ex_upper.contains("BẾP");
     let label_has_dressing = ex_upper.contains("THAY ĐỒ");
+    let label_has_void = ex_upper.contains("THÔNG TẦNG") || ex_upper.contains("SÀN KÍNH");
 
     if has_toilet || label_has_wc {
         let mut detail = Vec::new();
@@ -1127,6 +1128,9 @@ fn infer_space_function(
             detail.push("nhãn P.Ngủ");
         }
         conflict_groups.push(("Phòng Ngủ", detail.join(" + ")));
+    }
+    if label_has_void && (has_bed || label_has_bed || has_sofa || label_has_living) {
+        conflict_groups.push(("Thông tầng / Sàn kính", "nhãn Thông tầng/Sàn kính".into()));
     }
     if (has_sofa && !has_bed && !label_has_bed) || label_has_living {
         let mut detail = Vec::new();
@@ -1270,20 +1274,18 @@ fn infer_space_function(
         scores.push((code, lbl, cat, s.min(0.96), ev));
     }
 
-    // 3. Living Room
-    if has_sofa || (has_tv && !has_bed) {
+    // 3. Living Room (require Sofa — a TV alone can belong to a Bedroom or Living Room, so do NOT misclassify TV-only rooms as Living Room!)
+    if has_sofa {
         let mut s: f64 = 0.0;
         let mut ev = Vec::new();
-        if has_sofa {
-            s += 0.65;
-            ev.push("Có cụm ghế Sofa phòng khách".into());
-        }
+        s += 0.65;
+        ev.push("Có cụm ghế Sofa phòng khách".into());
         if has_tv {
-            s += 0.22;
+            s += 0.18;
             ev.push("Có Tivi / kệ Tivi đối diện".into());
         }
         if wide_gate {
-            s += 0.10;
+            s += 0.08;
             ev.push("Tiếp cận trực tiếp cửa chính rộng (>=2200 mm)".into());
         }
         let cat = if sp.boundary_kind == SpaceBoundaryKind::OpenPlanBaySubdivision {
@@ -1291,7 +1293,7 @@ fn infer_space_function(
         } else {
             SpaceCategory::Room
         };
-        scores.push(("phong_khach", "Phòng Khách", cat, s.min(0.95), ev));
+        scores.push(("phong_khach", "Phòng Khách", cat, s.min(0.91), ev));
     }
 
     // 4. Bedroom
@@ -1486,7 +1488,7 @@ fn infer_space_function(
             };
             if let Some((code, lbl, cat)) = mapped {
                 if let Some(entry) = scores.iter_mut().find(|e| e.0 == code) {
-                    entry.3 = (entry.3 + 0.15).min(0.99);
+                    entry.3 = (entry.3 + 0.18).min(0.99);
                     entry
                         .4
                         .push(format!("Khớp nhãn chữ trực tiếp trên bản vẽ: '{ex}'"));
@@ -1495,7 +1497,7 @@ fn infer_space_function(
                         code,
                         lbl,
                         cat,
-                        0.90,
+                        0.96,
                         vec![format!("Nhãn chữ trực tiếp trên bản vẽ: '{ex}'")],
                     ));
                 }

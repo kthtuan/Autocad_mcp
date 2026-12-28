@@ -102,13 +102,10 @@ fn is_furniture_or_fixture_layer(layer: &str) -> bool {
 fn is_visible_or_glazing_layer(layer: &str) -> bool {
     let u = upper_ascii(layer);
     is_door_layer(layer)
-        || u.contains("NETTHAY")
-        || u.contains("NET THAY")
         || u.contains("KINH")
         || u.contains("GLASS")
         || u.contains("LAYER5")
         || u.contains("CHITIET")
-        || u == "0"
 }
 
 fn is_greenery_layer(layer: &str) -> bool {
