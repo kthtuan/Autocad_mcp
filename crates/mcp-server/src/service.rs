@@ -3249,7 +3249,6 @@ impl AutoCadMcpService {
         // Separate review overlay lines from text annotations that require collision-free placement_guard
         let mut proposed_review_lines: Vec<LineSpec> = Vec::new();
         let mut text_action_indices: Vec<usize> = Vec::new();
-        let mut placement_targets: Vec<PlacementTargetSpec> = Vec::new();
 
         for (idx, act) in actions.iter().enumerate() {
             if act.kind == "virtual_closure_overlay" {
@@ -3261,16 +3260,6 @@ impl AutoCadMcpService {
                 });
             } else {
                 text_action_indices.push(idx);
-                placement_targets.push(PlacementTargetSpec {
-                    label: Some(act.action_id.clone()),
-                    table: None,
-                    existing_table_handle: None,
-                    relocating_handle: None,
-                    table_update: None,
-                    translate: None,
-                    footprint_bounds: Some(act.estimated_bounds),
-                    requested_position: Some(act.position),
-                });
             }
         }
 
@@ -3280,59 +3269,128 @@ impl AutoCadMcpService {
         let mut unplaceable_indices: std::collections::HashSet<usize> =
             std::collections::HashSet::new();
 
-        if !placement_targets.is_empty() {
-            let margin = Some(paper_margin_mm.unwrap_or(1.5).max(0.5));
-            let pl = self
-                .plan_object_placement_with_layout(
-                    approved_zone,
-                    placement_targets,
-                    margin,
-                    Some(scale),
-                    None,
-                    0.0,
-                    project_schema::DrawingSpace::ModelSpace,
-                    vec![],
-                    floor_label,
-                    option_label,
-                    vec![],
+        if !text_action_indices.is_empty() {
+            let pm = paper_margin_mm.unwrap_or(1.0).max(0.5);
+            let eff_clearance = (pm * scale).max(50.0);
+            let pad = eff_clearance * 2.0 + 500.0;
+            let scan_win = BoundingBox3D {
+                min: Point3D::new(
+                    approved_zone.min.x - pad,
+                    approved_zone.min.y - pad,
+                    approved_zone.min.z,
+                ),
+                max: Point3D::new(
+                    approved_zone.max.x + pad,
+                    approved_zone.max.y + pad,
+                    approved_zone.max.z,
+                ),
+            };
+            let (scan, _): (ScanPlacementObstaclesResult, _) = self
+                .bridge_call_timed(
+                    "scan_placement_obstacles",
+                    serde_json::json!({
+                        "owner_space": "model_space",
+                        "approved_zone": approved_zone,
+                        "scan_window": scan_win,
+                        "exclude_handles": Vec::<String>::new(),
+                    }),
                     None,
                 )
                 .await?;
-            obstacle_scan_complete = pl.obstacle_scan_complete;
-            let mut guard = pl.recommended_placement_guard;
-            if let Some(ref mut g) = guard {
-                // Single-plan sync without cross-plan table confusion lock for local room/door markers inside their own plan
-                g.risk_of_plan_confusion = false;
-            }
+            obstacle_scan_complete = scan.complete;
+            let full_zone_rect = geometry_core::Rect::from_bbox_2d(&approved_zone);
+            let mut occupied: Vec<geometry_core::Rect> = scan
+                .obstacles
+                .iter()
+                .map(|o| geometry_core::Rect::from_bbox_2d(&o.bounds))
+                .collect();
+
+            let guard = if scan.complete && scan.unmeasurable_entity_count == 0 {
+                Some(project_schema::PlacementGuardSpec {
+                    approved_zone,
+                    clearance: eff_clearance,
+                    owner_space: project_schema::DrawingSpace::ModelSpace,
+                    sheet_rotation_deg: 0.0,
+                    paper_margin_mm: Some(pm),
+                    sheet_scale: Some(scale),
+                    exclude_handles: vec![],
+                    selected_zone_id: None,
+                    expected_drawing_token: Some(scan.drawing_token.clone()),
+                    risk_of_plan_confusion: false,
+                    architect_confirmed_confusion_override: false,
+                    confusion_warning: None,
+                })
+            } else {
+                None
+            };
             placement_guard_out = guard.clone();
 
-            for (p_idx, &a_idx) in text_action_indices.iter().enumerate() {
-                let mut placed = false;
-                if let Some(p_item) = pl.items.get(p_idx) {
-                    if let (Some(p_pos), Some(p_bb)) =
-                        (p_item.proposed_position, p_item.proposed_bounds)
-                    {
-                        actions[a_idx].position = p_pos;
-                        actions[a_idx].estimated_bounds = p_bb;
-                        proposed_texts.push(TextSpec {
-                            content: actions[a_idx].text_or_summary.clone(),
-                            position: p_pos,
-                            height: th,
-                            rotation_rad: 0.0,
-                            text_style: None,
-                            alignment: None,
-                            layer: Some(actions[a_idx].target_layer.clone()),
-                            color_index: Some(if actions[a_idx].is_review_only_overlay {
-                                1
-                            } else {
-                                7
-                            }),
-                            placement_guard: guard.clone(),
-                        });
-                        placed = true;
+            for &a_idx in &text_action_indices {
+                let req_pos = actions[a_idx].position;
+                let req_bb = actions[a_idx].estimated_bounds;
+                let req_rect = geometry_core::Rect::from_bbox_2d(&req_bb);
+
+                // Search concentric local neighborhoods around the target room/opening FIRST
+                // (`±1800 mm`, `±4200 mm`, `±7500 mm`) before expanding to the full `approved_zone`,
+                // so completed annotations stay right next to their source room/door rather than jumping to sheet corners!
+                let mut found_rect: Option<geometry_core::Rect> = None;
+                if guard.is_some() {
+                    for radius in [1800.0_f64, 4200.0, 7500.0, f64::INFINITY] {
+                        let sub_zone = if radius.is_finite() {
+                            geometry_core::Rect {
+                                left: (req_rect.left - radius).max(full_zone_rect.left),
+                                bottom: (req_rect.bottom - radius).max(full_zone_rect.bottom),
+                                right: (req_rect.right + radius).min(full_zone_rect.right),
+                                top: (req_rect.top + radius).min(full_zone_rect.top),
+                            }
+                        } else {
+                            full_zone_rect
+                        };
+                        if sub_zone.right - sub_zone.left < (req_rect.right - req_rect.left)
+                            || sub_zone.top - sub_zone.bottom < (req_rect.top - req_rect.bottom)
+                        {
+                            continue;
+                        }
+                        let scene = geometry_core::Scene {
+                            zone: Some(sub_zone),
+                            occupied: &occupied,
+                            complete: scan.complete,
+                            clearance: eff_clearance,
+                        };
+                        if let Ok(prop) = scene.suggest(req_rect) {
+                            found_rect = Some(prop.bounds);
+                            break;
+                        }
                     }
                 }
-                if !placed {
+
+                if let Some(prop_r) = found_rect {
+                    occupied.push(prop_r);
+                    let dx = prop_r.left - req_rect.left;
+                    let dy = prop_r.bottom - req_rect.bottom;
+                    let p_pos = Point3D::new(req_pos.x + dx, req_pos.y + dy, req_pos.z);
+                    let p_bb = BoundingBox3D {
+                        min: Point3D::new(prop_r.left, prop_r.bottom, req_bb.min.z),
+                        max: Point3D::new(prop_r.right, prop_r.top, req_bb.max.z),
+                    };
+                    actions[a_idx].position = p_pos;
+                    actions[a_idx].estimated_bounds = p_bb;
+                    proposed_texts.push(TextSpec {
+                        content: actions[a_idx].text_or_summary.clone(),
+                        position: p_pos,
+                        height: th,
+                        rotation_rad: 0.0,
+                        text_style: None,
+                        alignment: None,
+                        layer: Some(actions[a_idx].target_layer.clone()),
+                        color_index: Some(if actions[a_idx].is_review_only_overlay {
+                            1
+                        } else {
+                            7
+                        }),
+                        placement_guard: guard.clone(),
+                    });
+                } else {
                     unplaceable_indices.insert(a_idx);
                     skipped_existing_items.push(format!(
                         "{} ({}): no collision-free pocket inside approved_zone — expand approved_zone margin",
@@ -3354,7 +3412,10 @@ impl AutoCadMcpService {
 
         Ok(PlanDrawingCompletionResult {
             preview_only: true,
-            drawing_token: rec.drawing_token,
+            drawing_token: placement_guard_out
+                .as_ref()
+                .and_then(|g| g.expected_drawing_token.clone())
+                .unwrap_or(rec.drawing_token),
             approved_zone,
             obstacle_scan_complete,
             idempotent_no_new_items: actions.is_empty(),

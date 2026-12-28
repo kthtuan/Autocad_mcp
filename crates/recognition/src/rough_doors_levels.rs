@@ -58,10 +58,34 @@ pub fn parse_door_or_glazing_mark(raw: &str, layer: &str) -> Option<(String, Str
         return None;
     }
 
-    // Standard Vietnamese door subtype tokens without digits (`Đn`, `Đv`, `Đc`)
-    if matches!(tok, "Đn" | "ĐN" | "đn" | "Đv" | "ĐV" | "đv" | "Đc" | "ĐC") {
-        let norm = format!("Đ{}", tok.chars().skip(1).collect::<String>());
-        return Some((norm, "door".into()));
+    // Standard Vietnamese door/window subtype tokens without digits (`Đn`, `Đv`, `Đc`, `Dw`, `WvH`)
+    if matches!(
+        tok,
+        "Đn" | "ĐN"
+            | "đn"
+            | "Đv"
+            | "ĐV"
+            | "đv"
+            | "Đc"
+            | "ĐC"
+            | "Đw"
+            | "ĐW"
+            | "Dw"
+            | "DW"
+            | "dw"
+            | "Dn"
+            | "DN"
+            | "Dv"
+            | "DV"
+            | "Dc"
+            | "DC"
+    ) {
+        let first = if tok.starts_with(['Đ', 'đ']) { "Đ" } else { "D" };
+        let rest: String = tok.chars().skip(1).collect();
+        return Some((format!("{first}{rest}"), "door".into()));
+    }
+    if matches!(tok, "WvH" | "WVH" | "Wvh" | "wvh") {
+        return Some(("WvH".into(), "window".into()));
     }
 
     // Multi-letter prefixes: `CĐ`, `CD`, `CS`, `CL`, `VK`, `WS` + optional `-` + 1..3 digits + optional letter
@@ -92,11 +116,13 @@ pub fn parse_door_or_glazing_mark(raw: &str, layer: &str) -> Option<(String, Str
         }
     }
 
-    // Single-letter Vietnamese/ASCII prefixes: `Đ`, `D`, `S`, `V` + optional `-` + 1..2 digits (+ optional `a`/`b`)
+    // Single-letter Vietnamese/ASCII prefixes: `Đ`, `D`, `W`, `S`, `V` + optional `-` + 1..2 digits (+ optional `a`/`b`)
     for (ch, canon_ch, fam) in [
         ('Đ', "Đ", "door"),
         ('đ', "Đ", "door"),
         ('D', "D", "door"),
+        ('W', "W", "window"),
+        ('w', "W", "window"),
         ('S', "S", "window"),
         ('V', "V", "glazing_partition"),
     ] {
@@ -1725,7 +1751,9 @@ pub fn build_idempotent_completion_proposals(
                 }
                 let d = distance_2d(*pos, pt);
                 if lyr.starts_with(expected_layer_prefix) || lyr.starts_with("KTS_COMPLETED") {
-                    (txt == &nu || txt.contains(&nu)) && d <= max_radius.max(8000.0)
+                    // `existing_entities` is already scoped strictly to `approved_zone`; match 1-to-1 nearest
+                    // across the full zone so shifted margin callouts on wide floor plans never duplicate!
+                    txt == &nu || txt.contains(&nu)
                 } else {
                     txt.contains(&nu) && d <= max_radius
                 }
@@ -2064,6 +2092,19 @@ mod tests {
             parse_door_or_glazing_mark("VK8", "0"),
             Some(("VK8".into(), "glazing_partition".into()))
         );
+        assert_eq!(
+            parse_door_or_glazing_mark("W4", "FP"),
+            Some(("W4".into(), "window".into()))
+        );
+        assert_eq!(
+            parse_door_or_glazing_mark("Dw", "FP"),
+            Some(("Dw".into(), "door".into()))
+        );
+        assert_eq!(
+            parse_door_or_glazing_mark("WvH", "FP"),
+            Some(("WvH".into(), "window".into()))
+        );
+        assert_eq!(parse_door_or_glazing_mark("WC", "FP"), None);
         assert_eq!(parse_door_or_glazing_mark("01", "0"), None);
         assert_eq!(parse_door_or_glazing_mark("D1", "TRUC"), None);
 
