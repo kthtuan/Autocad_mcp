@@ -1,10 +1,10 @@
 use crate::model::{
-    FixtureCategory, OpeningKind, ProvenanceRef, RecognitionOptions, RecognizedColumn,
-    RecognizedFixture, RecognizedOpening, RecognizedWall,
+    FixtureCategory, MeasurementKind, OpeningKind, ProvenanceRef, RecognitionOptions,
+    RecognizedColumn, RecognizedFixture, RecognizedOpening, RecognizedWall,
 };
 use geometry_core::{arc_sweep_angle, compute_bounds, distance_2d, entity_area};
 use project_schema::{BoundingBox3D, CadEntity, EntityGeometry, Point3D};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Default)]
 pub struct ExtractedElements {
@@ -13,6 +13,7 @@ pub struct ExtractedElements {
     pub openings: Vec<RecognizedOpening>,
     pub fixtures: Vec<RecognizedFixture>,
     pub wall_segments: Vec<(Point3D, Point3D)>,
+    pub thin_partition_segments: Vec<(Point3D, Point3D)>,
     pub room_labels: Vec<RoomLabelHint>,
 }
 
@@ -80,6 +81,10 @@ fn is_door_layer(layer: &str) -> bool {
 
 fn is_furniture_or_fixture_layer(layer: &str) -> bool {
     let u = upper_ascii(layer);
+    // IMPORTANT: Never match "NETTHAY" / "NET THAY" (Vietnamese "nét thấy" = visible architectural walls/parapets/glass)!
+    if u.contains("NETTHAY") || u.contains("NET THAY") {
+        return false;
+    }
     u.contains("VAT DUNG")
         || u.contains("VATDUNG")
         || u.contains("FURN")
@@ -89,10 +94,21 @@ fn is_furniture_or_fixture_layer(layer: &str) -> bool {
         || u.contains("SANITARY")
         || u.contains("EQUIP")
         || u.contains("TBVS")
-        || u.contains("THAY")
         || u.contains("BEP")
         || u.contains("KITCHEN")
         || u.contains("NTBI")
+}
+
+fn is_visible_or_glazing_layer(layer: &str) -> bool {
+    let u = upper_ascii(layer);
+    is_door_layer(layer)
+        || u.contains("NETTHAY")
+        || u.contains("NET THAY")
+        || u.contains("KINH")
+        || u.contains("GLASS")
+        || u.contains("LAYER5")
+        || u.contains("CHITIET")
+        || u == "0"
 }
 
 fn is_greenery_layer(layer: &str) -> bool {
@@ -156,15 +172,55 @@ fn collect_geometry_sample_points_mm(ent: &CadEntity, to_mm: f64, pts: &mut Vec<
             radius,
             start_angle_rad,
             end_angle_rad,
-            ..
+            normal,
         } => {
+            // Use AutoCAD Arbitrary Axis Algorithm so mirrored OCS arcs (normal.z < 0, e.g. mirrored door blocks)
+            // evaluate their exact WCS points rather than flipped coordinates!
+            let nlen = (normal.x * normal.x + normal.y * normal.y + normal.z * normal.z).sqrt();
+            let (nx, ny, nz) = if nlen > 1e-9 {
+                (normal.x / nlen, normal.y / nlen, normal.z / nlen)
+            } else {
+                (0.0, 0.0, 1.0)
+            };
+            let (ax, ay, az) = if nx.abs() < (1.0 / 64.0) && ny.abs() < (1.0 / 64.0) {
+                // Wy (0,1,0) x N = (nz, 0, -nx)
+                let l = (nz * nz + nx * nx).sqrt().max(1e-9);
+                (nz / l, 0.0, -nx / l)
+            } else {
+                // Wz (0,0,1) x N = (-ny, nx, 0)
+                let l = (ny * ny + nx * nx).sqrt().max(1e-9);
+                (-ny / l, nx / l, 0.0)
+            };
+            // Ay = N x Ax
+            let bx = ny * az - nz * ay;
+            let by = nz * ax - nx * az;
             let cx = center.x * to_mm;
             let cy = center.y * to_mm;
             let r = radius.abs() * to_mm;
             let sweep = arc_sweep_angle(*start_angle_rad, *end_angle_rad);
+            let eb = entity_bounds_mm(ent, to_mm);
             for k in 0..=4 {
                 let a = start_angle_rad + sweep * (k as f64 / 4.0);
-                pts.push((cx + r * a.cos(), cy + r * a.sin()));
+                let ca = a.cos();
+                let sa = a.sin();
+                let px = cx + r * (ca * ax + sa * bx);
+                let py = cy + r * (ca * ay + sa * by);
+                // Guard against any non-standard OCS offset by falling back to entity_bounds if outside
+                if let Some(b) = eb {
+                    if px >= b.min.x - 5.0
+                        && px <= b.max.x + 5.0
+                        && py >= b.min.y - 5.0
+                        && py <= b.max.y + 5.0
+                    {
+                        pts.push((px, py));
+                    }
+                } else {
+                    pts.push((px, py));
+                }
+            }
+            if let Some(b) = eb {
+                pts.push((b.min.x, b.min.y));
+                pts.push((b.max.x, b.max.y));
             }
         }
         EntityGeometry::Solid { vertices } | EntityGeometry::Leader { vertices, .. } => {
@@ -659,6 +715,10 @@ pub fn extract_elements(
     let mut open_idx = 0usize;
     let mut fix_idx = 0usize;
 
+    // Pre-scan ModelSpace exploded staircase treads so treads drawn on `NCUA` (or other door/visible layers)
+    // are NEVER mistakenly rasterized as solid wall barriers filling the stairwell!
+    let stair_tread_handles = detect_modelspace_stair_tread_handles(top_entities, to_mm, scope_mm, scope_span);
+
     // Track standalone text labels (Pass A only; already stripped in Pass B) + all blocks (top + synthesized)
     for ent in top_entities.iter().chain(synthetic_blocks.iter()) {
         if is_title_or_grid_layer(&ent.layer) {
@@ -854,6 +914,7 @@ pub fn extract_elements(
                             width_mm: w,
                             depth_mm: h,
                             area_m2: (w * h) / 1_000_000.0,
+                            measurement_kind: MeasurementKind::DirectMeasurement,
                             evidence: vec![format!(
                                 "True OBB structural column block {:.0}x{:.0} mm (children={}, solid/hatch={})",
                                 w, h, prof.total_children, prof.solid_or_hatch_count
@@ -972,7 +1033,17 @@ pub fn extract_elements(
                             bounds: bb,
                             width_mm: open_w,
                             depth_mm: open_d,
-                            closure_line: if is_rotated { Some(obb.centerline) } else { None },
+                            measurement_kind: MeasurementKind::DirectMeasurement,
+                            closure_line: if is_rotated
+                                && matches!(
+                                    kind,
+                                    OpeningKind::SlidingOrFoldingDoor | OpeningKind::Window
+                                )
+                            {
+                                Some(obb.centerline)
+                            } else {
+                                None
+                            },
                             adjacent_space_ids: vec![],
                             block_name: Some(block_name.clone()),
                             attributes: attributes.clone(),
@@ -1040,6 +1111,7 @@ pub fn extract_elements(
                                 width_mm: true_long,
                                 depth_mm: true_short,
                                 area_m2: (true_long * true_short) / 1_000_000.0,
+                                measurement_kind: MeasurementKind::DirectMeasurement,
                                 evidence: vec![format!(
                                     "Layer-independent closed rectangular column polyline {:.0}x{:.0} mm on '{}'",
                                     true_long, true_short, ent.layer
@@ -1051,8 +1123,9 @@ pub fn extract_elements(
                         }
                     }
 
-                    // Collect wall & raw door/window frame segments for room flood-fill
-                    if is_cut_wall_layer(&ent.layer) || is_door_layer(&ent.layer) {
+                    // Collect wall & raw door/window frame segments for room flood-fill (excluding exploded stair treads!)
+                    let is_stair_tread = stair_tread_handles.contains(&ent.handle.to_uppercase());
+                    if is_cut_wall_layer(&ent.layer) || (is_door_layer(&ent.layer) && !is_stair_tread) {
                         let n = vertices.len();
                         let segs = if *closed && n >= 2 {
                             n
@@ -1102,6 +1175,7 @@ pub fn extract_elements(
                                 } else {
                                     (true_len_mm * thick_mm) / 1_000_000.0
                                 },
+                                measurement_kind: MeasurementKind::DirectMeasurement,
                                 height_mm: None,
                                 volume_m3: None,
                                 evidence: vec![format!(
@@ -1141,7 +1215,8 @@ pub fn extract_elements(
                     }
                 }
                 EntityGeometry::Line { start, end } => {
-                    if is_cut_wall_layer(&ent.layer) || is_door_layer(&ent.layer) {
+                    let is_stair_tread = stair_tread_handles.contains(&ent.handle.to_uppercase());
+                    if is_cut_wall_layer(&ent.layer) || (is_door_layer(&ent.layer) && !is_stair_tread) {
                         let a = Point3D::new(start.x * to_mm, start.y * to_mm, start.z * to_mm);
                         let b = Point3D::new(end.x * to_mm, end.y * to_mm, end.z * to_mm);
                         if distance_2d(a, b) >= 50.0 {
@@ -1163,6 +1238,7 @@ pub fn extract_elements(
         to_mm,
         scope_mm,
         scope_span,
+        &stair_tread_handles,
         &mut wall_idx,
         &mut open_idx,
         &mut fix_idx,
@@ -1343,6 +1419,45 @@ fn classify_block_fixture(
         ));
     }
 
+    // 2.5. Washing Machine (check BEFORE Greenery so washing machine blocks like `mgiat` are never grabbed as greenery!)
+    if (460.0..=780.0).contains(&min_s)
+        && (480.0..=820.0).contains(&max_s)
+        && (prof.drum_circles_160_280 >= 1
+            || (!anon && (u.contains("GIAT") || u.contains("MGIAT") || u.contains("WASH"))))
+    {
+        return Some((
+            FixtureCategory::WashingMachine,
+            "Máy giặt".into(),
+            if prof.drum_circles_160_280 >= 1 {
+                "geometry_signature"
+            } else {
+                "geometry_plus_name"
+            }
+            .into(),
+            vec![format!("Compact square laundry appliance {:.0}x{:.0} mm", w, h)],
+            0.86,
+        ));
+    }
+
+    // 2.6. Corner Bathtub / Jacuzzi / Massage Tub (e.g. `TAM NAM GOC` 1500x1500)
+    if (!anon
+        && (u.contains("TAM NAM")
+            || u.contains("BON TAM")
+            || u.contains("BATHTUB")
+            || u.contains("JACUZZI")
+            || u.contains("MASSAGE")))
+        && (700.0..=2200.0).contains(&min_s)
+        && (1100.0..=2300.0).contains(&max_s)
+    {
+        return Some((
+            FixtureCategory::ShowerOrBathtub,
+            "Bồn tắm / Bồn sục Massage".into(),
+            "geometry_plus_name".into(),
+            vec![format!("Bathtub/jacuzzi fixture '{block_name}' ({w:.0}x{h:.0} mm)")],
+            0.90,
+        ));
+    }
+
     // 3. Greenery / Tree / Indoor Landscape (require foliage/curved geometry — NEVER grab straight rectangular appliances like washing machines!)
     if is_greenery_layer(layer)
         || u.contains("TREE")
@@ -1439,7 +1554,16 @@ fn classify_block_fixture(
             || (is_furniture_or_fixture_layer(layer)
                 && prof.small_drain_circles_12_65 >= 1
                 && prof.total_children >= 6));
-    if sanitary_name || (sanitary_geom && is_furniture_or_fixture_layer(layer)) {
+    // Reject nearly-circular dressing stools/chairs (e.g. 584x561 aspect=1.04 with no cistern and no drain)
+    // unless explicitly named as a sanitary fixture!
+    let looks_like_round_stool = !sanitary_name
+        && aspect < 1.13
+        && prof.closed_rect_count == 0
+        && prof.small_drain_circles_12_65 == 0
+        && prof.ellipse_count < 4
+        && max_s >= 420.0
+        && max_s <= 640.0;
+    if sanitary_name || (sanitary_geom && is_furniture_or_fixture_layer(layer) && !looks_like_round_stool) {
         let (cat, lbl) = if u.contains("VTT") || u.contains("SHOWER") || max_s <= 400.0 {
             (FixtureCategory::ShowerOrBathtub, "Vòi sen / Thiết bị tắm")
         } else if u.contains("LAVABO")
@@ -1590,14 +1714,39 @@ fn classify_block_fixture(
         ));
     }
 
-    // 12. Wardrobe / Closet (e.g. moc ao, tu ao)
-    if !anon && (u.contains("MOC AO") || u.contains("TU AO") || u.contains("WARDROBE") || u.contains("CLOSET")) {
+    // 12. Wardrobe / Closet / Clothes-hanger rail (e.g. moc ao, tu ao, qa 1271x320 mm)
+    if (!anon && (u.contains("MOC AO") || u.contains("TU AO") || u.contains("WARDROBE") || u.contains("CLOSET") || u == "QA"))
+        || (is_furniture_or_fixture_layer(layer)
+            && (240.0..=420.0).contains(&min_s)
+            && (900.0..=2200.0).contains(&max_s)
+            && aspect >= 3.0
+            && prof.line_count >= 4)
+    {
         return Some((
             FixtureCategory::WardrobeOrCabinet,
-            "Tủ quần áo".into(),
-            "geometry_plus_name".into(),
+            "Tủ / Thanh treo quần áo".into(),
+            if !anon { "geometry_plus_name" } else { "geometry_signature" }.into(),
             vec![format!("Wardrobe/hanger block '{block_name}' ({w:.0}x{h:.0} mm)")],
-            0.86,
+            0.84,
+        ));
+    }
+
+    // 12.5. Car / Vehicle footprint (4000..5400 x 1650..2350 mm — strong geometric cue for Garage!)
+    if is_furniture_or_fixture_layer(layer)
+        && (3900.0..=5500.0).contains(&max_s)
+        && (1600.0..=2400.0).contains(&min_s)
+        && aspect >= 1.9
+        && prof.total_children >= 10
+    {
+        return Some((
+            FixtureCategory::UnclassifiedFixture,
+            format!("Xe ô tô / Phương tiện ({:.0}x{:.0} mm — gợi ý Garage)", w, h),
+            "geometry_signature".into(),
+            vec![format!(
+                "Vehicle-scale geometry block '{block_name}' ({w:.0}x{h:.0} mm, children={})",
+                prof.total_children
+            )],
+            0.82,
         ));
     }
 
@@ -1651,12 +1800,124 @@ fn classify_exploded_furniture_polyline(
     None
 }
 
+/// Pre-scan ModelSpace raw lines/polylines to identify exploded staircase tread handles
+/// so treads drawn on `NCUA`/door layers are excluded from solid wall barriers (keeping `Ô thang` open!).
+fn detect_modelspace_stair_tread_handles(
+    top_entities: &[CadEntity],
+    to_mm: f64,
+    scope_mm: Option<BoundingBox3D>,
+    scope_span: Option<(f64, f64)>,
+) -> HashSet<String> {
+    let mut h_items: Vec<(f64, f64, f64, String)> = Vec::new();
+    let mut v_items: Vec<(f64, f64, f64, String)> = Vec::new();
+
+    for ent in top_entities {
+        if is_cut_wall_layer(&ent.layer) || is_non_structural_overlay_layer(&ent.layer) {
+            continue;
+        }
+        let Some(bb) = entity_bounds_mm(ent, to_mm) else {
+            continue;
+        };
+        if let Some(sw) = scope_mm {
+            if !bb.intersects_2d(&sw) {
+                continue;
+            }
+        }
+        if let Some((sw_x, sw_y)) = scope_span {
+            if (bb.max.x - bb.min.x) > sw_x * 1.15 || (bb.max.y - bb.min.y) > sw_y * 1.15 {
+                continue;
+            }
+        }
+        let mut add_seg = |a: Point3D, b: Point3D| {
+            let ax = a.x * to_mm;
+            let ay = a.y * to_mm;
+            let bx = b.x * to_mm;
+            let by = b.y * to_mm;
+            let dx = (bx - ax).abs();
+            let dy = (by - ay).abs();
+            let len = dx.hypot(dy);
+            if !(650.0..=2100.0).contains(&len) {
+                return;
+            }
+            if dy <= 25.0 && dx >= 650.0 {
+                h_items.push((0.5 * (ay + by), ax.min(bx), ax.max(bx), ent.handle.to_uppercase()));
+            } else if dx <= 25.0 && dy >= 650.0 {
+                v_items.push((0.5 * (ax + bx), ay.min(by), ay.max(by), ent.handle.to_uppercase()));
+            }
+        };
+        match &ent.geometry {
+            EntityGeometry::Line { start, end } => add_seg(*start, *end),
+            EntityGeometry::Polyline { vertices, closed, elevation } if !*closed && vertices.len() == 2 => {
+                add_seg(
+                    Point3D::new(vertices[0].x, vertices[0].y, *elevation),
+                    Point3D::new(vertices[1].x, vertices[1].y, *elevation),
+                );
+            }
+            _ => {}
+        }
+    }
+
+    let mut out = HashSet::new();
+    let mut collect_flights = |items: &mut Vec<(f64, f64, f64, String)>| {
+        items.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut visited = vec![false; items.len()];
+        for i in 0..items.len() {
+            if visited[i] {
+                continue;
+            }
+            let (_, smin0, smax0, _) = &items[i];
+            let (smin0, smax0) = (*smin0, *smax0);
+            let mut cluster = vec![i];
+            visited[i] = true;
+            for j in (i + 1)..items.len() {
+                if visited[j] {
+                    continue;
+                }
+                let ov = smax0.min(items[j].2) - smin0.max(items[j].1);
+                if ov >= 550.0 {
+                    cluster.push(j);
+                    visited[j] = true;
+                }
+            }
+            let mut uniq: Vec<(f64, Vec<usize>)> = Vec::new();
+            for &idx in &cluster {
+                let p = items[idx].0;
+                if let Some(last) = uniq.last_mut() {
+                    if (p - last.0).abs() <= 45.0 {
+                        last.1.push(idx);
+                        continue;
+                    }
+                }
+                uniq.push((p, vec![idx]));
+            }
+            let mut run_start = 0usize;
+            for k in 0..uniq.len() {
+                let is_step = k + 1 < uniq.len() && (190.0..=350.0).contains(&(uniq[k + 1].0 - uniq[k].0));
+                if !is_step {
+                    if k - run_start >= 4 {
+                        for item in &uniq[run_start..=k] {
+                            for &idx in &item.1 {
+                                out.insert(items[idx].3.clone());
+                            }
+                        }
+                    }
+                    run_start = k + 1;
+                }
+            }
+        }
+    };
+    collect_flights(&mut h_items);
+    collect_flights(&mut v_items);
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 fn extract_layer_independent_structure(
     top_entities: &[CadEntity],
     to_mm: f64,
     scope_mm: Option<BoundingBox3D>,
     scope_span: Option<(f64, f64)>,
+    stair_tread_handles: &HashSet<String>,
     wall_idx: &mut usize,
     open_idx: &mut usize,
     fix_idx: &mut usize,
@@ -1847,6 +2108,7 @@ fn extract_layer_independent_structure(
                         bounds: outer.bounds,
                         width_mm: outer.long_mm,
                         depth_mm: outer.short_mm,
+                        measurement_kind: MeasurementKind::DirectMeasurement,
                         closure_line: Some((ep1, ep2)),
                         adjacent_space_ids: vec![],
                         block_name: None,
@@ -1939,6 +2201,7 @@ fn extract_layer_independent_structure(
                     length_mm: overlap,
                     thickness_mm: gap,
                     footprint_area_m2: (overlap * gap) / 1_000_000.0,
+                    measurement_kind: MeasurementKind::DirectMeasurement,
                     height_mm: None,
                     volume_m3: None,
                     evidence: vec![format!(
@@ -1960,6 +2223,135 @@ fn extract_layer_independent_structure(
                     ],
                 });
             }
+        }
+    }
+
+    // 2.5. Bridge collinear glazing frames within 750 mm (seals partially-open sliding glass doors like WC01!)
+    let mut glazing_lines: Vec<(Point3D, Point3D)> = Vec::new();
+    for i in 0..thin_rects.len() {
+        if used_glazing[i] && thin_rects[i].short_mm >= 25.0 {
+            glazing_lines.push((thin_rects[i].p1, thin_rects[i].p2));
+        }
+    }
+    for i in 0..glazing_lines.len() {
+        for j in (i + 1)..glazing_lines.len() {
+            let (a1, a2) = glazing_lines[i];
+            let (b1, b2) = glazing_lines[j];
+            let ang_a = (a2.y - a1.y).atan2(a2.x - a1.x);
+            let ang_b = (b2.y - b1.y).atan2(b2.x - b1.x);
+            if (ang_a - ang_b).sin().abs() > 0.08 {
+                continue;
+            }
+            // Check perpendicular offset <= 120 mm and gap <= 750 mm
+            let ux = ang_a.cos();
+            let uy = ang_a.sin();
+            let nx = -uy;
+            let ny = ux;
+            let perp = ((b1.x - a1.x) * nx + (b1.y - a1.y) * ny).abs();
+            if perp <= 120.0 {
+                let d_min = distance_2d(a1, b1)
+                    .min(distance_2d(a1, b2))
+                    .min(distance_2d(a2, b1))
+                    .min(distance_2d(a2, b2));
+                if d_min <= 750.0 {
+                    // Connect closest endpoints
+                    let pairs = [(a1, b1), (a1, b2), (a2, b1), (a2, b2)];
+                    let best = pairs
+                        .iter()
+                        .min_by(|x, y| distance_2d(x.0, x.1).total_cmp(&distance_2d(y.0, y.1)))
+                        .copied()
+                        .unwrap();
+                    out.wall_segments.push(best);
+                    out.thin_partition_segments.push(best);
+                }
+            }
+        }
+    }
+
+    // 2.6. Wall-to-wall single-line Glass / Thin Partitions & Exterior Parapets (`vách kính cường lực`, `NETTHAY`, `NCUA`, `LAYER5`, `CHITIET`)
+    // Exclude stair treads! Only add a single-line segment if BOTH endpoints connect cleanly within 180 mm
+    // to existing structural walls, columns, glazing, or other confirmed partition endpoints.
+    let mut anchor_pts: Vec<Point3D> = Vec::new();
+    for (a, b) in &out.wall_segments {
+        anchor_pts.push(*a);
+        anchor_pts.push(*b);
+    }
+    for c in &out.columns {
+        anchor_pts.push(c.center);
+        anchor_pts.push(c.bounds.min);
+        anchor_pts.push(c.bounds.max);
+    }
+    let point_near_wall = |p: Point3D, segs_wall: &[(Point3D, Point3D)], anchors: &[Point3D], tol: f64| -> bool {
+        if anchors.iter().any(|&q| distance_2d(p, q) <= tol) {
+            return true;
+        }
+        segs_wall.iter().any(|&(a, b)| point_to_segment_dist_2d(p, a, b) <= tol)
+    };
+    let mut candidate_thin: Vec<(Point3D, Point3D, String)> = Vec::new();
+    for s in &segs {
+        if s.from_cut_layer
+            || s.from_small_closed_box
+            || stair_tread_handles.contains(&s.handle.to_uppercase())
+        {
+            continue;
+        }
+        if is_visible_or_glazing_layer(&s.layer) && (550.0..=7500.0).contains(&s.len) {
+            candidate_thin.push((s.a, s.b, s.layer.clone()));
+        }
+    }
+    // Also check NETMANH sill/track lines directly bridging cut walls (e.g. WC01 sliding glass track `11146BD1`)
+    for ent in top_entities {
+        let u = upper_ascii(&ent.layer);
+        if (u.contains("NETMANH") || u.contains("NET MANH"))
+            && !stair_tread_handles.contains(&ent.handle.to_uppercase())
+        {
+            if let EntityGeometry::Line { start, end } = &ent.geometry {
+                let a = Point3D::new(start.x * to_mm, start.y * to_mm, start.z * to_mm);
+                let b = Point3D::new(end.x * to_mm, end.y * to_mm, end.z * to_mm);
+                let l = distance_2d(a, b);
+                if (900.0..=4500.0).contains(&l) {
+                    if let Some(sw) = scope_mm {
+                        if let Some(eb) = entity_bounds_mm(ent, to_mm) {
+                            if eb.intersects_2d(&sw) {
+                                candidate_thin.push((a, b, ent.layer.clone()));
+                            }
+                        }
+                    } else {
+                        candidate_thin.push((a, b, ent.layer.clone()));
+                    }
+                }
+            }
+        }
+    }
+    // Two-pass wall-to-wall propagation (so an L-shaped glass partition like `vách kính cường lực` around `sàn kính` closes cleanly!)
+    let mut added_thin = vec![false; candidate_thin.len()];
+    let mut current_wall_segs = out.wall_segments.clone();
+    for _pass in 0..2 {
+        let mut any_added = false;
+        for (idx_c, (a, b, layer)) in candidate_thin.iter().enumerate() {
+            if added_thin[idx_c] {
+                continue;
+            }
+            let u = upper_ascii(layer);
+            let is_netmanh = u.contains("NETMANH") || u.contains("NET MANH");
+            let tol = if is_netmanh { 95.0 } else { 180.0 };
+            let a_ok = point_near_wall(*a, &current_wall_segs, &anchor_pts, tol);
+            let b_ok = point_near_wall(*b, &current_wall_segs, &anchor_pts, tol);
+            // For NETMANH tracks, require an existing glazing/opening within 250 mm so decorative floor lines never become walls!
+            let track_ok = !is_netmanh
+                || out.openings.iter().any(|o| point_to_segment_dist_2d(o.center, *a, *b) <= 250.0);
+            if a_ok && b_ok && track_ok {
+                added_thin[idx_c] = true;
+                any_added = true;
+                out.wall_segments.push((*a, *b));
+                out.thin_partition_segments.push((*a, *b));
+                current_wall_segs.push((*a, *b));
+                anchor_pts.push(*a);
+                anchor_pts.push(*b);
+            }
+        }
+        if !any_added {
+            break;
         }
     }
 
@@ -2087,6 +2479,18 @@ fn extract_layer_independent_structure(
             let _ = find_flight(&mut v_treads, false);
         }
     }
+}
+
+pub fn point_to_segment_dist_2d(p: Point3D, a: Point3D, b: Point3D) -> f64 {
+    let dx = b.x - a.x;
+    let dy = b.y - a.y;
+    let l2 = dx * dx + dy * dy;
+    if l2 <= 1e-9 {
+        return distance_2d(p, a);
+    }
+    let t = (((p.x - a.x) * dx + (p.y - a.y) * dy) / l2).clamp(0.0, 1.0);
+    let proj = Point3D::xy(a.x + t * dx, a.y + t * dy);
+    distance_2d(p, proj)
 }
 
 pub fn point_to_box_dist_2d(p: Point3D, b: &BoundingBox3D) -> f64 {

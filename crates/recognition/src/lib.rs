@@ -86,13 +86,36 @@ pub fn recognize_plan(
     }
 
     for sp in &spaces {
-        if sp.boundary_kind == SpaceBoundaryKind::OpenPlanBaySubdivision {
+        if sp.space_category == SpaceCategory::MergedNeedsReview {
+            push_nc(
+                "merged_conflict",
+                "high",
+                Some(sp.space_id.clone()),
+                format!(
+                    "{}: phát hiện bằng chứng công năng xung đột ({}) — nghi ranh bị gộp (vùng gộp / cần kiểm tra), loại trừ khỏi khối lượng đã xác nhận.",
+                    sp.space_id,
+                    sp.conflict_evidences.join(" vs ")
+                ),
+                sp.source_handles.clone(),
+            );
+        } else if sp.boundary_kind == SpaceBoundaryKind::OpenPlanBaySubdivision {
             push_nc(
                 "open_boundary",
                 "medium",
                 Some(sp.space_id.clone()),
                 format!(
-                    "{} ({}): ranh phòng không gian mở được chia theo lưới trục cột kết cấu, không có tường ngăn thực.",
+                    "{} ({}): ranh phòng không gian mở được chia theo lưới trục cột kết cấu, không có tường ngăn thực (ước lượng, chưa đưa vào KL xác nhận).",
+                    sp.space_id, sp.proposed_function
+                ),
+                sp.source_handles.clone(),
+            );
+        } else if sp.boundary_kind == SpaceBoundaryKind::SemiOpenBoundary {
+            push_nc(
+                "semi_open_boundary",
+                "medium",
+                Some(sp.space_id.clone()),
+                format!(
+                    "{} ({}): không gian bán mở khép biên ngoài tại cạnh hở (ước lượng, chưa đưa vào KL xác nhận).",
                     sp.space_id, sp.proposed_function
                 ),
                 sp.source_handles.clone(),
@@ -598,5 +621,206 @@ mod tests {
         assert!(rep.openings[0].closure_line.is_some());
         assert_eq!(rep.fixtures.len(), 1);
         assert_eq!(rep.fixtures[0].category, FixtureCategory::Bed);
+    }
+
+    #[test]
+    fn conflicting_bed_and_toilet_returns_merged_needs_review_never_picks_winner() {
+        let room = make_poly(
+            "W1",
+            "NETCAT",
+            &[(0.0, 0.0), (5000.0, 0.0), (5000.0, 4000.0), (0.0, 4000.0)],
+            true,
+        );
+        let bed_blk = CadEntity {
+            handle: "BED1".into(),
+            persistent_id: None,
+            kts_object_id: None,
+            entity_type: EntityKind::BlockReference,
+            layer: "FURNITURE".into(),
+            color_index: None,
+            linetype: None,
+            lineweight: None,
+            space: DrawingSpace::ModelSpace,
+            is_from_xref: false,
+            is_on_locked_layer: false,
+            bounds: Some(project_schema::BoundingBox3D {
+                min: Point3D::xy(500.0, 500.0),
+                max: Point3D::xy(2500.0, 2200.0),
+            }),
+            geometry: EntityGeometry::BlockReference {
+                block_name: "GIUONG".into(),
+                insertion: Point3D::xy(1500.0, 1350.0),
+                scale: Point3D::new(1.0, 1.0, 1.0),
+                rotation_rad: 0.0,
+                attributes: BTreeMap::new(),
+            },
+            source_entity_handle: None,
+            parent_block_handle: None,
+            parent_block_name: None,
+            block_instance_path: vec![],
+            block_name_path: vec![],
+            block_depth: None,
+            metadata: BTreeMap::new(),
+        };
+        let toilet_blk = CadEntity {
+            handle: "WC1".into(),
+            persistent_id: None,
+            kts_object_id: None,
+            entity_type: EntityKind::BlockReference,
+            layer: "FURNITURE".into(),
+            color_index: None,
+            linetype: None,
+            lineweight: None,
+            space: DrawingSpace::ModelSpace,
+            is_from_xref: false,
+            is_on_locked_layer: false,
+            bounds: Some(project_schema::BoundingBox3D {
+                min: Point3D::xy(3800.0, 2800.0),
+                max: Point3D::xy(4480.0, 3360.0),
+            }),
+            geometry: EntityGeometry::BlockReference {
+                block_name: "TOILET".into(),
+                insertion: Point3D::xy(4140.0, 3080.0),
+                scale: Point3D::new(1.0, 1.0, 1.0),
+                rotation_rad: 0.0,
+                attributes: BTreeMap::new(),
+            },
+            source_entity_handle: None,
+            parent_block_handle: None,
+            parent_block_name: None,
+            block_instance_path: vec![],
+            block_name_path: vec![],
+            block_depth: None,
+            metadata: BTreeMap::new(),
+        };
+        let rep = recognize_plan(
+            &[room.clone(), bed_blk, toilet_blk],
+            &[room],
+            &RecognitionOptions {
+                blind_mode: true,
+                ..Default::default()
+            },
+            false,
+            vec![],
+        );
+        assert_eq!(rep.spaces.len(), 1);
+        assert_eq!(rep.spaces[0].space_category, SpaceCategory::MergedNeedsReview);
+        assert_eq!(rep.spaces[0].proposed_function_code, "vung_gop_can_kiem_tra");
+        assert!(rep.spaces[0].conflict_evidences.len() >= 2);
+        assert!(rep.needs_confirmation.iter().any(|n| n.category == "merged_conflict"));
+    }
+
+    #[test]
+    fn builtin_wardrobe_niche_is_moved_to_fixtures_never_counted_as_room() {
+        // Main bedroom (3000x3000) + narrow 550x1700 built-in wardrobe niche (0.94 m²)
+        let outer = make_poly(
+            "W1",
+            "NETCAT",
+            &[(0.0, 0.0), (3650.0, 0.0), (3650.0, 3000.0), (0.0, 3000.0)],
+            true,
+        );
+        let div_v = make_poly("W2", "NETCAT", &[(3100.0, 0.0), (3100.0, 3000.0)], false);
+        let div_h = make_poly("W3", "NETCAT", &[(3100.0, 1700.0), (3650.0, 1700.0)], false);
+        let top = vec![outer.clone(), div_v.clone(), div_h.clone()];
+        let rep = recognize_plan(&top, &top, &RecognitionOptions::default(), false, vec![]);
+        // Only the 3000x3000 main room should remain in spaces; the 550x1700 wardrobe niche is moved to fixtures!
+        assert_eq!(rep.spaces.len(), 1, "wardrobe niche must not inflate room count: {:?}", rep.spaces);
+        assert!(rep.spaces[0].area_m2 > 8.0);
+        assert!(
+            rep.fixtures
+                .iter()
+                .any(|f| f.category == FixtureCategory::WardrobeOrCabinet && f.detection_basis == "built_in_niche_filtered_from_spaces"),
+            "wardrobe niche should be recorded as built-in fixture"
+        );
+    }
+
+    #[test]
+    fn swing_door_adjacent_to_side_wall_seals_wc_threshold_separating_room_and_wc() {
+        // Exact reproduction of MR.TUAN Q.2 Lầu 1 WC03 adjoining bedroom:
+        // Outer shell: X=[0..4800], Y=[0..4000]
+        // WC alcove at top-right: X=[3200..4800], Y=[1300..4000]
+        // Vertical left WC wall at X=3200, Y=[1300..4000]
+        // Bottom WC wall along Y=1300 with 780mm door gap X=[3300..4080]:
+        //   segment 1: X=[3200..3300], Y=1300; segment 2: X=[4080..4800], Y=1300
+        // Swing door sits at X=[3300..4080], Y=[1300..2100] (left edge X=3300 is only 100mm from wall X=3200!)
+        let outer = make_poly("W0", "NETCAT", &[(0.0, 0.0), (4800.0, 0.0), (4800.0, 4000.0), (0.0, 4000.0)], true);
+        let wc_v = make_poly("W1", "NETCAT", &[(3200.0, 1300.0), (3200.0, 4000.0)], false);
+        let wc_h1 = make_poly("W2", "NETCAT", &[(3200.0, 1300.0), (3300.0, 1300.0)], false);
+        let wc_h2 = make_poly("W3", "NETCAT", &[(4080.0, 1300.0), (4800.0, 1300.0)], false);
+        let door = CadEntity {
+            handle: "D_WC".into(),
+            persistent_id: None,
+            kts_object_id: None,
+            entity_type: EntityKind::BlockReference,
+            layer: "NCUA".into(),
+            color_index: None,
+            linetype: None,
+            lineweight: None,
+            space: DrawingSpace::ModelSpace,
+            is_from_xref: false,
+            is_on_locked_layer: false,
+            bounds: Some(project_schema::BoundingBox3D {
+                min: Point3D::xy(3300.0, 1300.0),
+                max: Point3D::xy(4080.0, 2100.0),
+            }),
+            geometry: EntityGeometry::BlockReference {
+                block_name: "sdd".into(),
+                insertion: Point3D::xy(3300.0, 1300.0),
+                scale: Point3D::new(1.0, 1.0, 1.0),
+                rotation_rad: 0.0,
+                attributes: BTreeMap::new(),
+            },
+            source_entity_handle: None,
+            parent_block_handle: None,
+            parent_block_name: None,
+            block_instance_path: vec![],
+            block_name_path: vec![],
+            block_depth: None,
+            metadata: BTreeMap::new(),
+        };
+        let door_arc = CadEntity {
+            handle: "D_WC:A1".into(),
+            persistent_id: None,
+            kts_object_id: None,
+            entity_type: EntityKind::Arc,
+            layer: "NCUA".into(),
+            color_index: None,
+            linetype: None,
+            lineweight: None,
+            space: DrawingSpace::ModelSpace,
+            is_from_xref: false,
+            is_on_locked_layer: false,
+            bounds: Some(project_schema::BoundingBox3D {
+                min: Point3D::xy(3300.0, 1300.0),
+                max: Point3D::xy(4080.0, 2080.0),
+            }),
+            geometry: EntityGeometry::Arc {
+                center: Point3D::xy(3300.0, 1300.0),
+                radius: 780.0,
+                start_angle_rad: 0.0,
+                end_angle_rad: std::f64::consts::FRAC_PI_2,
+                normal: Point3D::new(0.0, 0.0, 1.0),
+            },
+            source_entity_handle: Some("A1".into()),
+            parent_block_handle: Some("D_WC".into()),
+            parent_block_name: Some("sdd".into()),
+            block_instance_path: vec!["D_WC".into()],
+            block_name_path: vec!["sdd".into()],
+            block_depth: Some(1),
+            metadata: BTreeMap::new(),
+        };
+        let top = vec![outer.clone(), wc_v.clone(), wc_h1.clone(), wc_h2.clone(), door];
+        let exp = vec![outer, wc_v, wc_h1, wc_h2, door_arc];
+        let rep = recognize_plan(&top, &exp, &RecognitionOptions::default(), false, vec![]);
+        assert_eq!(
+            rep.spaces.len(),
+            2,
+            "WC swing door must seal horizontal doorway Y=1300 and split Bedroom vs WC into 2 spaces: {:?}",
+            rep.spaces.iter().map(|s| (s.space_id.clone(), s.area_m2)).collect::<Vec<_>>()
+        );
+        let mut areas: Vec<f64> = rep.spaces.iter().map(|s| s.area_m2).collect();
+        areas.sort_by(|a, b| a.total_cmp(b));
+        assert!((areas[0] - 4.32).abs() < 0.45, "WC area should be ~4.32 m², got {}", areas[0]);
+        assert!((areas[1] - 14.88).abs() < 0.65, "Bedroom area should be ~14.88 m², got {}", areas[1]);
     }
 }

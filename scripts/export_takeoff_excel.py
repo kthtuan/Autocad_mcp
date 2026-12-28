@@ -248,11 +248,31 @@ def write_xlsx(path: str, sheets: list):
 
 def boundary_kind_vi(bk: str) -> str:
     return {
-        "wall_enclosed": "Ranh kín (tường + cửa)",
-        "enclosed_walls_and_doors": "Ranh kín (tường + cửa)",
+        "wall_enclosed": "Ranh kín (tường / vách kính / cửa)",
+        "enclosed_walls_and_doors": "Ranh kín (tường / vách kính / cửa)",
         "open_plan_bay_subdivision": "Không gian mở (chia lưới trục cột - giả định)",
+        "semi_open_boundary": "Không gian bán mở (khép dây cung biên ngoài - giả định)",
         "exterior_yard_boundary": "Ranh sân / ngoài trời",
     }.get(bk, bk)
+
+
+def space_category_vi(sc: str) -> str:
+    return {
+        "room": "Phòng",
+        "functional_zone": "Vùng chức năng",
+        "balcony_terrace": "Ban công / Sân",
+        "stair_void": "Ô thang",
+        "built_in_fixture": "Vật dụng / Tủ",
+        "merged_needs_review": "Vùng gộp / cần kiểm tra",
+    }.get(sc, "Phòng")
+
+
+def measurement_kind_vi(mk: str) -> str:
+    return {
+        "direct_measurement": "Đo trực tiếp",
+        "grid_estimate": "Ước lượng (lưới 25mm)",
+        "open_boundary_estimate": "Ước lượng (ranh mở)",
+    }.get(mk, "Ước lượng (lưới 25mm)")
 
 
 def opening_kind_vi(ok: str) -> str:
@@ -318,16 +338,18 @@ def build_takeoff_sheets(payload: dict, meta: dict):
     space_name_map = {sp["space_id"]: f'{sp["space_id"]} ({sp["proposed_function"]})' for sp in spaces}
 
     # -------------------------------------------------------------------------
-    # Sheet 1: Phong (Explicit confirmation gating — separate confirmed vs unconfirmed vs assumed!)
+    # Sheet 1: Phong (Separates SpaceCategory + MeasurementKind [Đo trực tiếp vs Ước lượng];
+    # NEVER includes estimated values or merged-conflict regions in confirmed quantities;
+    # Zone Area is explicitly separated from Floor Finish Area!)
     # -------------------------------------------------------------------------
     phong_headers = [
-        "Tầng", "Phương án", "Mã phòng", "Tên hiện có (DWG)", "Công năng đề xuất",
-        "Loại ranh & cách đo", "Diện tích đo (m²)", "Chu vi đo (m)",
-        "Tin cậy mô hình", "Trạng thái xác nhận", "DT đủ điều kiện (m²)",
-        "Bằng chứng nhận diện", "Điểm chưa rõ", "Handles nguồn", "File DWG nguồn"
+        "Tầng", "Phương án", "Mã vùng", "Tên hiện có (DWG)", "Công năng đề xuất",
+        "Phân loại không gian", "Tính chất đại lượng", "DT phân khu (m²)", "Chu vi (m)",
+        "Tin cậy mô hình", "Trạng thái xác nhận", "DT phân khu đã xác nhận (m²)",
+        "Loại ranh & quy tắc đo", "Bằng chứng / Xung đột", "Điểm chưa rõ", "Handles nguồn", "File DWG nguồn"
     ]
     phong_rows = [
-        [Cell.text(f"BẢNG THỐNG KÊ PHÒNG / KHÔNG GIAN — {floor_label} ({option_label}) {'[LƯỢT B - KHÔNG TÊN PHÒNG]' if blind_active else '[LƯỢT A - ĐẦY ĐỦ]'}", 2)]
+        [Cell.text(f"BẢNG PHÂN KHU KHÔNG GIAN (PHÒNG / VÙNG CHỨC NĂNG / BAN CÔNG / Ô THANG) — {floor_label} ({option_label}) {'[LƯỢT B - KHÔNG TÊN PHÒNG]' if blind_active else '[LƯỢT A - ĐẦY ĐỦ]'}", 2)]
         + [Cell.blank(2) for _ in range(len(phong_headers) - 1)],
         [Cell.text(h, 1) for h in phong_headers],
     ]
@@ -335,16 +357,27 @@ def build_takeoff_sheets(payload: dict, meta: dict):
     phong_data_start = 3
     total_area_sum = 0.0
     total_perim_sum = 0.0
+    est_room_sum = 0.0
+    est_other_sum = 0.0
+    merged_sum = 0.0
 
     for idx_sp, sp in enumerate(spaces):
         r_no = phong_data_start + idx_sp
         bk = sp.get("boundary_kind", "")
+        sc = sp.get("space_category", "room")
+        mk = sp.get("measurement_kind", "open_boundary_estimate" if bk in ("open_plan_bay_subdivision", "semi_open_boundary") else "grid_estimate")
         code = sp.get("proposed_function_code", "")
-        # Never pre-mark auto-detected boundaries as confirmed! Architect changes to "Đã xác nhận" to unlock eligible area.
-        if code == "chua_xac_dinh":
+        sc_vi = space_category_vi(sc)
+        mk_vi = measurement_kind_vi(mk)
+
+        # Strict confirmation status (auto-recognized areas are NEVER pre-confirmed!)
+        if sc == "merged_needs_review" or code == "vung_gop_can_kiem_tra":
+            status = "Vùng gộp / cần kiểm tra"
+            st_style = 8
+        elif code == "chua_xac_dinh":
             status = "Chưa xác định"
             st_style = 8
-        elif bk == "open_plan_bay_subdivision":
+        elif bk in ("open_plan_bay_subdivision", "semi_open_boundary"):
             status = "Ranh mở giả định"
             st_style = 8
         else:
@@ -356,8 +389,21 @@ def build_takeoff_sheets(payload: dict, meta: dict):
         conf = round(float(sp.get("confidence", 0.0)), 2)
         total_area_sum += area
         total_perim_sum += perim
+        if sc_vi == "Vùng gộp / cần kiểm tra":
+            merged_sum += area
+        elif sc_vi == "Phòng":
+            est_room_sum += area
+        else:
+            est_other_sum += area
 
-        elig_formula = f'IF(AND(J{r_no}="Đã xác nhận",ISNUMBER(G{r_no})),G{r_no},"")'
+        # STRICT GATE: ONLY confirmed (`K="Đã xác nhận"`) AND direct measurement (`G="Đo trực tiếp"`)
+        # AND non-conflict (`F<>"Vùng gộp / cần kiểm tra"`) may enter confirmed zone area (`L`)!
+        elig_formula = f'IF(AND(K{r_no}="Đã xác nhận",G{r_no}="Đo trực tiếp",F{r_no}<>"Vùng gộp / cần kiểm tra",ISNUMBER(H{r_no})),H{r_no},"")'
+
+        ev_list = list(sp.get("evidence") or [])
+        conflicts = sp.get("conflict_evidences") or []
+        if conflicts:
+            ev_list.insert(0, "XUNG ĐỘT: " + " vs ".join(conflicts))
 
         row_cells = [
             Cell.text(floor_label, 0),
@@ -365,13 +411,15 @@ def build_takeoff_sheets(payload: dict, meta: dict):
             Cell.text(sp.get("space_id", ""), 0),
             Cell.text(sp.get("existing_name") or "", 0),
             Cell.text(sp.get("proposed_function", ""), 0),
-            Cell.text(boundary_kind_vi(bk), 0),
+            Cell.text(sc_vi, 8 if sc_vi == "Vùng gộp / cần kiểm tra" else 0),
+            Cell.text(mk_vi, 9 if mk_vi == "Đo trực tiếp" else 8),
             Cell.num(area, 3),
             Cell.num(perim, 3),
             Cell.num(conf, 3),
             Cell.text(status, st_style),
             Cell.formula_text(elig_formula, "", 10),
-            Cell.text("; ".join(sp.get("evidence") or []), 0),
+            Cell.text(boundary_kind_vi(bk), 0),
+            Cell.text("; ".join(ev_list), 0),
             Cell.text("; ".join(sp.get("uncertainties") or []), 0),
             Cell.text(", ".join(sp.get("source_handles") or []), 0),
             Cell.text(dwg_name, 0),
@@ -379,53 +427,70 @@ def build_takeoff_sheets(payload: dict, meta: dict):
         phong_rows.append(row_cells)
         phong_csv.append([
             floor_label, option_label, sp.get("space_id", ""), sp.get("existing_name") or "",
-            sp.get("proposed_function", ""), boundary_kind_vi(bk), f"{area:.2f}", f"{perim:.2f}",
-            f"{conf:.2f}", status, "", "; ".join(sp.get("evidence") or []),
+            sp.get("proposed_function", ""), sc_vi, mk_vi, f"{area:.2f}", f"{perim:.2f}",
+            f"{conf:.2f}", status, "", boundary_kind_vi(bk), "; ".join(ev_list),
             "; ".join(sp.get("uncertainties") or []), ", ".join(sp.get("source_handles") or []), dwg_name
         ])
 
     phong_data_end = max(phong_data_start, phong_data_start + len(spaces) - 1)
     if spaces:
         phong_rows.append([
-            Cell.text("TỔNG DIỆN TÍCH ĐỦ ĐIỀU KIỆN (ĐÃ XÁC NHẬN) — m²", 9), Cell.blank(9), Cell.blank(9), Cell.blank(9),
-            Cell.blank(9), Cell.text("Chỉ tính dòng có Trạng thái = 'Đã xác nhận'", 9),
-            Cell.blank(9), Cell.blank(9), Cell.blank(9), Cell.text("m²", 9),
-            Cell.formula_num(f"SUM(K{phong_data_start}:K{phong_data_end})", 0.0, 6),
+            Cell.text("TỔNG DT PHÂN KHU ĐỦ ĐIỀU KIỆN ĐÃ XÁC NHẬN (CHỈ ĐO TRỰC TIẾP, KHÔNG GỒM ƯỚC LƯỢNG) — m²", 9),
             Cell.blank(9), Cell.blank(9), Cell.blank(9), Cell.blank(9),
+            Cell.text("Đủ điều kiện", 9), Cell.text("Đo trực tiếp", 9),
+            Cell.blank(9), Cell.blank(9), Cell.blank(9), Cell.text("m²", 9),
+            Cell.formula_num(f"SUM(L{phong_data_start}:L{phong_data_end})", 0.0, 6),
+            Cell.text("Yêu cầu K='Đã xác nhận' & G='Đo trực tiếp'", 9), Cell.blank(9), Cell.blank(9), Cell.blank(9), Cell.blank(9),
         ])
         phong_rows.append([
-            Cell.text("TỔNG DIỆN TÍCH CHỜ XÁC NHẬN (RANH KÍN CHƯA DUYỆT) — m²", 8), Cell.blank(8), Cell.blank(8), Cell.blank(8),
-            Cell.blank(8), Cell.text("Tách riêng khỏi tổng đủ điều kiện", 8),
-            Cell.formula_num(f'SUMIF(J{phong_data_start}:J{phong_data_end},"Chờ xác nhận",G{phong_data_start}:G{phong_data_end})', round(sum(float(s.get("area_m2",0)) for s in spaces if s.get("boundary_kind")!="open_plan_bay_subdivision" and s.get("proposed_function_code")!="chua_xac_dinh"), 2), 6),
-            Cell.blank(8), Cell.blank(8), Cell.text("m²", 8), Cell.blank(8),
+            Cell.text("TỔNG DT PHÂN KHU ƯỚC LƯỢNG THAM KHẢO — PHÒNG (CHƯA ĐƯA VÀO KL ĐÃ XÁC NHẬN) — m²", 8),
             Cell.blank(8), Cell.blank(8), Cell.blank(8), Cell.blank(8),
-        ])
-        phong_rows.append([
-            Cell.text("TỔNG DIỆN TÍCH RANH MỞ GIẢ ĐỊNH / CHƯA XÁC ĐỊNH — m²", 8), Cell.blank(8), Cell.blank(8), Cell.blank(8),
-            Cell.blank(8), Cell.text("Tách riêng hoàn toàn khỏi khối lượng đủ điều kiện", 8),
-            Cell.formula_num(f'SUMIF(J{phong_data_start}:J{phong_data_end},"Ranh mở giả định",G{phong_data_start}:G{phong_data_end})+SUMIF(J{phong_data_start}:J{phong_data_end},"Chưa xác định",G{phong_data_start}:G{phong_data_end})', round(sum(float(s.get("area_m2",0)) for s in spaces if s.get("boundary_kind")=="open_plan_bay_subdivision" or s.get("proposed_function_code")=="chua_xac_dinh"), 2), 6),
+            Cell.text("Phòng", 8), Cell.text("Ước lượng*", 8),
+            Cell.formula_num(f'SUMIFS(H{phong_data_start}:H{phong_data_end},F{phong_data_start}:F{phong_data_end},"Phòng",G{phong_data_start}:G{phong_data_end},"Ước lượng*")', round(est_room_sum, 2), 6),
             Cell.blank(8), Cell.blank(8), Cell.text("m²", 8), Cell.blank(8),
-            Cell.blank(8), Cell.blank(8), Cell.blank(8), Cell.blank(8),
+            Cell.text("Tách riêng giá trị ước lượng lưới 2D/ranh mở; không tính tủ áo", 8), Cell.blank(8), Cell.blank(8), Cell.blank(8), Cell.blank(8),
         ])
         phong_rows.append([
-            Cell.text("TỔNG THAM KHẢO TOÀN BỘ VÙNG ĐO ĐƯỢC (KHÔNG DÙNG LÀM KL NGHIỆM THU)", 5), Cell.blank(5), Cell.blank(5), Cell.blank(5),
-            Cell.blank(5), Cell.text("Đơn vị tách riêng: DT (m²) | Chu vi (m)", 5),
-            Cell.formula_num(f"SUM(G{phong_data_start}:G{phong_data_end})", round(total_area_sum, 2), 6),
-            Cell.formula_num(f"SUM(H{phong_data_start}:H{phong_data_end})", round(total_perim_sum, 2), 6),
-            Cell.blank(5), Cell.blank(5), Cell.blank(5), Cell.blank(5), Cell.blank(5), Cell.blank(5), Cell.blank(5),
+            Cell.text("TỔNG DT PHÂN KHU ƯỚC LƯỢNG — VÙNG CHỨC NĂNG / BAN CÔNG / Ô THANG — m²", 8),
+            Cell.blank(8), Cell.blank(8), Cell.blank(8), Cell.blank(8),
+            Cell.text("Vùng CN / BC / Thang", 8), Cell.text("Ước lượng*", 8),
+            Cell.formula_num(
+                f'SUMIFS(H{phong_data_start}:H{phong_data_end},F{phong_data_start}:F{phong_data_end},"Vùng chức năng")'
+                f'+SUMIFS(H{phong_data_start}:H{phong_data_end},F{phong_data_start}:F{phong_data_end},"Ban công / Sân")'
+                f'+SUMIFS(H{phong_data_start}:H{phong_data_end},F{phong_data_start}:F{phong_data_end},"Ô thang")',
+                round(est_other_sum, 2), 6
+            ),
+            Cell.blank(8), Cell.blank(8), Cell.text("m²", 8), Cell.blank(8),
+            Cell.text("Tách riêng khỏi số lượng & diện tích Phòng", 8), Cell.blank(8), Cell.blank(8), Cell.blank(8), Cell.blank(8),
+        ])
+        phong_rows.append([
+            Cell.text("TỔNG DT VÙNG GỘP / CẦN KIỂM TRA (XUNG ĐỘT CÔNG NĂNG — LOẠI TRỪ) — m²", 8),
+            Cell.blank(8), Cell.blank(8), Cell.blank(8), Cell.blank(8),
+            Cell.text("Vùng gộp / cần kiểm tra", 8), Cell.text("Loại trừ", 8),
+            Cell.formula_num(f'SUMIF(F{phong_data_start}:F{phong_data_end},"Vùng gộp / cần kiểm tra",H{phong_data_start}:H{phong_data_end})', round(merged_sum, 2), 6),
+            Cell.blank(8), Cell.blank(8), Cell.text("m²", 8), Cell.blank(8),
+            Cell.text("Cần tách lại ranh trước khi nghiệm thu", 8), Cell.blank(8), Cell.blank(8), Cell.blank(8), Cell.blank(8),
+        ])
+        phong_rows.append([
+            Cell.text("TỔNG THAM KHẢO TOÀN BỘ PHÂN KHU (KHÔNG DÙNG LÀM KL NGHIỆM THU HOẶC DT HOÀN THIỆN)", 5),
+            Cell.blank(5), Cell.blank(5), Cell.blank(5), Cell.blank(5),
+            Cell.text("Tách đơn vị: m² | m", 5), Cell.blank(5),
+            Cell.formula_num(f"SUM(H{phong_data_start}:H{phong_data_end})", round(total_area_sum, 2), 6),
+            Cell.formula_num(f"SUM(I{phong_data_start}:I{phong_data_end})", round(total_perim_sum, 2), 6),
+            Cell.blank(5), Cell.blank(5), Cell.blank(5), Cell.blank(5), Cell.blank(5), Cell.blank(5), Cell.blank(5), Cell.blank(5),
         ])
 
     # -------------------------------------------------------------------------
-    # Sheet 2: Cua (Strict height blanking + eligible opening area formula gated by confirmation!)
+    # Sheet 2: Cua (Direct OBB vector measurement + strict height blanking + confirmation gate!)
     # -------------------------------------------------------------------------
     cua_headers = [
-        "Tầng", "Phương án", "Mã cửa", "Loại cửa", "Số lượng (bộ)",
+        "Tầng", "Phương án", "Mã cửa", "Loại cửa", "Tính chất đại lượng", "Số lượng (bộ)",
         "Rộng hình học thực (mm)", "Cao cửa (mm - trống 2D)", "Bề dày / Khung (mm)",
         "Block / Attributes nguồn", "Phòng liên quan", "Tin cậy mô hình",
         "Trạng thái xác nhận", "DT ô cửa đủ điều kiện (m²)", "Handle nguồn", "Đường dẫn Block/Xref", "File DWG nguồn"
     ]
     cua_rows = [
-        [Cell.text(f"BẢNG THỐNG KÊ CỬA ĐI & CỬA SỔ — {floor_label} ({option_label}) — KÍCH THƯỚC THEO HÌNH HỌC THỰC (OBB)", 2)]
+        [Cell.text(f"BẢNG THỐNG KÊ CỬA ĐI & CỬA SỔ — {floor_label} ({option_label}) — ĐO TRỰC TIẾP THEO OBB HÌNH HỌC", 2)]
         + [Cell.blank(2) for _ in range(len(cua_headers) - 1)],
         [Cell.text(h, 1) for h in cua_headers],
     ]
@@ -440,18 +505,20 @@ def build_takeoff_sheets(payload: dict, meta: dict):
         if attr_str:
             blk_src = f"{blk_src} [{attr_str}]"
         linked = ", ".join(space_name_map.get(sid, sid) for sid in (op.get("adjacent_space_ids") or []))
+        mk_vi = measurement_kind_vi(op.get("measurement_kind", "direct_measurement"))
         w_mm = round(float(op.get("width_mm", 0.0)), 1)
         h_mm = op.get("height_mm")
         d_mm = round(float(op.get("depth_mm", 0.0)), 1)
         conf = round(float(op.get("confidence", 0.0)), 2)
         status = "Chờ xác nhận (thiếu chiều cao 2D)" if h_mm is None else "Chờ xác nhận"
-        area_formula = f'IF(AND(L{r_no}="Đã xác nhận",ISNUMBER(E{r_no}),ISNUMBER(F{r_no}),ISNUMBER(G{r_no})),E{r_no}*F{r_no}*G{r_no}/1000000,"")'
+        area_formula = f'IF(AND(M{r_no}="Đã xác nhận",E{r_no}="Đo trực tiếp",ISNUMBER(F{r_no}),ISNUMBER(G{r_no}),ISNUMBER(H{r_no})),F{r_no}*G{r_no}*H{r_no}/1000000,"")'
 
         cua_rows.append([
             Cell.text(floor_label, 0),
             Cell.text(option_label, 0),
             Cell.text(op.get("opening_id", ""), 0),
             Cell.text(opening_kind_vi(op.get("opening_kind") or op.get("kind", "")), 0),
+            Cell.text(mk_vi, 9 if mk_vi == "Đo trực tiếp" else 8),
             Cell.integer(1, 4),
             Cell.num(w_mm, 3),
             Cell.num(h_mm, 3) if h_mm is not None else Cell.blank(10),
@@ -467,17 +534,18 @@ def build_takeoff_sheets(payload: dict, meta: dict):
         ])
         cua_csv.append([
             floor_label, option_label, op.get("opening_id", ""), opening_kind_vi(op.get("opening_kind") or op.get("kind", "")),
-            "1", f"{w_mm:.1f}", "" if h_mm is None else f"{h_mm:.1f}", f"{d_mm:.1f}",
+            mk_vi, "1", f"{w_mm:.1f}", "" if h_mm is None else f"{h_mm:.1f}", f"{d_mm:.1f}",
             blk_src, linked, f"{conf:.2f}", status, "", prov.get("handle", ""), format_path(prov), dwg_name
         ])
     cua_end = max(cua_start, cua_start + len(openings) - 1)
     if openings:
         cua_rows.append([
             Cell.text("TỔNG SỐ LƯỢNG CỬA PHÁT HIỆN (bộ) & DT Ô CỬA ĐỦ ĐIỀU KIỆN (m²)", 5), Cell.blank(5), Cell.blank(5), Cell.blank(5),
-            Cell.formula_num(f"SUM(E{cua_start}:E{cua_end})", len(openings), 7),
+            Cell.text("Đo trực tiếp", 5),
+            Cell.formula_num(f"SUM(F{cua_start}:F{cua_end})", len(openings), 7),
             Cell.blank(5), Cell.blank(5), Cell.blank(5), Cell.blank(5), Cell.blank(5),
             Cell.blank(5), Cell.text("Tách riêng bộ / m²", 5),
-            Cell.formula_num(f"SUM(M{cua_start}:M{cua_end})", 0.0, 6),
+            Cell.formula_num(f"SUM(N{cua_start}:N{cua_end})", 0.0, 6),
             Cell.blank(5), Cell.blank(5), Cell.blank(5),
         ])
 
@@ -548,20 +616,22 @@ def build_takeoff_sheets(payload: dict, meta: dict):
     # -------------------------------------------------------------------------
     # Sheet 4: Tuong_HoanThien
     # STRICT RULES:
-    #  1) Separate totals by category AND unit (NEVER sum m, m², m³ together!).
-    #  2) Keep unknown 2D parameters BLANK (H=height, I=opening deduction, J=finish material).
-    #  3) DO NOT default missing opening deduction I to 0! Wall volume stays BLANK unless I is explicitly numeric (e.g. 0 or actual opening m²).
-    #  4) ONLY include confirmed boundaries & dimensions (col N = "Đã xác nhận") in eligible quantities (col M)!
+    #  1) Separate Zone Reference Area (col H) COMPLETELY from Actual Measured Finish Area (col I, BLANK by default)!
+    #  2) Explicitly record MeasurementKind (col E: "Đo trực tiếp" vs "Ước lượng (...)"); NEVER allow estimated rows into confirmed quantities (col O)!
+    #  3) Separate totals by category AND unit via SUMIFS (NEVER mix m, m², m³!).
+    #  4) Keep unknown 2D parameters BLANK (I=finish area, J=height, K=opening deduction, L=finish material).
+    #  5) DO NOT default missing opening deduction K to 0! Wall volume stays BLANK unless K is explicitly numeric!
     # -------------------------------------------------------------------------
     th_headers = [
-        "Tầng", "Phương án", "Mã cấu kiện", "Hạng mục",
-        "Chiều dài đo (m)", "Bề dày / Rộng (m)", "DT mặt bằng đo (m²)",
+        "Tầng", "Phương án", "Mã cấu kiện", "Hạng mục", "Tính chất đại lượng",
+        "Chiều dài / Chu vi (m)", "Bề dày / Rộng (m)", "DT mặt bằng / Phân khu tham khảo (m²)",
+        "DT hoàn thiện thực đo (m² - tách khỏi DT phân khu)",
         "Chiều cao (m - nhập bổ sung)", "DT trừ ô mở (m² - bắt buộc nhập)", "Vật liệu hoàn thiện (nhập bổ sung)",
-        "Quy tắc / Công thức", "Đơn vị KL", "Khối lượng đủ điều kiện",
+        "Quy tắc / Công thức", "Đơn vị KL", "Khối lượng đủ điều kiện đã xác nhận",
         "Trạng thái ranh & kích thước", "Handle nguồn", "File DWG nguồn"
     ]
     th_rows = [
-        [Cell.text(f"BẢNG BÓC TÁCH TƯỜNG, CỘT & HOÀN THIỆN — {floor_label} ({option_label}) — CHỈ TÍNH KHI ĐÃ XÁC NHẬN & ĐỦ THÔNG SỐ", 2)]
+        [Cell.text(f"BẢNG BÓC TÁCH TƯỜNG, CỘT & HOÀN THIỆN — {floor_label} ({option_label}) — TÁCH DT PHÂN KHU KHỎI DT HOÀN THIỆN & CHỈ TÍNH ĐẠI LƯỢNG ĐO TRỰC TIẾP ĐÃ XÁC NHẬN", 2)]
         + [Cell.blank(2) for _ in range(len(th_headers) - 1)],
         [Cell.text(h, 1) for h in th_headers],
     ]
@@ -572,27 +642,30 @@ def build_takeoff_sheets(payload: dict, meta: dict):
     wall_fp_sum = 0.0
     col_fp_sum = 0.0
 
-    # Walls — DO NOT default missing opening deduction I to 0! Require N="Đã xác nhận", G, H, AND I all numeric!
+    # Walls — Direct vector 2D measurement; DO NOT default missing opening deduction K to 0!
     for w in walls:
         prov = w.get("provenance") or {}
+        mk_vi = measurement_kind_vi(w.get("measurement_kind", "direct_measurement"))
         len_m = round(float(w.get("length_mm", 0.0)) / 1000.0, 3)
         thk_m = round(float(w.get("thickness_mm", 0.0)) / 1000.0, 3)
         fp_m2 = round(float(w.get("footprint_area_m2", 0.0)), 3)
         wall_len_sum += len_m
         wall_fp_sum += fp_m2
-        vol_formula = f'IF(AND(N{cur_r}="Đã xác nhận",ISNUMBER(G{cur_r}),ISNUMBER(F{cur_r}),ISNUMBER(H{cur_r}),ISNUMBER(I{cur_r})),MAX(0,G{cur_r}*H{cur_r}-I{cur_r}*F{cur_r}),"")'
+        vol_formula = f'IF(AND(P{cur_r}="Đã xác nhận",E{cur_r}="Đo trực tiếp",ISNUMBER(H{cur_r}),ISNUMBER(G{cur_r}),ISNUMBER(J{cur_r}),ISNUMBER(K{cur_r})),MAX(0,H{cur_r}*J{cur_r}-K{cur_r}*G{cur_r}),"")'
         th_rows.append([
             Cell.text(floor_label, 0),
             Cell.text(option_label, 0),
             Cell.text(w.get("wall_id", ""), 0),
             Cell.text("Tường cắt 2D", 0),
+            Cell.text(mk_vi, 9 if mk_vi == "Đo trực tiếp" else 8),
             Cell.num(len_m, 3),
             Cell.num(thk_m, 3),
             Cell.num(fp_m2, 3),
+            Cell.blank(0),
             Cell.blank(10),
             Cell.blank(10),
             Cell.blank(10),
-            Cell.text("V = DT_mb*H - DT_trừ_cửa*Dày (Bắt buộc N='Đã xác nhận' & nhập cả H, I)", 0),
+            Cell.text("V = H*J - K*G (Bắt buộc P='Đã xác nhận', E='Đo trực tiếp' & nhập đủ J, K)", 0),
             Cell.text("m³", 0),
             Cell.formula_text(vol_formula, "", 10),
             Cell.text("Chờ xác nhận", 8),
@@ -600,33 +673,36 @@ def build_takeoff_sheets(payload: dict, meta: dict):
             Cell.text(dwg_name, 0),
         ])
         th_csv.append([
-            floor_label, option_label, w.get("wall_id", ""), "Tường cắt 2D",
-            f"{len_m:.3f}", f"{thk_m:.3f}", f"{fp_m2:.3f}", "", "", "",
-            "V = DT_mb*H - DT_trừ_cửa*Dày (Bắt buộc N='Đã xác nhận' & nhập cả H, I)", "m³", "",
+            floor_label, option_label, w.get("wall_id", ""), "Tường cắt 2D", mk_vi,
+            f"{len_m:.3f}", f"{thk_m:.3f}", f"{fp_m2:.3f}", "", "", "", "",
+            "V = H*J - K*G (Bắt buộc P='Đã xác nhận', E='Đo trực tiếp' & nhập đủ J, K)", "m³", "",
             "Chờ xác nhận", prov.get("handle", ""), dwg_name
         ])
         cur_r += 1
 
-    # Structural columns — require N="Đã xác nhận" AND H numeric
+    # Structural columns — Direct vector 2D section; require P="Đã xác nhận", E="Đo trực tiếp" AND numeric J
     for col in columns:
         prov = col.get("provenance") or {}
+        mk_vi = measurement_kind_vi(col.get("measurement_kind", "direct_measurement"))
         w_m = round(float(col.get("width_mm", 0.0)) / 1000.0, 3)
         d_m = round(float(col.get("depth_mm", 0.0)) / 1000.0, 3)
         a_m2 = round(float(col.get("area_m2", 0.0)), 4)
         col_fp_sum += a_m2
-        vol_formula = f'IF(AND(N{cur_r}="Đã xác nhận",ISNUMBER(G{cur_r}),ISNUMBER(H{cur_r})),G{cur_r}*H{cur_r},"")'
+        vol_formula = f'IF(AND(P{cur_r}="Đã xác nhận",E{cur_r}="Đo trực tiếp",ISNUMBER(H{cur_r}),ISNUMBER(J{cur_r})),H{cur_r}*J{cur_r},"")'
         th_rows.append([
             Cell.text(floor_label, 0),
             Cell.text(option_label, 0),
             Cell.text(col.get("column_id", ""), 0),
             Cell.text("Cột kết cấu", 0),
+            Cell.text(mk_vi, 9 if mk_vi == "Đo trực tiếp" else 8),
             Cell.num(w_m, 3),
             Cell.num(d_m, 3),
             Cell.num(a_m2, 3),
+            Cell.blank(0),
             Cell.blank(10),
             Cell.blank(0),
             Cell.blank(10),
-            Cell.text("V_bêtông = Tiết_diện*Chiều_cao (Bắt buộc N='Đã xác nhận' & nhập H)", 0),
+            Cell.text("V_bêtông = H*J (Bắt buộc P='Đã xác nhận', E='Đo trực tiếp' & nhập J)", 0),
             Cell.text("m³", 0),
             Cell.formula_text(vol_formula, "", 10),
             Cell.text("Chờ xác nhận", 8),
@@ -634,32 +710,45 @@ def build_takeoff_sheets(payload: dict, meta: dict):
             Cell.text(dwg_name, 0),
         ])
         th_csv.append([
-            floor_label, option_label, col.get("column_id", ""), "Cột kết cấu",
-            f"{w_m:.3f}", f"{d_m:.3f}", f"{a_m2:.4f}", "", "", "",
-            "V_bêtông = Tiết_diện*Chiều_cao (Bắt buộc N='Đã xác nhận' & nhập H)", "m³", "",
+            floor_label, option_label, col.get("column_id", ""), "Cột kết cấu", mk_vi,
+            f"{w_m:.3f}", f"{d_m:.3f}", f"{a_m2:.4f}", "", "", "", "",
+            "V_bêtông = H*J (Bắt buộc P='Đã xác nhận', E='Đo trực tiếp' & nhập J)", "m³", "",
             "Chờ xác nhận", prov.get("handle", ""), dwg_name
         ])
         cur_r += 1
 
-    # Floor finishing rows — strictly gated by N="Đã xác nhận" AND non-empty material J!
+    # Floor finishing rows — COMPLETELY SEPARATED from Zone Area!
+    # Col H holds Zone Reference Area ONLY (estimated); Col I (`DT hoàn thiện thực đo`) is BLANK by default!
+    # Eligible finish quantity Col O requires P="Đã xác nhận" AND E="Đo trực tiếp" AND numeric Col I AND material Col L!
     for sp in spaces:
+        sc = sp.get("space_category", "room")
+        if sc in ("stair_void", "built_in_fixture"):
+            continue  # Stair voids & built-in cabinets are not floor-finish rooms
         perim_m = round(float(sp.get("perimeter_m", 0.0)), 2)
-        area_m2 = round(float(sp.get("area_m2", 0.0)), 2)
+        zone_area_m2 = round(float(sp.get("area_m2", 0.0)), 2)
         bk = sp.get("boundary_kind", "")
-        status_fin = "Ranh mở giả định" if bk == "open_plan_bay_subdivision" else "Chờ xác nhận"
-        fin_formula = f'IF(AND(N{cur_r}="Đã xác nhận",LEN(TRIM(J{cur_r}))>0,ISNUMBER(G{cur_r})),G{cur_r},"")'
+        mk_vi = measurement_kind_vi(sp.get("measurement_kind", "open_boundary_estimate" if bk in ("open_plan_bay_subdivision", "semi_open_boundary") else "grid_estimate"))
+        if sc == "merged_needs_review" or sp.get("proposed_function_code") == "vung_gop_can_kiem_tra":
+            status_fin = "Vùng gộp / cần kiểm tra"
+        elif bk in ("open_plan_bay_subdivision", "semi_open_boundary"):
+            status_fin = "Ranh mở giả định"
+        else:
+            status_fin = "Chờ xác nhận (chưa đo DT hoàn thiện)"
+        fin_formula = f'IF(AND(P{cur_r}="Đã xác nhận",E{cur_r}="Đo trực tiếp",LEN(TRIM(L{cur_r}))>0,ISNUMBER(I{cur_r})),I{cur_r},"")'
         th_rows.append([
             Cell.text(floor_label, 0),
             Cell.text(option_label, 0),
             Cell.text(f'HT-SAN-{sp.get("space_id", "")}', 0),
             Cell.text("Hoàn thiện sàn", 0),
+            Cell.text(mk_vi, 8),
             Cell.num(perim_m, 3),
             Cell.blank(0),
-            Cell.num(area_m2, 3),
+            Cell.num(zone_area_m2, 3),
+            Cell.blank(10),
             Cell.blank(0),
             Cell.blank(0),
             Cell.blank(10),
-            Cell.text(f'S_sàn ({sp.get("proposed_function", "")}) — Bắt buộc N="Đã xác nhận" & có vật liệu J', 0),
+            Cell.text(f'S_hoàn_thiện ({sp.get("proposed_function", "")}) = I (KHÔNG lấy tự động từ DT phân khu H; bắt buộc E="Đo trực tiếp", P="Đã xác nhận", nhập I & L)', 0),
             Cell.text("m²", 0),
             Cell.formula_text(fin_formula, "", 10),
             Cell.text(status_fin, 8),
@@ -668,51 +757,55 @@ def build_takeoff_sheets(payload: dict, meta: dict):
         ])
         th_csv.append([
             floor_label, option_label, f'HT-SAN-{sp.get("space_id", "")}',
-            "Hoàn thiện sàn",
-            f"{perim_m:.2f}", "", f"{area_m2:.2f}", "", "", "",
-            f'S_sàn ({sp.get("proposed_function", "")}) — Bắt buộc N="Đã xác nhận" & có vật liệu J', "m²", "",
+            "Hoàn thiện sàn", mk_vi,
+            f"{perim_m:.2f}", "", f"{zone_area_m2:.2f}", "", "", "", "",
+            f'S_hoàn_thiện ({sp.get("proposed_function", "")}) = I (KHÔNG lấy tự động từ DT phân khu H; bắt buộc E="Đo trực tiếp", P="Đã xác nhận", nhập I & L)', "m²", "",
             status_fin, ", ".join(sp.get("source_handles") or []), dwg_name
         ])
         cur_r += 1
 
     th_end = max(th_start, cur_r - 1)
     if cur_r > th_start:
-        # Subtotal 1: 2D measured walls (separate m and m²; NEVER mix units into col M!)
+        # Subtotal 1: 2D directly measured walls (separate m and m²)
         th_rows.append([
-            Cell.text("TỔNG ĐO 2D THAM KHẢO — Tường cắt (Chiều dài: m | DT mặt bằng: m²)", 5), Cell.blank(5), Cell.blank(5), Cell.blank(5),
-            Cell.formula_num(f'SUMIF(D{th_start}:D{th_end},"Tường cắt 2D",E{th_start}:E{th_end})', round(wall_len_sum, 3), 6),
+            Cell.text("TỔNG ĐO TRỰC TIẾP 2D THAM KHẢO — Tường cắt (Chiều dài: m | DT mặt bằng: m²)", 5), Cell.blank(5), Cell.blank(5), Cell.blank(5),
+            Cell.text("Đo trực tiếp", 5),
+            Cell.formula_num(f'SUMIFS(F{th_start}:F{th_end},D{th_start}:D{th_end},"Tường cắt 2D",E{th_start}:E{th_end},"Đo trực tiếp")', round(wall_len_sum, 3), 6),
             Cell.blank(5),
-            Cell.formula_num(f'SUMIF(D{th_start}:D{th_end},"Tường cắt 2D",G{th_start}:G{th_end})', round(wall_fp_sum, 3), 6),
-            Cell.blank(5), Cell.blank(5), Cell.blank(5), Cell.text("Chỉ tổng hợp đại lượng 2D đo trực tiếp (tách riêng theo cột)", 5),
-            Cell.text("m | m²", 5), Cell.blank(5), Cell.text("Tham khảo 2D — chưa phải KL đủ điều kiện", 8), Cell.blank(5), Cell.blank(5),
+            Cell.formula_num(f'SUMIFS(H{th_start}:H{th_end},D{th_start}:D{th_end},"Tường cắt 2D",E{th_start}:E{th_end},"Đo trực tiếp")', round(wall_fp_sum, 3), 6),
+            Cell.blank(5), Cell.blank(5), Cell.blank(5), Cell.blank(5), Cell.text("Chỉ tổng hợp đại lượng 2D đo trực tiếp (tách riêng theo cột)", 5),
+            Cell.text("m | m²", 5), Cell.blank(5), Cell.text("Tham khảo 2D — chưa phải KL 3D", 8), Cell.blank(5), Cell.blank(5),
         ])
         # Subtotal 2: Eligible Wall Volume (m³ ONLY!)
         th_rows.append([
-            Cell.text("TỔNG KHỐI LƯỢNG ĐỦ ĐIỀU KIỆN — Tường cắt", 9), Cell.blank(9), Cell.blank(9), Cell.text("Tường cắt 2D", 9),
-            Cell.blank(9), Cell.blank(9), Cell.blank(9),
-            Cell.blank(9), Cell.blank(9), Cell.blank(9), Cell.text("=SUMIFS theo Hạng mục='Tường cắt 2D' & Đơn vị='m³'", 9),
+            Cell.text("TỔNG KHỐI LƯỢNG ĐỦ ĐIỀU KIỆN ĐÃ XÁC NHẬN — Tường cắt", 9), Cell.blank(9), Cell.blank(9), Cell.text("Tường cắt 2D", 9),
+            Cell.text("Đo trực tiếp", 9),
+            Cell.blank(9), Cell.blank(9), Cell.blank(9), Cell.blank(9),
+            Cell.blank(9), Cell.blank(9), Cell.blank(9), Cell.text("=SUMIFS theo Hạng mục='Tường cắt 2D', Đo trực tiếp & Đơn vị='m³'", 9),
             Cell.text("m³", 9),
-            Cell.formula_num(f'SUMIFS(M{th_start}:M{th_end},D{th_start}:D{th_end},"Tường cắt 2D",L{th_start}:L{th_end},"m³")', 0.0, 6),
-            Cell.text("Chỉ gồm dòng Đã xác nhận + đủ H & DT trừ cửa", 9), Cell.blank(9), Cell.blank(9),
+            Cell.formula_num(f'SUMIFS(O{th_start}:O{th_end},D{th_start}:D{th_end},"Tường cắt 2D",N{th_start}:N{th_end},"m³",E{th_start}:E{th_end},"Đo trực tiếp")', 0.0, 6),
+            Cell.text("Chỉ gồm dòng Đã xác nhận + Đo trực tiếp + đủ J & K", 9), Cell.blank(9), Cell.blank(9),
         ])
         # Subtotal 3: Eligible Column Concrete Volume (m³ ONLY!)
         th_rows.append([
-            Cell.text("TỔNG KHỐI LƯỢNG ĐỦ ĐIỀU KIỆN — Cột kết cấu", 9), Cell.blank(9), Cell.blank(9), Cell.text("Cột kết cấu", 9),
+            Cell.text("TỔNG KHỐI LƯỢNG ĐỦ ĐIỀU KIỆN ĐÃ XÁC NHẬN — Cột kết cấu", 9), Cell.blank(9), Cell.blank(9), Cell.text("Cột kết cấu", 9),
+            Cell.text("Đo trực tiếp", 9),
             Cell.blank(9), Cell.blank(9),
-            Cell.formula_num(f'SUMIF(D{th_start}:D{th_end},"Cột kết cấu",G{th_start}:G{th_end})', round(col_fp_sum, 4), 6),
-            Cell.blank(9), Cell.blank(9), Cell.blank(9), Cell.text("=SUMIFS theo Hạng mục='Cột kết cấu' & Đơn vị='m³'", 9),
+            Cell.formula_num(f'SUMIFS(H{th_start}:H{th_end},D{th_start}:D{th_end},"Cột kết cấu",E{th_start}:E{th_end},"Đo trực tiếp")', round(col_fp_sum, 4), 6),
+            Cell.blank(9), Cell.blank(9), Cell.blank(9), Cell.blank(9), Cell.text("=SUMIFS theo Hạng mục='Cột kết cấu', Đo trực tiếp & Đơn vị='m³'", 9),
             Cell.text("m³", 9),
-            Cell.formula_num(f'SUMIFS(M{th_start}:M{th_end},D{th_start}:D{th_end},"Cột kết cấu",L{th_start}:L{th_end},"m³")', 0.0, 6),
-            Cell.text("Chỉ gồm dòng Đã xác nhận + đủ chiều cao H", 9), Cell.blank(9), Cell.blank(9),
+            Cell.formula_num(f'SUMIFS(O{th_start}:O{th_end},D{th_start}:D{th_end},"Cột kết cấu",N{th_start}:N{th_end},"m³",E{th_start}:E{th_end},"Đo trực tiếp")', 0.0, 6),
+            Cell.text("Chỉ gồm dòng Đã xác nhận + Đo trực tiếp + đủ J", 9), Cell.blank(9), Cell.blank(9),
         ])
-        # Subtotal 4: Eligible Floor Finish Area (m² ONLY!)
+        # Subtotal 4: Eligible Floor Finish Area (m² ONLY — strictly from col I, NEVER auto-copied from zone col H!)
         th_rows.append([
-            Cell.text("TỔNG KHỐI LƯỢNG ĐỦ ĐIỀU KIỆN — Hoàn thiện sàn", 9), Cell.blank(9), Cell.blank(9), Cell.text("Hoàn thiện sàn", 9),
-            Cell.blank(9), Cell.blank(9), Cell.blank(9),
-            Cell.blank(9), Cell.blank(9), Cell.blank(9), Cell.text("=SUMIFS theo Hạng mục='Hoàn thiện sàn' & Đơn vị='m²'", 9),
+            Cell.text("TỔNG KHỐI LƯỢNG ĐỦ ĐIỀU KIỆN ĐÃ XÁC NHẬN — Hoàn thiện sàn", 9), Cell.blank(9), Cell.blank(9), Cell.text("Hoàn thiện sàn", 9),
+            Cell.text("Đo trực tiếp", 9),
+            Cell.blank(9), Cell.blank(9), Cell.blank(9), Cell.blank(9),
+            Cell.blank(9), Cell.blank(9), Cell.blank(9), Cell.text("=SUMIFS theo Hạng mục='Hoàn thiện sàn', Đo trực tiếp & Đơn vị='m²'", 9),
             Cell.text("m²", 9),
-            Cell.formula_num(f'SUMIFS(M{th_start}:M{th_end},D{th_start}:D{th_end},"Hoàn thiện sàn",L{th_start}:L{th_end},"m²")', 0.0, 6),
-            Cell.text("Loại trừ mọi ranh mở giả định / chưa xác nhận", 9), Cell.blank(9), Cell.blank(9),
+            Cell.formula_num(f'SUMIFS(O{th_start}:O{th_end},D{th_start}:D{th_end},"Hoàn thiện sàn",N{th_start}:N{th_end},"m²",E{th_start}:E{th_end},"Đo trực tiếp")', 0.0, 6),
+            Cell.text("Loại trừ mọi giá trị ước lượng, ranh mở & vùng gộp", 9), Cell.blank(9), Cell.blank(9),
         ])
 
     # -------------------------------------------------------------------------
@@ -768,10 +861,12 @@ def build_takeoff_sheets(payload: dict, meta: dict):
          f"Đã ẩn: {blind.get('stripped_text_entities', 0)} text, {blind.get('stripped_block_attributes', 0)} block attributes, {blind.get('stripped_leader_texts', 0)} leader, {blind.get('stripped_table_cells', 0)} ô bảng; ẩn tên block={blind.get('block_names_stripped', False)}"),
         ("Số lượng entity đã quét", f"Top-level: {payload.get('top_entities_scanned', 'N/A')} | Expanded blocks: {payload.get('expanded_entities_scanned', 'N/A')}",
          "Đọc đầy đủ cả block lồng (depth<=3) và đường dẫn instance_path"),
-        ("Quy tắc đo diện tích phòng", "Ranh thông thủy bên trong lưới tường cắt + vạch đóng cửa (lưới 50mm); không gian mở chia theo trục cột kết cấu và gắn cờ 'Cần xác nhận'",
-         "Phân biệt ranh kín thực tế với ranh giả định không gian mở"),
-        ("Quy tắc bóc tách tường & hoàn thiện", "Chỉ tính chiều dài & diện tích mặt bằng 2D đo trực tiếp. Chiều cao tầng/tường, trừ ô mở, vật liệu hoàn thiện để TRỐNG chờ xác nhận",
-         "Khối lượng đủ điều kiện tách riêng hoàn toàn khỏi các giả định"),
+        ("Quy tắc đo diện tích phân khu vs hoàn thiện", "DT phân khu là ước lượng lưới 25mm trong ranh tường/vách kính/cửa — TÁCH BIỆT hoàn toàn với DT hoàn thiện sàn (để trống chờ đo trực tiếp & trừ cột/tủ)",
+         "Giá trị ước lượng lưới 2D/ranh mở KHÔNG được đưa vào tổng khối lượng đã xác nhận; tủ áo tách sang sheet VatDung"),
+        ("Quy tắc phân loại không gian & vùng xung đột", "Phân biệt rõ Phòng / Vùng chức năng / Ban công-Sân / Ô thang / Vật dụng-Tủ; vùng có bằng chứng công năng xung đột bắt buộc trả về 'Vùng gộp / cần kiểm tra'",
+         "Loại trừ mọi 'Vùng gộp / cần kiểm tra' khỏi khối lượng đủ điều kiện"),
+        ("Quy tắc bóc tách tường & hoàn thiện", "Chỉ chiều dài/tiết diện 2D đo từ hình học vector DWG được ghi 'Đo trực tiếp'. Chiều cao, DT trừ ô mở, DT hoàn thiện thực đo và vật liệu để TRỐNG; KHÔNG mặc định thiếu DT trừ ô mở = 0",
+         "Khối lượng đủ điều kiện chỉ mở khi Trạng thái='Đã xác nhận' VÀ Tính chất='Đo trực tiếp' VÀ đủ thông số"),
         ("Phân biệt Tin cậy mô hình vs Độ chính xác thực đo", "Cột 'Tin cậy mô hình' (0..1) chỉ là điểm heuristic nội bộ của thuật toán, KHÔNG PHẢI tỷ lệ chính xác nghiệm thu",
          "Độ chính xác thực đo được đối chiếu riêng với bảng tham chiếu ở báo cáo kiểm thử"),
         ("Git Commit nguồn & Binary", meta.get("provenance_commit") or "Xem báo cáo kiểm thử", meta.get("provenance_binary") or "MCP_AutoCAD v0.3.0-alpha.1"),
@@ -787,12 +882,12 @@ def build_takeoff_sheets(payload: dict, meta: dict):
         nq_csv.append([k, v, note])
 
     sheets = [
-        ("Phong", phong_rows, [12, 14, 10, 18, 24, 28, 14, 12, 14, 22, 16, 38, 30, 22, 24], 2),
-        ("Cua", cua_rows, [12, 14, 10, 22, 12, 18, 18, 16, 26, 26, 14, 24, 18, 14, 24, 24], 2),
+        ("Phong", phong_rows, [12, 14, 10, 18, 24, 22, 20, 15, 12, 14, 24, 18, 28, 38, 30, 22, 24], 2),
+        ("Cua", cua_rows, [12, 14, 10, 22, 18, 12, 18, 18, 16, 26, 26, 14, 24, 18, 14, 24, 24], 2),
         ("VatDung", vd_rows, [12, 14, 10, 22, 26, 10, 12, 12, 24, 28, 14, 24, 14, 24, 24], 2),
-        ("Tuong_HoanThien", th_rows, [12, 14, 14, 20, 14, 14, 16, 18, 20, 22, 42, 10, 18, 24, 18, 24], 2),
+        ("Tuong_HoanThien", th_rows, [12, 14, 14, 20, 20, 14, 14, 18, 20, 18, 20, 22, 46, 10, 18, 26, 18, 24], 2),
         ("Can_XacNhan", nc_rows, [10, 10, 20, 16, 56, 24, 22, 24], 2),
-        ("Nguon_QuyTac", nq_rows, [32, 48, 52], 2),
+        ("Nguon_QuyTac", nq_rows, [32, 52, 54], 2),
     ]
     csv_map = {
         "Phong": phong_csv,

@@ -77,6 +77,43 @@ pub struct BlindFilterStats {
     pub stripped_table_cells: usize,
 }
 
+/// Explicit distinction between directly measured CAD vector quantities and grid/open-boundary estimates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MeasurementKind {
+    /// Measured directly from exact CAD vector geometry (wall lengths, OBB openings, column rectangles).
+    DirectMeasurement,
+    /// Estimated via 2D rasterized flood-fill grid (e.g. 25 mm resolution + boundary compensation).
+    GridEstimate,
+    /// Estimated across an open-plan virtual line or semi-open exterior boundary (never eligible as confirmed BOQ).
+    OpenBoundaryEstimate,
+}
+
+fn default_direct_measurement() -> MeasurementKind {
+    MeasurementKind::DirectMeasurement
+}
+
+fn default_grid_estimate() -> MeasurementKind {
+    MeasurementKind::GridEstimate
+}
+
+/// Architectural taxonomy separating enclosed rooms from functional zones, balconies, stair voids,
+/// built-in fixtures (wardrobes/cabinets — NEVER counted as rooms), and merged conflict regions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SpaceCategory {
+    Room,
+    FunctionalZone,
+    BalconyTerrace,
+    StairVoid,
+    BuiltInFixture,
+    MergedNeedsReview,
+}
+
+fn default_space_category() -> SpaceCategory {
+    SpaceCategory::Room
+}
+
 /// Recognized structural column (e.g. 200x200 RC column, including anonymous blocks).
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct RecognizedColumn {
@@ -86,6 +123,8 @@ pub struct RecognizedColumn {
     pub width_mm: f64,
     pub depth_mm: f64,
     pub area_m2: f64,
+    #[serde(default = "default_direct_measurement")]
+    pub measurement_kind: MeasurementKind,
     pub evidence: Vec<String>,
     pub provenance: ProvenanceRef,
     /// Model confidence in [0.0, 1.0] (distinct from measured accuracy against ground truth).
@@ -100,6 +139,8 @@ pub struct RecognizedWall {
     pub length_mm: f64,
     pub thickness_mm: f64,
     pub footprint_area_m2: f64,
+    #[serde(default = "default_direct_measurement")]
+    pub measurement_kind: MeasurementKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub height_mm: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -131,6 +172,8 @@ pub struct RecognizedOpening {
     pub bounds: BoundingBox3D,
     pub width_mm: f64,
     pub depth_mm: f64,
+    #[serde(default = "default_direct_measurement")]
+    pub measurement_kind: MeasurementKind,
     /// Exact oriented closure centerline `(p1, p2)` in WCS (mm) derived from true geometry/OBB,
     /// allowing rotated openings (e.g. 45° sliding doors) to seal room shells accurately.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -193,34 +236,43 @@ pub struct RecognizedFixture {
     pub needs_confirmation: bool,
 }
 
-/// Whether a space boundary is enclosed by physical walls/doors or subdivided across an open-plan bay.
+/// Whether a space boundary is enclosed by physical walls/doors, semi-open along an exterior edge,
+/// or subdivided across an open-plan bay.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum SpaceBoundaryKind {
     WallEnclosed,
     OpenPlanBaySubdivision,
+    SemiOpenBoundary,
 }
 
-/// Recognized architectural space / room with traceable boundary, evidence, confidence, and uncertainties.
+/// Recognized architectural space / room with traceable boundary, taxonomy, measurement kind,
+/// evidence, conflict flags, confidence, and uncertainties.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct RecognizedSpace {
     pub space_id: String,
     pub floor_label: String,
     pub option_label: String,
+    #[serde(default = "default_space_category")]
+    pub space_category: SpaceCategory,
     pub boundary_polygon: Vec<Point3D>,
     pub bounds: BoundingBox3D,
     pub boundary_kind: SpaceBoundaryKind,
+    #[serde(default = "default_grid_estimate")]
+    pub measurement_kind: MeasurementKind,
     pub area_m2: f64,
     pub perimeter_m: f64,
     pub measurement_rule: String,
     /// Existing room label read from drawing text/attributes (always `None` in Pass B blind mode!).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub existing_name: Option<String>,
-    /// Human-readable proposed architectural function (or `"Chưa xác định"` when evidence is insufficient).
+    /// Human-readable proposed architectural function (or `"Chưa xác định"` / `"Vùng gộp / cần kiểm tra"`).
     pub proposed_function: String,
-    /// Canonical machine-readable function code (`phong_khach`, `bep_an`, `wc`, `phong_ngu`, `san_truoc`, `san_sau`, `sanh_thang`, `chua_xac_dinh`, ...).
+    /// Canonical machine-readable function code (`phong_khach`, `bep_an`, `wc`, `phong_ngu`, `vung_gop_can_kiem_tra`, `chua_xac_dinh`, ...).
     pub proposed_function_code: String,
     pub evidence: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conflict_evidences: Vec<String>,
     pub source_handles: Vec<String>,
     pub source_refs: Vec<ProvenanceRef>,
     #[serde(default)]
