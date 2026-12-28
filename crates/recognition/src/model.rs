@@ -131,6 +131,10 @@ pub struct RecognizedOpening {
     pub bounds: BoundingBox3D,
     pub width_mm: f64,
     pub depth_mm: f64,
+    /// Exact oriented closure centerline `(p1, p2)` in WCS (mm) derived from true geometry/OBB,
+    /// allowing rotated openings (e.g. 45° sliding doors) to seal room shells accurately.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closure_line: Option<(Point3D, Point3D)>,
     #[serde(default)]
     pub adjacent_space_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

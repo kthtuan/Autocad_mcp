@@ -410,4 +410,193 @@ mod tests {
         assert_eq!(rep.spaces[0].proposed_function_code, "chua_xac_dinh");
         assert!(rep.spaces[0].needs_confirmation);
     }
+
+    #[test]
+    fn layer_independent_parallel_wall_pairs_enclose_room_without_wall_layer_name() {
+        let make_line = |h: &str, layer: &str, x1: f64, y1: f64, x2: f64, y2: f64| CadEntity {
+            handle: h.into(),
+            persistent_id: None,
+            kts_object_id: None,
+            entity_type: EntityKind::Line,
+            layer: layer.into(),
+            color_index: None,
+            linetype: None,
+            lineweight: None,
+            space: DrawingSpace::ModelSpace,
+            is_from_xref: false,
+            is_on_locked_layer: false,
+            bounds: Some(project_schema::BoundingBox3D {
+                min: Point3D::xy(x1.min(x2), y1.min(y2)),
+                max: Point3D::xy(x1.max(x2), y1.max(y2)),
+            }),
+            geometry: EntityGeometry::Line {
+                start: Point3D::xy(x1, y1),
+                end: Point3D::xy(x2, y2),
+            },
+            source_entity_handle: None,
+            parent_block_handle: None,
+            parent_block_name: None,
+            block_instance_path: vec![],
+            block_name_path: vec![],
+            block_depth: None,
+            metadata: BTreeMap::new(),
+        };
+
+        // 4 double-line walls (200 mm thick) drafted on an arbitrary non-standard layer "LAYER_XYZ"
+        let top = vec![
+            make_line("L1", "LAYER_XYZ", 0.0, 0.0, 4200.0, 0.0),
+            make_line("L2", "LAYER_XYZ", 200.0, 200.0, 4000.0, 200.0),
+            make_line("L3", "LAYER_XYZ", 0.0, 3200.0, 4200.0, 3200.0),
+            make_line("L4", "LAYER_XYZ", 200.0, 3000.0, 4000.0, 3000.0),
+            make_line("L5", "LAYER_XYZ", 0.0, 0.0, 0.0, 3200.0),
+            make_line("L6", "LAYER_XYZ", 200.0, 200.0, 200.0, 3000.0),
+            make_line("L7", "LAYER_XYZ", 4200.0, 0.0, 4200.0, 3200.0),
+            make_line("L8", "LAYER_XYZ", 4000.0, 200.0, 4000.0, 3000.0),
+        ];
+        let rep = recognize_plan(&top, &top, &RecognitionOptions::default(), false, vec![]);
+        assert!(rep.walls.len() >= 4, "expected >=4 wall pairs on arbitrary layer, got {}", rep.walls.len());
+        assert_eq!(rep.spaces.len(), 1, "room must close purely from parallel wall pairs");
+        assert!((rep.spaces[0].area_m2 - 10.64).abs() < 0.8, "area={}", rep.spaces[0].area_m2);
+    }
+
+    #[test]
+    fn bed_with_curved_blanket_arc_never_misclassified_as_door_and_rotated_door_uses_true_obb() {
+        // 1. Bed block on FURNITURE layer with 9 curved blanket arcs (including r=730 mm) -> MUST be Bed, NOT Opening!
+        let bed_blk = CadEntity {
+            handle: "BED1".into(),
+            persistent_id: None,
+            kts_object_id: None,
+            entity_type: EntityKind::BlockReference,
+            layer: "FURNITURE".into(),
+            color_index: None,
+            linetype: None,
+            lineweight: None,
+            space: DrawingSpace::ModelSpace,
+            is_from_xref: false,
+            is_on_locked_layer: false,
+            bounds: Some(project_schema::BoundingBox3D {
+                min: Point3D::xy(0.0, 0.0),
+                max: Point3D::xy(2110.0, 1340.0),
+            }),
+            geometry: EntityGeometry::BlockReference {
+                block_name: "A$C_BED_ANON".into(),
+                insertion: Point3D::xy(0.0, 0.0),
+                scale: Point3D::new(1.0, 1.0, 1.0),
+                rotation_rad: 0.0,
+                attributes: BTreeMap::new(),
+            },
+            source_entity_handle: None,
+            parent_block_handle: None,
+            parent_block_name: None,
+            block_instance_path: vec![],
+            block_name_path: vec![],
+            block_depth: None,
+            metadata: BTreeMap::new(),
+        };
+        let mut exp: Vec<CadEntity> = Vec::new();
+        let mut bed_frame = make_poly("BED1:F0", "FURNITURE", &[(0.0, 0.0), (2110.0, 0.0), (2110.0, 1340.0), (0.0, 1340.0)], true);
+        bed_frame.parent_block_handle = Some("BED1".into());
+        bed_frame.parent_block_name = Some("A$C_BED_ANON".into());
+        bed_frame.block_instance_path = vec!["BED1".into()];
+        bed_frame.block_name_path = vec!["A$C_BED_ANON".into()];
+        bed_frame.block_depth = Some(1);
+        exp.push(bed_frame);
+        for i in 0..9 {
+            exp.push(CadEntity {
+                handle: format!("BED1:A{i}"),
+                persistent_id: None,
+                kts_object_id: None,
+                entity_type: EntityKind::Arc,
+                layer: "FURNITURE".into(),
+                color_index: None,
+                linetype: None,
+                lineweight: None,
+                space: DrawingSpace::ModelSpace,
+                is_from_xref: false,
+                is_on_locked_layer: false,
+                bounds: Some(project_schema::BoundingBox3D {
+                    min: Point3D::xy(100.0, 100.0),
+                    max: Point3D::xy(1800.0, 1200.0),
+                }),
+                geometry: EntityGeometry::Arc {
+                    center: Point3D::xy(900.0, 600.0),
+                    radius: if i == 0 { 730.0 } else { 150.0 },
+                    start_angle_rad: 0.0,
+                    end_angle_rad: std::f64::consts::FRAC_PI_2,
+                    normal: Point3D::new(0.0, 0.0, 1.0),
+                },
+                source_entity_handle: Some(format!("A{i}")),
+                parent_block_handle: Some("BED1".into()),
+                parent_block_name: Some("A$C_BED_ANON".into()),
+                block_instance_path: vec!["BED1".into()],
+                block_name_path: vec!["A$C_BED_ANON".into()],
+                block_depth: Some(1),
+                metadata: BTreeMap::new(),
+            });
+        }
+
+        // 2. 45-degree rotated 3-panel sliding door (true 2800 x 150 mm, distorted AABB ~2086 x 2086 mm) on neutral layer "0"
+        let ang = std::f64::consts::FRAC_PI_4;
+        let rot_pt = |u: f64, v: f64| -> (f64, f64) {
+            (5000.0 + u * ang.cos() - v * ang.sin(), 5000.0 + u * ang.sin() + v * ang.cos())
+        };
+        let make_panel = |h: &str, u0: f64, u1: f64, v0: f64, v1: f64| {
+            let pts = [rot_pt(u0, v0), rot_pt(u1, v0), rot_pt(u1, v1), rot_pt(u0, v1)];
+            let mut p = make_poly(h, "0", &pts, true);
+            p.parent_block_handle = Some("DOOR45".into());
+            p.parent_block_name = Some("ANON_SLIDER".into());
+            p.block_instance_path = vec!["DOOR45".into()];
+            p.block_name_path = vec!["ANON_SLIDER".into()];
+            p.block_depth = Some(1);
+            p
+        };
+        let p1 = make_panel("DOOR45:P1", 0.0, 1400.0, 0.0, 150.0);
+        let p2 = make_panel("DOOR45:P2", 1400.0, 2800.0, 0.0, 150.0);
+        let door_blk = CadEntity {
+            handle: "DOOR45".into(),
+            persistent_id: None,
+            kts_object_id: None,
+            entity_type: EntityKind::BlockReference,
+            layer: "0".into(),
+            color_index: None,
+            linetype: None,
+            lineweight: None,
+            space: DrawingSpace::ModelSpace,
+            is_from_xref: false,
+            is_on_locked_layer: false,
+            bounds: Some(project_schema::BoundingBox3D {
+                min: Point3D::xy(4890.0, 5000.0),
+                max: Point3D::xy(6980.0, 7090.0),
+            }),
+            geometry: EntityGeometry::BlockReference {
+                block_name: "ANON_SLIDER".into(),
+                insertion: Point3D::xy(5000.0, 5000.0),
+                scale: Point3D::new(1.0, 1.0, 1.0),
+                rotation_rad: ang,
+                attributes: BTreeMap::new(),
+            },
+            source_entity_handle: None,
+            parent_block_handle: None,
+            parent_block_name: None,
+            block_instance_path: vec![],
+            block_name_path: vec![],
+            block_depth: None,
+            metadata: BTreeMap::new(),
+        };
+        exp.push(p1);
+        exp.push(p2);
+
+        let opts = RecognitionOptions {
+            blind_mode: true,
+            strip_block_names: true,
+            ..Default::default()
+        };
+        let rep = recognize_plan(&[bed_blk, door_blk], &exp, &opts, false, vec![]);
+        assert_eq!(rep.openings.len(), 1, "only rotated slider should be an opening, not bed");
+        assert!((rep.openings[0].width_mm - 2800.0).abs() < 25.0, "expected true OBB ~2800mm, got {}", rep.openings[0].width_mm);
+        assert!((rep.openings[0].depth_mm - 150.0).abs() < 25.0, "expected true OBB ~150mm, got {}", rep.openings[0].depth_mm);
+        assert!(rep.openings[0].closure_line.is_some());
+        assert_eq!(rep.fixtures.len(), 1);
+        assert_eq!(rep.fixtures[0].category, FixtureCategory::Bed);
+    }
 }

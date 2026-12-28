@@ -36,12 +36,12 @@ pub fn extract_and_infer_spaces(
         return vec![];
     }
 
-    // Adaptive grid resolution (50 mm typical, coarsened only for giant > 30 m footprints)
-    let cell_mm = ((env_w.max(env_h) / 480.0).max(50.0)).ceil();
-    let pad = 2usize; // 2-cell exterior margin around building envelope
+    // Adaptive high-precision grid resolution (25 mm typical — halves small-room quantization error!)
+    let cell_mm = ((env_w.max(env_h) / 900.0).max(25.0)).ceil();
+    let pad = 3usize; // 3-cell exterior margin around building envelope
     let nx = ((env_w / cell_mm).ceil() as usize) + pad * 2 + 1;
     let ny = ((env_h / cell_mm).ceil() as usize) + pad * 2 + 1;
-    if nx * ny > 400_000 {
+    if nx * ny > 1_200_000 {
         return vec![];
     }
 
@@ -76,7 +76,7 @@ pub fn extract_and_infer_spaces(
         }
     };
 
-    // Rasterize all cut-wall segments with 1-cell thickness (~100 mm tolerance bridges tiny CAD snap gaps!)
+    // Rasterize all wall/glazing segments with 1-cell half-thickness (~50..75 mm total bridges tiny CAD snap gaps without eating small rooms!)
     for (a, b) in &elems.wall_segments {
         rasterize_segment(&mut grid, *a, *b, 1);
     }
@@ -94,8 +94,18 @@ pub fn extract_and_infer_spaces(
         }
     }
 
-    // Rasterize door/window closure bars along each opening's primary span axis
+    // Rasterize door/window closure bars along each opening's true oriented closure_line (if rotated) or wall-snapped axis
     for o in &elems.openings {
+        if let Some((cp1, cp2)) = o.closure_line {
+            let dx = cp2.x - cp1.x;
+            let dy = cp2.y - cp1.y;
+            let l = dx.hypot(dy).max(1.0);
+            let ext = cell_mm * 3.0;
+            let ep1 = Point3D::xy(cp1.x - (dx / l) * ext, cp1.y - (dy / l) * ext);
+            let ep2 = Point3D::xy(cp2.x + (dx / l) * ext, cp2.y + (dy / l) * ext);
+            rasterize_segment(&mut grid, ep1, ep2, 1);
+            continue;
+        }
         let bw = o.bounds.max.x - o.bounds.min.x;
         let bh = o.bounds.max.y - o.bounds.min.y;
         let cx = 0.5 * (o.bounds.min.x + o.bounds.max.x);
@@ -123,13 +133,14 @@ pub fn extract_and_infer_spaces(
             ];
             let mut best = candidates[0];
             let mut best_score = -1i32;
+            let search_r = (160.0 / cell_mm).ceil() as isize;
             for cand in candidates {
                 let mut hits = 0i32;
                 for ep in [cand.0, cand.1] {
                     let gx = to_gx(ep.x);
                     let gy = to_gy(ep.y);
-                    'outer: for dy in -3..=3 {
-                        for dx in -3..=3 {
+                    'outer: for dy in -search_r..=search_r {
+                        for dx in -search_r..=search_r {
                             let xx = gx + dx;
                             let yy = gy + dy;
                             if xx >= 0
@@ -149,19 +160,29 @@ pub fn extract_and_infer_spaces(
                     best = cand;
                 }
             }
-            rasterize_segment(&mut grid, best.0, best.1, 1);
+            // Extend swing-door jamb bar slightly to seal wall-jamb snap tolerance
+            let dx = best.1.x - best.0.x;
+            let dy = best.1.y - best.0.y;
+            let l = dx.hypot(dy).max(1.0);
+            let ext = cell_mm * 2.5;
+            rasterize_segment(
+                &mut grid,
+                Point3D::xy(best.0.x - (dx / l) * ext, best.0.y - (dy / l) * ext),
+                Point3D::xy(best.1.x + (dx / l) * ext, best.1.y + (dy / l) * ext),
+                1,
+            );
         } else if bh >= bw {
-            // Test min_x, center_x, max_x against wall/column barriers so folding gates & sliders seal at their real jamb piers!
             let candidates = [o.bounds.min.x, cx, o.bounds.max.x];
             let mut best_x = snap_x_to_nearest_wall_or_col(cx, o.bounds.min.x, o.bounds.max.x, elems);
             let mut best_hits = -1i32;
+            let search_r = (200.0 / cell_mm).ceil() as isize;
             for cand_x in candidates {
                 let mut hits = 0i32;
                 for ey in [o.bounds.min.y, o.bounds.max.y] {
                     let gx = to_gx(cand_x);
                     let gy = to_gy(ey);
-                    'vout: for dy in -4..=4 {
-                        for dx in -4..=4 {
+                    'vout: for dy in -search_r..=search_r {
+                        for dx in -search_r..=search_r {
                             let xx = gx + dx;
                             let yy = gy + dy;
                             if xx >= 0
@@ -183,21 +204,22 @@ pub fn extract_and_infer_spaces(
             }
             rasterize_segment(
                 &mut grid,
-                Point3D::xy(best_x, o.bounds.min.y - cell_mm * 2.0),
-                Point3D::xy(best_x, o.bounds.max.y + cell_mm * 2.0),
+                Point3D::xy(best_x, o.bounds.min.y - cell_mm * 3.0),
+                Point3D::xy(best_x, o.bounds.max.y + cell_mm * 3.0),
                 1,
             );
         } else {
             let candidates = [o.bounds.min.y, cy, o.bounds.max.y];
             let mut best_y = snap_y_to_nearest_wall_or_col(cy, o.bounds.min.y, o.bounds.max.y, elems);
             let mut best_hits = -1i32;
+            let search_r = (200.0 / cell_mm).ceil() as isize;
             for cand_y in candidates {
                 let mut hits = 0i32;
                 for ex in [o.bounds.min.x, o.bounds.max.x] {
                     let gx = to_gx(ex);
                     let gy = to_gy(cand_y);
-                    'hout: for dy in -4..=4 {
-                        for dx in -4..=4 {
+                    'hout: for dy in -search_r..=search_r {
+                        for dx in -search_r..=search_r {
                             let xx = gx + dx;
                             let yy = gy + dy;
                             if xx >= 0
@@ -219,8 +241,8 @@ pub fn extract_and_infer_spaces(
             }
             rasterize_segment(
                 &mut grid,
-                Point3D::xy(o.bounds.min.x - cell_mm * 2.0, best_y),
-                Point3D::xy(o.bounds.max.x + cell_mm * 2.0, best_y),
+                Point3D::xy(o.bounds.min.x - cell_mm * 3.0, best_y),
+                Point3D::xy(o.bounds.max.x + cell_mm * 3.0, best_y),
                 1,
             );
         }
