@@ -764,14 +764,33 @@ pub fn extract_elements(
     });
     let scope_span = scope_mm.map(|w| (w.max.x - w.min.x, w.max.y - w.min.y));
 
-    // Group expanded child entities by outermost parent BlockReference handle (`block_instance_path[0]`)
+    // Identify top-level attached Xref roots so nested door/fixture blocks inside an Xref
+    // (`block_instance_path = [xref_h, nested_blk_h, ...]`) group under `"{xref_h}:{nested_blk_h}"`
+    // rather than collapsing into the giant Xref container itself.
+    let xref_root_handles: std::collections::HashSet<String> = top_entities
+        .iter()
+        .filter(|e| {
+            e.is_from_xref
+                && e.block_instance_path.is_empty()
+                && matches!(e.geometry, EntityGeometry::BlockReference { .. })
+        })
+        .map(|e| e.handle.to_uppercase())
+        .collect();
+
+    // Group expanded child entities by outermost architectural BlockReference handle
+    // (or `"{xref_h}:{nested_h}"` when hosted inside an attached Xref base plan).
     let mut children_by_root: HashMap<String, Vec<&CadEntity>> = HashMap::new();
     for ch in expanded_entities {
-        if let Some(root_h) = ch.block_instance_path.first() {
-            children_by_root
-                .entry(root_h.to_uppercase())
-                .or_default()
-                .push(ch);
+        if let Some(first_h) = ch.block_instance_path.first() {
+            let first_u = first_h.to_uppercase();
+            if xref_root_handles.contains(&first_u) {
+                if let Some(second_h) = ch.block_instance_path.get(1) {
+                    let key = format!("{}:{}", first_u, second_h.to_uppercase());
+                    children_by_root.entry(key).or_default().push(ch);
+                }
+            } else {
+                children_by_root.entry(first_u).or_default().push(ch);
+            }
         }
     }
 
@@ -802,11 +821,18 @@ pub fn extract_elements(
         let Some(cbb_mm) = children_union_bounds_mm(kids, to_mm) else {
             continue;
         };
-        let bname = kids
-            .iter()
-            .find_map(|k| k.block_name_path.first().cloned())
-            .or_else(|| kids.iter().find_map(|k| k.parent_block_name.clone()))
-            .unwrap_or_else(|| "SYNTH_BLK".into());
+        let is_xref_nested = root_h.contains(':');
+        let bname = if is_xref_nested {
+            kids.iter()
+                .find_map(|k| k.block_name_path.get(1).cloned())
+                .or_else(|| kids.iter().find_map(|k| k.parent_block_name.clone()))
+                .unwrap_or_else(|| "SYNTH_BLK".into())
+        } else {
+            kids.iter()
+                .find_map(|k| k.block_name_path.first().cloned())
+                .or_else(|| kids.iter().find_map(|k| k.parent_block_name.clone()))
+                .unwrap_or_else(|| "SYNTH_BLK".into())
+        };
         // Majority child layer (prefer non-"0" layer if available)
         let layer = kids
             .iter()

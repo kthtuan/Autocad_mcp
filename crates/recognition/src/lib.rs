@@ -49,7 +49,7 @@ pub fn recognize_plan(
 ) -> RecognitionReport {
     // Exclude non-architectural diagnostic overlays (`KTS_REVIEW*`) so review lines/markers
     // never alter physical walls, rough openings, micro-gaps, space polygons, or BOQ quantities.
-    let non_review_top: Vec<CadEntity> = top_entities
+    let mut non_review_top: Vec<CadEntity> = top_entities
         .iter()
         .filter(|e| !e.layer.to_ascii_uppercase().starts_with("KTS_REVIEW"))
         .cloned()
@@ -59,6 +59,29 @@ pub fn recognize_plan(
         .filter(|e| !e.layer.to_ascii_uppercase().starts_with("KTS_REVIEW"))
         .cloned()
         .collect();
+
+    // Promote direct ModelSpace entities of attached Xref base plans (`is_from_xref=true`, depth 1)
+    // into `non_review_top` so architectural walls, room labels, columns, and nested door/fixture
+    // blocks placed inside an Xref base plan (e.g. `MB-GOC.dwg`) are analyzed identically to native
+    // ModelSpace entities while preserving full Xref provenance (`is_from_xref=true` & `block_instance_path`)
+    // and passing through `apply_blind_filter` cleanly!
+    let xref_root_handles: std::collections::HashSet<String> = non_review_top
+        .iter()
+        .filter(|e| {
+            e.is_from_xref && matches!(e.geometry, project_schema::EntityGeometry::BlockReference { .. })
+        })
+        .map(|e| e.handle.to_uppercase())
+        .collect();
+    if !xref_root_handles.is_empty() {
+        for ch in &non_review_exp {
+            if ch.is_from_xref
+                && ch.block_instance_path.len() == 1
+                && xref_root_handles.contains(&ch.block_instance_path[0].to_uppercase())
+            {
+                non_review_top.push(ch.clone());
+            }
+        }
+    }
 
     let (proc_top, proc_exp, blind_stats) = apply_blind_filter(
         &non_review_top,
@@ -1754,5 +1777,154 @@ mod tests {
         assert_eq!(rep.spaces.len(), 1);
         assert_eq!(rep.spaces[0].proposed_function_code, "phong_da_nang");
         assert_ne!(rep.spaces[0].proposed_function_code, "phong_an");
+    }
+
+    #[test]
+    fn xref_plan_promotion_recognizes_spaces_and_respects_blind_mode() {
+        let xref_ref = CadEntity {
+            handle: "XREF1".into(),
+            persistent_id: None,
+            kts_object_id: None,
+            entity_type: EntityKind::BlockReference,
+            layer: "0".into(),
+            color_index: None,
+            linetype: None,
+            lineweight: None,
+            space: DrawingSpace::ModelSpace,
+            is_from_xref: true,
+            is_on_locked_layer: false,
+            bounds: Some(project_schema::BoundingBox3D {
+                min: Point3D::xy(-10000.0, -10000.0),
+                max: Point3D::xy(20000.0, 20000.0),
+            }),
+            geometry: EntityGeometry::BlockReference {
+                block_name: "BASE_PLAN_XREF".into(),
+                insertion: Point3D::xy(0.0, 0.0),
+                scale: Point3D::new(1.0, 1.0, 1.0),
+                rotation_rad: 0.0,
+                attributes: BTreeMap::new(),
+            },
+            source_entity_handle: None,
+            parent_block_handle: None,
+            parent_block_name: None,
+            block_instance_path: vec![],
+            block_name_path: vec![],
+            block_depth: None,
+            metadata: BTreeMap::new(),
+        };
+        let mut wall_in_xref = make_poly(
+            "XREF1:W1",
+            "BASE_PLAN_XREF|A-WALL",
+            &[(0.0, 0.0), (3000.0, 0.0), (3000.0, 2000.0), (0.0, 2000.0)],
+            true,
+        );
+        wall_in_xref.is_from_xref = true;
+        wall_in_xref.block_instance_path = vec!["XREF1".into()];
+        wall_in_xref.block_name_path = vec!["BASE_PLAN_XREF".into()];
+        wall_in_xref.block_depth = Some(1);
+
+        let room_txt_in_xref = CadEntity {
+            handle: "XREF1:T1".into(),
+            persistent_id: None,
+            kts_object_id: None,
+            entity_type: EntityKind::Text,
+            layer: "BASE_PLAN_XREF|GHICHU".into(),
+            color_index: None,
+            linetype: None,
+            lineweight: None,
+            space: DrawingSpace::ModelSpace,
+            is_from_xref: true,
+            is_on_locked_layer: false,
+            bounds: Some(project_schema::BoundingBox3D {
+                min: Point3D::xy(1200.0, 900.0),
+                max: Point3D::xy(1800.0, 1100.0),
+            }),
+            geometry: EntityGeometry::Text {
+                content: "WC 02".into(),
+                plain_text: Some("WC 02".into()),
+                detected_encoding: None,
+                position: Point3D::xy(1500.0, 1000.0),
+                height: 150.0,
+                rotation_rad: 0.0,
+            },
+            source_entity_handle: Some("T1".into()),
+            parent_block_handle: Some("XREF1".into()),
+            parent_block_name: Some("BASE_PLAN_XREF".into()),
+            block_instance_path: vec!["XREF1".into()],
+            block_name_path: vec!["BASE_PLAN_XREF".into()],
+            block_depth: Some(1),
+            metadata: BTreeMap::new(),
+        };
+
+        let wc_block_in_xref = CadEntity {
+            handle: "XREF1:BWC".into(),
+            persistent_id: None,
+            kts_object_id: None,
+            entity_type: EntityKind::BlockReference,
+            layer: "BASE_PLAN_XREF|NOITHAT".into(),
+            color_index: None,
+            linetype: None,
+            lineweight: None,
+            space: DrawingSpace::ModelSpace,
+            is_from_xref: true,
+            is_on_locked_layer: false,
+            bounds: Some(project_schema::BoundingBox3D {
+                min: Point3D::xy(200.0, 200.0),
+                max: Point3D::xy(650.0, 900.0),
+            }),
+            geometry: EntityGeometry::BlockReference {
+                block_name: "WC_TOILET".into(),
+                insertion: Point3D::xy(400.0, 550.0),
+                scale: Point3D::new(1.0, 1.0, 1.0),
+                rotation_rad: 0.0,
+                attributes: BTreeMap::new(),
+            },
+            source_entity_handle: Some("BWC".into()),
+            parent_block_handle: Some("XREF1".into()),
+            parent_block_name: Some("BASE_PLAN_XREF".into()),
+            block_instance_path: vec!["XREF1".into()],
+            block_name_path: vec!["BASE_PLAN_XREF".into()],
+            block_depth: Some(1),
+            metadata: BTreeMap::new(),
+        };
+
+        let opts_a = RecognitionOptions {
+            scope_window: Some(project_schema::BoundingBox3D {
+                min: Point3D::xy(-500.0, -500.0),
+                max: Point3D::xy(3500.0, 2500.0),
+            }),
+            ..RecognitionOptions::default()
+        };
+        let rep_a = recognize_plan(
+            &[xref_ref.clone()],
+            &[wall_in_xref.clone(), room_txt_in_xref.clone(), wc_block_in_xref.clone()],
+            &opts_a,
+            false,
+            vec![],
+        );
+        assert_eq!(rep_a.spaces.len(), 1, "Xref room polygon must be recognized");
+        assert_eq!(rep_a.spaces[0].proposed_function_code, "wc");
+        assert_eq!(rep_a.spaces[0].room_code.as_deref(), Some("WC 02"));
+
+        let opts_b = RecognitionOptions {
+            blind_mode: true,
+            ..opts_a
+        };
+        let rep_b = recognize_plan(
+            &[xref_ref],
+            &[wall_in_xref, room_txt_in_xref, wc_block_in_xref],
+            &opts_b,
+            false,
+            vec![],
+        );
+        assert_eq!(rep_b.spaces.len(), 1);
+        assert!(
+            rep_b.spaces[0].existing_name.is_none(),
+            "blind mode must scrub Xref room text label"
+        );
+        assert_eq!(
+            rep_b.spaces[0].proposed_function_code, "wc",
+            "blind mode still infers WC from promoted Xref toilet fixture"
+        );
     }
 }

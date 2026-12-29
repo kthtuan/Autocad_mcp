@@ -933,8 +933,8 @@ public static class ReadHandlers
         bool isXref = ent.Database != hostDb || ent.Layer.Contains('|');
         if (ent is BlockReference br && br.BlockTableRecord.IsValid)
         {
-            using var btr = br.BlockTableRecord.GetObject(OpenMode.ForRead) as BlockTableRecord;
-            if (btr is { IsFromExternalReference: true })
+            if (tr.GetObject(br.BlockTableRecord, OpenMode.ForRead, false) is BlockTableRecord btr &&
+                btr.IsFromExternalReference)
             {
                 isXref = true;
             }
@@ -1002,16 +1002,35 @@ public static class ReadHandlers
     {
         if (depth > maxDepth || output.Count >= maxCap) return;
         if (!br.BlockTableRecord.IsValid || br.BlockTableRecord.IsErased) return;
-        if (tr.GetObject(br.BlockTableRecord, OpenMode.ForRead, false) is not BlockTableRecord btr) return;
+        BlockTableRecord? btr;
+        try
+        {
+            btr = tr.GetObject(br.BlockTableRecord, OpenMode.ForRead, false) as BlockTableRecord;
+        }
+        catch
+        {
+            return;
+        }
+        if (btr is null || btr.IsUnloaded) return;
 
-        var composed = parentTransform * br.BlockTransform;
+        Matrix3d composed;
+        string brName;
+        try
+        {
+            composed = parentTransform * br.BlockTransform;
+            brName = br.Name;
+        }
+        catch
+        {
+            return;
+        }
         var nextInstancePath = new List<string>(parentInstancePath.Count + 1);
         nextInstancePath.AddRange(parentInstancePath);
         nextInstancePath.Add(br.Handle.ToString());
 
         var nextBlockNamePath = new List<string>(parentBlockNamePath.Count + 1);
         nextBlockNamePath.AddRange(parentBlockNamePath);
-        nextBlockNamePath.Add(br.Name);
+        nextBlockNamePath.Add(brName);
 
         var nextInheritLayer0 = (string.Equals(br.Layer, "0", StringComparison.Ordinal) && !string.IsNullOrEmpty(inheritLayer0))
             ? inheritLayer0
@@ -1066,12 +1085,78 @@ public static class ReadHandlers
             if (output.Count >= maxCap) break;
             if ((i++ & 0xFF) == 0) ctx.ThrowIfCancelledOrExpired();
             if (eid.IsErased) continue;
-            if (tr.GetObject(eid, OpenMode.ForRead, false) is not Entity child || child.IsErased) continue;
+            Entity? child;
+            try
+            {
+                child = tr.GetObject(eid, OpenMode.ForRead, false) as Entity;
+            }
+            catch
+            {
+                continue;
+            }
+            if (child is null || child.IsErased) continue;
             if (!child.Visible) continue;
             if (child is AttributeDefinition) continue; // Skip uninstantiated template ATTDEFs
 
             if (child is BlockReference nestedBr && child is not Table)
             {
+                // Window-cull nested blocks before recursing so multi-floor Xrefs don't exhaust safety cap on off-window floors
+                BoundingBox3DDto? nestedBounds = null;
+                if (window is not null)
+                {
+                    nestedBounds = TransformBounds(TryGetBounds(nestedBr), xf);
+                    if (nestedBounds is not null && !Intersects2D(nestedBounds, window))
+                        continue;
+                }
+
+                // For top-level Xref containers (depth 1), also emit direct nested BlockReference summaries
+                // (preserving block name, attributes, rotation, and bounds for architectural door/fixture recognition)
+                if (btr.IsFromExternalReference && depth == 1)
+                {
+                    var effBrLayer = (string.Equals(nestedBr.Layer, "0", StringComparison.Ordinal) && !string.IsNullOrEmpty(inheritLayer0))
+                        ? inheritLayer0!
+                        : nestedBr.Layer;
+                    bool layerOk = layerFilter is null || layerFilter.Contains(effBrLayer);
+                    bool typeOk = typeFilter is null || typeFilter.Contains("block_reference");
+                    if (layerOk && typeOk)
+                    {
+                        try
+                        {
+                            var brGeom = BuildGeometryPayload(nestedBr, tr, xf);
+                            var brBb = nestedBounds ?? TransformBounds(TryGetBounds(nestedBr), xf);
+                            if (window is null || (brBb is not null && Intersects2D(brBb, window)))
+                            {
+                                var nestedHandle = nestedBr.Handle.ToString();
+                                output.Add(new CadEntityDto
+                                {
+                                    Handle = $"{pathKey}:{nestedHandle}",
+                                    PersistentId = $"dwg:{hostDb.FingerprintGuid}:{pathKey}:{nestedHandle}",
+                                    SourceEntityHandle = nestedHandle,
+                                    EntityType = "block_reference",
+                                    Layer = effBrLayer,
+                                    ColorIndex = nestedBr.ColorIndex,
+                                    Linetype = nestedBr.Linetype,
+                                    Lineweight = (int)nestedBr.LineWeight,
+                                    Space = "model_space",
+                                    IsFromXref = true,
+                                    IsOnLockedLayer = lockedLayers.Contains(effBrLayer),
+                                    Bounds = brBb,
+                                    Geometry = brGeom,
+                                    ParentBlockHandle = immediateParentHandle,
+                                    ParentBlockName = immediateParentName,
+                                    BlockInstancePath = new List<string>(instancePath),
+                                    BlockNamePath = new List<string>(blockNamePath),
+                                    BlockDepth = depth
+                                });
+                            }
+                        }
+                        catch
+                        {
+                            // Skip malformed nested block summary; expansion below still runs safely
+                        }
+                    }
+                }
+
                 if (depth < maxDepth)
                 {
                     ExpandBlockRecursive(
@@ -1105,8 +1190,19 @@ public static class ReadHandlers
             var kindKey = ClassifyEntityKindKey(child);
             if (typeFilter is not null && !typeFilter.Contains(kindKey)) continue;
 
-            var geom = BuildGeometryPayload(child, tr, xf);
-            var bounds = TryComputeFastBounds(child, xf) ?? TransformBounds(TryGetBounds(child), xf);
+            Dictionary<string, object?> geom;
+            BoundingBox3DDto? bounds;
+            try
+            {
+                geom = BuildGeometryPayload(child, tr, xf);
+                bounds = TryComputeFastBounds(child, xf) ?? TransformBounds(TryGetBounds(child), xf);
+            }
+            catch
+            {
+                // Real-world Xrefs/blocks may contain degenerate curves (e.g. zero-length bulged segments or corrupt splines);
+                // skip only the malformed entity instead of aborting the entire drawing query with eInvalidInput.
+                continue;
+            }
             if (window is not null && (bounds is null || !Intersects2D(bounds, window))) continue;
 
             // Match entity_type to the actual transformed geometry payload (e.g., a non-uniformly
@@ -1460,19 +1556,26 @@ public static class ReadHandlers
                     for (int i = 0; i < segCount; i++)
                     {
                         if (Math.Abs(pl.GetBulgeAt(i)) <= 1e-9) continue;
-                        var arcSeg = pl.GetArcSegmentAt(i);
-                        var ctrT = arcSeg.Center.TransformBy(xf);
-                        var refDir = arcSeg.ReferenceVector.GetNormal();
-                        var orthoDir = arcSeg.Normal.CrossProduct(refDir).GetNormal();
-                        var uT = (refDir * arcSeg.Radius).TransformBy(xf);
-                        var vT = (orthoDir * arcSeg.Radius).TransformBy(xf);
-                        double sa = arcSeg.StartAngle;
-                        double ea = arcSeg.EndAngle;
-                        var arcBb = ComputeAnalyticalConicBounds(ctrT, uT, vT, sa, ArcSweepRad(sa, ea));
-                        if (arcBb is not null)
+                        try
                         {
-                            pts.Add(new Point3d(arcBb.Min.X, arcBb.Min.Y, arcBb.Min.Z));
-                            pts.Add(new Point3d(arcBb.Max.X, arcBb.Max.Y, arcBb.Max.Z));
+                            var arcSeg = pl.GetArcSegmentAt(i);
+                            var ctrT = arcSeg.Center.TransformBy(xf);
+                            var refDir = arcSeg.ReferenceVector.GetNormal();
+                            var orthoDir = arcSeg.Normal.CrossProduct(refDir).GetNormal();
+                            var uT = (refDir * arcSeg.Radius).TransformBy(xf);
+                            var vT = (orthoDir * arcSeg.Radius).TransformBy(xf);
+                            double sa = arcSeg.StartAngle;
+                            double ea = arcSeg.EndAngle;
+                            var arcBb = ComputeAnalyticalConicBounds(ctrT, uT, vT, sa, ArcSweepRad(sa, ea));
+                            if (arcBb is not null)
+                            {
+                                pts.Add(new Point3d(arcBb.Min.X, arcBb.Min.Y, arcBb.Min.Z));
+                                pts.Add(new Point3d(arcBb.Max.X, arcBb.Max.Y, arcBb.Max.Z));
+                            }
+                        }
+                        catch
+                        {
+                            // Zero-length or degenerate bulged segment (coincident vertices) throws eInvalidInput in AutoCAD
                         }
                     }
                 }
@@ -1684,19 +1787,27 @@ public static class ReadHandlers
             case Spline sp:
             {
                 var ctrl = new List<Point3DDto>();
-                int nc = Math.Min(sp.NumControlPoints, 512);
-                for (int i = 0; i < nc; i++)
+                try
                 {
-                    var p = sp.GetControlPointAt(i);
-                    ctrl.Add(ToDto(isId ? p : p.TransformBy(xf)));
+                    int nc = Math.Min(sp.NumControlPoints, 512);
+                    for (int i = 0; i < nc; i++)
+                    {
+                        var p = sp.GetControlPointAt(i);
+                        ctrl.Add(ToDto(isId ? p : p.TransformBy(xf)));
+                    }
                 }
+                catch { }
                 var fit = new List<Point3DDto>();
-                int nf = Math.Min(sp.NumFitPoints, 512);
-                for (int i = 0; i < nf; i++)
+                try
                 {
-                    var p = sp.GetFitPointAt(i);
-                    fit.Add(ToDto(isId ? p : p.TransformBy(xf)));
+                    int nf = Math.Min(sp.NumFitPoints, 512);
+                    for (int i = 0; i < nf; i++)
+                    {
+                        var p = sp.GetFitPointAt(i);
+                        fit.Add(ToDto(isId ? p : p.TransformBy(xf)));
+                    }
                 }
+                catch { }
                 return new Dictionary<string, object?>
                 {
                     ["kind"] = "spline",
@@ -2832,13 +2943,14 @@ public static class ReadHandlers
                     var childLayers = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                     try
                     {
-                        if (br.BlockTableRecord.IsValid && tr.GetObject(br.BlockTableRecord, OpenMode.ForRead) is BlockTableRecord btr && !btr.IsFromExternalReference)
+                        if (br.BlockTableRecord.IsValid && tr.GetObject(br.BlockTableRecord, OpenMode.ForRead) is BlockTableRecord btr && !btr.IsUnloaded)
                         {
                             int childCount = 0;
+                            int childLimit = btr.IsFromExternalReference ? 6000 : 120;
                             var xf = br.BlockTransform;
                             foreach (ObjectId cid in btr)
                             {
-                                if (cid.IsErased || ++childCount > 120) break;
+                                if (cid.IsErased || ++childCount > childLimit) break;
                                 if (tr.GetObject(cid, OpenMode.ForRead, false) is not Entity ce) continue;
                                 childLayers.Add(ce.Layer);
                                 if (ce is DBText cdt)
@@ -2847,15 +2959,16 @@ public static class ReadHandlers
                                     if (!string.IsNullOrEmpty(ct))
                                     {
                                         var pos = cdt.Position.TransformBy(xf);
+                                        var cbb = TryComputeFastBounds(cdt, xf) ?? bb;
                                         dto.Texts.Add(new DossierTextItemDto
                                         {
                                             Handle = $"{handle}:{cdt.Handle}",
                                             Layer = cdt.Layer == "0" ? ent.Layer : cdt.Layer,
                                             Text = ct,
                                             Position = ToDto(pos),
-                                            Bounds = bb,
+                                            Bounds = cbb,
                                             Height = cdt.Height * UniformScaleApprox(xf),
-                                            SourceKind = "nested_block_text",
+                                            SourceKind = btr.IsFromExternalReference ? "xref_text" : "nested_block_text",
                                             ParentBlockHandle = handle,
                                             ParentBlockName = bname
                                         });
@@ -2867,15 +2980,16 @@ public static class ReadHandlers
                                     if (!string.IsNullOrEmpty(ct))
                                     {
                                         var pos = cmt.Location.TransformBy(xf);
+                                        var cbb = TryComputeFastBounds(cmt, xf) ?? bb;
                                         dto.Texts.Add(new DossierTextItemDto
                                         {
                                             Handle = $"{handle}:{cmt.Handle}",
                                             Layer = cmt.Layer == "0" ? ent.Layer : cmt.Layer,
                                             Text = ct,
                                             Position = ToDto(pos),
-                                            Bounds = bb,
+                                            Bounds = cbb,
                                             Height = cmt.TextHeight * UniformScaleApprox(xf),
-                                            SourceKind = "nested_block_text",
+                                            SourceKind = btr.IsFromExternalReference ? "xref_mtext" : "nested_block_text",
                                             ParentBlockHandle = handle,
                                             ParentBlockName = bname
                                         });
