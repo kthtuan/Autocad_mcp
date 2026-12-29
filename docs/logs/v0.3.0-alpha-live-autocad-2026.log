@@ -156,4 +156,32 @@ P2 Corpus-F (NEW): Untouched sealed 3-DWG holdout (194 sheets: arch=84, struct=6
                    M2(AI+MCP+Skill):   sp=9/9(0 miss,0 extra) | op=7/7(+fixed 190->100mm) | marks=0/7(not_chk) | 25D=EL25D-03_REJ(0 miss,0 extra) | vert=2/6 plan-only(4 not_chk), 0/5 conf  | wrong=0 | 6-state=PASS | leaks=0
                    M3(AI+MCP+Dossier): sp=9/9+8/8 names       | op=7/7(0 miss,0 extra) | marks=7/7(100%)      | 25D=EL25D-03_REJ+overhead        | vert=6/6, 4/5 conflicts(missed L2 soffit)| wrong=1 | 6-state=partial | leaks=N/A
                    M4(Full+Skill):     sp=9/9+8/8 names       | op=7/7(0 miss,0 extra) | marks=7/7(100%)      | 25D=EL25D-03_REJ+overhead        | vert=6/6, 5/5 conflicts(L2 soffit null!) | wrong=0 | 6-state=PASS | leaks=0
+
+--- [v0.3.0-alpha.11.1 INDEPENDENT VERIFICATION, GENERALIZATION, P0.6 SYNC & UNTOUCHED CORPUS-G 4-MODE (2026-12-29T13:45..14:35+07:00)] ---
+Autocad_mcp SHA  : e6ac145f3f6dbb2406bdb6836c7eedb4d6b7d2bc979a40a85d39841e116deea4 (tree=clean, unified server==bridge, 41 MCP tools, 100% Rust workspace PASS incl. GEN-01..15, C# 0 warnings/errors)
+Skill_autocad SHA: 4b18b4d4b65fcf94c5db6cf59f71e147f6f4216fa3c42fd4676bebbd15065867 (tree=clean, PR #1 DRAFT, 6 read-only MCP tools, 42/42 Node tests PASS, Worker=407.5 kB, NO Cloudflare deploy)
+Server Binary    : autocad-mcp-server.exe (13250048 B, SHA-256: 70D6922585C99CF88C20D5C1ADDD2A68028E582CA048AC1F7AEA3C05B31D745B)
+Bridge Binary    : AutoCadMcpBridge.dll   (212480 B,   SHA-256: C8A20A1B55A78AF24F8A4BA3C81BC16370FEF230A30E9480D1294EADE1F877A6)
+Skill Bundle     : dist/worker.mjs        (407548 B,   SHA-256: 939333D4EDA8335184FF06C68381E4C44EC2B040C3D08D8BC72B92B3D53636C9)
+P0.1 Evaluator   : evaluate_architectural_predictions.py (SHA-256: 1BBBBB20B08001E24B73F2998F8543F05567BCA7C31A137CB2F964FE395EB829) | Mutation Suite EV-01..15 = 15/15 PASS
+P0.6 Sync Engine : sync_resolved_model.py                (SHA-256: CEEA580987995D97D953A498377D86D877FDF923AD4C580EF70F4ECF46A2DA99) | Sync Suite SYNC-01..10  = 10/10 PASS
+AutoCAD Runtime  : AutoCAD 2026 (25.1.0.0, simulated=false, remote_status unified_clean=True)
+P3.1 Performance : Corpus-B(504.8KB, 110 blks): rec=932ms, dossier=835ms, sync+render=2432ms
+                   Corpus-C(28.04MB): open=12124ms, rec=1707ms | Corpus-D(1.18MB): open=13114ms, rec=279ms
+                   Corpus-E(511.3KB, 34 sheets): open=13139ms, rec=1183ms, dossier=2455ms
+                   Corpus-F(2.22MB): open=13115ms, rec=483ms, dossier=1034ms, sync+render=2291ms
+P3.2 Write Safety: Raw JSON-RPC Live on Corpus-B -> id=16 SEMANTIC_MISMATCH(-32602)=REJECTED | id=17 bad boundary_hash(-32602 HANDLE_NOT_FOUND)=REJECTED | id=18 stale token(-32602 DRAWING_TOKEN_MISMATCH)=REJECTED | id=19 locked layer KTS_LOCKED_TEST(plan.status=rejected, LAYER_LOCKED)=REJECTED | id=25 post-mutation token :8 vs :12(-32602 DRAWING_TOKEN_MISMATCH)=REJECTED -> 5/5 REJECTED
+                   Multi-Segment Detour MLeader 151542A8 ("MÁI KÍNH CƯỜNG LỰC DƯỚI ĐÁY SÀN"): 0 collisions, reopen_unicode_exact=True, rollback_verified=True
+Regression B..F  : Corpus-B: polygon_invariant_violations=0 (EL25D-05 8.497 ∩ EL25D-07 14.939 = 8.491<=8.497; EL25D-02 7.017 ∩ EL25D-07 = 3.402; SteelFrame=convex_hull_fallback_over_open_members/inferred) | P0.3.5 AutoQA+Control1(plan-only->inferred/unknown)=PASS+Control2(conflict->conflict/null)=PASS
+                   Corpus-C: 14 sp, 21 op, 6/6 780mm doors frame_depth=100.0mm (host_wall=200.0mm) | Corpus-D: OP-03=1200.0mm, HIDDEN 14B4AC excluded=True
+                   Corpus-E: D2 reconciled 2 Floor-2 units (OP-09/27 w=3600) vs 6 project-wide units (sibling #19); pergola EL25D-02=18.684m2, false_openings=0
+                   Corpus-F (P0.1 Re-graded a11->a11.1 Raw MCP): sp_F1 80.00%(6/9)->94.12%(8/9) | IoU 0.9137->0.9397 | op_F1 92.31%(6/7)->100.00%(7/7, OP-07 recovered) | false_pergola 1->0 (EL25D-04 stair_flight 3.43m2) | sliders frame_d=70.0mm (vs 190mm bbox) | TCVN3 ngd_mojibake=0 | SH-36=floor_plan, SH-77/78/80=door_detail (SH-75/76/79=other) | SourceIntegrity=True
+P2 Corpus-G (NEW): Untouched sealed 53-DWG BIM/Revit AIA villa holdout (53/53 original DWG SHA-256 UNCHANGED; GT locked SHA-256=CB46F6F0...04500D0 provisional_ground_truth)
+                   Masking T0..T8 (seed=42, 87 blocks anonymized, T5 7-surface top-level leaks=0, depth-2 nested FFL 4.500 inside BA disclosed): Raw T0..T7 sp=0/7(Revit nested I-WALL dashed), op=80.00%(10TP/5FP moldings), WI=0/25(0%), ev=10/10(100%); Raw T8 op=0/10
+                   Mode1(AI+MCP, T5):         sp=100%(7/7) | IoU=0.7309* | fn=7/7(100%) | code=0/1 | op=100%(10/10) | mk=0/10  | el=1/4  | 25D=N/A(0/3)      | cf=0/3(FP=0) | WI=2/25(8.00%)  | ev=19/21(90.48%) | leaks=N/A
+                   Mode2(AI+MCP+Skill, T5):   sp=100%(7/7) | IoU=0.7309* | fn=7/7(100%) | code=0/1 | op=100%(10/10) | mk=0/10  | el=1/4  | 25D=N/A(0/3)      | cf=0/3(FP=0) | WI=2/25(8.00%)  | ev=19/21(90.48%) | leaks=0
+                   Mode3(AI+MCP+Dossier, T5): sp=100%(7/7) | IoU=0.7272* | fn=7/7(100%) | code=1/1 | op=100%(10/10) | mk=10/10 | el=4/4  | 25D=N/A(0/3,0dir) | cf=1/3(FP=2) | WI=3/25(12.00%) | ev=22/22(100.0%) | leaks=N/A
+                   Mode4(Full+Skill, T5):     sp=100%(7/7) | IoU=0.7253* | fn=7/7(100%) | code=1/1 | op=100%(10/10) | mk=10/10 | el=4/4  | 25D=66.67%(2/3,0d)| cf=1/3(FP=3) | WI=1/25(4.00%)  | ev=24/24(100.0%) | leaks=0
+                   Corpus-G Sync/Excel/SketchUp: raw_op=15 -> resolved_op=10 (5 moldings excluded via 22 change_log entries), z_blocked=5, --verify-excel=10/10 PASS (sync_pass=True, governance_pass=True), pure JSON-driven overlays verified (0 overlap)
+                   (*IoU 0.7253 vs 0.90 = PARTIAL due to locked coarse-bay provisional GT vs AI net finish-face L-shaped dressing alcoves; pending architect GT sign-off.)
 ========================================================================

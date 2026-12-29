@@ -3,6 +3,27 @@
 All notable changes to `MCP_AutoCAD` will be documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [0.3.0-alpha.11.1] - 2026-12-29
+
+### Added & Fixed (P0.1 Zero-Hardcode Evaluator + 15 Mutation Tests, P0.2–P0.5 Generalization & Exact 2.5D Invariants, P0.6 Three-Layer Data Sync, P1 Skill Upgrade, P2 Untouched `Corpus-G` T0–T8 + 4-Mode Holdout & P3 Perf/Safety)
+- **P0.1 — Independent Zero-Hardcode Evaluator (`scripts/evaluate_architectural_predictions.py`) & Mutation Suite:**
+  - Built external deterministic evaluator taking only `(ground_truth, prediction, config)` with SHA-256 reproducibility hashes, exact analytic polygon IoU matching (never `SP-xx` sequential joins), `D` vs `Đ` mark preservation, anti-gaming checks (empty = `FAIL`, duplicates = `FP`, `unknown` reduces coverage, ungrounded guesses flagged), and polygon intersection invariant checks.
+  - Verified **`15/15` adversarial mutation tests (`EV-01..EV-15` PASS)**.
+- **P0.2–P0.5 — Generalization, Exact 2.5D Polygon Clipping, Bug Fixes & `GEN-01..GEN-15` (`crates/recognition`, `crates/mcp-server`, `bridges/autocad-dotnet`):**
+  - Removed all sample-specific constants (e.g. dynamic grid-axis alignment replacing hardcoded `"1A"`; `0` sample-project rules) and added **`GEN-01..GEN-15`** generalization regression tests (translation, `30°`/`45°` rotation with exact rotated jamb threshold `closure_line`, mirror, `mm`/`m` scaling, random layers, anonymous blocks, TCVN3/VNI decoding, stair-vs-pergola separation).
+  - Replaced bounding-box 2.5D overlaps with exact 2D polygon clipping (`area(A ∩ B) <= min(area(A), area(B))`), fixing `Corpus-B` `EL25D-05 ∩ EL25D-07` (`8.555 > 8.497` → **`8.491 <= 8.497 m²`**, `0` invariant violations) and honestly labeling open-member `SteelFrame` footprints as `convex_hull_fallback_over_open_members` / `inferred`.
+  - Fixed all remaining `Corpus-F` defects without overfitting: eliminated false-positive `EL25D-03` pergola on stair treads (`EL25D-04: stair_flight 3.43 m²`), enclosed curved front balcony `SP-01` (`5.54 m²`), recovered mis-layered `OP-07` (`1738FA` on `DIM`) via child door/glazing count, decoupled slider arrow bboxes from `frame_depth_mm` (`190 → 70 mm`), fixed TCVN3 `'ngđ'` mojibake (`0` errors: `'phòng ngủ 1'`, `'thay đồ'`), and improved sheet classification (`SH-36` `floor_plan`, `SH-77/78/80` `door_detail`). Re-graded raw MCP on `Corpus-F` improved Room F1 `80.00% → 94.12%` (`+14.12 pp`), Mean IoU `0.9137 → 0.9397`, and Opening F1 `92.31% → 100.00%`.
+  - Added multi-segment detour `waypoints[]` on `create_mleaders` with per-segment `P0.1 MLEADER_PATH_COLLISION` checks (verified live on `Corpus-B` `151542A8`, crisp Unicode on reopen, exact rollback).
+  - Reconciled `Corpus-B` 6 canopy area numbers + automated 8 Q&A with 2 negative controls (Plan-Only → `inferred`/`unknown`, Conflicting Elevations → `conflict`), and reconciled `Corpus-E` `D2` `6`-unit project schedule vs `2` Floor-2 units (`OP-09`, `OP-27`).
+- **P0.6 — Three-Layer Data Synchronization (`scripts/sync_resolved_model.py`, `scripts/export_takeoff_excel.py` 8 sheets incl. `NhatKy_ThayDoi`):**
+  - Strictly separated `raw_model` (immutable), `resolved_model` (deduplicated + auditable `change_log[]`), and `approved_model` (architect-confirmed gate), with scan-order-independent `persistent_id`s, pure JSON-driven visual overlays (`render_from_json.py`), and **`10/10` synchronization tests (`SYNC-01..SYNC-10` PASS)**.
+- **P1 & P2 — Co-Developed `Skill_autocad` (`4b18b4d`, `42/42` tests, Draft PR #1, exact `6` read-only tools) & Frozen Untouched Holdout **`Corpus-G`** (`53` separate BIM/Revit AIA DWG sheets):**
+  - Froze unified clean binaries (`e6ac145` / `4b18b4d`, `0` warnings/errors, `100%` Rust/C#/Node test pass) BEFORE opening `Corpus-G`; preserved all **`53/53`** original DWG SHA-256 hashes unchanged.
+  - Built locked provisional GT, progressive masking suite `T0–T8` (`seed=42`, 7-surface leakage audit), and ran Raw Baseline + 4 isolated same-model live AutoCAD 2026 modes (`read_only`) on `T5` masked `Corpus-G` (Mode 4: Spaces F1 `100%`, Openings F1 `100%`, Door Marks `10/10`, Elevations `4/4`, 2.5D F1 `66.67%` [`0` direction errors], Wrong Inference **`4.00% <= 5%`**, Evidence **`24/24 100%`**, `0` privacy leaks; Mean IoU `0.7253` & provisional conflicts `1/3` transparently logged as `PARTIAL` pending architect GT confirmation).
+- **P3 — Performance Timings & Live Write-Safety Raw JSON-RPC Proofs:**
+  - Verified live `5/5` negative write-safety cases (`SEMANTIC_MISMATCH`, tampered `boundary_hash`, stale `drawing_token`, locked layer `KTS_LOCKED_TEST` plan rejection, and post-mutation `drawing_token` cache invalidation).
+- **Documentation (`P4.1`):** Added `docs/EVALUATION_PROTOCOL.md`, `docs/ARCHITECTURAL_RECOGNITION.md`, `docs/SPATIAL_25D.md`, `docs/DATA_PROVENANCE.md`, `docs/MEASUREMENT_ACCURACY.md`, and `docs/KNOWN_LIMITATIONS.md`; kept PR #11 open (`alpha`) and Skill PR #1 `Draft` (no Cloudflare deployment, no SketchUp auto-3D).
+
 ## [0.3.0-alpha.11] - 2026-12-29
 
 ### Added & Fixed (P0.1/P0.2 Layered 2.5D Spatial Reasoning, P0.3 Cross-Drawing Alignment & Anti-False-Identity, P0.4 Corpus-B Glass Canopy Verification, P0.5 Alpha.10 Bug Fixes, P1 Skill Vertical Upgrade & P2 Untouched `Corpus-F` 4-Mode Evaluation)

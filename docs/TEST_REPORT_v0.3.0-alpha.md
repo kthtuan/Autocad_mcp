@@ -1,8 +1,8 @@
 # MCP_AutoCAD v0.3.0-alpha — Architectural Recognition, Governance, Placement, Full-Dossier Search & Evaluation Report
 
-> **Privacy & Anonymization Notice:** All real architectural DWG corpus filenames, client names, host paths, and personal identifiers are anonymized (`Corpus-A`, `Corpus-B`, `Corpus-C`, sealed holdout `Corpus-D`, sealed multi-DWG Xref holdout `Corpus-E`, and untouched sealed 3-DWG holdout `Corpus-F`). Private DWG copies, synchronized single-run ZIP bundles, true-polygon visual proofs, 2.5D overlay/section diagrams, blinded input images, raw rejection dumps, and Excel workbooks remain strictly local outside the repository.
+> **Privacy & Anonymization Notice:** All real architectural DWG corpus filenames, client names, developer/project codes, host paths, and personal identifiers are anonymized (`Corpus-A`, `Corpus-B`, `Corpus-C`, sealed holdout `Corpus-D`, sealed multi-DWG Xref holdout `Corpus-E`, sealed 3-DWG holdout `Corpus-F`, and untouched sealed 53-sheet BIM/Revit AIA holdout **`Corpus-G`**). Private DWG copies, synchronized single-run bundles, true-polygon visual proofs, 2.5D overlay/section diagrams, blinded input images, raw JSON-RPC dumps, and Excel workbooks remain strictly local outside the repository.
 >
-> **Alpha & Ground-Truth Disclaimer:** Development remains in **`v0.3.0-alpha`** (`v0.3.0-alpha.11`, PR #11 awaiting review — not merged; `Skill_autocad #1` remains **DRAFT**; no Cloudflare deployment). Preliminary reference objects (`GT-CorpusB-v3.0-preliminary`) are labeled **"preliminary cross-check — awaiting architect confirmation"**. Sealed `Corpus-D`, `Corpus-E`, and `Corpus-F` were never used to tune recognition rules at their respective evaluation freezes.
+> **Alpha & Ground-Truth Disclaimer:** Development remains in **`v0.3.0-alpha.11.1`** (PR #11 awaiting review — not merged; `Skill_autocad #1` remains **DRAFT**; no Cloudflare deployment; no automated 3D SketchUp generation). Preliminary reference objects (`GT-CorpusB-v3.0-preliminary`, `Corpus-F`, `Corpus-G` `provisional_ground_truth`) are labeled **"preliminary cross-check — awaiting architect confirmation"**. Sealed `Corpus-G` was never opened until after frozen clean binaries (`e6ac145` / `4b18b4d`) were sealed.
 
 ---
 
@@ -365,12 +365,109 @@ Verified on **clean release binaries** (`autocad-mcp-server.exe` SHA-256 `2E8D6C
 | **P0.5 All 6 `alpha.10` Bug Fixes** | **PASS** (`6/6` verified live on `Corpus-B..E`, reopen & rollback verified) | **PASS** | Exploded `D2` (`3600 mm`) & `19` windows recovered, `0` pergola false openings, curved `SP-08` fixed, `frame_depth` decoupled from host wall, Unicode `MLeader` `151542A7` verified crisp on reopen with before/after PNGs. |
 | **P1 Skill Vertical Upgrade & P2 `Corpus-F` 4-Mode** | **PASS** (`40/40` Skill tests, `6` read-only tools, `0` privacy leaks, `3/3` `Corpus-F` originals unchanged) | **PASS (Alpha)** | Mode 4 (`AI+MCP+Skill+Full Dossier`) achieved `9/9` spaces, `7/7` doors & marks, `0` missed, `0` extra FPs, `5/5` real conflicts caught, and `0` wrong inferences on untouched `Corpus-F`; PR #11 (`alpha`) and Skill PR #1 (`Draft`) remain unmerged with no Cloudflare deploy. |
 
+### 6.8. `v0.3.0-alpha.11.1` — Independent Zero-Hardcode Verification, Architectural Generalization, P0.6 Data Synchronization & Untouched Holdout **`Corpus-G`** (`53` BIM/Revit AIA Sheets)
+
+#### 6.8.1. Frozen Pre-Holdout Clean Build Provenance (`e6ac145` / `4b18b4d`, Sealed Before Opening `Corpus-G`)
+| Component | Frozen Clean Commit & Tree State | Actual Executed Binary / Script SHA-256 | Automated Suite |
+|---|---|---|---|
+| **Rust MCP Server (`autocad-mcp-server.exe`, `13,250,048` B)** | `Autocad_mcp` `e6ac145f3f6dbb2406bdb6836c7eedb4d6b7d2bc979a40a85d39841e116deea4` (`tree=clean`) | `70D6922585C99CF88C20D5C1ADDD2A68028E582CA048AC1F7AEA3C05B31D745B` | **`100% PASS`** (`cargo test --workspace`, `0` failed, incl. **`GEN-01..GEN-15`**, `41` MCP tools) |
+| **C# AutoCAD Bridge (`AutoCadMcpBridge.dll`, `212,480` B)** | `Autocad_mcp` `e6ac145f3f6dbb2406bdb6836c7eedb4d6b7d2bc979a40a85d39841e116deea4` (`tree=clean`) | `C8A20A1B55A78AF24F8A4BA3C81BC16370FEF230A30E9480D1294EADE1F877A6` | `dotnet build -c Release` (`.NET 8.0.428`: `0` warnings, `0` errors) |
+| **Co-Developed `Skill_autocad` (`dist/worker.mjs`, `407,548` B)** | `Skill_autocad` `4b18b4d4b65fcf94c5db6cf59f71e147f6f4216fa3c42fd4676bebbd15065867` (`tree=clean`) | `939333D4EDA8335184FF06C68381E4C44EC2B040C3D08D8BC72B92B3D53636C9` | **`42/42` Node/MCP tests PASS** (exact `6` read-only tools, Draft PR #1, no Cloudflare deploy) |
+| **P0.1 Zero-Hardcode Evaluator (`evaluate_architectural_predictions.py`)** | `Autocad_mcp` `e6ac145` (`tree=clean`) | `1BBBBB20B08001E24B73F2998F8543F05567BCA7C31A137CB2F964FE395EB829` | **`15/15` Mutation Tests (`EV-01..EV-15`) PASS** |
+| **P0.6 Three-Layer Sync Engine (`sync_resolved_model.py`)** | `Autocad_mcp` `e6ac145` (`tree=clean`) | `CEEA580987995D97D953A498377D86D877FDF923AD4C580EF70F4ECF46A2DA99` | **`10/10` Sync Tests (`SYNC-01..SYNC-10`) PASS** |
+| **Live AutoCAD 2026 Runtime** | `AutoCAD 25.1.0.0`, `simulated=false`, **`unified_clean = true`** (`server == bridge == e6ac145`) | Sealed in `local-acceptance/v030-alpha11-1-eval/logs/freeze_manifest.json` | Docs-only commits follow code freeze without modifying binaries or evaluation outputs |
+
+#### 6.8.2. Live AutoCAD 2026 Regression Suite (`Corpus-B..F`), P0.3.5 / P0.4.3 / P0.5 Fixes & P3.1 / P3.2 Proofs
+- **`Corpus-B` (`504.8 KB`, `110` blocks, rec=`932 ms`, dossier=`835 ms`, sync+render=`2,432 ms`):**
+  - `polygon_invariant_violations = 0`: `EL25D-05` glass (`8.497 m²`) ∩ `EL25D-07` steel frame (`14.939 m²`, `convex_hull_fallback_over_open_members` / `inferred`) = **`8.491 m² <= 8.497 m²`** (fixed `alpha.11` `8.555 > 8.497` violation!); `EL25D-02` balcony (`7.017 m²`) ∩ `EL25D-07` = **`3.402 m²`**; `EL25D-03` (`1.995`) ∩ `EL25D-06` = **`1.995`**; `EL25D-04` (`2.920`) ∩ `EL25D-06` = **`2.920`**.
+  - **P0.3.5 Automated Canopy Audit + 2 Negative Controls:** Full automated 8 Q&A PASS; **Control 1 (Plan-Only)** downgraded `Q3` to `inferred` and `Q4` to `unknown` (`PASS`); **Control 2 (Injected Elevation Conflict `SH-38 3.45` vs `SH-35 3.62`)** flagged `conflict` with `z_min = z_max = null` (`PASS`).
+  - **P0.5.6 Multi-Segment Detour `MLeader`:** Created `151542A8` (`"MÁI KÍNH CƯỜNG LỰC DƯỚI ĐÁY SÀN"`) with waypoints, visually verified zero collision in close-up PNG, `reopen_unicode_exact = true`, `rollback_verified = true`.
+  - **P3.2 Live Write-Safety Raw JSON-RPC Proofs (`5/5` rejected):** (1) `id=16` `SEMANTIC_MISMATCH` (`-32602`), (2) `id=17` tampered `boundary_hash` (`HANDLE_NOT_FOUND`, `-32602`), (3) `id=18` stale `drawing_token` (`DRAWING_TOKEN_MISMATCH`, `-32602`), (4) `id=19` locked layer `KTS_LOCKED_TEST` (`plan.status="rejected"`, `valid=false`, diagnostic `LAYER_LOCKED` in dry-run structured output), (5) `id=25` post-mutation token invalidation (`:8` vs active `:12`, `DRAWING_TOKEN_MISMATCH`, `-32602`).
+- **`Corpus-C` (`28.04 MB`, open=`12,124 ms`, rec=`1,707 ms`):** `14` spaces, `21` openings; all `6/6` `780 mm` doors retain real `frame_depth_mm = 100.0 mm` decoupled from `200.0 mm` host walls and `780 mm` swing envelopes.
+- **`Corpus-D` (`1.18 MB`, open=`13,114 ms`, rec=`279 ms`):** `7` spaces, `7` openings; `OP-03 (14B12F) = 1200.0 mm`; `HIDDEN` line `14B4AC` excluded from walls (`true`).
+- **`Corpus-E` (`511.3 KB`, open=`13,139 ms`, rec=`1,183 ms`, dossier=`2,455 ms`, `34` sheets):** `10` spaces, `31` openings; `D2` 6-vs-2 reconciled (`2` Floor-2 units `OP-09`/`OP-27` `w=3600 mm` vs `6` project-wide units across Ground + upper floors in sibling schedule `#19`); real pergola `EL25D-02` (`18.684 m²`) preserved with `0` pergola false openings.
+- **`Corpus-F` (`2.22 MB`, open=`13,115 ms`, rec=`483 ms`, dossier=`1,034 ms`, sync+render=`2,291 ms` — Re-Graded Apples-to-Apples via P0.1 Evaluator):**
+  - Raw MCP Room Detection F1: `80.00% (6/9)` → **`94.12% (8/9, +14.12 pp)`** (curved front balcony `SP-01` `5.54 m²` recovered + bedroom `SP-02` `17.51 m²` separated); Mean Room IoU: `0.9137` → **`0.9397`**.
+  - Raw MCP Opening Detection F1: `92.31% (6/7)` → **`100.00% (7/7, 0 FP)`** (`OP-07` `1738FA` on `DIM` recovered); sliders `1636E3`/`1639A2` `frame_depth_mm = 70.0 mm` (decoupled from `190 mm` arrow bbox).
+  - False 2.5D pergola: `1` (`EL25D-03`) → **`0`** (`EL25D-04: stair_flight 3.43 m²`); TCVN3 mojibake `'ngđ'`: **`0`** (`phòng ngủ 1`, `thay đồ`); Sheets: `SH-36` → `floor_plan`, `SH-77/78/80` → `door_detail` (while `SH-75/76/79` remain `other`).
+
+#### 6.8.3. P2 Independent Evaluation on Brand-New Untouched Holdout **`Corpus-G`** (`53` Separate BIM/Revit AIA Sheets)
+- **Project Independence & Integrity:** International BIM/Revit multi-floor villa (`53` separate DWGs across Levels 1–3/Attic/Roof, Dimension/Finishing Plans, Sections A-A/B-B, Elevations, Door/Window Keyplans & Schedules, Balcony/Terrace/Staircase details — distinct design firm, English AIA layers `A-WALL`/`I-WALL`/`A-DOOR`/`A-GLAZ`/`S-STRS`/`P-SANR-FIXT`, distinct block library). **All `53/53` original DWG SHA-256 hashes verified unchanged (`mismatches = 0`).**
+- **Locked Provisional GT (`SHA-256: CB46F6F0...04500D0`, locked before predictions):** `7` Level-2 spaces, `10` wall openings (excluding `5` `50 mm`-deep decorative exterior facade moldings `5E0/5E1/615/64E/D9C`), `4` floor elevations, `3` 2.5D vertical relations, `3` provisional conflicts (`provisional_ground_truth` — awaiting architect sign-off).
+- **`T0–T8` Progressive Masking (`seed=42`, `87` blocks anonymized on `T4–T8`, `T5` 7-surface top-level audit = `0` leaks; depth-2 nested `FFL 4.500` inside Revit block `BA` transparently disclosed):**
+  - `Raw T0–T7`: `Spaces = N/A (0/7 FN)` (Revit interior `I-WALL` partitions are `DASHED` inside nested block `BA`), `Openings = 80.00% (10 TP, 5 FP moldings)`, `WI = 0/25 (0.00%)`, `Evidence = 10/10 (100.00%)`.
+  - `Raw T8` (rough lines only, blocks stripped): `Spaces = N/A (0/7)`, `Openings = N/A (0/10)`, `WI = 0/25 (0.00%)`.
+- **5-Column Evaluation on `Corpus-G` (`T5` Masked, Frozen `e6ac145` & `4b18b4d`, Same Model, Live AutoCAD 2026 `--read-only`, Strictly Graded by Frozen P0.1 Evaluator):**
+
+| Mode | Room F1 (`TP/FP/FN`) | Mean Room IoU | Room Function | Room Code | Opening F1 (`TP/FP/FN`) | Door Marks | Elevations (`MAE`) | Spatial 2.5D F1 (`Dir Err`) | Conflicts (`TP/GT`, `FP`) | Wrong Inference (`WI`) | Abstention / Coverage | Evidence Coverage | Privacy Leaks |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **Raw Baseline (`T5`)** | `N/A` (`0/0/7`) | `—` | `0/7` (`0%`) | `0/1` (`0%`) | `80.00%` (`10/5/0`) | `0/10` (`0%`) | `0/4` (`—`) | `N/A` (`0/0/3`) | `0/3` (`FP=0`) | `0/25` (`0.00%`) | `100%` / `0%` | `10/10` (`100%`) | `N/A` |
+| **Mode 1 (`AI+MCP`)** | **`100.00%`** (`7/0/0`) | `0.7309`* | **`7/7`** (`100%`) | `0/1` (`0%`) | **`100.00%`** (`10/0/0`) | `0/10` (`0%`) | `1/4` (`0.0 mm`) | `N/A` (`0/3/3`) | `0/3` (`FP=0`) | `2/25` (`8.00%`) | `60%` / `40%` | `19/21` (`90.48%`) | `N/A` |
+| **Mode 2 (`AI+MCP+Skill`)** | **`100.00%`** (`7/0/0`) | `0.7309`* | **`7/7`** (`100%`) | `0/1` (`0%`) | **`100.00%`** (`10/0/0`) | `0/10` (`0%`) | `1/4` (`0.0 mm`) | `N/A` (`0/1/3`) | `0/3` (`FP=0`) | `2/25` (`8.00%`) | `60%` / `40%` | `19/21` (`90.48%`) | **`0`** |
+| **Mode 3 (`AI+MCP+Dossier`)** | **`100.00%`** (`7/0/0`) | `0.7272`* | **`7/7`** (`100%`) | **`1/1`** (`100%`) | **`100.00%`** (`10/0/0`) | **`10/10`** (`100%`) | **`4/4`** (`0.0 mm`) | `N/A` (`0/1/3`, `0` dir)† | `1/3` (`FP=2`)‡ | `3/25` (`12.00%`) | `0%` / `100%` | **`22/22`** (`100%`) | `N/A` |
+| **Mode 4 (`AI+MCP+Skill+Dossier`)** | **`100.00%`** (`7/0/0`) | `0.7253`* | **`7/7`** (`100%`) | **`1/1`** (`100%`) | **`100.00%`** (`10/0/0`) | **`10/10`** (`100%`) | **`4/4`** (`0.0 mm`) | **`66.67%`** (`2/1/1`, **`0` dir**)† | `1/3` (`FP=3`)‡ | **`1/25` (`4.00%`)** | `0%` / `100%` | **`24/24`** (`100%`) | **`0`** |
+
+> \* **IoU Root Cause (`0.7253 < 0.90` → `PARTIAL`):** Locked provisional GT drew coarse rectangular grid bays along Axis B (`WC1 = 12.47 m²`, `WC2 = 11.55 m²`), whereas all 4 AI modes traced true net interior finish faces assigning open walk-in wardrobe alcoves to the bedrooms (`Master BR = 22.89 m²`, `WC1 = 7.01 m²`; `Rear BR = 22.47 m²`, `WC2 = 5.57 m²`). GT remained strictly locked per `P2.3.4` pending architect confirmation.
+> † **Measurable `Skill_autocad` Lift (Mode 3 vs Mode 4 on identical model/dossier):** Mode 4 cut `WI` by **3×** (`12.00% → 4.00%`, passing `<= 5%`), lifted Spatial 2.5D F1 from `0/3` (`directly_above`) to **`66.67% (2/3)`** (only `cuts_through` vs GT `penetrates` remained), lifted evidence coverage to `24/24 (100%)`, and discovered an extra real elevation conflict (`Attic FFL 11.250` on Sheets 204/214 vs `11.300` on Section A-A Sheet 301).
+> ‡ **Provisional Conflict Audit:** Vector CAD zoom proved `WD-08 = 1400×1700` and `Axis 3–4 = 3500 mm` are consistent (2 provisional GT conflicts were low-res raster misreads), while Mode 4 caught `CONF-01` (`5CD` keyplan omission) plus **3 genuine real conflicts** (`WD-06` Qty `10` vs `11`, `DW-03` vs `WD-03` typo, `Attic FFL 11.250` vs `11.300`). Locked GT untouched per `P2.3.4`.
+
+#### 6.8.4. P4.3 Comparison Summary (`Alpha.11` vs `Alpha.11.1`, Same Evaluator `1BBBBB20...`)
+> Direct comparison is performed strictly on **`Corpus-F` Raw MCP** (re-graded apples-to-apples by the P0.1 evaluator from preserved `alpha.11` and `alpha.11.1` outputs) alongside **`Corpus-G` Mode 4** (`alpha.11` had no `Corpus-G` baseline).
+
+| Metric | Alpha.11 (`Corpus-F` Raw MCP, Re-graded) | Alpha.11.1 (`Corpus-F` Raw MCP, Same Evaluator) | Change (`Corpus-F` Raw) | Alpha.11.1 (`Corpus-G` Mode 4 Holdout) | Status |
+|---|---|---|---|---|---|
+| **Room detection** | `80.00%` (`6 TP / 0 FP / 3 FN`) | **`94.12%`** (`8 TP / 0 FP / 1 FN`) | **`+14.12 pp`** (`FN 3 → 1`) | **`100.00%`** (`7/0/0`) | **PASS** (Mode 4) / **PARTIAL** (Raw `Corpus-G` `0/7`) |
+| **Room boundary IoU** | `0.9137` (`n=6`) | **`0.9397`** (`n=8`) | **`+0.0260`** | `0.7253` *(provisional GT bay vs net alcove)* | **PASS** (`Corpus-F`) / **PARTIAL** (`Corpus-G`) |
+| **Room function** | `2/9` (`22.22%`) | `2/9` (`22.22%`) | `0.00 pp` | **`7/7` (`100.00%`)** | **PASS** (Mode 4) / **PARTIAL** (Raw) |
+| **Room code** | `0/4` (`0.00%`) | `0/4` (`0.00%`) | `0.00 pp` | **`1/1` (`100.00%`, `BC-01`)** | **PASS** (Mode 4) |
+| **Opening detection** | `92.31%` (`6 TP / 0 FP / 1 FN`) | **`100.00%`** (`7 TP / 0 FP / 0 FN`) | **`+7.69 pp`** (`OP-07` recovered) | **`100.00%`** (`10/0/0`; Raw `80.00%`) | **PASS** (Mode 4 & `Corpus-F` Raw) |
+| **Door mark** | `0/7` (`0.00%`, single-plan raw) | `0/7` (`0.00%`, single-plan raw) | `0.00 pp` | **`10/10` (`100.00%`)** | **PASS** (Mode 4) |
+| **Elevation** | `0/3` (`0.00%`, null safe) | `0/3` (`0.00%`, null safe) | `0.00 pp` | **`4/4` (`100.00%`, `MAE=0.0 mm`)** | **PASS** (Mode 4) |
+| **Spatial 2.5D** | `1` false pergola FP (`EL25D-03`); `Corpus-B` `8.555 > 8.497` violation | **`0` false pergola FP** (`stair_flight`); **`0` polygon invariant violations** | **Fixed both** | `66.67%` (`2/3`, `0` dir err, 1 vocab mismatch) | **PARTIAL** (`< 85%` vocab) |
+| **Conflict detection** | `0/5` (raw) | `0/5` (raw) | `0.00 pp` | `1/3` vs provisional GT (+3 real verified conflicts) | **PARTIAL** (awaiting GT sign-off) |
+| **False positive** | `0` spaces/openings; `1` 2.5D pergola FP | **`0`** spaces/openings; **`0`** 2.5D pergola FP | **`-1` 2.5D FP** | **`0`** spaces/openings (`5` raw moldings rejected) | **PASS** (Mode 4) |
+| **False negative** | `3` spaces, `1` opening (`OP-07`) | **`1`** space, **`0`** openings | **`-2` spaces, `-1` opening** | **`0`** spaces/openings, `1` 2.5D vocab | **PASS** (`Corpus-F` & `Corpus-G` det.) |
+| **Wrong inference** | `3/23` (`13.04%`, raw) | `6/23` (`26.09%`, raw)* | `+13.05 pp` (raw heuristics on +2 newly detected rooms) | **`1/25` (`4.00% <= 5%`)** | **PASS** (Mode 4) / **PARTIAL** (Raw) |
+| **Evidence coverage** | `12/12` (`100.00%`) | `15/15` (`100.00%`) | `0.00 pp` | **`24/24` (`100.00%`)** | **PASS** |
+| **Excel synchronization** | 7 sheets, no 3-layer sync engine | 8 sheets (`NhatKy_ThayDoi`), `SYNC-01..10` (`10/10`), `Corpus-G` `--verify-excel` `10/10 PASS` | Added 3-layer sync | `Corpus-G` `10/10 PASS`; `Corpus-B/F` CAD-table `CHUA_XAC_MINH` string gap | **PARTIAL** (`SYNC` & `Corpus-G` PASS; `Corpus-B/F` label format backlog) |
+| **DWG verification** | Straight `MLeader` `151542A7` | Multi-segment detour `MLeader` `151542A8`, reopen + rollback + `5/5` write-safety rejections | Added detour routing & P3.2 proofs | `53/53` `Corpus-G` source DWGs SHA-256 unchanged | **PASS** |
+
+#### 6.8.5. P5 Acceptance Criteria Verification Table (`v0.3.0-alpha.11.1`)
+| Criterion | Target | Measured Result | Technical Verdict | Architectural Verdict |
+|---|---:|---|---|---|
+| Existing regression tests (`cargo test`, `dotnet build`, `npm test`, live `Corpus-B..F`) | `100% PASS` | `100% PASS` (`0` failed across Rust/C#/Node + `Corpus-B..F` live) | **PASS** | **PASS** |
+| Evaluator mutation tests (`EV-01..EV-15`) | `15/15 PASS` | **`15/15 PASS`** | **PASS** | **PASS** |
+| Data synchronization tests (`SYNC-01..SYNC-10`) | `10/10 PASS` | **`10/10 PASS`** (`Corpus-G` `--verify-excel` `10/10 PASS`; `Corpus-B/F` CAD-table string format gap logged) | **PASS** | **PARTIAL** |
+| Hardcoded scoring results | `0` | **`0`** | **PASS** | **PASS** |
+| Recognition rules dependent on sample project ID | `0` | **`0`** (`GEN-01..GEN-15` `15/15 PASS`) | **PASS** | **PASS** |
+| Wrong-target DWG writes in safety test suite | `0` | **`0`** (`5/5` negative tests rejected) | **PASS** | **PASS** |
+| Source DWG modifications (`Corpus-B..G`, incl. `53/53` `Corpus-G`) | `0` | **`0`** (`source_integrity_unchanged = true`) | **PASS** | **PASS** |
+| Privacy leaks (public docs & `Skill_autocad` payloads) | `0` | **`0`** (`PRIVACY_SCAN=0_HITS`, `0` Skill leaks) | **PASS** | **PASS** |
+| Auto-filled elevations without evidence | `0` | **`0`** (all unverified Z / WC drops kept `null`) | **PASS** | **PASS** |
+| Rejected false positives remaining in official resolved BOQ | `0` | **`0`** (`5/5` `Corpus-G` moldings excluded via `change_log[]`) | **PASS** | **PASS** |
+| Provenance traceability of verified claims | `100%` | **`100%`** (`24/24` on `Corpus-G` Mode 4; `15/15` `Corpus-F` raw) | **PASS** | **PASS** |
+| Polygon intersection invariant violations | `0` | **`0`** (`Corpus-B` `8.491 <= 8.497`, `Corpus-F/G = 0`) | **PASS** | **PASS** |
+| Scorecard reproducibility (`SHA-256` pinned) | `100%` | **`100%`** (deterministic JSON + hashes) | **PASS** | **PASS** |
+
+##### `Corpus-G` Full-Dossier Mode 4 Targets (Provisional GT — Awaiting Architect Sign-Off)
+| Group | Target | Measured (`Corpus-G` Mode 4) | Coverage / Unknown / N/A | Verdict |
+|---|---:|---:|---|---|
+| **Room detection F1** | `≥ 90%` | **`100.00%`** (`7/7`, `0 FP`, `0 FN`) | `7/7` covered (Raw MCP `0/7` logged in backlog) | **PASS** |
+| **Mean room polygon IoU** | `≥ 0.90` | **`0.7253`** (`min 0.4757`, `max 0.9223`) | `7/7` evaluated (coarse GT bay vs net L-alcove) | **PARTIAL** |
+| **Room function accuracy** | `≥ 90%` | **`100.00%`** (`7/7`) | `0` unknown, `0` N/A | **PASS** |
+| **Opening detection F1** | `≥ 90%` | **`100.00%`** (`10/10`, `0 FP`, `0 FN`) | `10/10` covered (`5` raw moldings rejected) | **PASS** |
+| **Door mark accuracy (evidenced)** | `≥ 90%` | **`100.00%`** (`10/10`, `MAE=0.0 mm`) | `0` unknown, `0` N/A (`5CD` inferred + flagged `CONF-01`) | **PASS** |
+| **Spatial 2.5D relationship accuracy** | `≥ 85%` | **`66.67%`** (`2/3`, `0` dir err, `1` vocab mismatch) | `3/3` covered (`cuts_through` vs `penetrates`) | **PARTIAL** |
+| **Wrong inference rate (`WI`)** | `≤ 5%` | **`4.00%`** (`1/25`) | `0/25` abstained, `25/25` covered, `0` ungrounded | **PASS** |
+
 ---
 
 ## 7. Remaining Known Limitations & Next Priorities
-1. **Raw 2.5D False-Positive Pergola on Stair Treads & Unclosed Cantilever Balconies (Discovered Honestly on Untouched `Corpus-F`):** Raw `spatial_25d.rs` misclassified 9 parallel interior staircase tread lines on `3 NETTHAY` as an overhead pergola (`EL25D-03`, `3.43 m²`) and missed the curved open cantilevered front balcony; stair-tread exclusion and curved parapet enclosure need refinement in `alpha.12`.
-2. **TCVN3 / Block-Embedded Titleblocks & Mis-Layered Pocket Doors (`Corpus-F`):** TCVN3 Vietnamese decoding (`phßng ngđ 1`), titleblock attribute extraction (`SH-36`/`SH-75..80` classified as `other`), mis-layered opening blocks on `DIM` (`OP-07` `1738FA`), and filtering floating arrows from sliding-door `frame_depth_mm` (`190` vs `100 mm`) remain to be generalized without overfitting `Corpus-F`.
-3. **Multi-Segment `MLeader` Routing for Ultra-Compact Enclosed Rooms:** Straight-line `MLeader` path checks fail closed safely when surrounded on all sides by DIMs/TEXTs (`Corpus-B` `WC03`); dogleg/detour routing remains future work.
-4. **Release Governance & SketchUp Integration:** `Autocad_mcp` remains **`v0.3.0-alpha.11`** (PR #11 open awaiting review — not merged), `Skill_autocad` PR #1 remains **DRAFT** (exact `6` read-only MCP tools, no Cloudflare deployment), and `sketchup_intermediate` remains strictly data-only (`auto_3d_generation_enabled = false`, no automated 3D generation).
+
+See the complete categorized backlog in [docs/KNOWN_LIMITATIONS.md](KNOWN_LIMITATIONS.md). Top priorities for the next milestone after architect review:
+1. **Revit/BIM Nested `DASHED` Partitions & Exterior Molding Filtering (`Corpus-G` Raw MCP):** Recover cut-plane interior partitions (`I-WALL`) inside nested shell-and-core blocks and suppress `50 mm` exterior facade moldings in `crates/recognition` without hardcoding AIA layers.
+2. **Architect Sign-Off on `Corpus-G` Provisional Ground Truth:** Confirm net finish-face L-shaped dressing alcoves (`IoU` gap `0.7253` vs `0.90`) and adjudicate the 2 raster-misread provisional conflicts vs 3 vector-verified real dossier conflicts (`WD-06` `10` vs `11`, `DW-03` vs `WD-03`, `Attic FFL 11.250` vs `11.300`).
+3. **2.5D Relation Enum & P0.6 CAD-Table Label Parity:** Align `penetrates` vocabulary in `Skill_autocad` (`vertical_cross_drawing`) and unify `"Chưa có mã (chờ KTS)"` / `"Xung đột (...)"` formatting between `scripts/sync_resolved_model.py` and `scripts/export_takeoff_excel.py`.
+4. **Release Governance:** `Autocad_mcp` remains **`v0.3.0-alpha.11.1`** (PR #11 open — not merged), `Skill_autocad` PR #1 remains **DRAFT** (exact `6` read-only tools, no Cloudflare deployment), and `MCP_SketchUp` remains strictly data-contract only (`auto_3d_generation_enabled = false`).
 
 See anonymized live log: [docs/logs/v0.3.0-alpha-live-autocad-2026.log](logs/v0.3.0-alpha-live-autocad-2026.log).
