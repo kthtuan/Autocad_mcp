@@ -603,43 +603,76 @@ fn extract_sheet_p03_metadata(
     )
 }
 
-/// Extract dynamic room/zone anchor tokens appearing in a sheet's title (e.g. any `WC\d+`,
-/// `SANH`, `GIENG TROI`, `BAN CONG`) without hardcoding any sample-project IDs.
-fn extract_dynamic_zone_anchor(up_title: &str) -> Option<String> {
-    for tok in up_title.split(|c: char| !c.is_ascii_alphanumeric()) {
+/// Extract dynamic room/zone anchor tokens appearing in a sheet's title or section callouts
+/// (e.g. any `WC\d+`, `GIENG TROI`) without hardcoding any sample-project IDs.
+fn extract_dynamic_zone_anchor(up_text: &str) -> Option<String> {
+    for tok in up_text.split(|c: char| !c.is_ascii_alphanumeric()) {
         if tok.starts_with("WC") && tok.len() >= 3 && tok[2..].chars().all(|c| c.is_ascii_digit()) {
             return Some(format!("zone:{tok}"));
         }
     }
-    if up_title.contains("GIENG TROI") || up_title.contains("SKYLIGHT") {
+    if up_text.contains("GIENG TROI") || up_text.contains("SKYLIGHT") {
         return Some("zone:skylight".into());
     }
     None
 }
 
-/// P0.2.1 & P0.3: General cross-drawing architectural element grouping with strict Anti-False-Identity guard.
-/// ZERO hardcoded sample-project strings (`WC01`, `TRUC 5`, `TRUC 1-1A`, `1-1`, etc.).
-/// Groups sheets ONLY when they share:
-///   (a) overlapping grid axes (distinct from section callouts like `1-1`/`2-2`), OR
-///   (b) matching explicit section/detail cross-references, OR
-///   (c) compatible floor scope + bay span dimensions (within 5%),
-/// and separates distinct elements sharing the same material into `non_equivalent_same_material_separations`.
+/// Extract normalized steel/timber structural profile tokens (e.g. `150x150`, `50x100`, `40x80`)
+/// from sheet text/material notes so distinct canopy framing specs are never conflated.
+fn extract_section_spec_tokens(up_text: &str) -> BTreeSet<String> {
+    let mut specs = BTreeSet::new();
+    let bytes = up_text.as_bytes();
+    for i in 0..bytes.len() {
+        if bytes[i] == b'X' && i > 0 && i + 1 < bytes.len() && bytes[i - 1].is_ascii_digit() && bytes[i + 1].is_ascii_digit() {
+            let mut l = i;
+            while l > 0 && bytes[l - 1].is_ascii_digit() {
+                l -= 1;
+            }
+            let mut r = i + 1;
+            while r < bytes.len() && bytes[r].is_ascii_digit() {
+                r += 1;
+            }
+            if let (Ok(a), Ok(b)) = (up_text[l..i].parse::<u32>(), up_text[i + 1..r].parse::<u32>()) {
+                if (20..=400).contains(&a) && (20..=400).contains(&b) {
+                    let lo = a.min(b);
+                    let hi = a.max(b);
+                    specs.insert(format!("{lo}x{hi}"));
+                }
+            }
+        }
+    }
+    specs
+}
+
+/// P0.2.1 & P0.3 & P1 (r3): General cross-drawing architectural element grouping with strict
+/// Anti-False-Identity & Anti-Hub-Transitivity guards.
+/// ZERO hardcoded sample-project strings (`WC01`, `TRUC 5`, `TRUC 1-1A`, `SH-03`, etc.).
+///   - Distinguishes whole-floor overview hub plans (broad grid coverage, e.g. >= 5 grid axes)
+///     from localized detail/section sheets so overview hubs NEVER transitively merge disjoint canopies!
+///   - Enforces pairwise consistency across every member of a cluster (disjoint numeric/letter grid
+///     axes, conflicting floors, conflicting zone anchors, or disjoint steel profile specs block merges).
+///   - Attaches compatible overview hub plans cleanly to matching localized clusters without merging them.
 fn build_cross_drawing_alignment(sheets: &[ClassifiedDossierSheet]) -> CrossDrawingAlignmentReport {
     struct Cand<'a> {
         sh: &'a ClassifiedDossierSheet,
         element_kind: &'static str,
+        is_overview_hub: bool,
         axes: BTreeSet<String>,
+        num_axes: BTreeSet<String>,
+        alpha_axes: BTreeSet<String>,
         callouts: BTreeSet<String>,
         floor_bucket: Option<String>,
         zone_anchor: Option<String>,
+        steel_specs: BTreeSet<String>,
         major_dims: Vec<f64>,
     }
 
     let mut cands: Vec<Cand<'_>> = Vec::new();
     for sh in sheets {
         let up_title = upper_vi_ascii_hint(&sh.title);
+        let up_callouts = upper_vi_ascii_hint(&sh.section_callouts.join(" | "));
         let up_mat = upper_vi_ascii_hint(&sh.material_notes.join(" | "));
-        let up_all = format!("{up_title} | {up_mat}");
+        let up_all = format!("{up_title} | {up_callouts} | {up_mat}");
 
         let el_kind = if up_all.contains("MAI KINH")
             || up_all.contains("KHUNG SAT")
@@ -657,9 +690,30 @@ fn build_cross_drawing_alignment(sheets: &[ClassifiedDossierSheet]) -> CrossDraw
         let Some(kind) = el_kind else { continue; };
 
         let axes: BTreeSet<String> = sh.grid_axes.iter().map(|a| a.to_uppercase()).collect();
+        let num_axes: BTreeSet<String> = axes
+            .iter()
+            .filter(|a| a.chars().next().is_some_and(|c| c.is_ascii_digit()))
+            .cloned()
+            .collect();
+        let alpha_axes: BTreeSet<String> = axes
+            .iter()
+            .filter(|a| a.chars().next().is_some_and(|c| c.is_ascii_alphabetic()))
+            .cloned()
+            .collect();
+
+        // A whole-building overview floor plan covers broad grid axes (e.g. >= 5 total axes or >= 4 numeric axes)
+        // and its title is a general floor/roof plan rather than a dedicated element detail!
+        let title_is_element_specific = up_title.contains("MAI KINH")
+            || up_title.contains("KHUNG SAT")
+            || up_title.contains("PERGOLA")
+            || up_title.contains("GIENG TROI")
+            || up_title.contains("CANOPY");
+        let is_overview_hub = sh.sheet_kind == "floor_plan"
+            && !title_is_element_specific
+            && (axes.len() >= 5 || num_axes.len() >= 4);
+
         let mut callouts: BTreeSet<String> = BTreeSet::new();
         for sc in &sh.section_callouts {
-            // Normalize section markers like "MẶT CẮT 1-1" -> "1-1"
             let u = upper_vi_ascii_hint(sc);
             for tok in u.split_whitespace() {
                 if tok.contains('-') && tok.len() <= 7 {
@@ -669,13 +723,18 @@ fn build_cross_drawing_alignment(sheets: &[ClassifiedDossierSheet]) -> CrossDraw
         }
         let is_roof_level = up_title.contains("TANG MAI")
             || up_title.contains("SAN THUONG")
-            || sh.floor_hint.as_deref().is_some_and(|f| upper_vi_ascii_hint(f).contains("MAI"));
+            || sh.floor_hint.as_deref().is_some_and(|f| {
+                let fu = upper_vi_ascii_hint(f);
+                fu.contains("MAI") || fu.contains("SAN THUONG") || fu.contains("THUONG")
+            });
         let floor_bucket = if is_roof_level {
             Some("level:roof".to_string())
         } else {
             sh.floor_hint.as_ref().map(|f| format!("level:{}", upper_vi_ascii_hint(f)))
         };
-        let zone_anchor = extract_dynamic_zone_anchor(&up_title);
+        // Inspect BOTH title AND section callouts so `MẶT CẮT 2-2 MÁI KÍNH WC01` gets `zone:WC01`!
+        let zone_anchor = extract_dynamic_zone_anchor(&format!("{up_title} | {up_callouts}"));
+        let steel_specs = extract_section_spec_tokens(&up_all);
         let major_dims: Vec<f64> = sh
             .key_dimensions_mm
             .iter()
@@ -687,76 +746,123 @@ fn build_cross_drawing_alignment(sheets: &[ClassifiedDossierSheet]) -> CrossDraw
         cands.push(Cand {
             sh,
             element_kind: kind,
+            is_overview_hub,
             axes,
+            num_axes,
+            alpha_axes,
             callouts,
             floor_bucket,
             zone_anchor,
+            steel_specs,
             major_dims,
         });
     }
 
-    // Connected-component clustering within each architectural element_kind using ONLY geometric/callout/axis/level compatibility
-    let can_link = |a: &Cand<'_>, b: &Cand<'_>| -> bool {
+    // Hard pairwise compatibility check (must hold between EVERY pair of localized sheets in a cluster!)
+    let pairs_compatible = |a: &Cand<'_>, b: &Cand<'_>| -> bool {
         if a.element_kind != b.element_kind {
             return false;
         }
-        // Distinct explicit floor levels (e.g. Roof vs Ground/Level 1) are NEVER the same element!
         if let (Some(fa), Some(fb)) = (&a.floor_bucket, &b.floor_bucket) {
             if fa != fb {
                 return false;
             }
         }
-        // Distinct dynamic zone anchors (e.g. WC01 vs skylight) are NEVER the same element!
-        if let (Some(za), Some(zb)) = (&a.zone_anchor, &b.zone_anchor) {
-            if za != zb {
-                return false;
-            }
+        // Asymmetric roof/terrace level vs unspecified non-roof sheet: never pull a dedicated rooftop/terrace
+        // element into an unspecified lower-floor canopy detail!
+        let a_roof = a.floor_bucket.as_deref() == Some("level:roof");
+        let b_roof = b.floor_bucket.as_deref() == Some("level:roof");
+        if a_roof != b_roof {
+            return false;
         }
-        // If BOTH sheets declare grid axes, require >=1 overlapping grid axis (disjoint axes -> distinct elements!)
+        // Distinct zone anchors (including one dedicated zone like `zone:WC01` vs a general non-WC canopy!)
+        if a.zone_anchor != b.zone_anchor {
+            return false;
+        }
+        // Disjoint longitudinal (numeric) grid axes -> physically different bays!
+        if !a.num_axes.is_empty() && !b.num_axes.is_empty() && a.num_axes.intersection(&b.num_axes).count() == 0 {
+            return false;
+        }
+        // Disjoint transverse (alpha) grid axes -> physically different bays!
+        if !a.alpha_axes.is_empty() && !b.alpha_axes.is_empty() && a.alpha_axes.intersection(&b.alpha_axes).count() == 0 {
+            return false;
+        }
+        // Disjoint explicit structural framing section specs (e.g. 40x80 vs 150x150) -> different canopy!
+        if !a.steel_specs.is_empty() && !b.steel_specs.is_empty() && a.steel_specs.intersection(&b.steel_specs).count() == 0 {
+            return false;
+        }
+        true
+    };
+
+    // Positive evidence linking two localized sheets (never merely "both mention glass roof")
+    let localized_can_link = |a: &Cand<'_>, b: &Cand<'_>| -> bool {
+        if !pairs_compatible(a, b) {
+            return false;
+        }
+        // 1. Overlapping longitudinal axes, OR overlapping transverse axes when neither carries extra distinct numeric axes
         if !a.axes.is_empty() && !b.axes.is_empty() {
-            let shared = a.axes.intersection(&b.axes).count();
-            return shared >= 1;
+            let shared_num = a.num_axes.intersection(&b.num_axes).count();
+            let shared_alpha = a.alpha_axes.intersection(&b.alpha_axes).count();
+            if shared_num >= 1 {
+                return true;
+            }
+            if shared_alpha >= 1 && a.num_axes.is_empty() && b.num_axes.is_empty() {
+                return true;
+            }
+            return false;
         }
-        // If one sheet is a section/detail referencing a shared section callout (e.g. MC 1-1 referenced on plan & detail)
+        // 2. Shared section callouts (when compatible on floor, zone, and framing specs)
         if !a.callouts.is_empty() && !b.callouts.is_empty() && a.callouts.intersection(&b.callouts).count() >= 1 {
             return true;
         }
-        // Compatible major bay span dimensions (within 4% tolerance) when both belong to compatible/unspecified floor
+        // 3. Shared explicit framing specs (e.g. both detail sheets specify 150x150 / 50x100)
+        if !a.steel_specs.is_empty() && !b.steel_specs.is_empty() && a.steel_specs.intersection(&b.steel_specs).count() >= 1 {
+            return true;
+        }
+        // 4. Compatible major bay span dimensions (within 4% tolerance) + compatible sheet kinds (plan + section)
         if !a.major_dims.is_empty() && !b.major_dims.is_empty() {
             let dim_matches = a.major_dims.iter().filter(|&&da| {
                 b.major_dims.iter().any(|&db| (da - db).abs() <= da.max(db) * 0.04 + 25.0)
             }).count();
-            if dim_matches >= 2 && a.zone_anchor == b.zone_anchor {
+            if dim_matches >= 2 {
                 return true;
             }
         }
         false
     };
 
-    let n = cands.len();
-    let mut visited = vec![false; n];
-    let mut grouped: Vec<(String, String, Vec<&ClassifiedDossierSheet>)> = Vec::new();
-    for i in 0..n {
-        if visited[i] {
-            continue;
-        }
-        visited[i] = true;
-        let mut stack = vec![i];
-        let mut comp = vec![i];
-        while let Some(u) = stack.pop() {
-            for v in 0..n {
-                if !visited[v] && can_link(&cands[u], &cands[v]) {
-                    visited[v] = true;
-                    stack.push(v);
-                    comp.push(v);
-                }
+    // Step 1: Cluster ONLY localized (non-hub) detail/section sheets using complete-linkage pairwise consistency!
+    let loc_indices: Vec<usize> = (0..cands.len()).filter(|&i| !cands[i].is_overview_hub).collect();
+    let hub_indices: Vec<usize> = (0..cands.len()).filter(|&i| cands[i].is_overview_hub).collect();
+
+    let mut clusters: Vec<Vec<usize>> = Vec::new();
+    for &idx in &loc_indices {
+        let mut placed = false;
+        for cl in &mut clusters {
+            let all_compat = cl.iter().all(|&m| pairs_compatible(&cands[m], &cands[idx]));
+            let any_link = cl.iter().any(|&m| localized_can_link(&cands[m], &cands[idx]));
+            if all_compat && any_link {
+                cl.push(idx);
+                placed = true;
+                break;
             }
         }
+        if !placed {
+            clusters.push(vec![idx]);
+        }
+    }
+
+    // Step 2: Attach overview hub plans (e.g. full floor/roof plans) to matching localized clusters
+    // WITHOUT merging two clusters together (breaks hub transitivity completely!).
+    let mut attached_hubs: BTreeSet<usize> = BTreeSet::new();
+    let mut final_groups: Vec<(String, String, Vec<&ClassifiedDossierSheet>)> = Vec::new();
+    for cl in &clusters {
+        let kind = cands[cl[0]].element_kind.to_string();
         let mut comp_axes: BTreeSet<String> = BTreeSet::new();
         let mut comp_floor: Option<String> = None;
         let mut comp_zone: Option<String> = None;
         let mut members: Vec<&ClassifiedDossierSheet> = Vec::new();
-        for idx in comp {
+        for &idx in cl {
             comp_axes.extend(cands[idx].axes.iter().cloned());
             if comp_floor.is_none() {
                 comp_floor = cands[idx].floor_bucket.clone();
@@ -766,6 +872,27 @@ fn build_cross_drawing_alignment(sheets: &[ClassifiedDossierSheet]) -> CrossDraw
             }
             members.push(cands[idx].sh);
         }
+        // Attach compatible overview hubs (matching element_kind, roof/non-roof floor bucket, and overlapping axes)
+        if comp_zone.is_none() {
+            for &hidx in &hub_indices {
+                let hc = &cands[hidx];
+                if hc.element_kind != cands[cl[0]].element_kind {
+                    continue;
+                }
+                let hub_is_roof = hc.floor_bucket.as_deref() == Some("level:roof");
+                let cl_is_roof = comp_floor.as_deref() == Some("level:roof");
+                if hub_is_roof != cl_is_roof {
+                    continue;
+                }
+                let axes_ok = comp_axes.is_empty()
+                    || comp_axes.is_subset(&hc.axes)
+                    || comp_axes.intersection(&hc.axes).count() >= 2;
+                if axes_ok {
+                    members.push(hc.sh);
+                    attached_hubs.insert(hidx);
+                }
+            }
+        }
         let loc_desc = if let Some(z) = comp_zone {
             if !comp_axes.is_empty() {
                 format!("{z}|axes:{}", comp_axes.into_iter().collect::<Vec<_>>().join("-"))
@@ -773,14 +900,34 @@ fn build_cross_drawing_alignment(sheets: &[ClassifiedDossierSheet]) -> CrossDraw
                 z
             }
         } else if !comp_axes.is_empty() {
-            format!("axes:{}", comp_axes.into_iter().collect::<Vec<_>>().join("-"))
+            if let Some(fl) = comp_floor {
+                format!("{fl}|axes:{}", comp_axes.into_iter().collect::<Vec<_>>().join("-"))
+            } else {
+                format!("axes:{}", comp_axes.into_iter().collect::<Vec<_>>().join("-"))
+            }
         } else if let Some(fl) = comp_floor {
             fl
         } else {
             format!("sheet:{}", members[0].sheet_id)
         };
-        grouped.push((cands[i].element_kind.to_string(), loc_desc, members));
+        final_groups.push((kind, loc_desc, members));
     }
+
+    // Any overview hub not attached to a localized detail cluster forms its own floor-grouped overview group
+    let mut unattached_by_key: BTreeMap<(String, Option<String>), Vec<&ClassifiedDossierSheet>> = BTreeMap::new();
+    for &hidx in &hub_indices {
+        if !attached_hubs.contains(&hidx) {
+            unattached_by_key
+                .entry((cands[hidx].element_kind.to_string(), cands[hidx].floor_bucket.clone()))
+                .or_default()
+                .push(cands[hidx].sh);
+        }
+    }
+    for ((kind, fl), members) in unattached_by_key {
+        let loc = fl.unwrap_or_else(|| format!("overview:{}", members[0].sheet_id));
+        final_groups.push((kind, loc, members));
+    }
+    let grouped = final_groups;
 
     let mut element_groups: Vec<CrossSheetElementGroup> = Vec::new();
     let mut kinds_to_groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -2501,5 +2648,48 @@ mod tests {
         assert!(axes.contains(&"1A".to_string()), "axis 1A missing: {axes:?}");
         assert!(axes.contains(&"A".to_string()), "axis A missing: {axes:?}");
         assert!(axes.contains(&"B".to_string()), "axis B missing: {axes:?}");
+    }
+
+    #[test]
+    fn alpha11_1_r3_anti_hub_transitivity_separates_disjoint_canopies() {
+        let mk_sh = |id: &str, kind: &str, title: &str, floor: Option<&str>, axes: &[&str], callouts: &[&str], mats: &[&str]| ClassifiedDossierSheet {
+            sheet_id: id.into(),
+            drawing_name: "arch.dwg".into(),
+            sheet_kind: kind.into(),
+            title: title.into(),
+            floor_hint: floor.map(|s| s.to_string()),
+            is_active_drawing: true,
+            bounds: BoundingBox3D { min: Point3D::xy(0.0, 0.0), max: Point3D::xy(1000.0, 1000.0) },
+            text_count: 10,
+            table_count: 0,
+            grid_axes: axes.iter().map(|s| s.to_string()).collect(),
+            key_dimensions_mm: vec![],
+            section_callouts: callouts.iter().map(|s| s.to_string()).collect(),
+            detail_callouts: vec![],
+            material_notes: mats.iter().map(|s| s.to_string()).collect(),
+            hatch_summaries: vec![],
+        };
+
+        let sheets = vec![
+            mk_sh("S-OV1", "floor_plan", "MẶT BẰNG LẦU 1 TL 1/100", Some("Lầu 1"), &["1", "1A", "2", "3", "4", "5", "A", "B"], &[], &["mái kính cường lực"]),
+            mk_sh("S-OVR", "floor_plan", "MẶT BẰNG MÁI TL 1/100", Some("Tầng Mái"), &["2A", "3", "4", "5", "A", "B"], &[], &["mái kính cường lực"]),
+            mk_sh("S-C1A", "floor_plan", "MẶT BẰNG MÁI KÍNH KHUNG SẮT TRỤC A-B TL 1/25", None, &["A", "B"], &[], &["KHUNG SẮT 150x150", "MÁI KÍNH"]),
+            mk_sh("S-C1B", "section", "MẶT CẮT MÁI KÍNH KHUNG SẮT", None, &[], &["MẶT CẮT 2-2"], &["KHUNG SẮT 150x150", "MÁI KÍNH"]),
+            mk_sh("S-WC", "section", "MẶT CẮT MÁI KÍNH KHUNG SẮT 1-1 TL 1/25", None, &[], &["MẶT CẮT 2-2 MÁI KÍNH WC01 TL 1/25"], &["KHUNG SẮT 40x80", "MÁI KÍNH"]),
+            mk_sh("S-ROOF", "section", "MẶT CẮT 1-1 MÁI KÍNH 2-2 TL 1/25", Some("Sân Thượng"), &["4", "5", "A", "B"], &["MẶT CẮT 1-1"], &["KHUNG SẮT 50x100", "MÁI KÍNH"]),
+        ];
+
+        let rep = build_cross_drawing_alignment(&sheets);
+        assert!(
+            rep.element_groups.len() >= 3,
+            "Hub overview plans must NOT transitively merge 3 distinct canopies into 1 group! Got {:?}",
+            rep.element_groups.iter().map(|g| (&g.group_id, &g.linked_sheet_ids)).collect::<Vec<_>>()
+        );
+        // Ensure S-C1A, S-WC, and S-ROOF are in 3 distinct groups!
+        let grp_of = |sid: &str| rep.element_groups.iter().position(|g| g.linked_sheet_ids.iter().any(|x| x == sid)).unwrap();
+        assert_ne!(grp_of("S-C1A"), grp_of("S-WC"), "WC01 canopy must be separated from Axis A-B canopy");
+        assert_ne!(grp_of("S-C1A"), grp_of("S-ROOF"), "Rooftop Axis 4-5 canopy must be separated from Axis A-B canopy");
+        assert_ne!(grp_of("S-WC"), grp_of("S-ROOF"), "WC01 canopy must be separated from Rooftop canopy");
+        assert_eq!(grp_of("S-C1A"), grp_of("S-C1B"), "Matching 150x150 detail plan + section should group together");
     }
 }

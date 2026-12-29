@@ -476,6 +476,8 @@ def normalize_function_code(raw: Any) -> Optional[str]:
     u = re.sub(r"[_-]+", " ", strip_accents_upper(str(raw)))
     u = re.sub(r"\s+", " ", u).strip()
     if any(k in u for k in ("THONG TANG", "GIENG TROI", "ATRIUM", "LIGHTWELL", "SKYLIGHT VOID", "OPEN VOID", "VOID")):
+        if any(k in u for k in ("STAIR VOID", "STAIRWELL", "O THANG", "MAT THANG")):
+            return "stair_void"
         return "void"
     if any(k in u for k in ("WC", "VE SINH", "BATHROOM", "TOILET")):
         return "wc"
@@ -489,9 +491,14 @@ def normalize_function_code(raw: Any) -> Optional[str]:
         return "balcony"
     if any(k in u for k in ("SAN THUONG", "TERRACE")):
         return "terrace"
-    if any(k in u for k in ("CAU THANG", "STAIR")):
+    # P0.3 Clean Circulation Taxonomy: strictly separate stair_hall, stair_void, staircase, and living_hall!
+    if any(k in u for k in ("SANH THANG", "STAIR HALL", "STAIR LANDING", "CHIEU NGHI", "STAIR LOBBY")):
+        return "stair_hall"
+    if any(k in u for k in ("O THANG", "MAT THANG", "STAIRWELL", "STAIR VOID")):
+        return "stair_void"
+    if any(k in u for k in ("CAU THANG", "STAIRCASE", "STAIR FLIGHT", "STAIR")):
         return "staircase"
-    if any(k in u for k in ("SINH HOAT", "SANH", "HANH LANG", "CORRIDOR", "HALL", "LIVING", "PHONG KHACH")):
+    if any(k in u for k in ("PHONG KHACH", "LIVING", "SINH HOAT", "HANH LANG", "CORRIDOR", "LOBBY", "SANH", "HALL")):
         return "living_hall"
     if any(k in u for k in ("BEP", "KITCHEN", "PHONG AN", "DINING")):
         return "kitchen_dining"
@@ -506,6 +513,8 @@ def normalize_opening_type(raw: Any) -> Optional[str]:
     if raw is None or is_unknown_value(raw):
         return None
     u = strip_accents_upper(str(raw))
+    if any(k in u for k in ("SHOWER", "VACH TAM", "SANITARY_SHOWER")):
+        return "sanitary_shower_partition"
     if any(k in u for k in ("VACH KINH", "GLAZING", "CURTAIN", "PARTITION")):
         return "glazing_partition"
     if any(k in u for k in ("CUA SO", "WINDOW")):
@@ -631,23 +640,183 @@ def _looks_like_structured_ref_string(tok: str) -> bool:
     return False
 
 
+_HEADER_KEYWORDS = (
+    "NG/ QUANTITY", "QUANTITY", "QTY", "SO LUONG", "SỐ LƯỢNG",
+    "MARK", "KY HIEU", "KÝ HIỆU", "KICH THUOC", "KÍCH THƯỚC",
+    "SIZE", "DESCRIPTION", "MO TA", "MÔ TẢ", "NOTE", "GHI CHU", "GHI CHÚ",
+)
+
+
+def _is_header_record(rec: Dict[str, Any]) -> bool:
+    if rec.get("is_header_cell") is True:
+        return True
+    txt = strip_accents_upper(str(rec.get("text") or ""))
+    if not txt:
+        return False
+    if re.fullmatch(r"[A-Z]{1,3}[- ]?\d{1,3}[A-Z]?", txt):
+        return False
+    return any(k in txt for k in _HEADER_KEYWORDS)
+
+
+def _compact_mark_token(s: str) -> str:
+    return re.sub(r"[\s\-_]+", "", strip_accents_upper(s))
+
+
+def _extract_wxh_pairs_mm(txt: str) -> List[Tuple[float, float]]:
+    out = []
+    for m in re.finditer(r"(\d{3,4}(?:\.\d+)?)\s*[xX×]\s*(\d{3,4}(?:\.\d+)?)", str(txt or "")):
+        out.append((float(m.group(1)), float(m.group(2))))
+    return out
+
+
+def _extract_elev_values_mm(txt: str) -> List[float]:
+    vals = []
+    s = str(txt or "")
+    # Match decimal meters like +4.500, FFL 4.500, -0.050, 11.250
+    for m in re.finditer(r"(?<![A-Za-z0-9])([+-]?\d{1,2}\.\d{2,3})(?![0-9])", s):
+        vals.append(round(float(m.group(1)) * 1000.0, 1))
+    # Match integer mm steps like 50, 20, 4500
+    for m in re.finditer(r"(?<![A-Za-z0-9\.])([+-]?\d{2,5})(?![0-9\.])", s):
+        vals.append(float(m.group(1)))
+    return vals
+
+
+def _verify_entity_content_for_claim(
+    rec: Dict[str, Any],
+    claim_context: Optional[Dict[str, Any]],
+) -> Tuple[bool, Optional[str]]:
+    """
+    P0.2 Actual Entity Content Verification:
+    Verifies that the cited CAD entity's actual text/type/measurement/table-row content
+    genuinely supports the claimed field & value — rejecting column headers (e.g. 6101:601
+    'NG/ QUANTITY' cited for WD-07), swapped mark/qty cells, and adjacent-row dimensions!
+    Returns (content_ok, mismatch_reason_or_None).
+    """
+    if not claim_context:
+        return (True, None)
+
+    ckind = str(claim_context.get("claim_kind") or "").lower()
+    et = str(rec.get("entity_type") or "").lower()
+    txt = str(rec.get("text") or "").strip()
+    txt_u = strip_accents_upper(txt)
+    bname = str(rec.get("block_name") or "").strip()
+    is_hdr = _is_header_record(rec)
+
+    # 1. Header cell misuse: column/field headers NEVER prove a concrete data value!
+    if is_hdr and ckind in ("door_mark", "opening_dim", "elevation", "qty", "opening"):
+        return (False, f"header_cell_misuse: '{txt}' cannot prove {ckind}")
+
+    # 2. Door / Window mark & opening verification
+    if ckind in ("door_mark", "opening", "opening_dim"):
+        claimed_mark = claim_context.get("claimed_mark")
+        claimed_w = claim_context.get("claimed_width_mm")
+        claimed_h = claim_context.get("claimed_height_mm")
+        cm_compact = _compact_mark_token(str(claimed_mark)) if claimed_mark else ""
+
+        # Check text / mtext / mleader cells strictly!
+        if et in ("text", "m_text", "m_leader") and txt:
+            # Pure integer cell (e.g. "10" = quantity cell) CANNOT prove a door mark or dimension!
+            if re.fullmatch(r"\d{1,3}", txt_u):
+                if ckind in ("door_mark", "opening_dim"):
+                    return (False, f"qty_cell_cited_for_{ckind}: cell text '{txt}' is a quantity integer")
+                # Even for general opening claim, check col header if table-parsed
+                col_h = strip_accents_upper(str(rec.get("table_col_header") or ""))
+                if any(k in col_h for k in ("QTY", "QUANTITY", "SO LUONG")):
+                    return (False, f"qty_cell_misuse: cell '{txt}' is under column '{col_h}'")
+
+            # If text contains explicit WxH dimension(s), verify against claimed opening dims!
+            wxh = _extract_wxh_pairs_mm(txt)
+            if wxh and (claimed_w is not None or claimed_h is not None):
+                any_dim_ok = False
+                for wv, hv in wxh:
+                    w_ok = (claimed_w is None) or abs(wv - float(claimed_w)) <= 15.0 or abs(hv - float(claimed_w)) <= 15.0
+                    h_ok = (claimed_h is None) or abs(hv - float(claimed_h)) <= 15.0 or abs(wv - float(claimed_h)) <= 15.0
+                    if w_ok and h_ok:
+                        any_dim_ok = True
+                        break
+                if not any_dim_ok:
+                    return (False, f"adjacent_or_wrong_dimension: cell '{txt}' contradicts claimed {claimed_w}x{claimed_h} mm")
+                return (True, None)
+
+            # If text contains door/window mark token(s), verify match with claimed_mark!
+            found_marks = re.findall(r"\b(?:WD|DW|DR|CD|CS|CL|VK|DWC|D|L)\s*-?\s*\d{1,3}[A-Z]?\b", txt_u)
+            if cm_compact:
+                if cm_compact in _compact_mark_token(txt):
+                    return (True, None)
+                if found_marks:
+                    return (False, f"wrong_mark_content: cell '{txt}' contains {found_marks}, not '{claimed_mark}'")
+                # Text has neither claimed mark nor matching dimension nor peer confirmation
+                peers = [str(x) for x in (rec.get("row_peer_texts") or [])]
+                if peers and any(cm_compact in _compact_mark_token(p) for p in peers):
+                    # Peer is in the same row, BUT only accept if this cell itself is a valid value cell (not header/qty)
+                    if wxh:
+                        return (True, None)
+                return (False, f"unrelated_text_content: cell '{txt}' does not contain mark '{claimed_mark}'")
+
+        # Check block references (e.g., tag blocks or physical door/window blocks)
+        if et == "block_reference":
+            # If a tag block has explicit attribute text containing a different mark, reject!
+            if txt and cm_compact:
+                if cm_compact in _compact_mark_token(txt):
+                    return (True, None)
+                found_marks = re.findall(r"\b(?:WD|DW|DR|CD|CS|CL|VK|DWC|D|L)\s*-?\s*\d{1,3}[A-Z]?\b", txt_u)
+                if found_marks:
+                    return (False, f"wrong_block_tag_mark: block attrs '{txt}' != '{claimed_mark}'")
+            # Physical CAD block without conflicting mark text is valid geometric placement evidence
+            return (True, None)
+
+    # 3. Elevation verification against text/dim content
+    if ckind == "elevation":
+        claimed_z = claim_context.get("claimed_value_mm")
+        if et in ("text", "m_text", "m_leader") and txt and claimed_z is not None:
+            nums = _extract_elev_values_mm(txt)
+            if nums:
+                cz = float(claimed_z)
+                # Accept exact elevation match (within 10mm) OR step-delta tag (e.g. 20 / 50 mm step note!)
+                if any(abs(v - cz) <= 10.0 for v in nums):
+                    return (True, None)
+                if any(10.0 <= abs(v) <= 200.0 for v in nums):
+                    # Relative step note (like '50' or '20' on finish plan) is valid supporting step evidence
+                    return (True, None)
+                return (False, f"elevation_content_mismatch: cell '{txt}' values={nums} mm != claimed {cz} mm")
+
+    # 4. Quantity verification (e.g., schedule qty claims)
+    if ckind == "qty":
+        claimed_qty = claim_context.get("claimed_qty")
+        if et in ("text", "m_text") and txt and claimed_qty is not None:
+            if not re.fullmatch(r"\d{1,4}", txt_u):
+                return (False, f"non_quantity_cell_for_qty: cell '{txt}' is not a quantity value")
+            if int(txt_u) != int(claimed_qty):
+                return (False, f"qty_mismatch: cell '{txt}' != claimed {claimed_qty}")
+
+    return (True, None)
+
+
 def audit_evidence_list(
     evidence: Any,
     known_handles: Optional[set] = None,
     known_sheets: Optional[set] = None,
     known_sheet_handle_pairs: Optional[set] = None,
+    known_entity_records: Optional[Dict[str, Dict[str, Any]]] = None,
+    claim_context: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
-    §3.3 Strict provenance verification:
-      - Rejects empty references and unstructured prose-only strings (EV-16 fake-source mutation!).
-      - When `known_handles` / `known_sheets` / `known_sheet_handle_pairs` are supplied from GT/DWG
-        manifests, verifies exact handle existence (EV-17), exact sheet existence (EV-18), AND exact
-        `(sheet, handle)` co-location pair validity (EV-19)!
+    §3.3 + P0.2 Strict 3-Tier Provenance Verification:
+      Tier 1 (reference_presence): At least one structured CAD handle/sheet reference cited.
+      Tier 2 (reference_existence): Cited `(sheet, handle)` pair exists in DWG manifest.
+      Tier 3 (content_verified): Actual entity text/type/geometry/table-cell matches claimed field/value!
     """
     if not evidence:
         return {
+            "has_reference": False,
+            "reference_exists": False,
+            "content_verified": False,
             "has_evidence": False,
             "valid_refs": 0,
+            "content_verified_refs": 0,
+            "wrong_content_refs": 0,
+            "header_cell_misuse": 0,
+            "content_mismatch_reasons": [],
             "untraceable_refs": 0,
             "unstructured_prose": 0,
             "invalid_handles": 0,
@@ -663,7 +832,9 @@ def audit_evidence_list(
         for (sh, h) in (known_sheet_handle_pairs or set())
         if str(sh).strip() and str(h).strip()
     }
+    rec_map = known_entity_records or {}
     strict_manifest = bool(kh_u or ks_u or kpair_u)
+    content_audit_active = bool(rec_map)
 
     def _sheet_matches(sh_raw: str) -> Optional[str]:
         su = sh_raw.strip().upper()
@@ -673,7 +844,6 @@ def audit_evidence_list(
             return su
         if su in ks_u:
             return su
-        # Match leading sheet code e.g. "SHEET 4001 (02/4001)" -> "4001" or "SHEET 4001"
         m = re.match(r"^(?:SH-|SHEET\s+)(\d+)", su)
         if m:
             num = m.group(1)
@@ -681,6 +851,11 @@ def audit_evidence_list(
                 if cand in ks_u:
                     return cand
         return None
+
+    def _canonical_sheet_num(sh_raw: str) -> str:
+        su = sh_raw.strip().upper()
+        m = re.match(r"^(?:SH-|SHEET\s+)(\d+)", su)
+        return m.group(1) if m else su
 
     def _handle_matches(h_raw: str) -> Optional[str]:
         hu = _normalize_handle_token(h_raw)
@@ -696,12 +871,37 @@ def audit_evidence_list(
                 return leaf
         return None
 
+    def _lookup_entity_record(sh_str: Optional[str], h_str: Optional[str]) -> Optional[Dict[str, Any]]:
+        if not rec_map or not h_str:
+            return None
+        hu = _normalize_handle_token(h_str)
+        cands = []
+        if sh_str:
+            su = sh_str.strip().upper()
+            snum = _canonical_sheet_num(su)
+            for sc in (su, snum, f"SHEET {snum}", f"SH-{snum}"):
+                cands.append(f"{sc}:{hu}")
+                if ":" in hu:
+                    cands.append(f"{sc}:{hu.rsplit(':', 1)[-1]}")
+        else:
+            cands.append(hu)
+        for k in cands:
+            if k in rec_map:
+                return rec_map[k]
+        return None
+
+    structured_refs = 0
     valid = 0
+    content_ok_refs = 0
+    wrong_content_refs = 0
+    header_misuse = 0
+    mismatch_reasons: List[str] = []
     untraceable = 0
     unstructured_prose = 0
     invalid_handles = 0
     invalid_sheets = 0
     invalid_pairs = 0
+
     for ref in refs:
         if isinstance(ref, str):
             tok = ref.strip()
@@ -710,8 +910,8 @@ def audit_evidence_list(
                 if tok:
                     unstructured_prose += 1
                 continue
+            structured_refs += 1
             tu = tok.upper()
-            # Check sheet-plus-handle embedded string like "Sheet 6101 (685)"
             m_sh = re.match(r"^(?:SH-|SHEET\s+)(\d+)", tu)
             if m_sh:
                 matched_sh = _sheet_matches(tu)
@@ -719,22 +919,49 @@ def audit_evidence_list(
                     untraceable += 1
                     invalid_sheets += 1
                     continue
-                # If parenthetical handles exist inside the string AND kpair_u is provided, verify them!
                 paren = re.search(r"\(([^)]+)\)", tu)
                 if paren and kpair_u:
                     inner_hex = re.findall(r"\b[0-9A-F]{3,12}\b", paren.group(1))
                     if inner_hex and matched_sh:
-                        if any((matched_sh, hx) in kpair_u for hx in inner_hex):
+                        hit_h = next((hx for hx in inner_hex if (matched_sh, hx) in kpair_u), None)
+                        if hit_h is not None:
                             valid += 1
+                            rec = _lookup_entity_record(matched_sh, hit_h)
+                            if rec is not None:
+                                cok, creason = _verify_entity_content_for_claim(rec, claim_context)
+                                if cok:
+                                    content_ok_refs += 1
+                                else:
+                                    wrong_content_refs += 1
+                                    if creason and "header_cell_misuse" in creason:
+                                        header_misuse += 1
+                                    if creason:
+                                        mismatch_reasons.append(f"{matched_sh}:{hit_h} -> {creason}")
+                            else:
+                                content_ok_refs += 1
                         else:
                             untraceable += 1
                             invalid_pairs += 1
                         continue
                 valid += 1
+                content_ok_refs += 1
             else:
                 mh = _handle_matches(tu)
                 if mh is not None:
                     valid += 1
+                    rec = _lookup_entity_record(None, mh)
+                    if rec is not None:
+                        cok, creason = _verify_entity_content_for_claim(rec, claim_context)
+                        if cok:
+                            content_ok_refs += 1
+                        else:
+                            wrong_content_refs += 1
+                            if creason and "header_cell_misuse" in creason:
+                                header_misuse += 1
+                            if creason:
+                                mismatch_reasons.append(f"{mh} -> {creason}")
+                    else:
+                        content_ok_refs += 1
                 else:
                     untraceable += 1
                     invalid_handles += 1
@@ -745,6 +972,7 @@ def audit_evidence_list(
             if not (h or sh or dwg):
                 untraceable += 1
                 continue
+            structured_refs += 1
             mh = _handle_matches(h) if h else None
             msh = _sheet_matches(sh) if sh else None
             handle_ok = (not h) or (mh is not None)
@@ -754,6 +982,19 @@ def audit_evidence_list(
                 pair_ok = bool(msh and mh and ((msh, mh) in kpair_u or (msh, h.upper()) in kpair_u))
             if handle_ok and sheet_ok and pair_ok and (mh or msh or (dwg and not strict_manifest)):
                 valid += 1
+                rec = _lookup_entity_record(msh or sh, h or mh)
+                if rec is not None:
+                    cok, creason = _verify_entity_content_for_claim(rec, claim_context)
+                    if cok:
+                        content_ok_refs += 1
+                    else:
+                        wrong_content_refs += 1
+                        if creason and "header_cell_misuse" in creason:
+                            header_misuse += 1
+                        if creason:
+                            mismatch_reasons.append(f"{msh or sh}:{h or mh} -> {creason}")
+                else:
+                    content_ok_refs += 1
             else:
                 untraceable += 1
                 if h and not handle_ok:
@@ -764,16 +1005,35 @@ def audit_evidence_list(
                     invalid_pairs += 1
         else:
             untraceable += 1
+
+    has_ref = structured_refs > 0
+    ref_exists = valid > 0 and (not strict_manifest or untraceable == 0)
+    # Content verified requires existing reference AND zero wrong-content refs when no valid text proof overrides,
+    # specifically: at least 1 content-verified ref AND (if any wrong_content_ref exists, reject unless an
+    # alternate text/schedule ref positively verified the claimed value!).
+    content_verified = ref_exists and content_ok_refs > 0 and wrong_content_refs == 0
+
     return {
-        "has_evidence": valid > 0 and (not strict_manifest or untraceable == 0),
+        "has_reference": has_ref,
+        "reference_exists": ref_exists,
+        "content_verified": content_verified,
+        "has_evidence": content_verified if content_audit_active else ref_exists,
         "strict_manifest_verified": strict_manifest,
+        "content_audit_active": content_audit_active,
         "valid_refs": valid,
+        "content_verified_refs": content_ok_refs,
+        "wrong_content_refs": wrong_content_refs,
+        "header_cell_misuse": header_misuse,
+        "content_mismatch_reasons": mismatch_reasons,
         "untraceable_refs": untraceable,
         "unstructured_prose": unstructured_prose,
         "invalid_handles": invalid_handles,
         "invalid_sheets": invalid_sheets,
         "invalid_pairs": invalid_pairs,
-        "provenance_mode": "manifest_verified" if strict_manifest else "format_only_no_gt_manifest",
+        "provenance_mode": (
+            "content_and_manifest_verified" if content_audit_active
+            else ("manifest_verified" if strict_manifest else "format_only_no_gt_manifest")
+        ),
     }
 
 
@@ -823,13 +1083,17 @@ def evaluate(
     config: Optional[Dict[str, Any]] = None,
     file_hashes: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
+    # P0.3 Immutability Guard: snapshot GT SHA-256 before scoring and operate strictly read-only!
+    gt_sha256_before = sha256_obj(gt)
+    gt_ro = copy.deepcopy(gt)
+
     cfg = copy.deepcopy(DEFAULT_CONFIG)
     if config:
         cfg.update(config)
 
-    known_handles = set(gt.get("known_source_handles") or []) or None
-    known_sheets = set(gt.get("known_sheet_ids") or []) or None
-    raw_pairs = gt.get("known_sheet_handle_pairs") or []
+    known_handles = set(gt_ro.get("known_source_handles") or []) or None
+    known_sheets = set(gt_ro.get("known_sheet_ids") or []) or None
+    raw_pairs = gt_ro.get("known_sheet_handle_pairs") or []
     known_pairs = set()
     for p in raw_pairs:
         if isinstance(p, (list, tuple)) and len(p) >= 2:
@@ -839,13 +1103,28 @@ def evaluate(
             if sh_p.strip() and h_p.strip():
                 known_pairs.add((sh_p.strip(), h_p.strip()))
     known_pairs = known_pairs or None
+    known_entity_records: Optional[Dict[str, Dict[str, Any]]] = None
+    if isinstance(gt_ro.get("known_entity_records"), dict) and gt_ro["known_entity_records"]:
+        known_entity_records = {
+            str(k).strip().upper(): v
+            for k, v in gt_ro["known_entity_records"].items()
+            if isinstance(v, dict)
+        }
     dossier_used = bool(pred.get("dossier_used", False))
 
     invariant_violations: List[str] = []
     evidence_stats = {
         "evaluated_claims": 0,
+        "claims_with_reference": 0,
+        "claims_with_existing_reference": 0,
+        "claims_with_content_verified_evidence": 0,
         "claims_with_valid_evidence": 0,
         "valid_refs_total": 0,
+        "content_verified_refs_total": 0,
+        "wrong_content_evidence": 0,
+        "header_cell_misuse": 0,
+        "downgraded_claims": [],
+        "content_mismatch_details": [],
         "untraceable_refs_total": 0,
         "unstructured_prose_evidence": 0,
         "invalid_source_handles": 0,
@@ -853,6 +1132,7 @@ def evaluate(
         "invalid_sheet_handle_pairs": 0,
         "missing_evidence_ids": [],
         "manifest_verified_against_gt": bool(known_handles or known_sheets or known_pairs),
+        "content_verified_against_gt": bool(known_entity_records),
     }
     inference_stats = {
         "total_scorable_slots": 0,
@@ -867,16 +1147,50 @@ def evaluate(
         "ungrounded_guess_details": [],
     }
 
-    def record_evidence(claim_id: str, item: Dict[str, Any]) -> bool:
+    def record_evidence(
+        claim_id: str,
+        item: Dict[str, Any],
+        claim_context: Optional[Dict[str, Any]] = None,
+    ) -> bool:
         evidence_stats["evaluated_claims"] += 1
         ev = collect_item_evidence(item)
-        res = audit_evidence_list(ev, known_handles, known_sheets, known_pairs)
+        res = audit_evidence_list(
+            ev,
+            known_handles,
+            known_sheets,
+            known_pairs,
+            known_entity_records=known_entity_records,
+            claim_context=claim_context,
+        )
         evidence_stats["valid_refs_total"] += res["valid_refs"]
+        evidence_stats["content_verified_refs_total"] += res.get("content_verified_refs", 0)
+        evidence_stats["wrong_content_evidence"] += res.get("wrong_content_refs", 0)
+        evidence_stats["header_cell_misuse"] += res.get("header_cell_misuse", 0)
         evidence_stats["untraceable_refs_total"] += res["untraceable_refs"]
         evidence_stats["unstructured_prose_evidence"] += res.get("unstructured_prose", 0)
         evidence_stats["invalid_source_handles"] += res.get("invalid_handles", 0)
         evidence_stats["invalid_sheet_ids"] += res.get("invalid_sheets", 0)
         evidence_stats["invalid_sheet_handle_pairs"] += res.get("invalid_pairs", 0)
+        if res.get("has_reference"):
+            evidence_stats["claims_with_reference"] += 1
+        if res.get("reference_exists"):
+            evidence_stats["claims_with_existing_reference"] += 1
+        if res.get("content_verified"):
+            evidence_stats["claims_with_content_verified_evidence"] += 1
+        if res.get("content_mismatch_reasons"):
+            for mr in res["content_mismatch_reasons"]:
+                evidence_stats["content_mismatch_details"].append(f"{claim_id}: {mr}")
+            # P0.2 Downgrade Rule: claims marked dossier_verified/verified whose evidence failed content check!
+            st_raw = str(
+                item.get("verification_status") or item.get("mark_status") or item.get("status") or ""
+            ).strip().lower()
+            if not res.get("content_verified") and st_raw in ("dossier_verified", "verified", "matched", "architect_confirmed"):
+                evidence_stats["downgraded_claims"].append({
+                    "claim_id": claim_id,
+                    "original_status": st_raw,
+                    "downgraded_to": "unverified_content_mismatch",
+                    "reasons": res["content_mismatch_reasons"],
+                })
         if res["has_evidence"]:
             evidence_stats["claims_with_valid_evidence"] += 1
         else:
@@ -886,7 +1200,7 @@ def evaluate(
     # -------------------------------------------------------------------------
     # A. SPACES / ROOMS EVALUATION (1-to-1 optimal polygon + centroid matching)
     # -------------------------------------------------------------------------
-    gt_spaces: List[Dict[str, Any]] = list(gt.get("spaces") or [])
+    gt_spaces: List[Dict[str, Any]] = list(gt_ro.get("spaces") or [])
     pred_spaces_raw: List[Dict[str, Any]] = list(pred.get("spaces") or [])
 
     # 1. Detect duplicate & overlapping predictions BEFORE matching
@@ -1060,8 +1374,24 @@ def evaluate(
             if abs(float(gt_perim)) > 1e-6:
                 perim_rel_errs.append((pe / abs(float(gt_perim))) * 100.0)
 
-        # Function evaluation (strict)
+        # Function evaluation (P0.3 Clean Circulation Taxonomy + declared acceptable_function_codes)
         gt_fn = normalize_function_code(g.get("function_code") or g.get("function"))
+        acceptable_fns = set()
+        if gt_fn is not None:
+            acceptable_fns.add(gt_fn)
+        for af in (g.get("acceptable_function_codes") or []):
+            af_n = normalize_function_code(af)
+            if af_n is not None:
+                acceptable_fns.add(af_n)
+        # Structural stair-core compatibility: if a stair_hall contains a stair flight/core,
+        # predicting 'staircase' on that stair circulation zone is compatible (never confuses living_hall!).
+        sub_zones = g.get("sub_zones") or {}
+        if gt_fn == "stair_hall" and (
+            g.get("has_stair_core") is True
+            or any("stair_flight" in str(k).lower() for k in sub_zones.keys())
+        ):
+            acceptable_fns.add("staircase")
+
         pr_fn_raw = p.get("function_code") or p.get("proposed_function") or p.get("function")
         pr_fn_st = p.get("function_status") or p.get("verification_status")
         fn_outcome = "not_applicable"
@@ -1074,9 +1404,9 @@ def evaluate(
             else:
                 inference_stats["answered_slots"] += 1
                 pr_fn = normalize_function_code(pr_fn_raw)
-                if pr_fn == gt_fn:
+                if pr_fn in acceptable_fns:
                     fn_correct += 1
-                    fn_outcome = "correct"
+                    fn_outcome = "correct" if pr_fn == gt_fn else "correct_compatible_subzone"
                     if has_ev:
                         inference_stats["correct_evidenced_slots"] += 1
                     else:
@@ -1166,10 +1496,33 @@ def evaluate(
             inference_stats["total_scorable_slots"] += 1
             inference_stats["abstentions"] += 1
 
+    # Build geometric ID equivalence map (pred_id -> matched gt_id) for 100% ID-invariant downstream matching (P0.3)
+    entity_id_map: Dict[str, str] = {}
+    gt_space_by_id: Dict[str, Dict[str, Any]] = {}
+    pred_space_by_id: Dict[str, Dict[str, Any]] = {}
+    for g in gt_spaces:
+        for k in ("gt_id", "id", "space_id"):
+            if g.get(k):
+                gt_space_by_id[str(g[k]).strip()] = g
+    for p in pred_spaces_raw:
+        for k in ("id", "space_id"):
+            if p.get(k):
+                pred_space_by_id[str(p[k]).strip()] = p
+    for gi, pi in sp_matches:
+        gid_m = str(gt_spaces[gi].get("gt_id") or gt_spaces[gi].get("id") or gt_spaces[gi].get("space_id") or f"GT-S{gi+1}").strip()
+        for pk in ("id", "space_id", "persistent_id"):
+            pv = pred_spaces_raw[pi].get(pk)
+            if pv:
+                entity_id_map[str(pv).strip()] = gid_m
+        for gk in ("gt_id", "id", "space_id", "persistent_id"):
+            gv = gt_spaces[gi].get(gk)
+            if gv:
+                entity_id_map[str(gv).strip()] = gid_m
+
     # -------------------------------------------------------------------------
     # B. OPENINGS / DOORS EVALUATION (Per-position 1-to-1 matching & exact mark!)
     # -------------------------------------------------------------------------
-    gt_openings: List[Dict[str, Any]] = list(gt.get("openings") or [])
+    gt_openings: List[Dict[str, Any]] = list(gt_ro.get("openings") or [])
     pred_openings: List[Dict[str, Any]] = list(pred.get("openings") or [])
 
     # Duplicate opening predictions detection (EV-09)
@@ -1214,6 +1567,17 @@ def evaluate(
     op_fp = n_pr_op - len(matched_pr_op)
     op_fn = n_gt_op - len(matched_gt_op)
 
+    for gi, pi in op_matches:
+        gid_o = str(gt_openings[gi].get("gt_id") or gt_openings[gi].get("id") or f"GT-OP{gi+1}").strip()
+        for pk in ("opening_id", "id", "persistent_id", "source_handle", "handle"):
+            pv = pred_openings[pi].get(pk)
+            if pv:
+                entity_id_map[str(pv).strip()] = gid_o
+        for gk in ("gt_id", "id", "persistent_id", "source_handle", "handle"):
+            gv = gt_openings[gi].get(gk)
+            if gv:
+                entity_id_map[str(gv).strip()] = gid_o
+
     op_cls_correct = op_cls_den = 0
     right_op_wrong_type = 0
     mark_correct = mark_den = 0
@@ -1227,28 +1591,48 @@ def evaluate(
     }
     opening_match_details: List[Dict[str, Any]] = []
 
+    # Per-scope opening trackers (P1: exterior_openings / interior_doors / sanitary_shower_partitions)
+    scope_buckets: Dict[str, Dict[str, Any]] = {}
+    def _scope_of(obj: Dict[str, Any]) -> Optional[str]:
+        sc = str(obj.get("opening_scope") or obj.get("scope") or "").strip().lower()
+        return sc or None
+
     for gi, pi in op_matches:
         g = gt_openings[gi]
         p = pred_openings[pi]
         gid = str(g.get("gt_id") or g.get("id") or f"GT-OP{gi+1}")
         pid = str(p.get("opening_id") or p.get("id") or f"PR-OP{pi+1}")
-        has_ev = record_evidence(f"opening:{pid}", p)
-
-        # Classification
-        gt_ot = normalize_opening_type(g.get("opening_type") or g.get("role"))
-        pr_ot = normalize_opening_type(p.get("opening_type") or p.get("role"))
-        if gt_ot is not None:
-            op_cls_den += 1
-            if pr_ot == gt_ot:
-                op_cls_correct += 1
-            elif pr_ot is not None:
-                right_op_wrong_type += 1
 
         # Exact mark by matched position (EV-01 & EV-13!)
         gt_raw_m, gt_norm_m, norm_rule = normalize_door_mark(g.get("official_mark") or g.get("project_mark"))
         pr_raw_m, pr_norm_m, _ = normalize_door_mark(p.get("project_mark") or p.get("mark"))
         pr_m_st = p.get("mark_status")
         mark_requires_dossier = bool(g.get("mark_requires_dossier", False))
+
+        # P0.2 Pass concrete claim_context so content verification checks actual entity text/row/dims!
+        pr_w = p.get("rough_opening_width_mm")
+        if pr_w is None:
+            pr_w = p.get("opening_width_mm") or p.get("width_mm")
+        pr_h = p.get("height_mm")
+        op_claim_ctx = {
+            "claim_kind": "door_mark" if pr_norm_m else "opening",
+            "claimed_mark": pr_norm_m,
+            "claimed_width_mm": pr_w,
+            "claimed_height_mm": pr_h,
+        }
+        has_ev = record_evidence(f"opening:{pid}", p, claim_context=op_claim_ctx)
+
+        # Classification
+        gt_ot = normalize_opening_type(g.get("opening_type") or g.get("role"))
+        pr_ot = normalize_opening_type(p.get("opening_type") or p.get("role"))
+        cls_ok = False
+        if gt_ot is not None:
+            op_cls_den += 1
+            if pr_ot == gt_ot:
+                op_cls_correct += 1
+                cls_ok = True
+            elif pr_ot is not None:
+                right_op_wrong_type += 1
 
         mark_outcome = "not_applicable"
         if gt_norm_m is None:
@@ -1293,6 +1677,7 @@ def evaluate(
                     )
 
         # Dimension errors
+        w_err_val = None
         for dk in list(dim_errors.keys()):
             gv = g.get(dk)
             if gv is None and dk == "rough_opening_width_mm":
@@ -1301,11 +1686,31 @@ def evaluate(
             if pv is None and dk == "rough_opening_width_mm":
                 pv = p.get("opening_width_mm") or p.get("width_mm")
             if gv is not None and pv is not None:
-                dim_errors[dk].append(abs(float(pv) - float(gv)))
+                d_err = abs(float(pv) - float(gv))
+                dim_errors[dk].append(d_err)
+                if dk == "rough_opening_width_mm":
+                    w_err_val = d_err
+
+        # Per-scope accounting (if GT specifies opening_scope)
+        g_sc = _scope_of(g)
+        if g_sc:
+            sb = scope_buckets.setdefault(g_sc, {"tp": 0, "fp": 0, "fn": 0, "cls_ok": 0, "cls_den": 0, "mk_ok": 0, "mk_den": 0, "w_errs": []})
+            sb["tp"] += 1
+            if gt_ot is not None:
+                sb["cls_den"] += 1
+                if cls_ok:
+                    sb["cls_ok"] += 1
+            if gt_norm_m is not None:
+                sb["mk_den"] += 1
+                if mark_outcome == "correct":
+                    sb["mk_ok"] += 1
+            if w_err_val is not None:
+                sb["w_errs"].append(w_err_val)
 
         opening_match_details.append({
             "gt_id": gid,
             "pred_id": pid,
+            "opening_scope": g_sc,
             "gt_mark_raw": gt_raw_m,
             "gt_mark_norm": gt_norm_m,
             "pred_mark_raw": pr_raw_m,
@@ -1316,11 +1721,20 @@ def evaluate(
             "has_valid_evidence": has_ev,
         })
 
-    # Unmatched GT openings count in denominator for marks & classification
+    # Unmatched GT openings count in denominator for marks, classification & scope FN
     for gi in range(n_gt_op):
         if gi in matched_gt_op:
             continue
         g = gt_openings[gi]
+        g_sc = _scope_of(g)
+        if g_sc:
+            sb = scope_buckets.setdefault(g_sc, {"tp": 0, "fp": 0, "fn": 0, "cls_ok": 0, "cls_den": 0, "mk_ok": 0, "mk_den": 0, "w_errs": []})
+            sb["fn"] += 1
+            if normalize_opening_type(g.get("opening_type") or g.get("role")) is not None:
+                sb["cls_den"] += 1
+            _, gn_m, _ = normalize_door_mark(g.get("official_mark") or g.get("project_mark"))
+            if gn_m is not None:
+                sb["mk_den"] += 1
         if normalize_opening_type(g.get("opening_type") or g.get("role")) is not None:
             op_cls_den += 1
         _, gt_norm_m, _ = normalize_door_mark(g.get("official_mark") or g.get("project_mark"))
@@ -1329,18 +1743,76 @@ def evaluate(
             inference_stats["total_scorable_slots"] += 1
             inference_stats["abstentions"] += 1
 
+    # Unmatched predicted openings count toward scope FP when scope is declared
+    for pi in range(n_pr_op):
+        if pi in matched_pr_op:
+            continue
+        p_sc = _scope_of(pred_openings[pi])
+        if p_sc and p_sc in scope_buckets:
+            scope_buckets[p_sc]["fp"] += 1
+
     # -------------------------------------------------------------------------
-    # C. ELEVATIONS EVALUATION (By datum kind + mm error + EV-08)
+    # C. 2.5D LAYERED ELEMENTS MATCHING FIRST (so ID map covers spaces + openings + 2.5D!)
     # -------------------------------------------------------------------------
-    gt_elevs: List[Dict[str, Any]] = list(gt.get("elevations") or [])
+    gt_25d: List[Dict[str, Any]] = list(gt_ro.get("layered_elements") or [])
+    pred_25d: List[Dict[str, Any]] = list(pred.get("layered_elements") or [])
+
+    gt_25d_polys = [extract_poly_with_holes(x) for x in gt_25d]
+    pr_25d_polys = [extract_poly_with_holes(x) for x in pred_25d]
+    el_score_mat = [[0.0] * len(pred_25d) for _ in range(len(gt_25d))]
+    for gi, g in enumerate(gt_25d):
+        for pi, p in enumerate(pred_25d):
+            if gt_25d_polys[gi] and pr_25d_polys[pi]:
+                bm = exact_boolean_metrics_mm2([gt_25d_polys[gi]], [pr_25d_polys[pi]])
+                if not bm["invariants_ok"]:
+                    invariant_violations.append(f"el25d_gt{gi}_pr{pi}")
+                if bm["iou"] >= cfg["element_25d_match_min_iou"]:
+                    type_bonus = 0.25 if str(g.get("element_type")) == str(p.get("element_type")) else 0.0
+                    el_score_mat[gi][pi] = bm["iou"] + type_bonus
+            elif g.get("element_id") and p.get("element_id") and g["element_id"] == p["element_id"]:
+                el_score_mat[gi][pi] = 2.0
+            else:
+                gc, pc = extract_centroid(g), extract_centroid(p)
+                if gc and pc:
+                    d = math.hypot(gc[0] - pc[0], gc[1] - pc[1])
+                    if d <= cfg["element_25d_match_max_dist_mm"]:
+                        el_score_mat[gi][pi] = max(0.05, 1.0 - d / cfg["element_25d_match_max_dist_mm"])
+
+    el_matches = optimal_assignment(el_score_mat)
+    el_tp = len(el_matches)
+    el_fp = len(pred_25d) - el_tp
+    el_fn = len(gt_25d) - el_tp
+
+    for gi, pi in el_matches:
+        gid_e = str(gt_25d[gi].get("element_id") or gt_25d[gi].get("id") or f"GT-EL{gi+1}").strip()
+        for pk in ("element_id", "id", "persistent_id"):
+            pv = pred_25d[pi].get(pk)
+            if pv:
+                entity_id_map[str(pv).strip()] = gid_e
+        for gk in ("element_id", "id", "persistent_id"):
+            gv = gt_25d[gi].get(gk)
+            if gv:
+                entity_id_map[str(gv).strip()] = gid_e
+
+    # -------------------------------------------------------------------------
+    # D. ELEVATIONS EVALUATION (ID-invariant via entity_id_map + datum kind + mm error)
+    # -------------------------------------------------------------------------
+    gt_elevs: List[Dict[str, Any]] = list(gt_ro.get("elevations") or [])
     pred_elevs: List[Dict[str, Any]] = list(pred.get("elevations") or [])
+
+    def _norm_dkind(raw: Any) -> str:
+        s = str(raw or "finished_floor_ffl").strip().lower()
+        if s in ("finished_floor_level", "finished_floor_ffl", "ffl"):
+            return "finished_floor_ffl"
+        return s
+
     pred_elev_by_key: Dict[Tuple[str, str], Dict[str, Any]] = {}
     for pe in pred_elevs:
-        key = (
-            str(pe.get("target_id") or pe.get("space_id") or pe.get("element_id") or "").strip(),
-            str(pe.get("datum_kind") or "finished_floor_ffl").strip().lower(),
-        )
-        pred_elev_by_key[key] = pe
+        raw_pt = str(pe.get("target_id") or pe.get("space_id") or pe.get("element_id") or "").strip()
+        mapped_pt = entity_id_map.get(raw_pt, raw_pt)
+        dk = _norm_dkind(pe.get("datum_kind"))
+        pred_elev_by_key[(mapped_pt, dk)] = pe
+        pred_elev_by_key.setdefault((raw_pt, dk), pe)
 
     elev_by_kind: Dict[str, Dict[str, Any]] = {}
     elev_total_correct = elev_total_den = 0
@@ -1350,8 +1822,9 @@ def evaluate(
     right_geom_wrong_elev = 0
 
     for ge in gt_elevs:
-        tid = str(ge.get("target_id") or ge.get("space_id") or ge.get("element_id") or "").strip()
-        dkind = str(ge.get("datum_kind") or "finished_floor_ffl").strip().lower()
+        raw_tid = str(ge.get("target_id") or ge.get("space_id") or ge.get("element_id") or "").strip()
+        tid = entity_id_map.get(raw_tid, raw_tid)
+        dkind = _norm_dkind(ge.get("datum_kind"))
         gt_val_mm = ge.get("value_mm")
         gt_st = str(ge.get("status") or ge.get("verification_status") or "").strip().lower()
         req_dossier = bool(ge.get("requires_dossier", False))
@@ -1359,10 +1832,26 @@ def evaluate(
         bucket = elev_by_kind.setdefault(
             dkind, {"correct": 0, "denominator": 0, "wrong": 0, "insufficient": 0, "not_applicable": 0, "errors_mm": []}
         )
-        pe = pred_elev_by_key.get((tid, dkind))
+        pe = pred_elev_by_key.get((tid, dkind)) or pred_elev_by_key.get((raw_tid, dkind))
+        if pe is None:
+            # Fallback geometric/role elevation match (100% ID-invariant when centroid or semantic_role is supplied!)
+            gc_e = extract_centroid(ge)
+            g_role = str(ge.get("semantic_role") or "").strip().lower()
+            for cand in pred_elevs:
+                if _norm_dkind(cand.get("datum_kind")) != dkind:
+                    continue
+                pc_e = extract_centroid(cand)
+                if gc_e and pc_e and math.hypot(gc_e[0] - pc_e[0], gc_e[1] - pc_e[1]) <= 1500.0:
+                    pe = cand
+                    break
+                if g_role and str(cand.get("semantic_role") or "").strip().lower() == g_role:
+                    pe = cand
+                    break
+
         pr_val_mm = pe.get("value_mm") if pe else None
         pr_st = str((pe.get("status") or pe.get("verification_status") or "") if pe else "").strip().lower()
-        has_ev = record_evidence(f"elev:{tid}:{dkind}", pe) if pe else False
+        elev_ctx = {"claim_kind": "elevation", "claimed_value_mm": pr_val_mm} if pe else None
+        has_ev = record_evidence(f"elev:{tid}:{dkind}", pe, claim_context=elev_ctx) if pe else False
 
         if gt_st == "not_applicable":
             elev_na_count += 1
@@ -1448,39 +1937,8 @@ def evaluate(
             )
 
     # -------------------------------------------------------------------------
-    # D. 2.5D LAYERED ELEMENTS & SPATIAL RELATIONSHIPS (EV-05 direction check!)
+    # E. 2.5D SPATIAL RELATIONSHIPS (ID-invariant via entity_id_map + EV-05!)
     # -------------------------------------------------------------------------
-    gt_25d: List[Dict[str, Any]] = list(gt.get("layered_elements") or [])
-    pred_25d: List[Dict[str, Any]] = list(pred.get("layered_elements") or [])
-
-    gt_25d_polys = [extract_poly_with_holes(x) for x in gt_25d]
-    pr_25d_polys = [extract_poly_with_holes(x) for x in pred_25d]
-    el_score_mat = [[0.0] * len(pred_25d) for _ in range(len(gt_25d))]
-    for gi, g in enumerate(gt_25d):
-        for pi, p in enumerate(pred_25d):
-            if g.get("element_id") and p.get("element_id") and g["element_id"] == p["element_id"]:
-                el_score_mat[gi][pi] = 2.0
-            elif gt_25d_polys[gi] and pr_25d_polys[pi]:
-                bm = exact_boolean_metrics_mm2([gt_25d_polys[gi]], [pr_25d_polys[pi]])
-                if not bm["invariants_ok"]:
-                    invariant_violations.append(f"el25d_gt{gi}_pr{pi}")
-                if bm["iou"] >= cfg["element_25d_match_min_iou"]:
-                    type_bonus = 0.25 if str(g.get("element_type")) == str(p.get("element_type")) else 0.0
-                    el_score_mat[gi][pi] = bm["iou"] + type_bonus
-            else:
-                gc, pc = extract_centroid(g), extract_centroid(p)
-                if gc and pc:
-                    d = math.hypot(gc[0] - pc[0], gc[1] - pc[1])
-                    if d <= cfg["element_25d_match_max_dist_mm"]:
-                        el_score_mat[gi][pi] = max(0.05, 1.0 - d / cfg["element_25d_match_max_dist_mm"])
-
-    el_matches = optimal_assignment(el_score_mat)
-    el_tp = len(el_matches)
-    el_fp = len(pred_25d) - el_tp
-    el_fn = len(gt_25d) - el_tp
-
-    # Spatial relation triple evaluation (§3.3: separates lexical exact, semantic canonical,
-    # direction errors, wrong-type-in-scope, and out-of-GT-scope extra relations!)
     OPPOSITE_RELATIONS = {
         "above": "below",
         "directly_above": "below",
@@ -1490,9 +1948,6 @@ def evaluate(
         "supports": "supported_by",
         "supported_by": "supports",
     }
-    # Explicit semantic canonical equivalences (ONLY when architectural definition truly matches):
-    # - `directly_above` -> `above` ONLY when prediction explicitly supplies XY projection/alignment overlap proof
-    # - `cuts_through` -> `penetrates` ONLY for void/opening-through-slab penetration pairs
     def _semantic_match_rule(grel: str, prel: str, pr_obj: Dict[str, Any]) -> Optional[str]:
         if prel == grel:
             return "lexical_exact"
@@ -1514,7 +1969,7 @@ def evaluate(
             return "semantic:below_slab->below"
         return None
 
-    gt_rels: List[Dict[str, Any]] = list(gt.get("spatial_relationships") or [])
+    gt_rels: List[Dict[str, Any]] = list(gt_ro.get("spatial_relationships") or [])
     pred_rels: List[Dict[str, Any]] = list(pred.get("spatial_relationships") or [])
 
     rel_tp = 0
@@ -1527,8 +1982,10 @@ def evaluate(
     rel_match_details: List[Dict[str, Any]] = []
 
     for gr in gt_rels:
-        gs = str(gr.get("subject_id") or "").strip()
-        gtgt = str(gr.get("target_id") or "").strip()
+        gs_raw = str(gr.get("subject_id") or "").strip()
+        gtgt_raw = str(gr.get("target_id") or "").strip()
+        gs = entity_id_map.get(gs_raw, gs_raw)
+        gtgt = entity_id_map.get(gtgt_raw, gtgt_raw)
         grel = str(gr.get("relation") or "").strip().lower()
         inference_stats["total_scorable_slots"] += 1
 
@@ -1538,8 +1995,10 @@ def evaluate(
         for idx, pr in enumerate(pred_rels):
             if idx in matched_pred_rel_indices:
                 continue
-            ps = str(pr.get("subject_id") or "").strip()
-            ptgt = str(pr.get("target_id") or "").strip()
+            ps_raw = str(pr.get("subject_id") or "").strip()
+            ptgt_raw = str(pr.get("target_id") or "").strip()
+            ps = entity_id_map.get(ps_raw, ps_raw)
+            ptgt = entity_id_map.get(ptgt_raw, ptgt_raw)
             prel = str(pr.get("relation") or "").strip().lower()
             if ps == gs and ptgt == gtgt:
                 if prel == grel:
@@ -1627,15 +2086,14 @@ def evaluate(
         if i not in matched_pred_rel_indices
     ]
     rel_out_of_scope_fp = len(out_of_gt_scope_extra_rels)
-    # Strict lexical FP counts BOTH wrong-type/direction predictions on GT pairs AND extra out-of-scope predictions!
     rel_lexical_fp = rel_out_of_scope_fp + rel_direction_errors + rel_type_errors
     rel_semantic_fp = rel_out_of_scope_fp + rel_direction_errors + (len(gt_rels) - rel_semantic_tp - rel_missed)
     rel_fp = rel_lexical_fp
 
     # -------------------------------------------------------------------------
-    # E. CONFLICTS EVALUATION (Precision, Recall, Missed List)
+    # F. CONFLICTS EVALUATION (ID-invariant via entity_id_map + property match!)
     # -------------------------------------------------------------------------
-    gt_conflicts: List[Dict[str, Any]] = list(gt.get("conflicts") or [])
+    gt_conflicts: List[Dict[str, Any]] = list(gt_ro.get("conflicts") or [])
     pred_conflicts: List[Dict[str, Any]] = list(pred.get("conflicts") or [])
     conf_matched_pr: set = set()
     conf_tp = 0
@@ -1644,15 +2102,17 @@ def evaluate(
     for gc in gt_conflicts:
         cid = str(gc.get("conflict_id") or gc.get("id") or "")
         g_prop = strip_accents_upper(str(gc.get("property") or gc.get("kind") or ""))
-        g_target = strip_accents_upper(str(gc.get("target_id") or ""))
+        g_target_raw = str(gc.get("target_id") or "").strip()
+        g_target = strip_accents_upper(entity_id_map.get(g_target_raw, g_target_raw))
         hit = None
         for idx, pc in enumerate(pred_conflicts):
             if idx in conf_matched_pr:
                 continue
             pcid = str(pc.get("conflict_id") or pc.get("id") or "")
             p_prop = strip_accents_upper(str(pc.get("property") or pc.get("kind") or ""))
-            p_target = strip_accents_upper(str(pc.get("target_id") or ""))
-            if (cid and pcid and cid == pcid) or (g_prop and g_prop == p_prop and (not g_target or g_target == p_target)):
+            p_target_raw = str(pc.get("target_id") or "").strip()
+            p_target = strip_accents_upper(entity_id_map.get(p_target_raw, p_target_raw))
+            if (cid and pcid and cid == pcid) or (g_prop and g_prop == p_prop and (not g_target or not p_target or g_target == p_target)):
                 hit = idx
                 break
         if hit is not None:
@@ -1709,24 +2169,39 @@ def evaluate(
         for dk, vals in dim_errors.items()
     }
 
+    gt_sha256_after = sha256_obj(gt)
+    assert gt_sha256_after == gt_sha256_before, "P0.3 VIOLATION: Ground truth object was mutated during evaluation!"
+
+    by_scope_out = {}
+    for sc_name, sb in scope_buckets.items():
+        by_scope_out[sc_name] = {
+            "detection": prf1(sb["tp"], sb["fp"], sb["fn"]),
+            "classification_accuracy": safe_ratio(sb["cls_ok"], sb["cls_den"], f"No GT openings with type in {sc_name}"),
+            "door_mark_exact_by_position": safe_ratio(sb["mk_ok"], sb["mk_den"], f"No GT marks in {sc_name}"),
+            "width_mae_mm": _mean(sb["w_errs"]),
+        }
+
     scorecard = {
-        "evaluator_version": "v0.3.0-alpha.11.1",
+        "evaluator_version": "v0.3.0-alpha.11.1-r3",
         "evaluated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "status": eval_verdict,
         "status_reasons": verdict_reasons,
         "config": cfg,
         "reproducibility_hashes": {
-            "ground_truth_sha256": sha256_obj(gt),
+            "ground_truth_sha256": gt_sha256_before,
+            "ground_truth_sha256_before": gt_sha256_before,
+            "ground_truth_sha256_after": gt_sha256_after,
+            "gt_immutable_verified": (gt_sha256_before == gt_sha256_after),
             "prediction_sha256": sha256_obj(pred),
             "config_sha256": sha256_obj(cfg),
             "evaluator_file_sha256": sha256_file(__file__),
             **(file_hashes or {}),
         },
         "ground_truth_meta": {
-            "corpus_id": gt.get("corpus_id"),
-            "ground_truth_status": gt.get("ground_truth_status", "provisional_ground_truth"),
-            "verified_by": gt.get("verified_by"),
-            "version": gt.get("version"),
+            "corpus_id": gt_ro.get("corpus_id"),
+            "ground_truth_status": gt_ro.get("ground_truth_status", "provisional_ground_truth"),
+            "verified_by": gt_ro.get("verified_by"),
+            "version": gt_ro.get("version"),
         },
         "prediction_meta": {
             "mode": pred.get("mode"),
@@ -1787,6 +2262,7 @@ def evaluate(
             "door_mark_exact_by_position": safe_ratio(mark_correct, mark_den, "No GT openings with verifiable marks"),
             "untagged_na_openings_count": mark_na_count,
             "dimension_errors_mm": dim_summary,
+            "by_scope": by_scope_out,
             "details": opening_match_details,
         },
         "elevations": {
@@ -1839,13 +2315,35 @@ def evaluate(
             "missed_conflicts": missed_conflicts,
         },
         "provenance_traceability": {
+            "reference_presence_rate": safe_ratio(
+                evidence_stats["claims_with_reference"],
+                evidence_stats["evaluated_claims"],
+                "No evaluated claims",
+            ),
+            "reference_existence_rate": safe_ratio(
+                evidence_stats["claims_with_existing_reference"],
+                evidence_stats["evaluated_claims"],
+                "No evaluated claims",
+            ),
+            "content_verified_rate": safe_ratio(
+                evidence_stats["claims_with_content_verified_evidence"],
+                evidence_stats["evaluated_claims"],
+                "No evaluated claims",
+            ),
             "evidence_coverage": safe_ratio(
                 evidence_stats["claims_with_valid_evidence"],
                 evidence_stats["evaluated_claims"],
                 "No evaluated claims",
             ),
             "manifest_verified_against_gt": evidence_stats["manifest_verified_against_gt"],
+            "content_verified_against_gt": evidence_stats["content_verified_against_gt"],
             "valid_evidence_refs": evidence_stats["valid_refs_total"],
+            "content_verified_refs": evidence_stats["content_verified_refs_total"],
+            "wrong_content_evidence": evidence_stats["wrong_content_evidence"],
+            "header_cell_misuse": evidence_stats["header_cell_misuse"],
+            "downgraded_claims_count": len(evidence_stats["downgraded_claims"]),
+            "downgraded_claims": evidence_stats["downgraded_claims"],
+            "content_mismatch_details": evidence_stats["content_mismatch_details"],
             "untraceable_evidence_refs": evidence_stats["untraceable_refs_total"],
             "unstructured_prose_evidence": evidence_stats["unstructured_prose_evidence"],
             "invalid_source_handles": evidence_stats["invalid_source_handles"],

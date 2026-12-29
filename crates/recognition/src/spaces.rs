@@ -124,7 +124,11 @@ pub fn extract_and_infer_spaces(
     }
 
     // Rasterize door/window closure bars along each opening's true oriented closure_line (if rotated) or wall-snapped axis
+    // P1: NEVER rasterize interior sanitary shower glass partitions as room-splitting barriers (prevents slicing WCs in half!).
     for o in &elems.openings {
+        if o.opening_role == "sanitary_shower_partition" {
+            continue;
+        }
         if let Some((cp1, cp2)) = o.closure_line {
             let dx = cp2.x - cp1.x;
             let dy = cp2.y - cp1.y;

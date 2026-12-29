@@ -310,6 +310,7 @@ def measurement_kind_vi(mk: str) -> str:
         "heuristic_estimate": "Ước lượng (suy đoán / giới hạn ngưỡng)",
         "grid_estimate": "Ước lượng (lưới 25mm)",
         "open_boundary_estimate": "Ước lượng (ranh mở)",
+        "bbox_fallback_estimate": "Ước lượng (bbox fallback — chặn BOQ)",
         "unknown": "Chưa rõ nguồn đo (chặn)",
     }.get(mk or "unknown", "Chưa rõ nguồn đo (chặn)")
 
@@ -473,9 +474,13 @@ def build_takeoff_sheets(payload: dict, meta: dict):
 
         is_merged = (sc == "merged_needs_review" or code == "vung_gop_can_kiem_tra")
         is_open = bk in ("open_plan_bay_subdivision", "semi_open_boundary")
+        is_bbox_fb = (sp.get("geometry_source") == "bbox_fallback_estimate" or mk == "bbox_fallback_estimate")
         if is_merged:
             orig_bstate = "Vùng gộp / cần kiểm tra"
             lock_key = f"MRG|{bhash}"
+        elif is_bbox_fb:
+            orig_bstate = "Ước lượng bbox (chặn BOQ)"
+            lock_key = f"EST|BBOX|{bhash}"
         elif code == "chua_xac_dinh":
             orig_bstate = "Chưa xác định"
             lock_key = f"EST|{bhash}"
@@ -489,7 +494,10 @@ def build_takeoff_sheets(payload: dict, meta: dict):
             orig_bstate = "Ranh kín (lưới ước lượng)"
             lock_key = f"EST|{bhash}"
 
-        area = round(float(sp.get("area_m2", 0.0)), 2)
+        area = round(float(sp.get("net_plan_area_m2", sp.get("area_m2", 0.0))), 2)
+        gross_a = sp.get("gross_envelope_area_m2")
+        excl_a = sp.get("excluded_holes_area_m2")
+        fin_a = sp.get("finish_floor_area_m2")
         perim = round(float(sp.get("perimeter_m", 0.0)), 2)
         conf = round(float(sp.get("confidence", 0.0)), 2)
         total_area_sum += area
@@ -523,10 +531,18 @@ def build_takeoff_sheets(payload: dict, meta: dict):
         poly_pts = sp.get("boundary_polygon") or []
         holes = sp.get("boundary_holes") or []
         poly_a = sp.get("polygon_area_m2")
+        extra_area_parts = []
+        if gross_a is not None and excl_a is not None and float(excl_a) > 0.001:
+            extra_area_parts.append(f"Bao={float(gross_a):.2f} - Lỗ={float(excl_a):.2f} = Net={area:.2f} m²")
+        if fin_a is not None:
+            extra_area_parts.append(f"DT lát hoàn thiện tách riêng={float(fin_a):.2f} m²")
+        if is_bbox_fb:
+            extra_area_parts.append("BBOX FALLBACK — CHẶN BOQ")
+        extra_area_str = ("; " + "; ".join(extra_area_parts)) if extra_area_parts else ""
         poly_note = (
-            f"{boundary_kind_vi(bk)} ({len(poly_pts)} đỉnh, {len(holes)} lỗ, DT polygon={poly_a:.2f} m²)"
+            f"{boundary_kind_vi(bk)} ({len(poly_pts)} đỉnh, {len(holes)} lỗ, DT polygon={poly_a:.2f} m²{extra_area_str})"
             if poly_a is not None
-            else boundary_kind_vi(bk)
+            else f"{boundary_kind_vi(bk)}{extra_area_str}"
         )
         ev_strs = [
             (f"{x.get('sheet_id') or x.get('sheet') or ''}:{x.get('handle') or x.get('source_handle') or ''}".strip(":") if isinstance(x, dict) else str(x))
@@ -1444,10 +1460,17 @@ def verify_takeoff_excel_against_source(xlsx_path: str, source_json_path: str) -
         sc = sp.get("space_category", "unknown")
         bk = sp.get("boundary_kind", "")
         is_merged = (sc == "merged_needs_review" or sp.get("proposed_function_code") == "vung_gop_can_kiem_tra")
-        expected_prefix = "MRG" if is_merged else ("DIR" if (mk == "direct_measurement" and bk == "wall_enclosed") else "EST")
-        expected_lock = f"{expected_prefix}|{bhash}"
+        is_bbox_fb = (sp.get("geometry_source") == "bbox_fallback_estimate" or mk == "bbox_fallback_estimate")
+        if is_merged:
+            expected_lock = f"MRG|{bhash}"
+        elif is_bbox_fb:
+            expected_lock = f"EST|BBOX|{bhash}"
+        else:
+            expected_prefix = "DIR" if (mk == "direct_measurement" and bk == "wall_enclosed") else "EST"
+            expected_lock = f"{expected_prefix}|{bhash}"
 
         g_val = cells.get((r, "G"), "")
+        h_val = cells.get((r, "H"), "")
         j_val = cells.get((r, "J"), "")
         q_val = cells.get((r, "Q"), "")
         s_val = cells.get((r, "S"), "")
@@ -1457,6 +1480,13 @@ def verify_takeoff_excel_against_source(xlsx_path: str, source_json_path: str) -
             row_issues.append(f"TAMPER_READONLY_G: expected '{expected_mk_vi}', found '{g_val}'")
         if j_val != expected_lock:
             row_issues.append(f"STALE_OR_TAMPERED_BOUNDARY_HASH: expected '{expected_lock}', found '{j_val}' -> approval invalidated!")
+        exp_area = round(float(sp.get("net_plan_area_m2", sp.get("area_m2", 0.0))), 2)
+        if h_val not in ("", None):
+            try:
+                if abs(float(h_val) - exp_area) > 0.02:
+                    row_issues.append(f"AREA_MISMATCH_H: excel={h_val} != json_net_area={exp_area:.2f}")
+            except Exception:
+                row_issues.append(f"AREA_NON_NUMERIC_H: '{h_val}'")
         if s_val.startswith("LỖI"):
             row_issues.append(f"FORMULA_ERROR_S: {s_val}")
 
@@ -1579,12 +1609,22 @@ def main():
     ap.add_argument("--binary-info", default="", help="Binary hash/version metadata for Nguon_QuyTac")
     ap.add_argument("--verify-excel", default="", help="Run P0.1 MCP re-import governance audit on an edited .xlsx")
     ap.add_argument("--source-json", default="", help="Original recognition JSON for --verify-excel comparison")
+    ap.add_argument("--prediction-json", default="", help="Optional upstream prediction JSON for P0.4 5-stage area parity audit")
     args = ap.parse_args()
 
     if args.verify_excel:
         if not args.source_json:
             ap.error("--verify-excel requires --source-json")
         res = verify_takeoff_excel_against_source(args.verify_excel, args.source_json)
+        if args.prediction_json:
+            import sync_resolved_model as _sync_mod
+            pred_j = json.load(open(args.prediction_json, "r", encoding="utf-8-sig"))
+            src_j = json.load(open(args.source_json, "r", encoding="utf-8-sig"))
+            parity = _sync_mod.verify_pipeline_area_parity(pred_j, src_j, excel_path=args.verify_excel)
+            res["area_parity_audit"] = parity
+            if not parity["parity_pass"]:
+                res["sync_pass"] = False
+                res["governance_pass"] = False
         print(json.dumps(res, ensure_ascii=False, indent=2))
         if not res["sync_pass"] or not res["governance_pass"]:
             sys.exit(1)

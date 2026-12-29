@@ -23,7 +23,13 @@ import hashlib
 import json
 import os
 import sys
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+try:
+    import evaluate_architectural_predictions as _eval_geom
+except ImportError:
+    _eval_geom = None
 
 
 def canonical_hash(obj: Any) -> str:
@@ -186,17 +192,122 @@ def is_architect_approved(item: Dict[str, Any]) -> bool:
     )
 
 
-def _poly_area_m2(poly: List[Dict[str, Any]]) -> float:
-    pts = [(float(p["x"]), float(p["y"])) for p in (poly or []) if isinstance(p, dict) and "x" in p and "y" in p]
-    if len(pts) < 3:
-        return 0.0
-    s = 0.0
+def _normalize_ring_pts(poly: Sequence[Any]) -> List[Dict[str, float]]:
+    pts: List[Dict[str, float]] = []
+    for p in (poly or []):
+        if isinstance(p, (list, tuple)) and len(p) >= 2:
+            pts.append({"x": float(p[0]), "y": float(p[1]), "z": float(p[2]) if len(p) >= 3 else 0.0})
+        elif isinstance(p, dict) and "x" in p and "y" in p:
+            pts.append({"x": float(p["x"]), "y": float(p["y"]), "z": float(p.get("z", 0.0))})
+    return pts
+
+
+def _ring_to_segs_2d(pts: List[Dict[str, float]]) -> List[Tuple[Tuple[float, float], Tuple[float, float]]]:
     n = len(pts)
+    if n < 3:
+        return []
+    out = []
     for i in range(n):
-        x1, y1 = pts[i]
-        x2, y2 = pts[(i + 1) % n]
-        s += x1 * y2 - x2 * y1
-    return round(abs(0.5 * s) / 1_000_000.0, 3)
+        a = (pts[i]["x"], pts[i]["y"])
+        b = (pts[(i + 1) % n]["x"], pts[(i + 1) % n]["y"])
+        if ((b[0] - a[0]) ** 2 + (b[1] - a[1]) ** 2) ** 0.5 > 1e-9:
+            out.append((a, b))
+    return out
+
+
+def exact_polygon_minus_exclusions_m2(
+    outer_poly: List[Dict[str, float]],
+    exclusion_rings: Sequence[List[Dict[str, float]]] = (),
+) -> Dict[str, float]:
+    """
+    P0.4 Exact Analytic Area with Arbitrary Concave Polygons & Potentially Overlapping Holes/Notches:
+      - Computes TRUE boolean union of all exclusion holes intersected with outer polygon via
+        vertical-slab trapezoid decomposition (ZERO grid error, ZERO double-subtraction on
+        overlapping holes, ZERO overshooting outside outer ring!).
+    Returns `{gross_envelope_area_m2, excluded_holes_area_m2, net_plan_area_m2}`.
+    """
+    outer_segs = _ring_to_segs_2d(outer_poly)
+    if not outer_segs:
+        return {"gross_envelope_area_m2": 0.0, "excluded_holes_area_m2": 0.0, "net_plan_area_m2": 0.0}
+
+    hole_segs_list = [_ring_to_segs_2d(h) for h in (exclusion_rings or [])]
+    hole_segs_list = [s for s in hole_segs_list if s]
+
+    if _eval_geom is None or not hole_segs_list:
+        s = 0.0
+        n = len(outer_poly)
+        for i in range(n):
+            x1, y1 = outer_poly[i]["x"], outer_poly[i]["y"]
+            x2, y2 = outer_poly[(i + 1) % n]["x"], outer_poly[(i + 1) % n]["y"]
+            s += x1 * y2 - x2 * y1
+        gross = round(abs(0.5 * s) / 1_000_000.0, 4)
+        return {"gross_envelope_area_m2": gross, "excluded_holes_area_m2": 0.0, "net_plan_area_m2": gross}
+
+    all_segs = list(outer_segs)
+    for hs in hole_segs_list:
+        all_segs.extend(hs)
+
+    xs: List[float] = []
+    for a, b in all_segs:
+        xs.append(a[0])
+        xs.append(b[0])
+
+    n_all = len(all_segs)
+    for i in range(n_all):
+        a1, a2 = all_segs[i]
+        ax_lo, ax_hi = min(a1[0], a2[0]), max(a1[0], a2[0])
+        ay_lo, ay_hi = min(a1[1], a2[1]), max(a1[1], a2[1])
+        for j in range(i + 1, n_all):
+            b1, b2 = all_segs[j]
+            if max(b1[0], b2[0]) < ax_lo - 1e-9 or min(b1[0], b2[0]) > ax_hi + 1e-9:
+                continue
+            if max(b1[1], b2[1]) < ay_lo - 1e-9 or min(b1[1], b2[1]) > ay_hi + 1e-9:
+                continue
+            inter = _eval_geom._segment_intersection_x(a1, a2, b1, b2)
+            if inter is not None:
+                xs.append(inter[0])
+
+    xs.sort()
+    uniq_x: List[float] = []
+    for x in xs:
+        if not uniq_x or x - uniq_x[-1] > 1e-8:
+            uniq_x.append(x)
+
+    gross_mm2 = 0.0
+    excl_mm2 = 0.0
+    for k in range(len(uniq_x) - 1):
+        x0, x1 = uniq_x[k], uniq_x[k + 1]
+        w = x1 - x0
+        if w <= 1e-9:
+            continue
+        ta = _eval_geom._slab_intervals(outer_segs, x0, x1)
+        if not ta:
+            continue
+        gross_mm2 += _eval_geom._traps_area(ta, w)
+        # TRUE boolean UNION across all individual exclusion rings (zero double-subtraction!)
+        union_holes_traps = []
+        for hs in hole_segs_list:
+            union_holes_traps.extend(_eval_geom._slab_intervals(hs, x0, x1))
+        if union_holes_traps:
+            tb_union = _eval_geom._merge_trapezoids(union_holes_traps)
+            ti = _eval_geom._intersect_trapezoids(ta, tb_union)
+            excl_mm2 += _eval_geom._traps_area(ti, w)
+
+    excl_mm2 = max(0.0, min(excl_mm2, gross_mm2))
+    net_mm2 = max(0.0, gross_mm2 - excl_mm2)
+    return {
+        "gross_envelope_area_m2": round(gross_mm2 / 1_000_000.0, 4),
+        "excluded_holes_area_m2": round(excl_mm2 / 1_000_000.0, 4),
+        "net_plan_area_m2": round(net_mm2 / 1_000_000.0, 4),
+    }
+
+
+def _poly_area_m2(poly: List[Dict[str, Any]], holes: Sequence[List[Dict[str, Any]]] = ()) -> float:
+    norm_outer = _normalize_ring_pts(poly)
+    norm_holes = [_normalize_ring_pts(h) for h in (holes or [])]
+    norm_holes = [h for h in norm_holes if len(h) >= 3]
+    res = exact_polygon_minus_exclusions_m2(norm_outer, norm_holes)
+    return round(res["net_plan_area_m2"], 3)
 
 
 def _poly_perim_m(poly: List[Dict[str, Any]]) -> float:
@@ -1071,34 +1182,109 @@ def apply_prediction_to_raw(
         if tid:
             elev_by_target[tid] = ev_item
 
-    # 2. Reconcile spaces purely from prediction_payload["spaces"] (computing area/perimeter from polygon!)
+    # 2. Reconcile spaces purely from prediction_payload["spaces"] (P0.4 exact concave + holes + bbox lock!)
     pred_spaces = prediction_payload.get("spaces") or []
     cat_map = {
         "phong_ngu": "room",
+        "bedroom": "room",
         "wc": "room",
         "ban_cong": "balcony_terrace",
+        "balcony": "balcony_terrace",
         "lo_gia": "balcony_terrace",
+        "loggia": "balcony_terrace",
         "san_thuong": "balcony_terrace",
+        "terrace": "balcony_terrace",
         "thong_tang": "open_void",
+        "void": "open_void",
         "gieng_troi": "skylight_void",
         "sanh_thang": "stair_void",
+        "stair_hall": "stair_void",
+        "staircase": "stair_void",
     }
     if pred_spaces:
         reconciled_spaces = []
         for sp in pred_spaces:
-            pts = []
-            for p in (sp.get("boundary_polygon") or []):
-                if isinstance(p, (list, tuple)) and len(p) >= 2:
-                    pts.append({"x": float(p[0]), "y": float(p[1]), "z": 0.0})
-                elif isinstance(p, dict) and "x" in p and "y" in p:
-                    pts.append({"x": float(p["x"]), "y": float(p["y"]), "z": float(p.get("z", 0.0))})
-            area_calc = _poly_area_m2(pts) if len(pts) >= 3 else (float(sp["area_m2"]) if sp.get("area_m2") is not None else 0.0)
-            perim_calc = _poly_perim_m(pts) if len(pts) >= 3 else 0.0
-            bhash = hashlib.sha256(json.dumps(pts, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+            pts = _normalize_ring_pts(sp.get("boundary_polygon") or [])
+            raw_holes = list(sp.get("boundary_holes") or []) + list(sp.get("excluded_notches") or [])
+            norm_holes = [_normalize_ring_pts(h) for h in raw_holes]
+            norm_holes = [h for h in norm_holes if len(h) >= 3]
+
+            used_bbox_fallback = False
+            if len(pts) < 3:
+                bb = sp.get("bounds") or sp.get("bbox") or sp.get("bounds_mm") or sp.get("bbox_mm")
+                if isinstance(bb, dict):
+                    if all(k in bb for k in ("min_x", "min_y", "max_x", "max_y")):
+                        pts = _normalize_ring_pts([
+                            [bb["min_x"], bb["min_y"]], [bb["max_x"], bb["min_y"]],
+                            [bb["max_x"], bb["max_y"]], [bb["min_x"], bb["max_y"]],
+                        ])
+                        used_bbox_fallback = True
+                    elif all(k in bb for k in ("x_min", "y_min", "x_max", "y_max")):
+                        pts = _normalize_ring_pts([
+                            [bb["x_min"], bb["y_min"]], [bb["x_max"], bb["y_min"]],
+                            [bb["x_max"], bb["y_max"]], [bb["x_min"], bb["y_max"]],
+                        ])
+                        used_bbox_fallback = True
+                    elif "min" in bb and "max" in bb:
+                        pts = _normalize_ring_pts([
+                            [bb["min"]["x"], bb["min"]["y"]], [bb["max"]["x"], bb["min"]["y"]],
+                            [bb["max"]["x"], bb["max"]["y"]], [bb["min"]["x"], bb["max"]["y"]],
+                        ])
+                        used_bbox_fallback = True
+
+            geom_source = (
+                "bbox_fallback_estimate" if used_bbox_fallback
+                else ("true_polygon_with_holes" if norm_holes else ("true_polygon" if len(pts) >= 3 else "missing_geometry"))
+            )
+
+            if len(pts) >= 3:
+                am = exact_polygon_minus_exclusions_m2(pts, norm_holes)
+                gross_area = round(am["gross_envelope_area_m2"], 3)
+                excl_area = round(am["excluded_holes_area_m2"], 3)
+                net_area = round(am["net_plan_area_m2"], 3)
+                perim_calc = _poly_perim_m(pts)
+            else:
+                net_area = round(float(sp["area_m2"]), 3) if sp.get("area_m2") is not None else 0.0
+                gross_area = round(float(sp["gross_envelope_area_m2"]), 3) if sp.get("gross_envelope_area_m2") is not None else net_area
+                excl_area = round(max(0.0, gross_area - net_area), 3)
+                perim_calc = 0.0
+
+            bhash = hashlib.sha256(
+                json.dumps({"outer": pts, "holes": norm_holes}, sort_keys=True).encode("utf-8")
+            ).hexdigest()[:16]
             fl_mm = sp.get("floor_level_mm")
             fl_m = round(float(fl_mm) / 1000.0, 4) if fl_mm is not None else None
             fn_code = sp.get("function_code") or sp.get("proposed_function")
             sp_cat = sp.get("space_category") or cat_map.get(str(fn_code or "").lower(), "room")
+            is_void_sp = sp_cat in VOID_OBJECT_TYPES or str(fn_code or "").lower() in VOID_OBJECT_TYPES
+
+            meas_kind = (
+                "bbox_fallback_estimate"
+                if used_bbox_fallback
+                else (sp.get("measurement_kind") or "heuristic_estimate")
+            )
+            boq_eligible = (not used_bbox_fallback) and (not is_void_sp) and bool(sp.get("architect_approved", False))
+            uncs = list(sp.get("uncertainties") or [])
+            if used_bbox_fallback:
+                uncs.append("Chỉ có bounding box fallback (không có đa giác ranh thực) — đánh dấu ước lượng và khóa xuất BOQ chính thức.")
+
+            # P0.4 Strictly separate Gross Envelope, Net Plan (after holes/notches), Finish Floor, Stair Flight, and Void Opening!
+            sub_z = sp.get("sub_zones") or {}
+            finish_area = sp.get("finish_floor_area_m2")
+            if finish_area is None and sub_z.get("landing_circulation_net_m2") is not None:
+                finish_area = round(float(sub_z["landing_circulation_net_m2"]), 3)
+            stair_flight_area = sp.get("stair_flight_area_m2")
+            if stair_flight_area is None and sub_z.get("stair_flight_and_well_net_m2") is not None:
+                stair_flight_area = round(float(sub_z["stair_flight_and_well_net_m2"]), 3)
+            void_open_area = sp.get("void_opening_area_m2")
+            if void_open_area is None:
+                if is_void_sp:
+                    void_open_area = net_area
+                elif excl_area > 0.0:
+                    void_open_area = excl_area
+                elif sub_z.get("central_stair_well_opening_m2") is not None:
+                    void_open_area = round(float(sub_z["central_stair_well_opening_m2"]), 3)
+
             sp_obj = {
                 "space_id": sp.get("space_id") or sp.get("id") or f"SP-{len(reconciled_spaces)+1:02d}",
                 "persistent_id": f"pid:space:{bhash}",
@@ -1107,18 +1293,29 @@ def apply_prediction_to_raw(
                 "proposed_function": fn_code,
                 "proposed_function_code": fn_code,
                 "space_category": sp_cat,
-                "area_m2": area_calc,
+                "area_m2": net_area,
+                "polygon_area_m2": net_area,
+                "gross_envelope_area_m2": gross_area,
+                "net_plan_area_m2": net_area,
+                "excluded_holes_area_m2": excl_area,
+                "finish_floor_area_m2": round(float(finish_area), 3) if finish_area is not None else None,
+                "stair_flight_area_m2": round(float(stair_flight_area), 3) if stair_flight_area is not None else None,
+                "void_opening_area_m2": round(float(void_open_area), 3) if void_open_area is not None else None,
+                "geometry_source": geom_source,
+                "boq_eligible": boq_eligible,
+                "area_measurement_convention": sp.get("boundary_convention") or ("bbox_fallback_estimate" if used_bbox_fallback else "net_plan_polygon_minus_holes"),
                 "perimeter_m": perim_calc,
                 "boundary_polygon": pts,
-                "boundary_holes": sp.get("boundary_holes") or [],
+                "boundary_holes": norm_holes,
                 "boundary_hash": bhash,
-                "measurement_kind": sp.get("measurement_kind") or "heuristic_estimate",
+                "measurement_kind": meas_kind,
                 "floor_level_m": fl_m,
                 "ceiling_level_m": round(float(sp["ceiling_level_mm"]) / 1000.0, 4) if sp.get("ceiling_level_mm") is not None else None,
                 "confirmation_status": sp.get("verification_status") or "inferred",
                 "architect_approved": bool(sp.get("architect_approved", False)),
                 "confidence": 0.90 if sp.get("verification_status") == "dossier_verified" else 0.78,
                 "evidence": [sp.get("evidence")] if isinstance(sp.get("evidence"), str) else list(sp.get("evidence") or []),
+                "uncertainties": uncs,
                 "source_handles": list(sp.get("source_handles") or []),
                 "provenance": {
                     "handle": (sp.get("source_handles") or [""])[0],
@@ -1139,8 +1336,15 @@ def apply_prediction_to_raw(
                 "target_display_id": sp_obj["space_id"],
                 "field": "boundary_and_semantics",
                 "old_value": None,
-                "new_value": {"function": fn_code, "area_m2": area_calc, "floor_level_m": fl_m},
-                "reason": "Reconciled space directly from prediction geometry and evidence",
+                "new_value": {
+                    "function": fn_code,
+                    "gross_envelope_area_m2": gross_area,
+                    "excluded_holes_area_m2": excl_area,
+                    "net_plan_area_m2": net_area,
+                    "geometry_source": geom_source,
+                    "floor_level_m": fl_m,
+                },
+                "reason": "Reconciled space directly from prediction polygon & holes (P0.4 exact net area)",
                 "source_evidence": sp_obj["source_handles"][:6],
                 "reversible": True,
             })
@@ -1375,6 +1579,139 @@ def apply_prediction_to_raw(
     final_bundle["change_log"] = combined_cl
     final_bundle["hashes"]["resolved_model_sha256"] = canonical_hash(final_bundle["resolved_model"])
     return final_bundle
+
+
+def verify_pipeline_area_parity(
+    prediction_payload: Dict[str, Any],
+    resolved_payload: Dict[str, Any],
+    *,
+    excel_path: Optional[str] = None,
+    tol_m2: float = 0.02,
+) -> Dict[str, Any]:
+    """
+    P0.4 End-to-End 5-Stage Area Parity Auditor:
+      Checks EVERY space by stable space_id across:
+        (1) Upstream Prediction (net_plan_area_m2 / area_m2)
+        (2) Resolved JSON (`net_plan_area_m2` / `area_m2`)
+        (3) AutoCAD Table `Phong` (`DT (m²)`)
+        (4) Excel `Phong` (`Col H`, if `excel_path` given)
+        (5) SketchUp Intermediate (`objects[].area_m2`)
+      Catches upstream drift (e.g. +2.46 m² dropped holes/notches) EVEN WHEN Resolved == Excel!
+    """
+    res_rep, _ = _extract_report(resolved_payload)
+    pred_spaces = {
+        str(s.get("space_id") or s.get("id")): s
+        for s in (prediction_payload.get("spaces") or [])
+        if (s.get("space_id") or s.get("id"))
+    }
+    res_spaces = {
+        str(s.get("space_id") or s.get("id")): s
+        for s in (res_rep.get("spaces") or [])
+        if (s.get("space_id") or s.get("id"))
+    }
+    cad_tables = res_rep.get("autocad_tables") or []
+    cad_room_tbl = cad_tables[0] if cad_tables else {"rows": []}
+    cad_by_sid = {str(r[0]): float(r[4]) for r in (cad_room_tbl.get("rows") or []) if len(r) >= 5}
+
+    su = res_rep.get("sketchup_intermediate") or {}
+    su_by_sid = {
+        str(o.get("display_id")): float(o["area_m2"])
+        for o in (su.get("objects") or [])
+        if o.get("geometry_role") in ("floor_space_volume", "void_opening_cutout") and o.get("display_id") and o.get("area_m2") is not None
+    }
+
+    xl_by_sid: Dict[str, float] = {}
+    if excel_path and os.path.exists(excel_path):
+        import export_takeoff_excel as exporter
+        cells = exporter._read_xlsx_sheet_cells(excel_path, "Phong")
+        max_r = max((r for (r, _c) in cells.keys()), default=2)
+        for r in range(3, max_r + 1):
+            col_a = str(cells.get((r, "A"), "")).strip()
+            if col_a.startswith("TỔNG ") or col_a.startswith("PHÂN TÁCH "):
+                break
+            sid_c = str(cells.get((r, "C"), "")).strip()
+            val_h = cells.get((r, "H"), "")
+            if sid_c and val_h not in ("", None):
+                try:
+                    xl_by_sid[sid_c] = float(val_h)
+                except Exception:
+                    pass
+
+    all_sids = sorted(set(pred_spaces.keys()) | set(res_spaces.keys()))
+    rows = []
+    discrepancies = []
+    max_delta = 0.0
+
+    for sid in all_sids:
+        ps = pred_spaces.get(sid)
+        rs = res_spaces.get(sid)
+        p_area = None
+        if ps is not None:
+            if ps.get("net_plan_area_m2") is not None:
+                p_area = float(ps["net_plan_area_m2"])
+            elif ps.get("area_m2") is not None:
+                p_area = float(ps["area_m2"])
+            elif ps.get("boundary_polygon"):
+                p_area = _poly_area_m2(ps["boundary_polygon"], list(ps.get("boundary_holes") or []) + list(ps.get("excluded_notches") or []))
+        r_area = float(rs["net_plan_area_m2"]) if (rs and rs.get("net_plan_area_m2") is not None) else (float(rs["area_m2"]) if (rs and rs.get("area_m2") is not None) else None)
+        c_area = cad_by_sid.get(sid)
+        x_area = xl_by_sid.get(sid) if excel_path else None
+        s_area = su_by_sid.get(sid)
+
+        stage_vals = {
+            "prediction_m2": round(p_area, 3) if p_area is not None else None,
+            "resolved_json_m2": round(r_area, 3) if r_area is not None else None,
+            "cad_table_m2": round(c_area, 3) if c_area is not None else None,
+            "excel_phong_m2": round(x_area, 3) if x_area is not None else None,
+            "sketchup_m2": round(s_area, 3) if s_area is not None else None,
+        }
+        present_vals = [v for v in stage_vals.values() if v is not None]
+        spread = round(max(present_vals) - min(present_vals), 4) if len(present_vals) >= 2 else 0.0
+        max_delta = max(max_delta, spread)
+
+        issues = []
+        if ps is None:
+            issues.append("missing_in_prediction")
+        if rs is None:
+            issues.append("missing_in_resolved_json")
+        if p_area is not None and r_area is not None and abs(r_area - p_area) > tol_m2:
+            issues.append(f"UPSTREAM_DRIFT_PRED_TO_RESOLVED: pred={p_area:.3f} vs resolved={r_area:.3f} (delta={r_area - p_area:+.3f} m2)")
+        if r_area is not None and c_area is not None and abs(c_area - r_area) > tol_m2:
+            issues.append(f"CAD_TABLE_DRIFT: resolved={r_area:.3f} vs cad={c_area:.3f}")
+        if r_area is not None and x_area is not None and abs(x_area - r_area) > tol_m2:
+            issues.append(f"EXCEL_DRIFT: resolved={r_area:.3f} vs excel={x_area:.3f}")
+        if r_area is not None and s_area is not None and abs(s_area - r_area) > tol_m2:
+            issues.append(f"SKETCHUP_DRIFT: resolved={r_area:.3f} vs sketchup={s_area:.3f}")
+        if rs is not None and rs.get("geometry_source") == "bbox_fallback_estimate" and rs.get("boq_eligible") is True:
+            issues.append("BBOX_FALLBACK_MUST_NOT_BE_BOQ_ELIGIBLE")
+
+        row_info = {
+            "space_id": sid,
+            "unit": "m2",
+            "convention": (rs or {}).get("area_measurement_convention") or "net_plan_polygon_minus_holes",
+            "geometry_source": (rs or {}).get("geometry_source"),
+            "gross_envelope_area_m2": (rs or {}).get("gross_envelope_area_m2"),
+            "excluded_holes_area_m2": (rs or {}).get("excluded_holes_area_m2"),
+            "finish_floor_area_m2": (rs or {}).get("finish_floor_area_m2"),
+            **stage_vals,
+            "max_stage_spread_m2": spread,
+            "parity_ok": len(issues) == 0,
+            "issues": issues,
+        }
+        rows.append(row_info)
+        if issues:
+            discrepancies.append(row_info)
+
+    return {
+        "parity_pass": len(discrepancies) == 0,
+        "spaces_checked": len(rows),
+        "discrepancies_count": len(discrepancies),
+        "max_delta_m2": round(max_delta, 4),
+        "tolerance_m2": tol_m2,
+        "excel_checked": bool(excel_path and os.path.exists(excel_path)),
+        "discrepancies": discrepancies,
+        "per_space_parity": rows,
+    }
 
 
 def rollback_to_raw(bundle: Dict[str, Any]) -> Dict[str, Any]:

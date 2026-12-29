@@ -231,21 +231,54 @@ fn is_door_layer(layer: &str) -> bool {
     u.contains("CUA") || u.contains("DOOR") || u.contains("WIN") || u.contains("GLAZ")
 }
 
+fn is_sanitary_fixture_layer(layer: &str) -> bool {
+    let u = upper_ascii(layer);
+    u.contains("SANR")
+        || u.contains("SANITARY")
+        || u.contains("PLUMB")
+        || u.contains("PLMB")
+        || u.contains("P-FIXT")
+        || u.contains("TBVS")
+        || u.contains("SHOWER")
+        || u.contains("VACH TAM")
+}
+
+fn is_railing_or_balustrade_layer(layer: &str) -> bool {
+    let u = upper_ascii(layer);
+    u.contains("HRAL")
+        || u.contains("RAIL")
+        || u.contains("LANCAN")
+        || u.contains("LAN CAN")
+        || u.contains("PARAPET")
+        || u.contains("BALC")
+        || u.contains("BANCONG")
+        || u.contains("BAN CONG")
+}
+
+fn is_column_outline_layer(layer: &str) -> bool {
+    let u = upper_ascii(layer);
+    u.contains("A-COLS") || u.contains("S-COLS") || u.ends_with("COLS") || u.contains("COLUMN") || u == "COT" || u.contains("KT-COT")
+}
+
+fn is_stair_layer(layer: &str) -> bool {
+    let u = upper_ascii(layer);
+    u.contains("STRS") || u.contains("STAIR") || u.contains("THANG")
+}
+
 fn is_furniture_or_fixture_layer(layer: &str) -> bool {
     let u = upper_ascii(layer);
     // IMPORTANT: Never match "NETTHAY" / "NET THAY" (Vietnamese "nét thấy" = visible architectural walls/parapets/glass)!
     if u.contains("NETTHAY") || u.contains("NET THAY") {
         return false;
     }
-    u.contains("VAT DUNG")
+    is_sanitary_fixture_layer(layer)
+        || u.contains("VAT DUNG")
         || u.contains("VATDUNG")
         || u.contains("FURN")
         || u.contains("NOI THAT")
         || u.contains("NOITHAT")
         || u.contains("THIET BI")
-        || u.contains("SANITARY")
         || u.contains("EQUIP")
-        || u.contains("TBVS")
         || u.contains("BEP")
         || u.contains("KITCHEN")
         || u.contains("NTBI")
@@ -1369,6 +1402,84 @@ pub fn extract_elements(
                         continue;
                     }
 
+                    // 2.9 Sanitary Glass Shower Enclosure / Partition detection (P1):
+                    // Plumbing/sanitary layers (`P-SANR`, `SANR`, `SHOWER`, etc.) containing a glass shower
+                    // swing door/panel (r=450..850 mm) are emitted as `sanitary_shower_partition` + `ShowerOrBathtub`
+                    // fixture cue so they are tracked separately from architectural doors and NEVER split WCs!
+                    let sanitary_child_cnt = children
+                        .iter()
+                        .filter(|c| is_sanitary_fixture_layer(&c.layer))
+                        .count();
+                    let is_sanitary_shower_enclosure = (is_sanitary_fixture_layer(&ent.layer)
+                        || (sanitary_child_cnt >= 2 && sanitary_child_cnt * 2 >= children.len()))
+                        && !prof.swing_arcs_500_1300.is_empty()
+                        && prof.arc_count <= 4
+                        && (750.0..=2500.0).contains(&max_s)
+                        && min_s <= 1050.0;
+                    if is_sanitary_shower_enclosure {
+                        open_idx += 1;
+                        let r_leaf = prof.swing_arcs_500_1300[0];
+                        let round1 = |v: f64| (v * 10.0).round() / 10.0;
+                        out.openings.push(RecognizedOpening {
+                            opening_id: format!("OP-{open_idx:02}"),
+                            stable_target_id: None,
+                            opening_kind: OpeningKind::GlazingPartition,
+                            opening_role: "sanitary_shower_partition".into(),
+                            center: ctr,
+                            bounds: bb,
+                            width_mm: round1(max_s),
+                            depth_mm: 0.0,
+                            door_metrics: DoorMetrics {
+                                opening_width_mm: Some(round1(max_s)),
+                                rough_opening_width_mm: Some(round1(max_s)),
+                                clear_width_mm: None,
+                                leaf_width_mm: Some(round1(r_leaf)),
+                                frame_width_mm: None,
+                                frame_depth_mm: None,
+                                host_wall_thickness_mm: None,
+                                block_bbox_width_mm: round1(max_s),
+                                block_bbox_depth_mm: round1(min_s),
+                                swing_envelope_mm: Some(round1(min_s)),
+                                metric_basis: "sanitary_shower_partition: separated from architectural doors & excluded from WC room splitting".into(),
+                            },
+                            measurement_kind: if use_obb { MeasurementKind::DirectMeasurement } else { MeasurementKind::HeuristicEstimate },
+                            closure_line: None,
+                            adjacent_space_ids: vec![],
+                            block_name: Some(block_name.clone()),
+                            attributes: attributes.clone(),
+                            project_mark: None,
+                            mark_source_handle: None,
+                            mark_status: String::new(),
+                            evidence_codes: vec!["sanitary_shower_partition".into()],
+                            is_rough_candidate: false,
+                            evidence: vec![format!(
+                                "Sanitary shower glass enclosure {:.0}x{:.0} mm (r={:.0} mm) on '{}' — kept separate from doors & does not split WC",
+                                max_s, min_s, r_leaf, ent.layer
+                            )],
+                            provenance: make_provenance(ent, Some(block_name.clone())),
+                            confidence: 0.90,
+                            uncertainties: vec!["Vách tắm kính vệ sinh — tách khỏi cửa đi/cửa sổ chính và không cắt đôi phòng WC.".into()],
+                        });
+                        fix_idx += 1;
+                        out.fixtures.push(RecognizedFixture {
+                            fixture_id: format!("FIX-{fix_idx:02}"),
+                            stable_target_id: None,
+                            category: FixtureCategory::ShowerOrBathtub,
+                            label: "Vách kính tắm đứng (Shower Enclosure)".into(),
+                            center: ctr,
+                            bounds: bb,
+                            width_mm: max_s,
+                            depth_mm: min_s,
+                            space_id: None,
+                            detection_basis: "geometry_plus_layer".into(),
+                            evidence: vec![format!("Sanitary shower screen {:.0}x{:.0} mm on '{}'", max_s, min_s, ent.layer)],
+                            provenance: make_provenance(ent, Some(block_name.clone())),
+                            confidence: 0.90,
+                            needs_confirmation: false,
+                        });
+                        continue;
+                    }
+
                     // 3. Door, Window & Glazing Partition detection with child-layer inspection (catches blocks placed on
                     // `0` or wall layers like `KX- NET TUONG` whose inner geometry lives on `CUA DI` / `KINH`!).
                     let explicit_door_name = !anon
@@ -1382,7 +1493,7 @@ pub fn extract_elements(
                             || blk_u == "SDD");
                     let is_furn_or_green =
                         is_furniture_or_fixture_layer(&ent.layer) || is_greenery_layer(&ent.layer);
-                    // A genuine swing door never lives on a furniture layer and never has 31 blanket-fold arcs!
+                    // A genuine swing door never lives on a furniture/sanitary layer and never has 31 blanket-fold arcs!
                     let valid_swing_door_geom = !is_furn_or_green
                         && !prof.swing_arcs_500_1300.is_empty()
                         && prof.arc_count <= 6
@@ -1416,19 +1527,42 @@ pub fn extract_elements(
                             let a = obb.axis_angle_rad.rem_euclid(std::f64::consts::FRAC_PI_2);
                             a > 0.12 && (std::f64::consts::FRAC_PI_2 - a) > 0.12
                         };
+                        let ent_ly_u = upper_ascii(&ent.layer);
+                        let glaz_child_cnt = children
+                            .iter()
+                            .filter(|c| {
+                                let cu = upper_ascii(&c.layer);
+                                cu.contains("GLAZ") || cu.contains("WIND") || cu.contains("WIN")
+                            })
+                            .count();
+                        let door_fram_child_cnt = children
+                            .iter()
+                            .filter(|c| {
+                                let cu = upper_ascii(&c.layer);
+                                cu.contains("DOOR") || cu.contains("CUA DI")
+                            })
+                            .count();
+                        let has_glaz_or_win_cue = ent_ly_u.contains("GLAZ")
+                            || ent_ly_u.contains("WIN")
+                            || blk_u.contains("WIN")
+                            || blk_u.contains("CS")
+                            || (glaz_child_cnt >= 2 && door_fram_child_cnt == 0);
                         let is_fixed_glazing = prof.swing_arcs_500_1300.is_empty()
-                            && ((upper_ascii(&ent.layer).contains("KINH") || blk_u.contains("VK"))
+                            && ((ent_ly_u.contains("KINH") || blk_u.contains("VK"))
                                 || (min_s <= 135.0
                                     && max_s >= 1800.0
                                     && (max_s / min_s.max(1.0)) >= 14.0));
                         let is_narrow_window = prof.swing_arcs_500_1300.is_empty()
                             && !is_fixed_glazing
-                            && (((upper_ascii(&ent.layer).contains("WIN")
-                                || blk_u.contains("WIN")
-                                || blk_u.contains("CS"))
+                            && ((has_glaz_or_win_cue
+                                && !ent_ly_u.contains("DOOR")
+                                && !blk_u.contains("DOOR")
                                 && !blk_u.contains("TRUOT")
-                                && !blk_u.contains("SLID"))
+                                && !blk_u.contains("SLID")
+                                && min_s <= 260.0
+                                && (450.0..=2600.0).contains(&max_s))
                                 || (valid_child_layer_opening
+                                    && door_fram_child_cnt == 0
                                     && min_s <= 210.0
                                     && (480.0..=1650.0).contains(&max_s)));
                         let round1 = |v: f64| (v * 10.0).round() / 10.0;
@@ -1907,6 +2041,8 @@ pub fn extract_elements(
                     if is_cut_wall_layer(&ent.layer)
                         || (is_door_layer(&ent.layer) && !is_stair_tread)
                         || is_balcony_curved_poly
+                        || is_railing_or_balustrade_layer(&ent.layer)
+                        || is_column_outline_layer(&ent.layer)
                     {
                         let n = vertices.len();
                         let segs = if *closed && n >= 2 {
@@ -2145,7 +2281,11 @@ pub fn extract_elements(
                                 });
                             }
                         }
-                    } else if is_cut_wall_layer(&ent.layer) || (is_door_layer(&ent.layer) && !is_stair_tread) {
+                    } else if is_cut_wall_layer(&ent.layer)
+                        || (is_door_layer(&ent.layer) && !is_stair_tread)
+                        || is_railing_or_balustrade_layer(&ent.layer)
+                        || is_column_outline_layer(&ent.layer)
+                    {
                         let a = Point3D::new(start.x * to_mm, start.y * to_mm, start.z * to_mm);
                         let b = Point3D::new(end.x * to_mm, end.y * to_mm, end.z * to_mm);
                         if distance_2d(a, b) >= 50.0 {
@@ -3158,7 +3298,9 @@ fn extract_layer_independent_structure(
 
         let from_cut = is_cut_wall_layer(&ent.layer);
         let from_door = is_door_layer(&ent.layer);
-        let is_stair_tread = stair_tread_handles.contains(&ent.handle.to_uppercase());
+        let is_stair_tread = stair_tread_handles.contains(&ent.handle.to_uppercase())
+            || is_stair_layer(&ent.layer)
+            || is_railing_or_balustrade_layer(&ent.layer);
         match &ent.geometry {
             EntityGeometry::Line { start, end } => {
                 let a = Point3D::new(start.x * to_mm, start.y * to_mm, start.z * to_mm);
@@ -5276,5 +5418,147 @@ fn reconcile_wall_overlaps(walls: &mut [RecognizedWall]) {
                 walls[i].elevation_mm
             ));
         }
+    }
+}
+
+#[cfg(test)]
+mod r3_p1_tests {
+    use super::*;
+    use project_schema::{CadEntity, DrawingSpace, EntityKind};
+    use std::collections::BTreeMap;
+
+    fn mk_line(h: &str, ly: &str, x1: f64, y1: f64, x2: f64, y2: f64, path: Vec<&str>) -> CadEntity {
+        let mn = Point3D::xy(x1.min(x2), y1.min(y2));
+        let mx = Point3D::xy(x1.max(x2), y1.max(y2));
+        CadEntity {
+            handle: h.into(),
+            persistent_id: None,
+            kts_object_id: None,
+            entity_type: EntityKind::Line,
+            layer: ly.into(),
+            color_index: None,
+            linetype: None,
+            lineweight: None,
+            space: DrawingSpace::ModelSpace,
+            is_from_xref: false,
+            is_on_locked_layer: false,
+            bounds: Some(BoundingBox3D { min: mn, max: mx }),
+            geometry: EntityGeometry::Line { start: Point3D::xy(x1, y1), end: Point3D::xy(x2, y2) },
+            source_entity_handle: None,
+            parent_block_handle: path.first().map(|s| s.to_string()),
+            parent_block_name: None,
+            block_instance_path: path.into_iter().map(|s| s.to_string()).collect(),
+            block_name_path: vec![],
+            block_depth: None,
+            metadata: BTreeMap::new(),
+        }
+    }
+
+    fn mk_blk(h: &str, ly: &str, name: &str, x1: f64, y1: f64, x2: f64, y2: f64) -> CadEntity {
+        CadEntity {
+            handle: h.into(),
+            persistent_id: None,
+            kts_object_id: None,
+            entity_type: EntityKind::BlockReference,
+            layer: ly.into(),
+            color_index: None,
+            linetype: None,
+            lineweight: None,
+            space: DrawingSpace::ModelSpace,
+            is_from_xref: false,
+            is_on_locked_layer: false,
+            bounds: Some(BoundingBox3D { min: Point3D::xy(x1, y1), max: Point3D::xy(x2, y2) }),
+            geometry: EntityGeometry::BlockReference {
+                block_name: name.into(),
+                insertion: Point3D::xy(0.5 * (x1 + x2), 0.5 * (y1 + y2)),
+                scale: Point3D::new(1.0, 1.0, 1.0),
+                rotation_rad: 0.0,
+                attributes: BTreeMap::new(),
+            },
+            source_entity_handle: None,
+            parent_block_handle: None,
+            parent_block_name: None,
+            block_instance_path: vec![],
+            block_name_path: vec![],
+            block_depth: None,
+            metadata: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn r3_classifies_a_glaz_windows_separates_sanitary_shower_and_encloses_railing_balcony() {
+        let mut top = vec![
+            // Room walls (0..4000 x 0..3000) + WC interior wall (2200..4000 x 0..3000)
+            mk_line("W1", "A-WALL", 0.0, 0.0, 4000.0, 0.0, vec![]),
+            mk_line("W2", "A-WALL", 4000.0, 0.0, 4000.0, 3000.0, vec![]),
+            mk_line("W3", "A-WALL", 4000.0, 3000.0, 0.0, 3000.0, vec![]),
+            mk_line("W4", "A-WALL", 0.0, 3000.0, 0.0, 0.0, vec![]),
+            mk_line("W5", "A-WALL", 2200.0, 0.0, 2200.0, 3000.0, vec![]),
+            // Balcony outer railing on A-FLOR-HRAL (-1200..0 x 0..3000)
+            mk_line("R1", "A-FLOR-HRAL", -1200.0, 0.0, 0.0, 0.0, vec![]),
+            mk_line("R2", "A-FLOR-HRAL", -1200.0, 0.0, -1200.0, 3000.0, vec![]),
+            mk_line("R3", "A-FLOR-HRAL", -1200.0, 3000.0, 0.0, 3000.0, vec![]),
+            // Exterior window block on A-GLAZ (800x150 mm)
+            mk_blk("WIN1", "A-GLAZ", "ANON_BLK_W", 800.0, 2925.0, 1600.0, 3075.0),
+            // Balcony sliding door on A-DOOR (1400x225 mm)
+            mk_blk("DR1", "A-DOOR", "ANON_BLK_D", -112.0, 800.0, 113.0, 2200.0),
+            // Sanitary shower glass partition inside WC (2200..4000 at y=1500) on P-SANR-FIXT-HDLN
+            mk_blk("SHW1", "P-SANR-FIXT-HDLN", "ANON_BLK_S", 2210.0, 1450.0, 3990.0, 2050.0),
+        ];
+        let mut exp = vec![
+            mk_line("WIN1:1", "A-GLAZ", 800.0, 2925.0, 1600.0, 2925.0, vec!["WIN1"]),
+            mk_line("WIN1:2", "A-GLAZ", 800.0, 3075.0, 1600.0, 3075.0, vec!["WIN1"]),
+            mk_line("DR1:1", "A-DOOR-FRAM", -112.0, 800.0, -112.0, 2200.0, vec!["DR1"]),
+            mk_line("DR1:2", "A-DOOR-FRAM", 113.0, 800.0, 113.0, 2200.0, vec!["DR1"]),
+            mk_line("SHW1:1", "P-SANR-FIXT", 2210.0, 1450.0, 3990.0, 1450.0, vec!["SHW1"]),
+            CadEntity {
+                handle: "SHW1:2".into(),
+                persistent_id: None,
+                kts_object_id: None,
+                entity_type: EntityKind::Arc,
+                layer: "P-SANR-FIXT-HDLN".into(),
+                color_index: None,
+                linetype: None,
+                lineweight: None,
+                space: DrawingSpace::ModelSpace,
+                is_from_xref: false,
+                is_on_locked_layer: false,
+                bounds: Some(BoundingBox3D { min: Point3D::xy(2210.0, 1450.0), max: Point3D::xy(2810.0, 2050.0) }),
+                geometry: EntityGeometry::Arc {
+                    center: Point3D::xy(2210.0, 1450.0),
+                    radius: 600.0,
+                    start_angle_rad: 0.0,
+                    end_angle_rad: std::f64::consts::FRAC_PI_2,
+                    normal: Point3D::new(0.0, 0.0, 1.0),
+                },
+                source_entity_handle: None,
+                parent_block_handle: Some("SHW1".into()),
+                parent_block_name: None,
+                block_instance_path: vec!["SHW1".into()],
+                block_name_path: vec![],
+                block_depth: None,
+                metadata: BTreeMap::new(),
+            },
+        ];
+        let opts = RecognitionOptions::default();
+        let mut elems = extract_elements(&top, &exp, &opts);
+        let win = elems.openings.iter().find(|o| o.provenance.handle == "WIN1").expect("WIN1 detected");
+        assert_eq!(win.opening_kind, OpeningKind::Window);
+        assert_eq!(win.opening_role, "window");
+
+        let dr = elems.openings.iter().find(|o| o.provenance.handle == "DR1").expect("DR1 detected");
+        assert_eq!(dr.opening_kind, OpeningKind::SlidingOrFoldingDoor);
+        assert_eq!(dr.opening_role, "door");
+
+        let shw = elems.openings.iter().find(|o| o.provenance.handle == "SHW1").expect("SHW1 detected");
+        assert_eq!(shw.opening_kind, OpeningKind::GlazingPartition);
+        assert_eq!(shw.opening_role, "sanitary_shower_partition");
+
+        // Spaces extraction: MUST produce 3 spaces (Balcony ~3.6 m², Room ~6.6 m², intact WC ~5.4 m² NOT split!)
+        let spaces = crate::spaces::extract_and_infer_spaces(&mut elems, &opts);
+        assert_eq!(spaces.len(), 3, "Expected 3 spaces (Balcony + Room + intact unsplit WC), got {:?}", spaces.iter().map(|s| (&s.space_id, s.area_m2)).collect::<Vec<_>>());
+        let wc_sp = spaces.iter().find(|s| s.bounds.min.x >= 2100.0).expect("WC space present");
+        assert!(wc_sp.area_m2 >= 5.0, "WC must stay intact (~5.4 m²), not split by shower screen! got {}", wc_sp.area_m2);
+        let _ = (&mut top, &mut exp);
     }
 }
