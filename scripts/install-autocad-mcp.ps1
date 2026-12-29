@@ -65,7 +65,7 @@ Write-Host "[OK] Installed Rust MCP Server binary:" -ForegroundColor Green
 Write-Host "     $ServerDest"
 
 $ServerJsonPath = $ServerDest -replace '\\', '/'
-$ServerArgs = if ($ReadOnly) { @("--read-only") } else { @() }
+$ServerArgs = if ($ReadOnly) { ,@("--read-only") } else { ,@() }
 
 function Register-JsonMcpClient([string]$Label, [string]$ConfigPath) {
     if (-not (Test-Path $ConfigPath)) {
@@ -87,7 +87,7 @@ function Register-JsonMcpClient([string]$Label, [string]$ConfigPath) {
 
     $entry = [ordered]@{
         command = $ServerJsonPath
-        args    = $ServerArgs
+        args    = [string[]]@($ServerArgs)
         env     = [ordered]@{
             RUST_LOG         = "info"
             AUTOCAD_MCP_MODE = $ModeStr
@@ -100,8 +100,11 @@ function Register-JsonMcpClient([string]$Label, [string]$ConfigPath) {
         $doc.mcpServers | Add-Member -MemberType NoteProperty -Name "autocad-mcp" -Value $entry
     }
 
+    $jsonText = ($doc | ConvertTo-Json -Depth 12)
+    # PowerShell 5.1 can serialize an empty array inside an OrderedDictionary as {}; normalize `"args": {}` -> `"args": []`.
+    $jsonText = [regex]::Replace($jsonText, '"args"\s*:\s*\{\s*\}', '"args": []')
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-    [System.IO.File]::WriteAllText($ConfigPath, ($doc | ConvertTo-Json -Depth 12), $utf8NoBom)
+    [System.IO.File]::WriteAllText($ConfigPath, $jsonText, $utf8NoBom)
     Write-Host "[OK] Registered 'autocad-mcp' in $Label ($ConfigPath) [mode=$ModeStr]" -ForegroundColor Green
 }
 
@@ -118,13 +121,14 @@ function Register-CodexToml([string]$ConfigPath) {
 [mcp_servers.autocad-mcp]
 command = "$ServerJsonPath"
 args = $argsToml
+env_vars = ["USERNAME", "USER", "AUTOCAD_MCP_PIPE"]
 env = { RUST_LOG = "info", AUTOCAD_MCP_MODE = "$ModeStr" }
 "@
     if ($content -match '\[mcp_servers\.autocad-mcp\]') {
         $content = [regex]::Replace(
             $content,
-            '(?ms)\r?\n?\[mcp_servers\.autocad-mcp\].*?(?=(\r?\n\[|\z))',
-            $block.TrimStart()
+            '(?ms)\r?\n?\[mcp_servers\.autocad-mcp\].*?(?=(\r?\n#|\r?\n\[|\z))',
+            "`r`n" + $block.TrimStart()
         )
     } else {
         $content = $content.TrimEnd() + "`r`n" + $block + "`r`n"
@@ -137,7 +141,8 @@ env = { RUST_LOG = "info", AUTOCAD_MCP_MODE = "$ModeStr" }
 if (-not $SkipClientConfig) {
     Write-Host ""
     Write-Host "=== Registering MCP Clients ===" -ForegroundColor Cyan
-    Register-JsonMcpClient "Google Antigravity" (Join-Path $env:USERPROFILE ".gemini\config\mcp_config.json")
+    Register-JsonMcpClient "Google Antigravity (antigravity)" (Join-Path $env:USERPROFILE ".gemini\antigravity\mcp_config.json")
+    Register-JsonMcpClient "Google Antigravity (config)" (Join-Path $env:USERPROFILE ".gemini\config\mcp_config.json")
     Register-JsonMcpClient "Claude Desktop" (Join-Path $env:APPDATA "Claude\claude_desktop_config.json")
     Register-CodexToml (Join-Path $env:USERPROFILE ".codex\config.toml")
 }
