@@ -528,8 +528,12 @@ def build_takeoff_sheets(payload: dict, meta: dict):
             if poly_a is not None
             else boundary_kind_vi(bk)
         )
-        unc_txt = "; ".join(sp.get("uncertainties") or [])
-        ev_full = f"{poly_note} | {'; '.join(ev_list)}" + (f" | Chưa rõ: {unc_txt}" if unc_txt else "")
+        ev_strs = [
+            (f"{x.get('sheet_id') or x.get('sheet') or ''}:{x.get('handle') or x.get('source_handle') or ''}".strip(":") if isinstance(x, dict) else str(x))
+            for x in ev_list
+        ]
+        unc_txt = "; ".join(str(u) for u in (sp.get("uncertainties") or []))
+        ev_full = f"{poly_note} | {'; '.join(s for s in ev_strs if s)}" + (f" | Chưa rõ: {unc_txt}" if unc_txt else "")
         src_full = f'{", ".join(sp.get("source_handles") or [])} [{dwg_name}]'
 
         phong_rows.append([

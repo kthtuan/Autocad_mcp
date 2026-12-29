@@ -473,14 +473,15 @@ def normalize_room_code(raw: Any) -> Optional[str]:
 def normalize_function_code(raw: Any) -> Optional[str]:
     if raw is None or is_unknown_value(raw):
         return None
-    u = strip_accents_upper(str(raw))
-    if any(k in u for k in ("THONG TANG", "GIENG TROI", "ATRIUM", "LIGHTWELL", "SKYLIGHT_VOID", "OPEN_VOID", "VOID")):
+    u = re.sub(r"[_-]+", " ", strip_accents_upper(str(raw)))
+    u = re.sub(r"\s+", " ", u).strip()
+    if any(k in u for k in ("THONG TANG", "GIENG TROI", "ATRIUM", "LIGHTWELL", "SKYLIGHT VOID", "OPEN VOID", "VOID")):
         return "void"
     if any(k in u for k in ("WC", "VE SINH", "BATHROOM", "TOILET")):
         return "wc"
-    if any(k in u for k in ("THAY DO", "CLOSET", "DRESSING", "WARDROBE_ROOM")):
+    if any(k in u for k in ("THAY DO", "CLOSET", "DRESSING", "WARDROBE ROOM")):
         return "dressing_closet"
-    if any(k in u for k in ("PHONG NGU", "P. NGU", "P.NGU", "BEDROOM", "PHONG_NGU")):
+    if any(k in u for k in ("PHONG NGU", "P. NGU", "P.NGU", "BEDROOM")):
         return "bedroom"
     if any(k in u for k in ("LO GIA", "LOGGIA", "SAN PHOI", "LAUNDRY")):
         return "loggia"
