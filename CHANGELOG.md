@@ -3,6 +3,24 @@
 All notable changes to `MCP_AutoCAD` will be documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [0.3.0-alpha.11.1] - 2026-12-29 (r3 Review Remediation & Frozen Zero-Shot Holdout `Corpus-H`)
+
+### Fixed, Verified & Evaluated in `r3` (`r1` & `r2` Baselines Preserved Immutable)
+- **Step 1 — Live Server/Bridge/Autoloader Synchronization & External ChatGPT Verification:**
+  - Synchronized installed `autocad-mcp-server.exe` and Autoloader `AutoCadMcpBridge.dll` to clean `22356d2` (`41` tools, bit-identical SHA-256), preserving Windows `CurrentUserOnly` pipe security; externally verified live from ChatGPT (`remote_status`, `drawing_info`, `detect_drawing_clusters`, `query_entities`, `recognize_architectural_plan` across full/blind/strip-block modes, `0` DWG mutations).
+- **P0.1–P0.4 — Verbatim Raw CAD Packets, 3-Tier Content-Verified Provenance, Read-Only GT Immutability & Exact Hole Parity (`scripts/prepare_raw_eval_packet.py`, `scripts/evaluate_architectural_predictions.py`, `scripts/sync_resolved_model.py`, `scripts/export_takeoff_excel.py`, `scripts/render_architectural_overlays.py`):**
+  - Replaced pre-interpreted dossier summaries with 100% verbatim raw CAD packets + generic coordinate-based CAD schedule table parser (`0` glosses/hints); verified **`P0.1-SWAP`** anti-memorization perturbation (`138` verbatim swaps: `WD-07 ↔ WD-08`, `FFL +500 mm`, `137/137` entity citations matched literal perturbed text).
+  - Upgraded evaluator with 3-tier provenance (`reference_presence_rate` / `reference_existence_rate` / `content_verified_rate`), rejecting header cells (`6101:601`), quantity-only cells (`6101:60F`), and contradictory adjacent dims (`6101:686`); added read-only GT SHA-256 immutability assertion, geometric `entity_id_map` opaque-ID invariance, and clean circulation taxonomy (`stair_hall` vs `stair_void` vs `staircase` vs `living_hall`).
+  - Added exact boolean-union hole subtraction (`exact_polygon_minus_exclusions_m2`, `0` double-subtraction on overlapping holes), separated `gross`/`net`/`excluded`/`finish`/`stair_flight`/`void` areas, `EST|BBOX|...` BOQ lock for bbox fallbacks, and 5-stage `Prediction → Resolved JSON → CAD Table → Excel → SketchUp` area parity auditing (`--verify-excel --prediction-json`).
+  - Fixed §4 visual defects: real CAD vector close-ups (`4C17` `330` vectors, `27B` `509` vectors, `non_blank_verified=True`), automatic vertical Z-callout Y-deconfliction (`4450/4480/4500 mm`), and sans-serif Vietnamese Unicode support. Verified **`14/14` Python adversarial & core tests PASS** (`EV-22..27`, `P04-HOLE-01..05`, `TBL-01`, `T8-ACCT-01`, `VIS-01`).
+- **P1 — Rust `A-GLAZ` Windows, Sanitary Shower Separation & Anti-Hub-Transitivity (`crates/recognition/src/elements.rs`, `spaces.rs`, `dossier.rs`):**
+  - Fixed `A-GLAZ` window classification, classified `P-SANR` glass shower screens as `sanitary_shower_partition` without splitting WCs, and replaced unconstrained DFS in `dossier.rs` with complete-linkage anti-hub-transitivity clustering (**`cargo test --workspace` 100% PASS**, `recognition 31/31`).
+  - Live `Corpus-G T5_strict r3`: Raw MCP jumped to **`16/16 (100%)` opening F1 & kind** (`ext10: 10/10` up from `1/10` in `r2`) with `0` WC splits; live `Corpus-B` `dossier.rs` cleanly separated `XEL-01` (L1 canopy) ≠ `XEL-02` (`WC01`) ≠ `XEL-03` (Roof); Mode 4 (`Skill ON` `49b1010`) achieved **`29/29 (100%)` content-verified provenance (`hdr=0, down=0`)** vs Mode 3 (`Skill OFF`) `85.19%` (`hdr=10, down=4`); full `2,071`-vector `T8` Layer-Blind matched With-Layers (`7/7` rooms, `15/16` openings, `0` Raw MCP).
+- **Frozen Independent Zero-Shot Holdout **`Corpus-H`** (Unseen 3-DWG Residential Villa, Strictly Frozen `ebf52d3` / `22356d2` / `49b1010`):**
+  - Locked `freeze_manifest_r3.json` BEFORE opening any `Corpus-H` DWG (`3/3` original DWG SHA-256 verified unchanged; `corpus_h_T5_strict.dwg` verified `0/4` channels leaked; provisional GT `F0A6D1DD...` verified read-only immutable).
+  - Blind `Mode 2 (AI+MCP+Skill)` achieved `15/15 (90.91% F1, 0 merges/splits, 100% function, 52/52 100% provenance, 0% WI)`; Dossier `Mode 3/4` achieved `93.3%–96.6%` spF1, `94.74%` opF1, **`27/27 (100%)` exact door marks (`0.0 mm` wMAE)**, and `7/7 (100%)` elevations on Mode 3 (both honestly abstaining on unlabelled `WC 03`/`WC 04`).
+  - Transparently logged 5 genuine zero-shot engineering defects exposed by `Corpus-H` for `v0.3.0-alpha.12` (detail-sheet `is_header_cell` FP, 2D-only stacked-slab matching, `sync_resolved_model.py:83` `[[x,y]]` `layered_elements` bug & WBLOCK handle join, Raw MCP non-AIA gap `45.45%` spF1, and `PNC` room-code prefix stripping).
+
 ## [0.3.0-alpha.11.1] - 2026-12-29 (r2 Review Remediation)
 
 ### Fixed & Verified in `r2` (Post-Independent-Review Hardening — `r1` Baseline `v030-alpha11-1-eval/` Preserved Immutable)
