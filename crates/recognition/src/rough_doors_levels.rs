@@ -984,6 +984,19 @@ pub fn analyze_rough_plan_features(
                 bounds: obb,
                 width_mm,
                 depth_mm,
+                door_metrics: DoorMetrics {
+                    opening_width_mm: Some((width_mm * 10.0).round() / 10.0),
+                    clear_width_mm: None,
+                    leaf_width_mm: None,
+                    frame_depth_mm: if (60.0..=360.0).contains(&depth_mm) {
+                        Some((depth_mm * 10.0).round() / 10.0)
+                    } else {
+                        None
+                    },
+                    block_bbox_width_mm: (width_mm * 10.0).round() / 10.0,
+                    block_bbox_depth_mm: (depth_mm * 10.0).round() / 10.0,
+                    metric_basis: "rough_paired_wall_break: opening_width from masonry break, no leaf/frame drawn".into(),
+                },
                 measurement_kind: MeasurementKind::DirectMeasurement,
                 closure_line: Some((c1, c2)),
                 adjacent_space_ids: vec![],
@@ -1366,6 +1379,459 @@ pub fn interior_point_of_space(sp: &RecognizedSpace) -> Point3D {
         }
     }
     best.map(|x| x.0).unwrap_or(ctr)
+}
+
+/// Return multiple interior anchor points strictly inside `sp.boundary_polygon` (outside holes)
+/// — centroid plus near-top/bottom/left/right interior candidates — so `MLeader` path planning can
+/// exit cleanly across the shortest unobstructed side of a compact room without slashing across DIM/TEXT!
+pub fn candidate_interior_points_of_space(sp: &RecognizedSpace) -> Vec<Point3D> {
+    let mut out = Vec::new();
+    let ctr = interior_point_of_space(sp);
+    out.push(ctr);
+    let w = sp.bounds.max.x - sp.bounds.min.x;
+    let h = sp.bounds.max.y - sp.bounds.min.y;
+    for (fx, fy) in [
+        (0.5, 0.80),
+        (0.5, 0.20),
+        (0.20, 0.5),
+        (0.80, 0.5),
+        (0.25, 0.75),
+        (0.75, 0.75),
+        (0.25, 0.25),
+        (0.75, 0.25),
+    ] {
+        let p = Point3D::xy(sp.bounds.min.x + w * fx, sp.bounds.min.y + h * fy);
+        if point_in_polygon_2d(p, &sp.boundary_polygon)
+            && !sp.boundary_holes.iter().any(|h| point_in_polygon_2d(p, h))
+            && out.iter().all(|q| distance_2d(*q, p) > 120.0)
+        {
+            out.push(p);
+        }
+    }
+    out
+}
+
+fn classify_label_semantic_family(text: &str) -> &'static str {
+    let norm = normalize_vn_door_or_cad_token(text).to_uppercase();
+    let padded = format!(" {} ", norm.replace([',', '.', '-', '/', '(', ')'], " "));
+    let has_any = |needles: &[&str]| needles.iter().any(|n| padded.contains(n));
+
+    if has_any(&[
+        " WC", "WC ", "VỆ SINH", "VE SINH", "TOILET", "PHÒNG TẮM", "PHONG TAM", " BATH ", "LAVABO",
+    ]) || norm.starts_with("WC")
+    {
+        return "wc_bath";
+    }
+    if has_any(&[
+        "THÔNG TẦNG",
+        "THONG TANG",
+        "GIẾNG TRỜI",
+        "GIENG TROI",
+        "KHOẢNG TRỐNG",
+        "KHOANG TRONG",
+        "Ô THÔNG",
+        "MÁI KÍNH",
+        "MAI KINH",
+        "Ô LẤY SÁNG",
+        "HỐ THANG",
+    ]) {
+        return "void_skylight_glass";
+    }
+    if has_any(&[
+        "BAN CÔNG",
+        "BAN CONG",
+        "LÔ GIA",
+        "LOGIA",
+        "SÂN THƯỢNG",
+        "SAN THUONG",
+        "SÂN PHƠI",
+        "SAN PHOI",
+        "SÂN VƯỜN",
+        "VƯỜN KHÔ",
+        "VUON KHO",
+    ]) {
+        return "balcony_exterior";
+    }
+    if has_any(&[
+        "PHÒNG NGỦ",
+        "PHONG NGU",
+        "P NGỦ",
+        "P NGU",
+        " NGỦ ",
+        " NGU ",
+        "BEDROOM",
+        "MASTER",
+    ]) {
+        return "bedroom";
+    }
+    if has_any(&["BẾP", " BEP ", "KITCHEN"]) {
+        return "kitchen";
+    }
+    if has_any(&["PHÒNG THỜ", "PHONG THO", "P THỜ", "P THO", " THỜ "]) {
+        return "worship";
+    }
+    if has_any(&["CẦU THANG", "CAU THANG", "Ô THANG", "O THANG", "SẢNH THANG", "SANH THANG"]) {
+        return "stair_circulation";
+    }
+    if has_any(&["PHÒNG KHÁCH", "PHONG KHACH", "P KHÁCH", "P KHACH", "SINH HOẠT", "LIVING"]) {
+        return "living_dining";
+    }
+    if has_any(&["KHO ", " KHO", "GIẶT", "ỦI ĐỒ", "GARA", "GARAGE"]) {
+        return "storage_utility";
+    }
+    "other"
+}
+
+fn space_category_slug(cat: SpaceCategory) -> &'static str {
+    match cat {
+        SpaceCategory::Room => "room",
+        SpaceCategory::FunctionalZone => "functional_zone",
+        SpaceCategory::BalconyTerrace => "balcony_terrace",
+        SpaceCategory::StairVoid => "stair_void",
+        SpaceCategory::Void => "void",
+        SpaceCategory::SkylightVoid => "skylight_void",
+        SpaceCategory::OpenVoid => "open_void",
+        SpaceCategory::GlassRoof => "glass_roof",
+        SpaceCategory::BuiltInFixture => "built_in_fixture",
+        SpaceCategory::MergedNeedsReview => "merged_needs_review",
+    }
+}
+
+/// P0.1 Semantic Compatibility Guard for `room_label`:
+/// Verifies consistency between approved label text, target space category, detected function,
+/// existing DWG text, contained physical fixtures, and target polygon validity.
+/// Blocks errors such as labeling a void/glass-roof (`SP-01` `thong_tang` / `khoang_trong`) as `"WC PHÒNG NGỦ"`.
+pub fn check_space_label_semantic_compatibility(
+    sp: &RecognizedSpace,
+    fixtures: &[RecognizedFixture],
+    label_text: &str,
+) -> SemanticCompatibilityReport {
+    let label_fam = classify_label_semantic_family(label_text);
+    let cat_slug = space_category_slug(sp.space_category).to_string();
+    let contained: Vec<&RecognizedFixture> = fixtures
+        .iter()
+        .filter(|f| sp.contained_fixture_ids.contains(&f.fixture_id))
+        .collect();
+    let fx_names: Vec<String> = contained
+        .iter()
+        .map(|f| format!("{:?}", f.category))
+        .collect();
+
+    let has_sanitary = contained.iter().any(|f| {
+        matches!(
+            f.category,
+            FixtureCategory::Toilet
+                | FixtureCategory::Lavabo
+                | FixtureCategory::SanitarySet
+                | FixtureCategory::ShowerOrBathtub
+        )
+    });
+    let has_bed = contained
+        .iter()
+        .any(|f| matches!(f.category, FixtureCategory::Bed));
+    let has_kitchen = contained.iter().any(|f| {
+        matches!(
+            f.category,
+            FixtureCategory::Cooktop
+                | FixtureCategory::KitchenSink
+                | FixtureCategory::KitchenCounter
+        )
+    });
+    let has_stair = contained
+        .iter()
+        .any(|f| matches!(f.category, FixtureCategory::Staircase | FixtureCategory::Elevator));
+
+    let make_res = |compatible: bool, severity: &str, reason: String| SemanticCompatibilityReport {
+        target_id: sp.space_id.clone(),
+        target_kind: "room_label".into(),
+        approved_text: label_text.to_string(),
+        detected_category: cat_slug.clone(),
+        detected_function_code: sp.proposed_function_code.clone(),
+        existing_name: sp.existing_name.clone(),
+        contained_fixtures: fx_names.clone(),
+        compatible,
+        severity: severity.into(),
+        reason,
+    };
+
+    // 1. Polygon validity check
+    if sp.boundary_polygon.len() < 3 || sp.area_m2 < 0.3 {
+        return make_res(
+            false,
+            "error",
+            format!(
+                "{} có polygon không hợp lệ ({} đỉnh, {:.2} m²) — từ chối ghi nhãn '{}'.",
+                sp.space_id,
+                sp.boundary_polygon.len(),
+                sp.area_m2,
+                label_text
+            ),
+        );
+    }
+
+    // 2. Merged conflict space MUST NOT receive a single room label until split!
+    if sp.space_category == SpaceCategory::MergedNeedsReview
+        || sp.proposed_function_code == "vung_gop_can_kiem_tra"
+    {
+        return make_res(
+            false,
+            "error",
+            format!(
+                "{} đang ở trạng thái vùng gộp/xung đột ({}) — phải tách ranh trước khi gắn nhãn đơn '{}'.",
+                sp.space_id,
+                sp.conflict_evidences.join(" vs "),
+                label_text
+            ),
+        );
+    }
+
+    // 3. Non-habitable voids, skylights, glass roofs & stair voids CANNOT receive habitable/wet room labels!
+    let is_void_or_roof = matches!(
+        sp.space_category,
+        SpaceCategory::Void
+            | SpaceCategory::SkylightVoid
+            | SpaceCategory::OpenVoid
+            | SpaceCategory::GlassRoof
+            | SpaceCategory::StairVoid
+    ) || matches!(
+        sp.proposed_function_code.as_str(),
+        "thong_tang" | "gieng_troi" | "khoang_trong" | "mai_kinh" | "o_thang"
+    );
+    if is_void_or_roof
+        && matches!(
+            label_fam,
+            "wc_bath" | "bedroom" | "living_dining" | "kitchen" | "worship"
+        )
+    {
+        return make_res(
+            false,
+            "error",
+            format!(
+                "KHÔNG TƯƠNG THÍCH NGỮ NGHĨA: {} được nhận diện là '{}' (category={}, existing={:?}, fixtures={:?}) — KHÔNG được gắn nhãn phòng ở/WC '{}'.",
+                sp.space_id,
+                sp.proposed_function_code,
+                cat_slug,
+                sp.existing_name,
+                fx_names,
+                label_text
+            ),
+        );
+    }
+
+    // 4. Balconies / terraces cannot be labeled WC, Bedroom, Kitchen, or Worship
+    if (sp.space_category == SpaceCategory::BalconyTerrace
+        || sp.proposed_function_code == "ban_cong")
+        && matches!(label_fam, "wc_bath" | "bedroom" | "kitchen" | "worship")
+    {
+        return make_res(
+            false,
+            "error",
+            format!(
+                "KHÔNG TƯƠNG THÍCH NGỮ NGHĨA: {} là ban công/lô gia (category={}) — không tương thích với nhãn '{}'.",
+                sp.space_id, cat_slug, label_text
+            ),
+        );
+    }
+
+    // 5. Cross-check against existing DWG text if present
+    if let Some(ex) = sp.existing_name.as_deref() {
+        let ex_fam = classify_label_semantic_family(ex);
+        if ex_fam != "other" && label_fam != "other" && ex_fam != label_fam {
+            return make_res(
+                false,
+                "error",
+                format!(
+                    "KHÔNG TƯƠNG THÍCH NGỮ NGHĨA: {} đã có nhãn DWG '{}' (nhóm {}) mâu thuẫn với nhãn yêu cầu '{}' (nhóm {}).",
+                    sp.space_id, ex, ex_fam, label_text, label_fam
+                ),
+            );
+        }
+    }
+
+    // 6. Cross-check against physical fixtures & strong detected function
+    let func = sp.proposed_function_code.as_str();
+    match label_fam {
+        "wc_bath" => {
+            if has_bed || has_kitchen || has_stair || matches!(func, "phong_ngu" | "phong_khach" | "bep" | "bep_an" | "o_thang") {
+                return make_res(
+                    false,
+                    "error",
+                    format!(
+                        "KHÔNG TƯƠNG THÍCH VẬT DỤNG: {} có công năng '{}' và vật dụng {:?} (không phải WC) — từ chối nhãn '{}'.",
+                        sp.space_id, func, fx_names, label_text
+                    ),
+                );
+            }
+            if !has_sanitary && func != "wc" && func != "phong_tam" && sp.area_m2 > 12.0 {
+                return make_res(
+                    false,
+                    "error",
+                    format!(
+                        "KHÔNG TƯƠNG THÍCH: {} rộng {:.2} m² và có 0 thiết bị vệ sinh — không phù hợp gắn nhãn WC '{}'.",
+                        sp.space_id, sp.area_m2, label_text
+                    ),
+                );
+            }
+        }
+        "bedroom" => {
+            if has_sanitary || has_stair || matches!(func, "wc" | "phong_tam" | "o_thang" | "bep") {
+                return make_res(
+                    false,
+                    "error",
+                    format!(
+                        "KHÔNG TƯƠNG THÍCH VẬT DỤNG: {} có công năng '{}' và vật dụng {:?} — từ chối nhãn phòng ngủ '{}'.",
+                        sp.space_id, func, fx_names, label_text
+                    ),
+                );
+            }
+        }
+        "kitchen" => {
+            if has_sanitary || has_bed || matches!(func, "wc" | "phong_tam" | "phong_ngu") {
+                return make_res(
+                    false,
+                    "error",
+                    format!(
+                        "KHÔNG TƯƠNG THÍCH VẬT DỤNG: {} có công năng '{}' và vật dụng {:?} — từ chối nhãn bếp '{}'.",
+                        sp.space_id, func, fx_names, label_text
+                    ),
+                );
+            }
+        }
+        "void_skylight_glass" => {
+            if has_sanitary || has_bed || has_kitchen || matches!(func, "wc" | "phong_ngu" | "bep" | "phong_khach") {
+                return make_res(
+                    false,
+                    "error",
+                    format!(
+                        "KHÔNG TƯƠNG THÍCH: {} là phòng chức năng '{}' có nội thất {:?} — không phải thông tầng/khoảng trống '{}'.",
+                        sp.space_id, func, fx_names, label_text
+                    ),
+                );
+            }
+        }
+        _ => {}
+    }
+
+    make_res(
+        true,
+        "ok",
+        format!(
+            "Tương thích ngữ nghĩa: {} (category={}, func={}, area={:.2} m², fixtures={:?}) khớp nhãn '{}'.",
+            sp.space_id, cat_slug, sp.proposed_function_code, sp.area_m2, fx_names, label_text
+        ),
+    )
+}
+
+/// P0.1 Semantic Compatibility Guard for `door_mark`:
+/// Verifies that the approved mark is a valid door/window/glazing code compatible with the target opening role.
+pub fn check_door_mark_semantic_compatibility(
+    op: &RecognizedOpening,
+    mark_text: &str,
+) -> SemanticCompatibilityReport {
+    let parsed = parse_door_or_glazing_mark(mark_text, "0");
+    let make_res = |compatible: bool, severity: &str, reason: String| SemanticCompatibilityReport {
+        target_id: op.opening_id.clone(),
+        target_kind: "door_mark".into(),
+        approved_text: mark_text.to_string(),
+        detected_category: op.opening_role.clone(),
+        detected_function_code: format!("{:?}", op.opening_kind),
+        existing_name: op.project_mark.clone(),
+        contained_fixtures: vec![],
+        compatible,
+        severity: severity.into(),
+        reason,
+    };
+    let Some((canon, fam)) = parsed else {
+        return make_res(
+            false,
+            "error",
+            format!(
+                "KHÔNG TƯƠNG THÍCH MÃ CỬA: '{}' không phải mã cửa/vách kính hợp lệ cho {}.",
+                mark_text, op.opening_id
+            ),
+        );
+    };
+    if fam == "glazing_partition" && matches!(op.opening_kind, OpeningKind::SingleSwingDoor | OpeningKind::DoubleSwingDoor) {
+        return make_res(
+            false,
+            "error",
+            format!(
+                "KHÔNG TƯƠNG THÍCH LOẠI CỬA: {} là cửa đi mở quay ({:?}) — không gắn mã vách kính '{}'.",
+                op.opening_id, op.opening_kind, canon
+            ),
+        );
+    }
+    if fam == "window" && matches!(op.opening_kind, OpeningKind::SingleSwingDoor | OpeningKind::DoubleSwingDoor) {
+        return make_res(
+            false,
+            "error",
+            format!(
+                "KHÔNG TƯƠNG THÍCH LOẠI CỬA: {} là cửa đi mở quay ({:?}) — không gắn mã cửa sổ '{}'.",
+                op.opening_id, op.opening_kind, canon
+            ),
+        );
+    }
+    make_res(
+        true,
+        "ok",
+        format!(
+            "Tương thích mã cửa: {} ({:?}, role={}) khớp mã '{}' (nhóm {}).",
+            op.opening_id, op.opening_kind, op.opening_role, canon, fam
+        ),
+    )
+}
+
+/// P0.1 Semantic Compatibility Guard for `floor_level_note`:
+/// Verifies that the approved text is a valid architectural floor elevation note AND target is not an open void/skylight.
+pub fn check_floor_level_semantic_compatibility(
+    sp: &RecognizedSpace,
+    level_text: &str,
+) -> SemanticCompatibilityReport {
+    let cat_slug = space_category_slug(sp.space_category).to_string();
+    let make_res = |compatible: bool, severity: &str, reason: String| SemanticCompatibilityReport {
+        target_id: sp.space_id.clone(),
+        target_kind: "floor_level_note".into(),
+        approved_text: level_text.to_string(),
+        detected_category: cat_slug.clone(),
+        detected_function_code: sp.proposed_function_code.clone(),
+        existing_name: sp.existing_name.clone(),
+        contained_fixtures: vec![],
+        compatible,
+        severity: severity.into(),
+        reason,
+    };
+    if parse_floor_level_line(level_text).is_none() {
+        return make_res(
+            false,
+            "error",
+            format!(
+                "KHÔNG TƯƠNG THÍCH CỐT SÀN: '{}' không đúng định dạng cao độ kiến trúc (±0.000 / NT +3.700 / KC +2.950).",
+                level_text
+            ),
+        );
+    }
+    if matches!(
+        sp.space_category,
+        SpaceCategory::Void | SpaceCategory::SkylightVoid | SpaceCategory::OpenVoid
+    ) || matches!(sp.proposed_function_code.as_str(), "thong_tang" | "gieng_troi" | "khoang_trong")
+    {
+        return make_res(
+            false,
+            "error",
+            format!(
+                "KHÔNG TƯƠNG THÍCH CỐT SÀN: {} là khoảng trống/thông tầng ({}) không có sàn — từ chối ghi cốt sàn '{}'.",
+                sp.space_id, sp.proposed_function_code, level_text
+            ),
+        );
+    }
+    make_res(
+        true,
+        "ok",
+        format!(
+            "Tương thích cốt sàn: {} (category={}) hợp lệ với ghi chú '{}'.",
+            sp.space_id, cat_slug, level_text
+        ),
+    )
 }
 
 /// L02: Extract door/window/glazing marks (`D` vs `Đ`, `VK`, `WS`, `CĐ`, `CS`, `CL`, `S`),
@@ -2042,6 +2508,7 @@ pub fn build_idempotent_completion_proposals(
                     placement_mode: "overlay_line".into(),
                     inside_target_room: None,
                     arrow_point: None,
+                    leader_path_audit: None,
                     is_review_only_overlay: true,
                     requires_architect_approval: false,
                     source_handles: vec![],
@@ -2077,6 +2544,7 @@ pub fn build_idempotent_completion_proposals(
                 placement_mode: "local_proximity".into(),
                 inside_target_room: None,
                 arrow_point: None,
+                leader_path_audit: None,
                 is_review_only_overlay: true,
                 requires_architect_approval: false,
                 source_handles: vec![mg.handle_a.clone(), mg.handle_b.clone()],
@@ -2110,6 +2578,7 @@ pub fn build_idempotent_completion_proposals(
                 placement_mode: "local_proximity".into(),
                 inside_target_room: None,
                 arrow_point: None,
+                leader_path_audit: None,
                 is_review_only_overlay: true,
                 requires_architect_approval: false,
                 source_handles: vec![st.handle.clone()],
@@ -2150,6 +2619,7 @@ pub fn build_idempotent_completion_proposals(
                 placement_mode: "inside_room_polygon".into(),
                 inside_target_room: Some(rect_inside_space_polygon(est_bb, sp)),
                 arrow_point: Some(arrow_pt),
+                leader_path_audit: None,
                 is_review_only_overlay: false,
                 requires_architect_approval: true,
                 source_handles: sp.source_handles.clone(),
@@ -2189,6 +2659,7 @@ pub fn build_idempotent_completion_proposals(
                 placement_mode: "local_proximity".into(),
                 inside_target_room: None,
                 arrow_point: Some(op.center),
+                leader_path_audit: None,
                 is_review_only_overlay: false,
                 requires_architect_approval: true,
                 source_handles: vec![op.provenance.handle.clone()],
@@ -2230,6 +2701,7 @@ pub fn build_idempotent_completion_proposals(
                 placement_mode: "inside_room_polygon".into(),
                 inside_target_room: Some(rect_inside_space_polygon(est_bb, sp)),
                 arrow_point: Some(arrow_pt),
+                leader_path_audit: None,
                 is_review_only_overlay: false,
                 requires_architect_approval: true,
                 source_handles: sp.source_handles.clone(),

@@ -922,9 +922,16 @@ pub struct MLeaderSpec {
     pub layer: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color_index: Option<i32>,
-    /// Optional verified placement zone & clearance guard checked transactionally on the MLeader text box.
+    /// Optional verified placement zone & clearance guard checked transactionally on the MLeader text box and leader path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placement_guard: Option<PlacementGuardSpec>,
+    /// When true (default), also checks the leader path segments (`arrow -> dogleg -> text`) against
+    /// DIM, TEXT, MTEXT, MLeader, symbols, and non-target architectural geometry inside `EnforcePlacementGuardInTransaction`.
+    #[serde(default = "default_true_bool")]
+    pub check_leader_path: bool,
+    /// Optional target room boundary handles that the leader is permitted to exit across once near `arrow_point`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub target_room_boundary_handles: Vec<String>,
 }
 
 /// Typed, whitelisted CAD mutation operation.

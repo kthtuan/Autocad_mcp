@@ -18,7 +18,9 @@ pub use dossier::{
     DossierTextItem,
 };
 pub use rough_doors_levels::{
-    build_idempotent_completion_proposals, clean_room_label_excluding_tags_and_levels,
+    build_idempotent_completion_proposals, candidate_interior_points_of_space,
+    check_door_mark_semantic_compatibility, check_floor_level_semantic_compatibility,
+    check_space_label_semantic_compatibility, clean_room_label_excluding_tags_and_levels,
     interior_point_of_space, normalize_vn_door_or_cad_token, parse_door_or_glazing_mark,
     parse_floor_level_line, point_in_polygon_2d, rect_inside_space_polygon,
 };
@@ -80,6 +82,7 @@ pub fn recognize_plan(
         opts,
     );
     let room_label_audit = rough_doors_levels::build_room_label_audit(&spaces);
+    let space_topology_audit = spaces::audit_space_topology(&spaces, &extracted);
     let (floor_levels, floor_level_audit) = rough_doors_levels::extract_and_audit_floor_levels(
         &proc_top,
         &proc_exp,
@@ -329,6 +332,25 @@ pub fn recognize_plan(
         }
     }
 
+    for pair in &space_topology_audit.suspected_false_split_pairs {
+        push_nc(
+            "suspected_false_split",
+            "high",
+            None,
+            format!("Nghi chia phòng giả: {pair} — cần KTS kiểm tra đường phân tách mảnh/không phải tường đôi."),
+            vec![],
+        );
+    }
+    for pair in &space_topology_audit.overlapping_polygon_pairs {
+        push_nc(
+            "overlapping_space_polygons",
+            "high",
+            None,
+            format!("Phát hiện polygon phòng chồng lấn: {pair} — không đưa vào khối lượng đã xác nhận."),
+            vec![],
+        );
+    }
+
     for f in &extracted.fixtures {
         if f.needs_confirmation {
             push_nc(
@@ -498,8 +520,11 @@ pub fn recognize_plan(
     let door_headers = vec![
         "Mã cửa gốc".into(),
         "Phân loại".into(),
-        "Rộng (mm)".into(),
-        "Block nguồn".into(),
+        "Rộng ô mở (mm)".into(),
+        "Thông thủy (mm)".into(),
+        "Rộng cánh (mm)".into(),
+        "Dày khung (mm)".into(),
+        "BBox Block (mm)".into(),
         "Phòng liên quan".into(),
         "Định danh truy vết".into(),
     ];
@@ -513,16 +538,26 @@ pub fn recognize_plan(
             OpeningKind::UnclassifiedOpening => "Ô mở sơ phác (chưa xác nhận)",
         }
     };
+    let fmt_opt_mm = |v: Option<f64>| -> String {
+        v.map(|x| format!("{x:.0}")).unwrap_or_else(|| "–".into())
+    };
     let door_rows: Vec<Vec<String>> = extracted
         .openings
         .iter()
         .map(|o| {
-            // P0.2: NEVER emit ephemeral `OP-xx` as a verified project door mark!
+            // P0.2: NEVER emit ephemeral `OP-xx` as a verified project door mark,
+            // and emit separated opening / clear / leaf / frame_depth / block_bbox metrics identical to JSON & Excel!
             let verified_mark_cell = match (o.mark_status.as_str(), o.project_mark.as_deref()) {
                 ("matched", Some(m)) => m.to_string(),
                 ("conflict", Some(m)) => format!("Xung đột ({m})"),
                 _ if o.is_rough_candidate => "Chưa xác nhận (ô mở)".to_string(),
                 _ => "Chưa có mã (chờ KTS)".to_string(),
+            };
+            let dm = &o.door_metrics;
+            let bbox_txt = if dm.block_bbox_width_mm > 0.0 {
+                format!("{:.0}x{:.0}", dm.block_bbox_width_mm, dm.block_bbox_depth_mm)
+            } else {
+                format!("{:.0}x{:.0}", o.width_mm, o.depth_mm)
             };
             let trace_id = if o.provenance.block_instance_path.is_empty() {
                 format!("{} [{}]", o.provenance.handle, o.opening_id)
@@ -537,8 +572,11 @@ pub fn recognize_plan(
             vec![
                 verified_mark_cell,
                 display_opening_kind_vi(o.opening_kind).into(),
-                format!("{:.0}", o.width_mm),
-                o.block_name.clone().unwrap_or_else(|| "–".into()),
+                fmt_opt_mm(dm.opening_width_mm.or(Some(o.width_mm))),
+                fmt_opt_mm(dm.clear_width_mm),
+                fmt_opt_mm(dm.leaf_width_mm),
+                fmt_opt_mm(dm.frame_depth_mm),
+                bbox_txt,
                 o.adjacent_space_ids.join(", "),
                 trace_id,
             ]
@@ -547,7 +585,7 @@ pub fn recognize_plan(
     let door_col_widths = compute_col_widths(
         &door_headers,
         &door_rows,
-        &[1900.0, 2300.0, 1400.0, 2000.0, 2000.0, 2200.0],
+        &[1900.0, 2200.0, 1450.0, 1450.0, 1400.0, 1450.0, 1650.0, 2000.0, 2200.0],
     );
     let door_table = TakeoffTablePayload {
         title: door_title,
@@ -557,7 +595,10 @@ pub fn recognize_plan(
             "center".into(),
             "left".into(),
             "right".into(),
-            "left".into(),
+            "right".into(),
+            "right".into(),
+            "right".into(),
+            "center".into(),
             "left".into(),
             "center".into(),
         ],
@@ -591,6 +632,7 @@ pub fn recognize_plan(
         door_tags,
         door_reconciliation: Some(door_reconciliation),
         room_label_audit: Some(room_label_audit),
+        space_topology_audit: Some(space_topology_audit),
         floor_levels,
         floor_level_audit: Some(floor_level_audit),
         needs_confirmation,

@@ -276,8 +276,12 @@ def space_category_vi(sc: str) -> str:
     return {
         "room": "Phòng",
         "functional_zone": "Vùng chức năng",
-        "balcony_terrace": "Ban công / Sân",
+        "balcony_terrace": "Ban công / Lô gia / Sân",
         "stair_void": "Ô thang",
+        "void": "Thông tầng",
+        "skylight_void": "Giếng trời",
+        "open_void": "Khoảng trống",
+        "glass_roof": "Mái kính",
         "built_in_fixture": "Vật dụng / Tủ",
         "merged_needs_review": "Vùng gộp / cần kiểm tra",
     }.get(sc, "Chưa phân loại")
@@ -596,16 +600,33 @@ def build_takeoff_sheets(payload: dict, meta: dict):
         ])
 
     # -------------------------------------------------------------------------
-    # Sheet 2: Cua (Strict validation rejecting <=0, unknown fallback, eligible count!)
+    # Sheet 2: Cua (P0.2 Separated DoorMetrics — NEVER conflate swing-arc bbox with frame_depth!)
+    # Synced 1-to-1 with JSON `openings[].door_metrics` AND `autocad_tables[]` Door Table!
     # -------------------------------------------------------------------------
     cua_headers = [
-        "Tầng", "Phương án", "Mã cửa gốc (xác minh)", "Phân loại", "Nguồn đo gốc [máy]", "Số lượng (bộ)",
-        "Rộng hình học thực (mm)", "Cao cửa (mm - trống 2D)", "Bề dày / Khung (mm)",
-        "Block / Attributes nguồn", "Phòng liên quan", "Tin cậy mô hình",
-        "Trạng thái duyệt", "DT ô cửa đủ điều kiện (m²)", "Định danh ổn định (Handle/Path)", "Đường dẫn Block/Xref", "File DWG nguồn"
+        "Tầng",                                # A
+        "Phương án",                           # B
+        "Mã cửa gốc (xác minh)",               # C
+        "Phân loại",                           # D
+        "Nguồn đo gốc [máy]",                  # E
+        "Số lượng (bộ)",                       # F
+        "Rộng ô mở (mm)",                      # G (opening_width_mm)
+        "Rộng thông thủy (mm)",                # H (clear_width_mm — blank if unverified)
+        "Rộng cánh (mm)",                      # I (leaf_width_mm — blank if unverified)
+        "Dày khung (mm)",                      # J (frame_depth_mm — NEVER swing-arc bbox!)
+        "Kích thước BBox Block (mm)",          # K (block_bbox_width x block_bbox_depth)
+        "Cao cửa (mm - trống 2D)",             # L (manual input)
+        "Block / Attributes nguồn",            # M
+        "Phòng liên quan",                     # N
+        "Tin cậy mô hình",                     # O
+        "Trạng thái duyệt",                    # P
+        "DT ô cửa đủ điều kiện (m²)",          # Q (formula using F * G * L / 1e6)
+        "Định danh ổn định (Handle/Path)",     # R
+        "Đường dẫn Block/Xref",                # S
+        "File DWG nguồn",                      # T
     ]
     cua_rows = [
-        [Cell.text(f"BẢNG THỐNG KÊ CỬA ĐI & CỬA SỔ — {floor_label} ({option_label}) — ĐO OBB & CHẶN KÍCH THƯỚC <= 0", 2)]
+        [Cell.text(f"BẢNG THỐNG KÊ CỬA ĐI & CỬA SỔ — {floor_label} ({option_label}) — P0.2 TÁCH Ô MỞ / THÔNG THỦY / CÁNH / KHUNG / BBOX", 2)]
         + [Cell.blank(2) for _ in range(len(cua_headers) - 1)],
         [Cell.text(h, 1) for h in cua_headers],
     ]
@@ -622,16 +643,25 @@ def build_takeoff_sheets(payload: dict, meta: dict):
         linked = ", ".join(space_name_map.get(sid, sid) for sid in (op.get("adjacent_space_ids") or []))
         mk = op.get("measurement_kind") or "unknown"
         mk_vi = measurement_kind_vi(mk)
-        w_mm = round(float(op.get("width_mm", 0.0)), 1)
+        dm = op.get("door_metrics") or {}
+        opening_w = dm.get("opening_width_mm")
+        if opening_w is None:
+            opening_w = float(op.get("width_mm", 0.0))
+        opening_w = round(float(opening_w), 1)
+        clear_w = round(float(dm["clear_width_mm"]), 1) if dm.get("clear_width_mm") is not None else None
+        leaf_w = round(float(dm["leaf_width_mm"]), 1) if dm.get("leaf_width_mm") is not None else None
+        frame_d = round(float(dm["frame_depth_mm"]), 1) if dm.get("frame_depth_mm") is not None else None
+        bb_w = round(float(dm.get("block_bbox_width_mm") or op.get("width_mm", 0.0)), 1)
+        bb_d = round(float(dm.get("block_bbox_depth_mm") or op.get("depth_mm", 0.0)), 1)
+        bbox_str = f"{bb_w:.0f}x{bb_d:.0f}"
         h_mm = op.get("height_mm")
-        d_mm = round(float(op.get("depth_mm", 0.0)), 1)
         conf = round(float(op.get("confidence", 0.0)), 2)
         status = "Chờ duyệt (thiếu chiều cao 2D)" if h_mm is None else "Chờ duyệt"
         area_formula = (
-            f'IF(OR(AND(ISNUMBER(F{r}),F{r}<=0),AND(ISNUMBER(G{r}),G{r}<=0),AND(ISNUMBER(H{r}),H{r}<=0)),'
+            f'IF(OR(AND(ISNUMBER(F{r}),F{r}<=0),AND(ISNUMBER(G{r}),G{r}<=0),AND(ISNUMBER(L{r}),L{r}<=0)),'
             f'"LỖI: Kích thước/SL <= 0",'
-            f'IF(AND(OR(M{r}="Đã duyệt",M{r}="Đã xác nhận"),E{r}="Đo trực tiếp",ISNUMBER(F{r}),ISNUMBER(G{r}),ISNUMBER(H{r})),'
-            f'F{r}*G{r}*H{r}/1000000,""))'
+            f'IF(AND(OR(P{r}="Đã duyệt",P{r}="Đã xác nhận"),E{r}="Đo trực tiếp",ISNUMBER(F{r}),ISNUMBER(G{r}),ISNUMBER(L{r})),'
+            f'F{r}*G{r}*L{r}/1000000,""))'
         )
 
         mark_status = (op.get("mark_status") or "").strip().lower()
@@ -657,9 +687,12 @@ def build_takeoff_sheets(payload: dict, meta: dict):
             Cell.text(opening_kind_vi(op.get("opening_kind") or op.get("kind", "")), 0),
             Cell.text(mk_vi, 9 if mk_vi == "Đo trực tiếp" else 11),
             Cell.integer(1, 4),
-            Cell.num(w_mm, 3),
+            Cell.num(opening_w, 3),
+            Cell.num(clear_w, 3) if clear_w is not None else Cell.blank(10),
+            Cell.num(leaf_w, 3) if leaf_w is not None else Cell.blank(10),
+            Cell.num(frame_d, 3) if frame_d is not None else Cell.blank(10),
+            Cell.text(bbox_str, 0),
             Cell.num(h_mm, 3) if h_mm is not None else Cell.blank(10),
-            Cell.num(d_mm, 3),
             Cell.text(blk_src, 0),
             Cell.text(linked, 0),
             Cell.num(conf, 3),
@@ -671,7 +704,12 @@ def build_takeoff_sheets(payload: dict, meta: dict):
         ])
         cua_csv.append([
             floor_label, option_label, verified_door_code, opening_kind_vi(op.get("opening_kind") or op.get("kind", "")),
-            mk_vi, "1", f"{w_mm:.1f}", "" if h_mm is None else f"{h_mm:.1f}", f"{d_mm:.1f}",
+            mk_vi, "1", f"{opening_w:.1f}",
+            "" if clear_w is None else f"{clear_w:.1f}",
+            "" if leaf_w is None else f"{leaf_w:.1f}",
+            "" if frame_d is None else f"{frame_d:.1f}",
+            bbox_str,
+            "" if h_mm is None else f"{h_mm:.1f}",
             blk_src, linked, f"{conf:.2f}", status, "", stable_str, format_path(prov), dwg_name
         ])
     cua_end = max(cua_start, cua_start + len(openings) - 1)
@@ -680,15 +718,15 @@ def build_takeoff_sheets(payload: dict, meta: dict):
             Cell.text("TỔNG SỐ LƯỢNG CỬA PHÁT HIỆN (bộ) & DT Ô CỬA ĐỦ ĐIỀU KIỆN (m²)", 5), Cell.blank(5), Cell.blank(5), Cell.blank(5),
             Cell.text("Tách riêng bộ / m²", 5),
             Cell.formula_num(f"SUM(F{cua_start}:F{cua_end})", len(openings), 7),
-            Cell.blank(5), Cell.blank(5), Cell.blank(5), Cell.blank(5),
+            Cell.blank(5), Cell.blank(5), Cell.blank(5), Cell.blank(5), Cell.blank(5), Cell.blank(5), Cell.blank(5),
             Cell.text("Số dòng đủ ĐK:", 5),
-            Cell.formula_num(f"COUNT(N{cua_start}:N{cua_end})", 0, 7),
+            Cell.formula_num(f"COUNT(Q{cua_start}:Q{cua_end})", 0, 7),
             Cell.formula_text(
-                f'IF(COUNT(N{cua_start}:N{cua_end})=0,"0 dòng đủ điều kiện",COUNT(N{cua_start}:N{cua_end})&" dòng đủ ĐK")',
+                f'IF(COUNT(Q{cua_start}:Q{cua_end})=0,"0 dòng đủ điều kiện",COUNT(Q{cua_start}:Q{cua_end})&" dòng đủ ĐK")',
                 "0 dòng đủ điều kiện", 5
             ),
             Cell.formula_num(
-                f'IF(COUNTIF(N{cua_start}:N{cua_end},"LỖI*")>0,"LỖI: Chặn tổng",SUM(N{cua_start}:N{cua_end}))',
+                f'IF(COUNTIF(Q{cua_start}:Q{cua_end},"LỖI*")>0,"LỖI: Chặn tổng",SUM(Q{cua_start}:Q{cua_end}))',
                 0.0, 6
             ),
             Cell.blank(5), Cell.blank(5), Cell.blank(5),
@@ -1265,6 +1303,33 @@ def verify_takeoff_excel_against_source(xlsx_path: str, source_json_path: str) -
         elif q_val == "Đã duyệt" and s_val not in ("", None):
             accepted_rows.append({"space_id": sid, "row": r, "approved_area_m2": s_val})
 
+    # P0.2 Cross-artifact sync check: verify Excel `Cua` sheet == JSON `openings[]` == `autocad_tables` Door Table!
+    cua_cells = _read_xlsx_sheet_cells(xlsx_path, "Cua")
+    openings = report.get("openings") or []
+    cad_tables = report.get("autocad_tables") or []
+    door_cad_tbl = next((t for t in cad_tables if "CỬA" in (t.get("title") or "").upper()), None)
+    door_sync_issues = []
+    for idx_op, op in enumerate(openings):
+        r = 3 + idx_op
+        dm = op.get("door_metrics") or {}
+        exp_open_w = round(float(dm.get("opening_width_mm") if dm.get("opening_width_mm") is not None else op.get("width_mm", 0.0)), 1)
+        exp_frame_d = round(float(dm["frame_depth_mm"]), 1) if dm.get("frame_depth_mm") is not None else None
+        xl_g = cua_cells.get((r, "G"), "")
+        xl_j = cua_cells.get((r, "J"), "")
+        if xl_g == "" or abs(float(xl_g) - exp_open_w) > 0.5:
+            door_sync_issues.append(f"Cua!G{r} ({op.get('opening_id')}): Excel='{xl_g}' != JSON opening_width={exp_open_w}")
+        if exp_frame_d is None and xl_j != "":
+            door_sync_issues.append(f"Cua!J{r} ({op.get('opening_id')}): Excel frame_depth='{xl_j}' should be blank when JSON frame_depth_mm=None")
+        elif exp_frame_d is not None and (xl_j == "" or abs(float(xl_j) - exp_frame_d) > 0.5):
+            door_sync_issues.append(f"Cua!J{r} ({op.get('opening_id')}): Excel frame_depth='{xl_j}' != JSON {exp_frame_d}")
+        if door_cad_tbl and idx_op < len(door_cad_tbl.get("rows") or []):
+            cad_row = door_cad_tbl["rows"][idx_op]
+            xl_mark = cua_cells.get((r, "C"), "")
+            if cad_row and cad_row[0] != xl_mark:
+                door_sync_issues.append(f"Row {r} ({op.get('opening_id')}): CAD Table mark='{cad_row[0]}' != Excel mark='{xl_mark}'")
+            if len(cad_row) >= 3 and cad_row[2] != f"{exp_open_w:.0f}":
+                door_sync_issues.append(f"Row {r} ({op.get('opening_id')}): CAD Table opening_w='{cad_row[2]}' != JSON {exp_open_w:.0f}")
+
     return {
         "xlsx_path": xlsx_path,
         "source_json_path": source_json_path,
@@ -1272,7 +1337,10 @@ def verify_takeoff_excel_against_source(xlsx_path: str, source_json_path: str) -
         "accepted_approved_rows": accepted_rows,
         "rejected_rows": rejected_rows,
         "findings": findings,
-        "governance_pass": len(findings) == 0,
+        "door_sync_checked": len(openings),
+        "door_sync_issues": door_sync_issues,
+        "sync_pass": len(door_sync_issues) == 0,
+        "governance_pass": len(findings) == 0 and len(door_sync_issues) == 0,
     }
 
 

@@ -1,7 +1,7 @@
 use crate::elements::{point_to_box_dist_2d, ExtractedElements};
 use crate::model::{
     FixtureCategory, MeasurementKind, OpeningKind, ProvenanceRef, RecognitionOptions,
-    RecognizedFixture, RecognizedSpace, SpaceBoundaryKind, SpaceCategory,
+    RecognizedFixture, RecognizedSpace, SpaceBoundaryKind, SpaceCategory, SpaceTopologyAudit,
 };
 use project_schema::{BoundingBox3D, Point3D};
 use std::collections::{BTreeSet, VecDeque};
@@ -783,6 +783,8 @@ pub fn extract_and_infer_spaces(
             perimeter_m: perimeter_rounded,
             measurement_rule: rule,
             existing_name: None,
+            room_code: None,
+            disambiguation_signature: String::new(),
             proposed_function: "Chưa xác định".into(),
             proposed_function_code: "chua_xac_dinh".into(),
             evidence: vec![],
@@ -992,12 +994,17 @@ pub fn extract_and_infer_spaces(
             .unwrap_or("")
             .to_uppercase();
         let is_non_closet_label = lbl_u.contains("BAN CÔNG")
+            || lbl_u.contains("LÔ GIA")
             || lbl_u.contains("SÂN")
             || lbl_u.contains("BATH")
             || lbl_u.contains("WC")
             || lbl_u.contains("GIẶT")
             || lbl_u.contains("THANG")
             || lbl_u.contains("KHO")
+            || lbl_u.contains("THÔNG TẦNG")
+            || lbl_u.contains("GIẾNG TRỜI")
+            || lbl_u.contains("MÁI KÍNH")
+            || lbl_u.contains("KHOẢNG TRỐNG")
             || lbl_u.contains("VK");
         let is_builtin_closet = !has_room_equip
             && !is_non_closet_label
@@ -1104,15 +1111,65 @@ pub fn extract_and_infer_spaces(
                 && sp_ctr.y <= vb.bounds.max.y + 150.0
                 && sp.contained_fixture_ids.is_empty()
         }) {
-            sp.space_category = SpaceCategory::StairVoid;
-            sp.proposed_function_code = "thong_tang".into();
-            sp.proposed_function = "Ô thông tầng / Khoảng trống (nét chéo X)".into();
+            let ex_u = sp.existing_name.as_deref().unwrap_or("").to_uppercase();
+            let (cat, fcode, flbl) = if ex_u.contains("GIẾNG TRỜI") || ex_u.contains("GIENG TROI") {
+                (SpaceCategory::SkylightVoid, "gieng_troi", "Giếng trời (nét chéo X)")
+            } else if ex_u.contains("MÁI KÍNH") || ex_u.contains("MAI KINH") {
+                (SpaceCategory::GlassRoof, "mai_kinh", "Mái kính / Khoảng trống (nét chéo X)")
+            } else if ex_u.contains("KHOẢNG TRỐNG") || ex_u.contains("KHOANG TRONG") {
+                (SpaceCategory::OpenVoid, "khoang_trong", "Khoảng trống (nét chéo X)")
+            } else {
+                (SpaceCategory::Void, "thong_tang", "Thông tầng / Khoảng trống (nét chéo X)")
+            };
+            sp.space_category = cat;
+            sp.proposed_function_code = fcode.into();
+            sp.proposed_function = flbl.into();
             sp.confidence = 0.88;
             sp.evidence.push(format!(
-                "Có cặp nét gạch chéo chữ X ({}) đánh dấu khoảng thông tầng / không có sàn đi lại",
+                "Có cặp nét gạch chéo chữ X ({}) đánh dấu khoảng thông tầng / giếng trời / khoảng trống",
                 vb.diagonal_handles.join(", ")
             ));
         }
+
+        // P0.3: Populate explicit numbered room_code (distinguishing WC03 vs WC04 vs WC05 even with identical function!)
+        // and deterministic geometric disambiguation_signature for every space!
+        if !opts.blind_mode {
+            sp.room_code = extract_specific_room_code(sp.existing_name.as_deref());
+        }
+        let fx_codes: Vec<String> = {
+            let mut v: Vec<String> = elems
+                .fixtures
+                .iter()
+                .filter(|f| sp.contained_fixture_ids.contains(&f.fixture_id))
+                .map(|f| format!("{:?}", f.category).to_lowercase())
+                .collect();
+            v.sort();
+            v
+        };
+        let rel_x = if env_max_x > env_min_x + 1.0 {
+            ((sp_ctr.x - env_min_x) / (env_max_x - env_min_x)).clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        let rel_y = if env_max_y > env_min_y + 1.0 {
+            ((sp_ctr.y - env_min_y) / (env_max_y - env_min_y)).clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        let pos_tag = format!(
+            "{}-{}",
+            if rel_x < 0.33 { "L" } else if rel_x > 0.67 { "R" } else { "C" },
+            if rel_y < 0.33 { "B" } else if rel_y > 0.67 { "T" } else { "M" }
+        );
+        sp.disambiguation_signature = format!(
+            "{:.2}m2|{:.0}x{:.0}mm|fx={}|pos={}|open={}",
+            sp.area_m2,
+            sp.bounds.max.x - sp.bounds.min.x,
+            sp.bounds.max.y - sp.bounds.min.y,
+            if fx_codes.is_empty() { "none".into() } else { fx_codes.join("+") },
+            pos_tag,
+            sp.adjacent_opening_ids.len()
+        );
         if elems.walls.is_empty() && !elems.single_line_schematic_walls.is_empty() {
             sp.space_category = SpaceCategory::FunctionalZone;
             sp.measurement_kind = MeasurementKind::OpenBoundaryEstimate;
@@ -1647,20 +1704,26 @@ fn infer_space_function(
                 Some(("garage", "Garage / Sân để xe", SpaceCategory::FunctionalZone))
             } else if eu.contains("SẢNH THANG") || eu.contains("SẢNH") {
                 Some(("sanh_thang", "Sảnh tầng / Giao thông thang", SpaceCategory::FunctionalZone))
-            } else if eu.contains("THÔNG TẦNG") || eu.contains("SÀN KÍNH") || eu.contains("CẦU THANG") {
-                Some(("o_thang", "Ô cầu thang / Thông tầng", SpaceCategory::StairVoid))
-            } else if eu.contains("BAN CÔNG") {
-                Some(("ban_cong", "Ban công", SpaceCategory::BalconyTerrace))
+            } else if eu.contains("GIẾNG TRỜI") || eu.contains("GIENG TROI") || eu.contains("Ô LẤY SÁNG") {
+                Some(("gieng_troi", "Giếng trời", SpaceCategory::SkylightVoid))
+            } else if eu.contains("MÁI KÍNH") || eu.contains("MAI KINH") {
+                Some(("mai_kinh", "Mái kính", SpaceCategory::GlassRoof))
+            } else if eu.contains("KHOẢNG TRỐNG") || eu.contains("KHOANG TRONG") || eu.contains("Ô TRỐNG") || eu.contains("VƯỜN KHÔ") {
+                Some(("khoang_trong", "Khoảng trống", SpaceCategory::OpenVoid))
+            } else if eu.contains("THÔNG TẦNG") || eu.contains("THONG TANG") || eu.contains("SÀN KÍNH") {
+                Some(("thong_tang", "Thông tầng", SpaceCategory::Void))
+            } else if eu.contains("CẦU THANG") || eu.contains("Ô THANG") {
+                Some(("o_thang", "Ô cầu thang", SpaceCategory::StairVoid))
+            } else if eu.contains("BAN CÔNG") || eu.contains("LÔ GIA") || eu.contains("LOGIA") {
+                Some(("ban_cong", "Ban công / Lô gia", SpaceCategory::BalconyTerrace))
             } else if eu.contains("SÂN VƯỜN") {
                 Some(("san_vuon", "Sân vườn", SpaceCategory::BalconyTerrace))
             } else if eu.contains("SÂN TRƯỚC") {
                 Some(("san_truoc", "Sân trước", SpaceCategory::BalconyTerrace))
             } else if eu.contains("SÂN SAU") {
                 Some(("san_sau", "Sân sau", SpaceCategory::BalconyTerrace))
-            } else if eu.contains("SÂN THƯỢNG") {
-                Some(("san_thuong", "Sân thượng", SpaceCategory::BalconyTerrace))
-            } else if eu.contains("KHOẢNG TRỐNG") || eu.contains("S1") || eu.contains("S2") {
-                Some(("ban_cong", "Ban công / Khoảng trống ngoài trời", SpaceCategory::BalconyTerrace))
+            } else if eu.contains("SÂN THƯỢNG") || eu.contains("SÂN PHƠI") {
+                Some(("san_thuong", "Sân thượng / Sân phơi", SpaceCategory::BalconyTerrace))
             } else if eu.contains("KHO") {
                 Some(("kho", "Phòng Kho", SpaceCategory::Room))
             } else {
@@ -2038,6 +2101,155 @@ fn compute_boundary_hash(outer: &[Point3D], holes: &[Vec<Point3D>]) -> String {
         }
     }
     format!("{h:016x}")
+}
+
+/// P0.3: Extract a specific numbered room code (e.g. `"WC 03"`, `"WC03"`, `"WC 04"`, `"WC 05"`,
+/// `"P.NGỦ CON 1"`, `"P.NGỦ ÔNG BÀ"`, `"PN1"`, `"P.01"`) so rooms sharing the same functional class
+/// (`wc`, `phong_ngu`) are never conflated across JSON, CAD Tables, Excel, or dossier reconciliation.
+pub fn extract_specific_room_code(existing_name: Option<&str>) -> Option<String> {
+    let raw = existing_name?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    for segment in raw.split('/') {
+        let s = segment.trim();
+        let su = s.to_uppercase();
+        // Match numbered WC tokens: "WC 03", "WC03", "WC-04", "WC 5", "VS 02"
+        if su.starts_with("WC") || su.starts_with("VS") {
+            let rest = su[2..].trim_start_matches([' ', '-', '.']);
+            if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_alphanumeric()) && rest.chars().any(|c| c.is_ascii_digit()) {
+                return Some(s.to_string());
+            }
+        }
+        // Match explicit numbered bedroom / room tokens: "P.NGỦ 1", "P,NGỦ CON 1", "PN1", "P.01"
+        if (su.contains("NGỦ") || su.contains("NGU") || su.starts_with("PN") || su.starts_with("P."))
+            && s.chars().count() <= 24
+            && (s.chars().any(|c| c.is_ascii_digit()) || su.contains("MASTER") || su.contains("ÔNG BÀ") || su.contains("GIA NHÂN"))
+        {
+            return Some(s.to_string());
+        }
+    }
+    None
+}
+
+/// P0.3: Audit recognized spaces for three topological defects:
+/// 1) False-split rooms (adjacent spaces separated only by a non-structural thin line / no masonry wall / no door,
+///    or sharing an identical numbered room code across a spurious divider);
+/// 2) Merged multi-function spaces (`MergedNeedsReview`);
+/// 3) Overlapping space polygons (`overlap_area_m2 > 0.02 m²`).
+pub fn audit_space_topology(
+    spaces: &[RecognizedSpace],
+    elems: &ExtractedElements,
+) -> SpaceTopologyAudit {
+    let mut audit = SpaceTopologyAudit {
+        excluded_non_boundary_handles: elems.excluded_non_boundary_handles.clone(),
+        ..Default::default()
+    };
+
+    for sp in spaces {
+        if sp.space_category == SpaceCategory::MergedNeedsReview
+            || sp.proposed_function_code == "vung_gop_can_kiem_tra"
+        {
+            audit.merged_space_ids.push(sp.space_id.clone());
+        }
+    }
+
+    for i in 0..spaces.len() {
+        for j in (i + 1)..spaces.len() {
+            let a = &spaces[i];
+            let b = &spaces[j];
+
+            // 1. Overlapping polygon check (exact 2D point-in-polygon grid sampling inside bbox intersection)
+            let ix_min = a.bounds.min.x.max(b.bounds.min.x);
+            let ix_max = a.bounds.max.x.min(b.bounds.max.x);
+            let iy_min = a.bounds.min.y.max(b.bounds.min.y);
+            let iy_max = a.bounds.max.y.min(b.bounds.max.y);
+            if ix_max > ix_min + 20.0 && iy_max > iy_min + 20.0 {
+                let steps = 12usize;
+                let dx = (ix_max - ix_min) / (steps as f64);
+                let dy = (iy_max - iy_min) / (steps as f64);
+                let cell_area_m2 = (dx * dy) / 1_000_000.0;
+                let mut hits = 0usize;
+                for gx in 0..steps {
+                    for gy in 0..steps {
+                        let pt = Point3D::xy(
+                            ix_min + (gx as f64 + 0.5) * dx,
+                            iy_min + (gy as f64 + 0.5) * dy,
+                        );
+                        let in_a = crate::rough_doors_levels::point_in_polygon_2d(pt, &a.boundary_polygon)
+                            && !a.boundary_holes.iter().any(|h| crate::rough_doors_levels::point_in_polygon_2d(pt, h));
+                        let in_b = crate::rough_doors_levels::point_in_polygon_2d(pt, &b.boundary_polygon)
+                            && !b.boundary_holes.iter().any(|h| crate::rough_doors_levels::point_in_polygon_2d(pt, h));
+                        if in_a && in_b {
+                            hits += 1;
+                        }
+                    }
+                }
+                let overlap_m2 = (hits as f64) * cell_area_m2;
+                if overlap_m2 > 0.02 {
+                    audit.overlapping_polygon_pairs.push(format!(
+                        "{} ∩ {} (chồng lấn ~{:.2} m²)",
+                        a.space_id, b.space_id, overlap_m2
+                    ));
+                }
+            }
+
+            // 2. Suspected false-split check: adjacent spaces separated by <= 120 mm along a substantial shared interface
+            //    with ZERO masonry walls (`elems.walls`) and ZERO openings along their interface (typical single thin/section line split!),
+            //    OR sharing identical numbered room_code!
+            let shared_x_ov = a.bounds.max.x.min(b.bounds.max.x) - a.bounds.min.x.max(b.bounds.min.x);
+            let shared_y_ov = a.bounds.max.y.min(b.bounds.max.y) - a.bounds.min.y.max(b.bounds.min.y);
+            let gap_x = (a.bounds.min.x - b.bounds.max.x).max(b.bounds.min.x - a.bounds.max.x);
+            let gap_y = (a.bounds.min.y - b.bounds.max.y).max(b.bounds.min.y - a.bounds.max.y);
+
+            let interface_bb = if gap_x <= 120.0 && gap_x >= -60.0 && shared_y_ov >= 900.0 {
+                let mid_x = 0.5 * (a.bounds.max.x.min(b.bounds.max.x) + a.bounds.min.x.max(b.bounds.min.x));
+                Some(BoundingBox3D {
+                    min: Point3D::xy(mid_x - 120.0, a.bounds.min.y.max(b.bounds.min.y)),
+                    max: Point3D::xy(mid_x + 120.0, a.bounds.max.y.min(b.bounds.max.y)),
+                })
+            } else if gap_y <= 120.0 && gap_y >= -60.0 && shared_x_ov >= 900.0 {
+                let mid_y = 0.5 * (a.bounds.max.y.min(b.bounds.max.y) + a.bounds.min.y.max(b.bounds.min.y));
+                Some(BoundingBox3D {
+                    min: Point3D::xy(a.bounds.min.x.max(b.bounds.min.x), mid_y - 120.0),
+                    max: Point3D::xy(a.bounds.max.x.min(b.bounds.max.x), mid_y + 120.0),
+                })
+            } else {
+                None
+            };
+
+            if let Some(ibb) = interface_bb {
+                // Skip open-plan column bay subdivisions (already explicitly flagged as `OpenPlanBaySubdivision`)
+                if a.boundary_kind == SpaceBoundaryKind::OpenPlanBaySubdivision
+                    || b.boundary_kind == SpaceBoundaryKind::OpenPlanBaySubdivision
+                {
+                    continue;
+                }
+                let has_wall_between = elems.walls.iter().any(|w| w.bounds.intersects_2d(&ibb));
+                let has_opening_between = elems.openings.iter().any(|o| o.bounds.intersects_2d(&ibb));
+                let has_thin_between = elems.thin_partition_segments.iter().any(|&(p1, p2)| {
+                    BoundingBox3D::from_points(&[p1, p2]).is_some_and(|sbb| sbb.intersects_2d(&ibb))
+                });
+                let same_code = a.room_code.is_some() && a.room_code == b.room_code;
+                if same_code || (!has_wall_between && !has_opening_between && has_thin_between) {
+                    let reason = if same_code {
+                        format!(
+                            "cùng mã phòng '{}' bị tách đôi",
+                            a.room_code.as_deref().unwrap_or("")
+                        )
+                    } else {
+                        "ngăn bởi nét đơn mảnh không có tường đôi hoặc cửa".into()
+                    };
+                    audit.suspected_false_split_pairs.push(format!(
+                        "{} + {} ({reason})",
+                        a.space_id, b.space_id
+                    ));
+                }
+            }
+        }
+    }
+
+    audit
 }
 
 #[allow(dead_code)]

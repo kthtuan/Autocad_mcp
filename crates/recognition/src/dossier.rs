@@ -500,7 +500,13 @@ fn segment_drawing_sheets(dwg: &DossierDrawingScan, sheet_seq: &mut usize) -> Ve
             flat.contains("CUA") || flat.contains("DOOR")
         });
 
-        let sheet_kind = if has_door_acdb_table
+        let sheet_kind = if combined_upper.contains("DANH MUC BAN VE")
+            || combined_upper.contains("MUC LUC BAN VE")
+            || combined_upper.contains("DRAWING LIST")
+            || combined_upper.contains("SHEET INDEX")
+        {
+            "drawing_list"
+        } else if has_door_acdb_table
             || combined_upper.contains("BANG THONG KE CUA")
             || combined_upper.contains("THONG KE CUA")
             || combined_upper.contains("DOOR SCHEDULE")
@@ -998,6 +1004,54 @@ pub fn run_full_dossier_search(
                         raw_excerpt: excerpts.join(" | ").chars().take(160).collect(),
                     });
                     s5_hits += 1;
+                }
+            }
+        }
+
+        // P0.3/alpha.10: Also extract door marks from attributed door-tag/card blocks inside detail sheets (e.g. `khcua`, `VHC4`)!
+        for blk in &dwg.blocks {
+            if blk.attributes.is_empty() {
+                continue;
+            }
+            let Some(bb) = blk.bounds else { continue; };
+            let bctr = Point3D::xy(0.5 * (bb.min.x + bb.max.x), 0.5 * (bb.min.y + bb.max.y));
+            if !point_in_bb_2d(bctr, &sh.bounds, 600.0) {
+                continue;
+            }
+            let bnu = upper_vi_ascii_hint(&blk.block_name);
+            let is_door_tag_blk = bnu.contains("CUA") || bnu.contains("DOOR") || bnu.contains("VHC") || bnu.contains("KH");
+            if !is_door_tag_blk {
+                continue;
+            }
+            for aval in blk.attributes.values() {
+                let norm = normalize_vn_door_or_cad_token(aval).trim().to_string();
+                let parsed = parse_door_or_glazing_mark(&norm, &blk.layer).or_else(|| {
+                    // Also recognize concise project door codes inside explicit door-tag blocks (e.g. L1..L3, DWC, ĐR, DR)
+                    let up = norm.to_uppercase();
+                    if matches!(up.as_str(), "DWC" | "ĐR" | "DR" | "L1" | "L2" | "L3" | "L4" | "C1" | "C2" | "C3") {
+                        Some((norm.clone(), "door".into()))
+                    } else {
+                        None
+                    }
+                });
+                if let Some((mark, fam)) = parsed {
+                    if seen_door_keys.insert((mark.clone(), 5, dwg.drawing_name.clone())) {
+                        recovered_door_specs.push(RecoveredDoorSpec {
+                            mark,
+                            tag_family: fam,
+                            width_mm: None,
+                            height_mm: None,
+                            quantity_note: None,
+                            location_note: None,
+                            material_note: None,
+                            stage_found: 5,
+                            source_drawing: dwg.drawing_name.clone(),
+                            source_sheet: sh.title.clone(),
+                            source_handles: vec![blk.handle.clone()],
+                            raw_excerpt: format!("Block '{}' attr '{}'", blk.block_name, norm),
+                        });
+                        s5_hits += 1;
+                    }
                 }
             }
         }
@@ -1675,6 +1729,15 @@ mod tests {
                 },
                 width_mm: 900.0,
                 depth_mm: 200.0,
+                door_metrics: DoorMetrics {
+                    opening_width_mm: Some(900.0),
+                    clear_width_mm: None,
+                    leaf_width_mm: Some(900.0),
+                    frame_depth_mm: Some(200.0),
+                    block_bbox_width_mm: 900.0,
+                    block_bbox_depth_mm: 900.0,
+                    metric_basis: "test_fixture".into(),
+                },
                 measurement_kind: MeasurementKind::DirectMeasurement,
                 closure_line: None,
                 adjacent_space_ids: vec!["SP-01".into()],
@@ -1732,6 +1795,8 @@ mod tests {
                 perimeter_m: 16.0,
                 measurement_rule: String::new(),
                 existing_name: None,
+                room_code: None,
+                disambiguation_signature: String::new(),
                 proposed_function: "Phòng Khách".into(),
                 proposed_function_code: "phong_khach".into(),
                 evidence: vec![],
@@ -1756,6 +1821,7 @@ mod tests {
             door_tags: vec![],
             door_reconciliation: None,
             room_label_audit: None,
+            space_topology_audit: None,
             floor_levels: vec![],
             floor_level_audit: None,
             needs_confirmation: vec![],

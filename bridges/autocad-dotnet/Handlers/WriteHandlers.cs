@@ -728,6 +728,16 @@ public static class WriteHandlers
         }
     }
 
+    private static bool IsLegacyVnNonUnicodeFont(string typeFace, string fileName)
+    {
+        var tf = (typeFace ?? string.Empty).Trim().ToLowerInvariant();
+        var fn = (fileName ?? string.Empty).Trim().ToLowerInvariant();
+        return tf.StartsWith("vni") || tf.StartsWith(".vn") || tf.StartsWith("vn-") || tf.StartsWith("uvn")
+            || tf.Contains("vni-") || tf.Contains(".vn")
+            || fn.StartsWith("vni") || fn.StartsWith(".vn") || fn.StartsWith("vns") || fn.StartsWith("vn_")
+            || fn.EndsWith("txt.shx") || fn.EndsWith("simplex.shx") || fn.EndsWith("romans.shx");
+    }
+
     private static ObjectId ResolveUnicodeFriendlyTextStyle(Database db, Transaction tr, string? requestedStyle, string content)
     {
         if (!string.IsNullOrWhiteSpace(requestedStyle))
@@ -743,17 +753,20 @@ public static class WriteHandlers
             var tst = (TextStyleTable)tr.GetObject(db.TextStyleTableId, OpenMode.ForRead);
             if (activeId.IsValid && tr.GetObject(activeId, OpenMode.ForRead) is TextStyleTableRecord curRec)
             {
-                var fn = (curRec.FileName ?? string.Empty).ToLowerInvariant();
-                if (!fn.EndsWith("txt.shx") && !fn.EndsWith("simplex.shx") && !string.IsNullOrWhiteSpace(curRec.Font.TypeFace))
+                var curTf = curRec.Font.TypeFace ?? string.Empty;
+                var curFn = curRec.FileName ?? string.Empty;
+                if (!string.IsNullOrWhiteSpace(curTf) && !IsLegacyVnNonUnicodeFont(curTf, curFn))
                     return activeId;
             }
-            // Prefer an existing Unicode TTF TextStyle in the drawing (e.g. Arial / Tahoma / Times) without mutating styles!
+            // Prefer an existing true Unicode TTF TextStyle in the drawing (NEVER VNI-Times / .VnArial legacy fonts!)
             foreach (ObjectId sid in tst)
             {
                 if (sid.IsErased) continue;
                 if (tr.GetObject(sid, OpenMode.ForRead) is TextStyleTableRecord rec && !string.IsNullOrWhiteSpace(rec.Font.TypeFace))
                 {
                     var tf = rec.Font.TypeFace.ToLowerInvariant();
+                    var fn = rec.FileName ?? string.Empty;
+                    if (IsLegacyVnNonUnicodeFont(tf, fn)) continue;
                     if (tf.Contains("arial") || tf.Contains("tahoma") || tf.Contains("segoe") || tf.Contains("times") || tf.Contains("calibri"))
                         return sid;
                 }
@@ -849,8 +862,11 @@ public static class WriteHandlers
 
             if (item.TryGetProperty("placement_guard", out var mlGuard) && mlGuard.ValueKind == JsonValueKind.Object)
             {
-                // Verify the MLeader's landing MText box (NOT the arrow tip that intentionally points inside a crowded room!)
+                // Verify BOTH the MLeader landing MText box AND (when check_leader_path != false) the leader segments
+                // against DIM, TEXT, MTEXT, MLeader, symbols, and non-target architectural geometry!
                 BoundingBox3DDto? textBoxBounds = null;
+                Point3d actualDoglegPt = new Point3d(dogX, textPos.Y, textPos.Z);
+                Point3d actualTextPt = textPos;
                 try
                 {
                     var curMt = ml.MText;
@@ -863,6 +879,8 @@ public static class WriteHandlers
                             Max = ReadHandlers.ToDto(ext.MaxPoint)
                         };
                     }
+                    actualTextPt = ml.TextLocation;
+                    actualDoglegPt = new Point3d(dogX, actualTextPt.Y, actualTextPt.Z);
                 }
                 catch { }
                 if (textBoxBounds is null)
@@ -876,7 +894,28 @@ public static class WriteHandlers
                         Max = new Point3DDto { X = maxX, Y = textPos.Y + height * 0.8, Z = textPos.Z }
                     };
                 }
-                EnforcePlacementGuardInTransaction(db, tr, ml, mlGuard, ctx, null, textBoxBounds);
+
+                bool checkLeaderPath = !(item.TryGetProperty("check_leader_path", out var clp) && clp.ValueKind == JsonValueKind.False);
+                List<(Point3d A, Point3d B)>? leaderSegs = null;
+                HashSet<string>? targetBoundaryHandles = null;
+                if (checkLeaderPath)
+                {
+                    leaderSegs = new List<(Point3d, Point3d)>
+                    {
+                        (arrowPt, actualDoglegPt),
+                        (actualDoglegPt, actualTextPt)
+                    };
+                    if (item.TryGetProperty("target_room_boundary_handles", out var tbh) && tbh.ValueKind == JsonValueKind.Array)
+                    {
+                        targetBoundaryHandles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                        foreach (var hh in tbh.EnumerateArray())
+                        {
+                            if (hh.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(hh.GetString()))
+                                targetBoundaryHandles.Add(hh.GetString()!.Trim());
+                        }
+                    }
+                }
+                EnforcePlacementGuardInTransaction(db, tr, ml, mlGuard, ctx, null, textBoxBounds, leaderSegs, targetBoundaryHandles);
             }
 
             var h = ml.Handle.ToString();
@@ -1533,6 +1572,59 @@ public static class WriteHandlers
     /// inside the same transaction, and throws PLACEMENT_COLLISION (aborting the entire transaction!) if
     /// out-of-zone, incomplete scan, or colliding with any obstacle + clearance.
     /// </summary>
+    private static bool SegmentIntersectsBox2D(Point3d a, Point3d b, BoundingBox3DDto box, double pad)
+    {
+        double minX = box.Min.X - pad;
+        double maxX = box.Max.X + pad;
+        double minY = box.Min.Y - pad;
+        double maxY = box.Max.Y + pad;
+        double dx = b.X - a.X;
+        double dy = b.Y - a.Y;
+        double t0 = 0.0, t1 = 1.0;
+        double[] p = { -dx, dx, -dy, dy };
+        double[] q = { a.X - minX, maxX - a.X, a.Y - minY, maxY - a.Y };
+        for (int i = 0; i < 4; i++)
+        {
+            if (Math.Abs(p[i]) < 1e-12)
+            {
+                if (q[i] < -1e-6) return false;
+            }
+            else
+            {
+                double t = q[i] / p[i];
+                if (p[i] < 0.0)
+                {
+                    if (t > t1 + 1e-9) return false;
+                    if (t > t0) t0 = t;
+                }
+                else
+                {
+                    if (t < t0 - 1e-9) return false;
+                    if (t < t1) t1 = t;
+                }
+            }
+        }
+        return t0 <= t1 + 1e-9;
+    }
+
+    private static bool IsStrictLeaderForbiddenObstacle(PlacementObstacleDto obs)
+    {
+        var et = (obs.EntityType ?? string.Empty).ToLowerInvariant();
+        if (et is "dimension" or "text" or "m_text" or "m_leader" or "leader" or "table")
+            return true;
+        var lyr = (obs.Layer ?? string.Empty).ToUpperInvariant();
+        if (lyr.Contains("DIM") || lyr.Contains("KICH") || lyr.Contains("TEXT") || lyr.Contains("GHICHU")
+            || lyr.Contains("GHI CHU") || lyr.Contains("KIHIEU") || lyr.Contains("KI HIEU") || lyr.Contains("ANNO"))
+            return true;
+        if (et == "block_reference")
+        {
+            double w = obs.Bounds.Max.X - obs.Bounds.Min.X;
+            double h = obs.Bounds.Max.Y - obs.Bounds.Min.Y;
+            if (Math.Max(w, h) <= 950.0) return true; // door tags, grid bubbles, level symbols
+        }
+        return false;
+    }
+
     private static void EnforcePlacementGuardInTransaction(
         Database db,
         Transaction tr,
@@ -1540,7 +1632,9 @@ public static class WriteHandlers
         JsonElement guardElem,
         RequestExecutionContext ctx,
         HashSet<string>? verifiedRelocatingHandles = null,
-        BoundingBox3DDto? overrideBounds = null)
+        BoundingBox3DDto? overrideBounds = null,
+        List<(Point3d A, Point3d B)>? leaderPathSegments = null,
+        HashSet<string>? targetRoomBoundaryHandles = null)
     {
         string ownerSpace = (ReadOptionalString(guardElem, "owner_space") ?? "model_space").Trim().ToLowerInvariant();
         if (!string.Equals(ownerSpace, "model_space", StringComparison.OrdinalIgnoreCase))
@@ -1663,6 +1757,58 @@ public static class WriteHandlers
                     $"(type={obs.EntityType}, layer='{obs.Layer}', block='{obs.BlockName ?? "-"}') within clearance {clearance:F1}. Transaction aborted.",
                     handle: obs.Handle,
                     layer: obs.Layer);
+            }
+        }
+
+        // P0.1 MLeader path obstacle verification: NEVER allow leader line to slash through DIM, TEXT, symbols, or unrelated architecture!
+        if (leaderPathSegments is { Count: > 0 })
+        {
+            double pathPad = Math.Min(clearance * 0.25, 40.0);
+            int unrelatedArchCrossings = 0;
+            var unrelatedHandles = new List<string>();
+            Point3d arrowOrigin = leaderPathSegments[0].A;
+
+            foreach (var obs in scan.Obstacles)
+            {
+                bool hit = false;
+                foreach (var seg in leaderPathSegments)
+                {
+                    if (SegmentIntersectsBox2D(seg.A, seg.B, obs.Bounds, pathPad))
+                    {
+                        hit = true;
+                        break;
+                    }
+                }
+                if (!hit) continue;
+
+                if (IsStrictLeaderForbiddenObstacle(obs))
+                {
+                    throw new BridgeException(
+                        "PLACEMENT_COLLISION",
+                        $"P0.1 MLEADER_PATH_COLLISION: MLeader '{placedEnt.Handle}' path intersects forbidden DIM/TEXT/symbol obstacle handle='{obs.Handle}' (type={obs.EntityType}, layer='{obs.Layer}', block='{obs.BlockName ?? "-"}'). Transaction aborted.",
+                        handle: obs.Handle,
+                        layer: obs.Layer);
+                }
+
+                // Permit crossing ONLY the target room's immediate boundary wall handles (or entities directly bordering arrow origin)
+                bool isTargetBoundary = targetRoomBoundaryHandles is not null && targetRoomBoundaryHandles.Contains(obs.Handle);
+                double obsCx = 0.5 * (obs.Bounds.Min.X + obs.Bounds.Max.X);
+                double obsCy = 0.5 * (obs.Bounds.Min.Y + obs.Bounds.Max.Y);
+                double distFromArrow = Math.Sqrt((obsCx - arrowOrigin.X) * (obsCx - arrowOrigin.X) + (obsCy - arrowOrigin.Y) * (obsCy - arrowOrigin.Y));
+                bool nearArrowWall = distFromArrow <= 1200.0;
+                if (!isTargetBoundary && !nearArrowWall)
+                {
+                    unrelatedArchCrossings++;
+                    if (unrelatedHandles.Count < 5) unrelatedHandles.Add($"{obs.Handle}({obs.EntityType}/{obs.Layer})");
+                }
+            }
+
+            if (unrelatedArchCrossings > 2)
+            {
+                throw new BridgeException(
+                    "PLACEMENT_COLLISION",
+                    $"P0.1 MLEADER_PATH_COLLISION: MLeader '{placedEnt.Handle}' path slashes across {unrelatedArchCrossings} unrelated architectural elements ({string.Join(", ", unrelatedHandles)}). Choose a closer unobstructed landing pocket.",
+                    handle: placedEnt.Handle.ToString());
             }
         }
     }

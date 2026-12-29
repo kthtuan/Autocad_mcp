@@ -1,5 +1,5 @@
 use crate::model::{
-    CrossedVoidBay, FixtureCategory, MeasurementKind, OpeningKind, ProvenanceRef,
+    CrossedVoidBay, DoorMetrics, FixtureCategory, MeasurementKind, OpeningKind, ProvenanceRef,
     RecognitionOptions, RecognizedColumn, RecognizedFixture, RecognizedOpening, RecognizedWall,
     SingleLineWallCandidate, WallAttributeMeasurements, WallOverlapStatus, WallSegmentRef,
 };
@@ -17,6 +17,7 @@ pub struct ExtractedElements {
     pub fixtures: Vec<RecognizedFixture>,
     pub wall_segments: Vec<(Point3D, Point3D)>,
     pub thin_partition_segments: Vec<(Point3D, Point3D)>,
+    pub excluded_non_boundary_handles: Vec<String>,
     pub room_labels: Vec<RoomLabelHint>,
 }
 
@@ -123,16 +124,55 @@ pub fn is_anonymous_or_meaningless_name(name: &str) -> bool {
         || t.len() <= 2
 }
 
+fn is_non_boundary_linetype(lt: Option<&str>) -> bool {
+    let Some(raw) = lt else {
+        return false;
+    };
+    let u = raw.trim().to_uppercase();
+    if u.is_empty() || u == "BYLAYER" || u == "BYBLOCK" || u == "CONTINUOUS" {
+        return false;
+    }
+    u.contains("HIDDEN")
+        || u.contains("DASH")
+        || u.contains("CENTER")
+        || u.contains("PHANTOM")
+        || u.contains("DOT")
+        || u.contains("BORDER")
+        || u.contains("DIVIDE")
+        || u.contains("NETDUT")
+        || u.contains("DUT")
+        || u.starts_with("ACAD_ISO02")
+        || u.starts_with("ACAD_ISO03")
+        || u.starts_with("ACAD_ISO04")
+        || u.starts_with("ACAD_ISO05")
+        || u.starts_with("ACAD_ISO06")
+        || u.starts_with("ACAD_ISO07")
+        || u.starts_with("ACAD_ISO08")
+        || u.starts_with("ACAD_ISO09")
+        || u.starts_with("ACAD_ISO10")
+}
+
+fn is_section_or_symbol_layer(layer: &str) -> bool {
+    let u = upper_ascii(layer);
+    u.contains("MAT CAT")
+        || u.contains("MATCAT")
+        || u.contains("SECTION")
+        || u.contains("SYMBOL")
+        || u.contains("SIGN")
+}
+
 fn is_title_or_grid_layer(layer: &str) -> bool {
     let u = upper_ascii(layer);
     u.contains("KHUNG")
         || u.contains("TITLE")
         || u.contains("TRUC")
         || u.contains("GRID")
+        || u.contains("AXIS")
         || u.contains("KICHTHUOC")
         || u.contains("KICH THUOC")
         || u.contains("DIM")
         || u.contains("DEFPOINTS")
+        || is_section_or_symbol_layer(layer)
 }
 
 fn is_annotation_layer(layer: &str) -> bool {
@@ -1097,41 +1137,133 @@ pub fn extract_elements(
                                 || (valid_child_layer_opening
                                     && min_s <= 210.0
                                     && (480.0..=1650.0).contains(&max_s)));
-                        let (kind, role, open_w, open_d, conf, mut ev, mut unc) =
+                        let round1 = |v: f64| (v * 10.0).round() / 10.0;
+                        // Inspect child primitives to distinguish explicit jamb/frame rectangles (40..320 mm)
+                        // and sliding leaf panels from swing-arc bounding boxes (NEVER treat swing-arc bbox as frame_depth!)
+                        let mut explicit_jamb_depths: Vec<f64> = Vec::new();
+                        let mut explicit_jamb_widths: Vec<f64> = Vec::new();
+                        let mut sliding_panel_lengths: Vec<f64> = Vec::new();
+                        for ch in children {
+                            match &ch.geometry {
+                                EntityGeometry::Polyline { closed: true, .. } => {
+                                    if let Some(cbb) = entity_bounds_mm(ch, to_mm) {
+                                        let cw = cbb.max.x - cbb.min.x;
+                                        let chh = cbb.max.y - cbb.min.y;
+                                        let c_short = cw.min(chh);
+                                        let c_long = cw.max(chh);
+                                        if (18.0..=110.0).contains(&c_short) && (55.0..=320.0).contains(&c_long) {
+                                            explicit_jamb_depths.push(c_long);
+                                            explicit_jamb_widths.push(c_short);
+                                        } else if c_short <= 95.0 && c_long >= 450.0 && c_long < max_s * 0.88 {
+                                            sliding_panel_lengths.push(c_long);
+                                        }
+                                    }
+                                }
+                                EntityGeometry::Line { start, end } => {
+                                    let ln = ((end.x - start.x) * to_mm).hypot((end.y - start.y) * to_mm);
+                                    if ln >= 450.0 && ln < max_s * 0.88 {
+                                        sliding_panel_lengths.push(ln);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        let block_frame_depth: Option<f64> = if !explicit_jamb_depths.is_empty() {
+                            explicit_jamb_depths.sort_by(|a, b| a.total_cmp(b));
+                            Some(round1(explicit_jamb_depths[explicit_jamb_depths.len() / 2]))
+                        } else {
+                            None
+                        };
+                        let block_jamb_thickness: Option<f64> = if explicit_jamb_widths.len() >= 2 {
+                            explicit_jamb_widths.sort_by(|a, b| a.total_cmp(b));
+                            Some(round1(explicit_jamb_widths[explicit_jamb_widths.len() / 2]))
+                        } else {
+                            None
+                        };
+
+                        let (kind, role, door_metrics, conf, mut ev, mut unc) =
                             if prof.swing_arcs_500_1300.len() >= 2 && prof.arc_count <= 6 {
-                                let sum_r: f64 = prof.swing_arcs_500_1300.iter().take(2).sum();
+                                let r0 = prof.swing_arcs_500_1300[0];
+                                let r1 = prof.swing_arcs_500_1300[1];
+                                let sum_r = round1(r0 + r1);
+                                let op_w = round1(max_s.max(sum_r));
+                                let clr_w = block_jamb_thickness
+                                    .map(|jt| round1((op_w - 2.0 * jt).max(0.0)))
+                                    .filter(|&cw| cw >= 400.0 && cw <= op_w);
+                                let dm = DoorMetrics {
+                                    opening_width_mm: Some(op_w),
+                                    clear_width_mm: clr_w,
+                                    leaf_width_mm: Some(sum_r),
+                                    frame_depth_mm: block_frame_depth,
+                                    block_bbox_width_mm: round1(max_s),
+                                    block_bbox_depth_mm: round1(min_s),
+                                    metric_basis: if block_frame_depth.is_some() {
+                                        "double_swing: leaf=2*arc_r, frame_depth from jamb rect (swing bbox kept separate)".into()
+                                    } else {
+                                        "double_swing: leaf=2*arc_r, frame_depth pending host wall (NEVER swing bbox)".into()
+                                    },
+                                };
                                 (
                                     OpeningKind::DoubleSwingDoor,
                                     "door",
-                                    max_s.max(sum_r),
-                                    min_s,
+                                    dm,
                                     0.92,
                                     vec![format!(
-                                        "Geometric signature: 2 swing arcs (r~{:.0} mm), true OBB {:.0}x{:.0} mm",
-                                        prof.swing_arcs_500_1300[0], w, h
+                                        "Geometric signature: 2 swing arcs (r~{:.0} mm), block_bbox {:.0}x{:.0} mm",
+                                        r0, w, h
                                     )],
                                     vec![],
                                 )
                             } else if prof.swing_arcs_500_1300.len() == 1 && prof.arc_count <= 6 {
-                                let r = prof.swing_arcs_500_1300[0];
+                                let r = round1(prof.swing_arcs_500_1300[0]);
+                                let op_w = round1(max_s.max(r));
+                                // Clear width ONLY when explicit jamb frames distinguish inner passage from outer opening
+                                let clr_w = if let Some(jt) = block_jamb_thickness {
+                                    let cw = round1((op_w - 2.0 * jt).max(0.0));
+                                    if cw >= 400.0 && cw <= op_w { Some(cw) } else { None }
+                                } else if op_w > r + 20.0 {
+                                    Some(r)
+                                } else {
+                                    None
+                                };
+                                let dm = DoorMetrics {
+                                    opening_width_mm: Some(op_w),
+                                    clear_width_mm: clr_w,
+                                    leaf_width_mm: Some(r),
+                                    frame_depth_mm: block_frame_depth,
+                                    block_bbox_width_mm: round1(max_s),
+                                    block_bbox_depth_mm: round1(min_s),
+                                    metric_basis: if block_frame_depth.is_some() {
+                                        "single_swing: leaf=arc_r, frame_depth from jamb rect (swing bbox kept separate)".into()
+                                    } else {
+                                        "single_swing: leaf=arc_r, frame_depth pending host wall (NEVER swing bbox)".into()
+                                    },
+                                };
                                 (
                                     OpeningKind::SingleSwingDoor,
                                     "door",
-                                    max_s.max(r),
-                                    min_s,
+                                    dm,
                                     0.93,
                                     vec![format!(
-                                        "Geometric signature: 1 swing arc (r={:.0} mm), true OBB {:.0}x{:.0} mm",
+                                        "Geometric signature: 1 swing arc (r={:.0} mm), block_bbox {:.0}x{:.0} mm (frame_depth decoupled from swing arc)",
                                         r, w, h
                                     )],
                                     vec![],
                                 )
                             } else if is_fixed_glazing {
+                                let dm = DoorMetrics {
+                                    opening_width_mm: Some(round1(max_s)),
+                                    clear_width_mm: None,
+                                    leaf_width_mm: None,
+                                    frame_depth_mm: if min_s <= 300.0 { Some(round1(min_s)) } else { None },
+                                    block_bbox_width_mm: round1(max_s),
+                                    block_bbox_depth_mm: round1(min_s),
+                                    metric_basis: "fixed_glazing: opening_width=obb_long, frame_depth=obb_short".into(),
+                                };
                                 (
                                     OpeningKind::GlazingPartition,
                                     "glazing_partition",
-                                    max_s,
-                                    min_s,
+                                    dm,
                                     0.85,
                                     vec![format!(
                                         "Fixed glazing partition true OBB {:.0}x{:.0} mm on '{}' (door_children={})",
@@ -1140,11 +1272,19 @@ pub fn extract_elements(
                                     vec!["Xác nhận chiều cao vách kính cố định và độ dày kính.".into()],
                                 )
                             } else if is_narrow_window {
+                                let dm = DoorMetrics {
+                                    opening_width_mm: Some(round1(max_s)),
+                                    clear_width_mm: None,
+                                    leaf_width_mm: None,
+                                    frame_depth_mm: if min_s <= 320.0 { Some(round1(min_s)) } else { None },
+                                    block_bbox_width_mm: round1(max_s),
+                                    block_bbox_depth_mm: round1(min_s),
+                                    metric_basis: "window: opening_width=obb_long, frame_depth=obb_short".into(),
+                                };
                                 (
                                     OpeningKind::Window,
                                     "window",
-                                    max_s,
-                                    min_s,
+                                    dm,
                                     0.82,
                                     vec![format!(
                                         "Window opening true OBB {:.0}x{:.0} mm on '{}' (door_children={})",
@@ -1153,11 +1293,24 @@ pub fn extract_elements(
                                     vec!["Xác nhận cao độ bậu cửa sổ và chiều cao ô cửa.".into()],
                                 )
                             } else {
+                                let panel_leaf = sliding_panel_lengths
+                                    .iter()
+                                    .copied()
+                                    .max_by(|a, b| a.total_cmp(b))
+                                    .map(round1);
+                                let dm = DoorMetrics {
+                                    opening_width_mm: Some(round1(max_s)),
+                                    clear_width_mm: None,
+                                    leaf_width_mm: panel_leaf,
+                                    frame_depth_mm: if min_s <= 350.0 { Some(round1(min_s)) } else { block_frame_depth },
+                                    block_bbox_width_mm: round1(max_s),
+                                    block_bbox_depth_mm: round1(min_s),
+                                    metric_basis: "sliding_or_folding: initial opening_width=block_bbox (refined against host wall break)".into(),
+                                };
                                 (
                                     OpeningKind::SlidingOrFoldingDoor,
                                     "door",
-                                    max_s,
-                                    min_s,
+                                    dm,
                                     0.86,
                                     vec![format!(
                                         "Multi-panel/sliding door true OBB {:.0}x{:.0} mm (rotated={is_rotated}) on '{}'",
@@ -1166,6 +1319,8 @@ pub fn extract_elements(
                                     vec!["Chưa có thông số chiều cao cửa — cần kiểm tra bảng thống kê cửa.".into()],
                                 )
                             };
+                        let open_w = door_metrics.opening_width_mm.unwrap_or(round1(max_s));
+                        let open_d = door_metrics.frame_depth_mm.unwrap_or(0.0);
                         if !anon {
                             ev.push(format!("Block name: '{block_name}'"));
                         } else {
@@ -1204,6 +1359,7 @@ pub fn extract_elements(
                             bounds: bb,
                             width_mm: open_w,
                             depth_mm: open_d,
+                            door_metrics,
                             measurement_kind: open_meas,
                             closure_line: if (is_rotated
                                 && matches!(
@@ -1520,7 +1676,11 @@ pub fn extract_elements(
                 }
                 EntityGeometry::Line { start, end } => {
                     let is_stair_tread = stair_tread_handles.contains(&ent.handle.to_uppercase());
-                    if is_cut_wall_layer(&ent.layer) || (is_door_layer(&ent.layer) && !is_stair_tread) {
+                    if is_non_boundary_linetype(ent.linetype.as_deref()) || is_section_or_symbol_layer(&ent.layer) {
+                        if !out.excluded_non_boundary_handles.contains(&ent.handle) {
+                            out.excluded_non_boundary_handles.push(ent.handle.clone());
+                        }
+                    } else if is_cut_wall_layer(&ent.layer) || (is_door_layer(&ent.layer) && !is_stair_tread) {
                         let a = Point3D::new(start.x * to_mm, start.y * to_mm, start.z * to_mm);
                         let b = Point3D::new(end.x * to_mm, end.y * to_mm, end.z * to_mm);
                         if distance_2d(a, b) >= 50.0 {
@@ -1689,7 +1849,172 @@ pub fn extract_elements(
         f.fixture_id = format!("FIX-{:02}", i + 1);
     }
 
+    // P0.2: Refine every opening's structural `opening_width_mm` (especially face-mounted/pocket sliding doors
+    // like Corpus-D OP-03 whose block_bbox is 1800 mm over a 1200 mm wall opening!) and `frame_depth_mm`
+    // (derived from real host wall thickness — NEVER from 90° swing-arc bounding depth like 780 mm!).
+    refine_opening_metrics_against_walls(&mut out);
+
     out
+}
+
+fn refine_opening_metrics_against_walls(out: &mut ExtractedElements) {
+    let round1 = |v: f64| (v * 10.0).round() / 10.0;
+    let wall_segs: Vec<(Point3D, Point3D)> = out.wall_segments.clone();
+
+    for op in &mut out.openings {
+        let bw = op.bounds.max.x - op.bounds.min.x;
+        let bh = op.bounds.max.y - op.bounds.min.y;
+
+        // 1. Resolve missing `frame_depth_mm` for swing doors from touching host walls (80..340 mm), NEVER swing arc!
+        if op.door_metrics.frame_depth_mm.is_none() {
+            let mut host_ts: Vec<f64> = Vec::new();
+            for w in &out.walls {
+                if !(80.0..=340.0).contains(&w.thickness_mm) {
+                    continue;
+                }
+                let expand = 180.0;
+                let near_x = w.bounds.max.x >= op.bounds.min.x - expand
+                    && w.bounds.min.x <= op.bounds.max.x + expand;
+                let near_y = w.bounds.max.y >= op.bounds.min.y - expand
+                    && w.bounds.min.y <= op.bounds.max.y + expand;
+                if near_x && near_y {
+                    host_ts.push(w.thickness_mm);
+                }
+            }
+            if !host_ts.is_empty() {
+                host_ts.sort_by(|a, b| a.total_cmp(b));
+                let med_t = round1(host_ts[host_ts.len() / 2]);
+                op.door_metrics.frame_depth_mm = Some(med_t);
+                op.depth_mm = med_t;
+                op.door_metrics.metric_basis = format!(
+                    "{}; frame_depth={med_t:.0}mm from host wall thickness",
+                    op.door_metrics.metric_basis
+                );
+            } else {
+                op.depth_mm = 0.0;
+            }
+        }
+
+        // 2. For SlidingOrFoldingDoor (face-mounted / pocket slider whose rail+leaf block_bbox exceeds
+        //    the masonry wall break), measure the actual masonry wall-end gap along the slider axis!
+        if op.opening_kind == OpeningKind::SlidingOrFoldingDoor {
+            let (ux, uy, span_len) = if let Some((p1, p2)) = op.closure_line {
+                let dx = p2.x - p1.x;
+                let dy = p2.y - p1.y;
+                let l = dx.hypot(dy).max(1.0);
+                (dx / l, dy / l, l)
+            } else if bw >= bh {
+                (1.0, 0.0, bw)
+            } else {
+                (0.0, 1.0, bh)
+            };
+            let nx = -uy;
+            let ny = ux;
+            let cx = op.center.x;
+            let cy = op.center.y;
+            let half = 0.5 * span_len;
+
+            let mut wall_intervals: Vec<(f64, f64)> = Vec::new();
+            let mut jamb_cap_us: Vec<f64> = Vec::new();
+            for &(a, b) in &wall_segs {
+                let dxa = b.x - a.x;
+                let dya = b.y - a.y;
+                let seg_l = dxa.hypot(dya);
+                if seg_l < 60.0 {
+                    continue;
+                }
+                let ua = (a.x - cx) * ux + (a.y - cy) * uy;
+                let va = (a.x - cx) * nx + (a.y - cy) * ny;
+                let ub = (b.x - cx) * ux + (b.y - cy) * uy;
+                let vb = (b.x - cx) * nx + (b.y - cy) * ny;
+                let dot = ((dxa * ux + dya * uy) / seg_l).abs();
+                if dot >= 0.94 {
+                    if va.abs() <= 320.0 && vb.abs() <= 320.0 {
+                        let u_lo = ua.min(ub);
+                        let u_hi = ua.max(ub);
+                        if u_hi >= -half - 450.0 && u_lo <= half + 450.0 {
+                            wall_intervals.push((u_lo, u_hi));
+                        }
+                    }
+                } else if dot <= 0.25 && (75.0..=360.0).contains(&seg_l) {
+                    let um = 0.5 * (ua + ub);
+                    let vm = 0.5 * (va + vb);
+                    if vm.abs() <= 320.0 && um.abs() <= half + 120.0 {
+                        jamb_cap_us.push(um);
+                    }
+                }
+            }
+
+            wall_intervals.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let mut merged: Vec<(f64, f64)> = Vec::new();
+            for (lo, hi) in wall_intervals {
+                if let Some(last) = merged.last_mut() {
+                    if lo <= last.1 + 35.0 {
+                        last.1 = last.1.max(hi);
+                    } else {
+                        merged.push((lo, hi));
+                    }
+                } else {
+                    merged.push((lo, hi));
+                }
+            }
+
+            let mut best_wall_gap: Option<(f64, f64, f64)> = None;
+            for pair in merged.windows(2) {
+                let left_end = pair[0].1;
+                let right_start = pair[1].0;
+                let gap = right_start - left_end;
+                if gap >= 500.0
+                    && gap <= op.door_metrics.block_bbox_width_mm - 120.0
+                    && right_start >= -half + 100.0
+                    && left_end <= half - 100.0
+                    && best_wall_gap.is_none_or(|(bg, _, _)| gap > bg)
+                {
+                    best_wall_gap = Some((gap, left_end, right_start));
+                }
+            }
+
+            if best_wall_gap.is_none() && jamb_cap_us.len() >= 2 {
+                jamb_cap_us.sort_by(|a, b| a.total_cmp(b));
+                let mut dedup_caps: Vec<f64> = Vec::new();
+                for u in jamb_cap_us {
+                    if dedup_caps.last().is_none_or(|&prev| (u - prev).abs() > 80.0) {
+                        dedup_caps.push(u);
+                    }
+                }
+                for pair in dedup_caps.windows(2) {
+                    let gap = pair[1] - pair[0];
+                    if gap >= 500.0 && gap <= op.door_metrics.block_bbox_width_mm - 120.0 {
+                        let mid_u = 0.5 * (pair[0] + pair[1]);
+                        let blocked_inside = merged
+                            .iter()
+                            .any(|&(lo, hi)| lo < mid_u - 40.0 && hi > mid_u + 40.0);
+                        if !blocked_inside && best_wall_gap.is_none_or(|(bg, _, _)| gap > bg) {
+                            best_wall_gap = Some((gap, pair[0], pair[1]));
+                        }
+                    }
+                }
+            }
+
+            if let Some((gap, u_l, u_r)) = best_wall_gap {
+                let gap_r = round1(gap);
+                op.door_metrics.opening_width_mm = Some(gap_r);
+                op.door_metrics.clear_width_mm = Some(gap_r);
+                if op.door_metrics.leaf_width_mm.is_none() {
+                    op.door_metrics.leaf_width_mm = Some(gap_r);
+                }
+                op.width_mm = gap_r;
+                op.door_metrics.metric_basis = format!(
+                    "sliding_door_host_wall_break: opening_width={gap_r:.0}mm (wall ends u=[{u_l:.0},{u_r:.0}]) vs raw block_bbox={:.0}x{:.0}mm",
+                    op.door_metrics.block_bbox_width_mm, op.door_metrics.block_bbox_depth_mm
+                );
+                op.evidence.push(format!(
+                    "P0.2 Cửa lùa áp tường / âm tường: ô mở tường xây đo thực = {gap_r:.0} mm (khác kích thước bao block {:.0}x{:.0} mm)",
+                    op.door_metrics.block_bbox_width_mm, op.door_metrics.block_bbox_depth_mm
+                ));
+            }
+        }
+    }
 }
 
 fn classify_block_fixture(
@@ -2294,6 +2619,12 @@ fn extract_layer_independent_structure(
     let mut segs: Vec<SegItem> = Vec::new();
 
     for ent in top_entities {
+        if is_non_boundary_linetype(ent.linetype.as_deref()) || is_section_or_symbol_layer(&ent.layer) {
+            if !out.excluded_non_boundary_handles.contains(&ent.handle) {
+                out.excluded_non_boundary_handles.push(ent.handle.clone());
+            }
+            continue;
+        }
         if is_non_structural_overlay_layer(&ent.layer) {
             continue;
         }
@@ -2472,6 +2803,19 @@ fn extract_layer_independent_structure(
                         bounds: outer.bounds,
                         width_mm: outer.long_mm,
                         depth_mm: outer.short_mm,
+                        door_metrics: DoorMetrics {
+                            opening_width_mm: Some((outer.long_mm * 10.0).round() / 10.0),
+                            clear_width_mm: None,
+                            leaf_width_mm: None,
+                            frame_depth_mm: if outer.short_mm <= 320.0 {
+                                Some((outer.short_mm * 10.0).round() / 10.0)
+                            } else {
+                                None
+                            },
+                            block_bbox_width_mm: (outer.long_mm * 10.0).round() / 10.0,
+                            block_bbox_depth_mm: (outer.short_mm * 10.0).round() / 10.0,
+                            metric_basis: "concentric_glazing_polyline".into(),
+                        },
                         measurement_kind: MeasurementKind::DirectMeasurement,
                         closure_line: Some((ep1, ep2)),
                         adjacent_space_ids: vec![],
@@ -3034,18 +3378,79 @@ fn extract_layer_independent_structure(
         }
     }
 
-    // 2.6c. P0.6: Detect X-Crossed Double-Height Void Bays (`"THÔNG TẦNG"` diagonal cross lines)!
-    let mut diag_segs: Vec<&SegItem> = Vec::new();
+    // 2.6c. P0.3/P0.6: Detect X-Crossed Double-Height Void Bays (`"THÔNG TẦNG"` / `"KHOẢNG TRỐNG"` diagonal cross lines)
+    // across BOTH standard layers AND overlay/dashed layers (`KX- NET DUT`, `NETTRUC`, `NETMANH`, `HIDDEN`, `0`)
+    // without ever turning those diagonal lines into room walls!
+    struct DiagCand {
+        handle: String,
+        a: Point3D,
+        b: Point3D,
+        len: f64,
+    }
+    let mut diag_segs: Vec<DiagCand> = Vec::new();
     for s in &segs {
-        if s.len >= 1200.0 && !s.is_stair_tread && !s.from_small_closed_box {
+        if s.len >= 900.0 && !s.is_stair_tread && !s.from_small_closed_box {
             let dx = (s.b.x - s.a.x).abs();
             let dy = (s.b.y - s.a.y).abs();
-            if dx >= 250.0 && dy >= 250.0 {
-                let slope_ratio = dy.min(dx) / dy.max(dx);
-                if slope_ratio >= 0.08 {
-                    diag_segs.push(s);
+            if dx >= 250.0 && dy >= 250.0 && (dy.min(dx) / dy.max(dx)) >= 0.08 {
+                diag_segs.push(DiagCand {
+                    handle: s.handle.clone(),
+                    a: s.a,
+                    b: s.b,
+                    len: s.len,
+                });
+            }
+        }
+    }
+    // Also collect diagonal cross-lines from overlay/dashed/axis layers (excluded from walls, valid as void X-marks!)
+    for ent in top_entities {
+        let lu = upper_ascii(&ent.layer);
+        let is_overlay_or_dashed = is_non_boundary_linetype(ent.linetype.as_deref())
+            || lu.contains("NET DUT")
+            || lu.contains("NETDUT")
+            || lu.contains("NETMANH")
+            || lu.contains("NET MANH")
+            || lu.contains("NETTRUC")
+            || lu.contains("HIDDEN");
+        if !is_overlay_or_dashed {
+            continue;
+        }
+        if let Some(sw) = scope_mm {
+            if let Some(bb) = entity_bounds_mm(ent, to_mm) {
+                if !bb.intersects_2d(&sw) {
+                    continue;
                 }
             }
+        }
+        let mut push_diag = |p1: Point3D, p2: Point3D| {
+            let a = Point3D::new(p1.x * to_mm, p1.y * to_mm, p1.z * to_mm);
+            let b = Point3D::new(p2.x * to_mm, p2.y * to_mm, p2.z * to_mm);
+            let len = distance_2d(a, b);
+            let dx = (b.x - a.x).abs();
+            let dy = (b.y - a.y).abs();
+            if (900.0..=12000.0).contains(&len)
+                && dx >= 250.0
+                && dy >= 250.0
+                && (dy.min(dx) / dy.max(dx)) >= 0.08
+                && diag_segs.iter().all(|d| !d.handle.eq_ignore_ascii_case(&ent.handle))
+            {
+                diag_segs.push(DiagCand {
+                    handle: ent.handle.clone(),
+                    a,
+                    b,
+                    len,
+                });
+            }
+        };
+        match &ent.geometry {
+            EntityGeometry::Line { start, end } => push_diag(*start, *end),
+            EntityGeometry::Polyline { vertices, closed: false, elevation } if vertices.len() == 2 => {
+                push_diag(
+                    Point3D::new(vertices[0].x, vertices[0].y, *elevation),
+                    Point3D::new(vertices[1].x, vertices[1].y, *elevation),
+                );
+            }
+            _ => {}
         }
     }
     let mut used_diag = vec![false; diag_segs.len()];
@@ -3053,14 +3458,14 @@ fn extract_layer_independent_structure(
         if used_diag[i] {
             continue;
         }
-        let d1 = diag_segs[i];
+        let d1 = &diag_segs[i];
         let m1 = Point3D::xy(0.5 * (d1.a.x + d1.b.x), 0.5 * (d1.a.y + d1.b.y));
         for j in (i + 1)..diag_segs.len() {
             if used_diag[j] {
                 continue;
             }
-            let d2 = diag_segs[j];
-            if (d1.len - d2.len).abs() > d1.len.max(d2.len) * 0.20 + 150.0 {
+            let d2 = &diag_segs[j];
+            if (d1.len - d2.len).abs() > d1.len.max(d2.len) * 0.22 + 150.0 {
                 continue;
             }
             let m2 = Point3D::xy(0.5 * (d2.a.x + d2.b.x), 0.5 * (d2.a.y + d2.b.y));
@@ -3233,7 +3638,16 @@ fn extract_layer_independent_structure(
                         center: mid,
                         bounds: obb,
                         width_mm: (*r * 10.0).round() / 10.0,
-                        depth_mm: 100.0,
+                        depth_mm: 0.0,
+                        door_metrics: DoorMetrics {
+                            opening_width_mm: Some((*r * 10.0).round() / 10.0),
+                            clear_width_mm: None,
+                            leaf_width_mm: Some((*r * 10.0).round() / 10.0),
+                            frame_depth_mm: None,
+                            block_bbox_width_mm: ((obb.max.x - obb.min.x).max(obb.max.y - obb.min.y) * 10.0).round() / 10.0,
+                            block_bbox_depth_mm: ((obb.max.x - obb.min.x).min(obb.max.y - obb.min.y) * 10.0).round() / 10.0,
+                            metric_basis: "exploded_swing_arc_and_leaf: frame_depth pending host wall (NEVER swing bbox)".into(),
+                        },
                         measurement_kind: MeasurementKind::DirectMeasurement,
                         closure_line: Some((*ctr, latch)),
                         adjacent_space_ids: vec![],

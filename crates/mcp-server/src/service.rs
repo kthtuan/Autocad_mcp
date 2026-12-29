@@ -27,7 +27,7 @@ use project_schema::{
     BRIDGE_PROTOCOL_VERSION,
 };
 use recognition::{
-    interior_point_of_space, recognize_plan, rect_inside_space_polygon, run_full_dossier_search,
+    recognize_plan, rect_inside_space_polygon, run_full_dossier_search,
     DossierDrawingScan, DossierSearchQuery, DossierSearchReport, RecognitionOptions,
     RecognitionReport,
 };
@@ -3333,9 +3333,16 @@ impl AutoCadMcpService {
             .await?;
 
         // Resolve verified `approved_targets[]` against live recognized spaces/openings using StableTargetId!
+        // P0.1: Enforce drawing_id + revision + boundary_hash + UNIQUE target match + semantic compatibility!
         let mut resolved_room_labels = std::collections::BTreeMap::new();
         let mut resolved_door_marks = std::collections::BTreeMap::new();
         let mut resolved_floor_levels = std::collections::BTreeMap::new();
+        let mut semantic_checks: Vec<recognition::SemanticCompatibilityReport> = Vec::new();
+        let active_dwg_id = if rec.report.drawing_id.trim().is_empty() {
+            rec.source_drawing_name.clone()
+        } else {
+            rec.report.drawing_id.clone()
+        };
 
         for tgt in &approved_targets {
             if !tgt.target_id.is_valid_stable() {
@@ -3344,6 +3351,21 @@ impl AutoCadMcpService {
                     format!(
                         "P0.1: Invalid StableTargetId '{}' — drawing_id, revision, and non-ephemeral handle/boundary_hash are required.",
                         tgt.target_id.canonical_key()
+                    ),
+                ));
+            }
+            // Enforce drawing_id match against active drawing!
+            if !tgt.target_id.drawing_id.eq_ignore_ascii_case(&active_dwg_id)
+                && !tgt.target_id.drawing_id.eq_ignore_ascii_case(&rec.source_drawing_name)
+            {
+                return Err(StructuredError::new(
+                    ErrorCode::DrawingTokenMismatch,
+                    format!(
+                        "P0.1: Approved target '{}' belongs to drawing_id '{}' (active drawing is '{}' / '{}').",
+                        tgt.target_id.canonical_key(),
+                        tgt.target_id.drawing_id,
+                        active_dwg_id,
+                        rec.source_drawing_name
                     ),
                 ));
             }
@@ -3365,11 +3387,16 @@ impl AutoCadMcpService {
             let kind_l = tgt.kind.trim().to_lowercase();
             match kind_l.as_str() {
                 "door_mark" => {
-                    let matched_op = rec.report.openings.iter().find(|o| {
-                        o.provenance.handle.eq_ignore_ascii_case(&tgt.target_id.handle)
-                            && o.provenance.block_instance_path == tgt.target_id.block_instance_path
-                    });
-                    let Some(op) = matched_op else {
+                    let matched_ops: Vec<&recognition::RecognizedOpening> = rec
+                        .report
+                        .openings
+                        .iter()
+                        .filter(|o| {
+                            o.provenance.handle.eq_ignore_ascii_case(&tgt.target_id.handle)
+                                && o.provenance.block_instance_path == tgt.target_id.block_instance_path
+                        })
+                        .collect();
+                    if matched_ops.is_empty() {
                         return Err(StructuredError::new(
                             ErrorCode::HandleNotFound,
                             format!(
@@ -3377,31 +3404,101 @@ impl AutoCadMcpService {
                                 tgt.target_id.canonical_key()
                             ),
                         ));
-                    };
+                    }
+                    if matched_ops.len() > 1 {
+                        return Err(StructuredError::new(
+                            ErrorCode::InvalidParameters,
+                            format!(
+                                "P0.1 AMBIGUOUS_TARGET: StableTargetId '{}' matched {} openings (must uniquely identify exactly 1 opening).",
+                                tgt.target_id.canonical_key(),
+                                matched_ops.len()
+                            ),
+                        ));
+                    }
+                    let op = matched_ops[0];
+                    let sem = recognition::check_door_mark_semantic_compatibility(op, &tgt.value);
+                    if !sem.compatible {
+                        return Err(StructuredError::new(
+                            ErrorCode::InvalidParameters,
+                            format!("P0.1 SEMANTIC_MISMATCH: {}", sem.reason),
+                        ));
+                    }
+                    semantic_checks.push(sem);
                     resolved_door_marks.insert(op.opening_id.clone(), tgt.value.clone());
                 }
                 "room_label" | "floor_level_note" => {
-                    let matched_sp = if let Some(bh) = tgt.target_id.boundary_hash.as_deref() {
-                        rec.report
-                            .spaces
-                            .iter()
-                            .find(|s| s.boundary_hash.eq_ignore_ascii_case(bh))
-                    } else {
-                        rec.report.spaces.iter().find(|s| {
-                            s.source_handles
-                                .iter()
-                                .any(|h| h.eq_ignore_ascii_case(&tgt.target_id.handle))
-                        })
-                    };
-                    let Some(sp) = matched_sp else {
+                    let Some(bh) = tgt
+                        .target_id
+                        .boundary_hash
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| s.len() >= 6)
+                    else {
                         return Err(StructuredError::new(
-                            ErrorCode::HandleNotFound,
+                            ErrorCode::InvalidParameters,
                             format!(
-                                "P0.1: StableTargetId '{}' did not match any recognized space (boundary_hash or source handle) in the active scope.",
+                                "P0.1: Space target '{}' MUST include a valid boundary_hash before writing room labels or floor levels.",
                                 tgt.target_id.canonical_key()
                             ),
                         ));
                     };
+                    let matched_sps: Vec<&recognition::RecognizedSpace> = rec
+                        .report
+                        .spaces
+                        .iter()
+                        .filter(|s| {
+                            if !s.boundary_hash.eq_ignore_ascii_case(bh) {
+                                return false;
+                            }
+                            let h = tgt.target_id.handle.trim();
+                            if h.is_empty() || h.to_uppercase().starts_with("SPACE_") {
+                                true
+                            } else {
+                                s.source_handles.iter().any(|sh| sh.eq_ignore_ascii_case(h))
+                                    || s.stable_target_id
+                                        .as_ref()
+                                        .is_some_and(|sid| sid.handle.eq_ignore_ascii_case(h))
+                            }
+                        })
+                        .collect();
+                    if matched_sps.is_empty() {
+                        return Err(StructuredError::new(
+                            ErrorCode::HandleNotFound,
+                            format!(
+                                "P0.1: StableTargetId '{}' did not match any recognized space with boundary_hash '{}' and anchor handle '{}' in the active scope.",
+                                tgt.target_id.canonical_key(),
+                                bh,
+                                tgt.target_id.handle
+                            ),
+                        ));
+                    }
+                    if matched_sps.len() > 1 {
+                        return Err(StructuredError::new(
+                            ErrorCode::InvalidParameters,
+                            format!(
+                                "P0.1 AMBIGUOUS_TARGET: StableTargetId '{}' matched {} spaces (must uniquely identify exactly 1 space).",
+                                tgt.target_id.canonical_key(),
+                                matched_sps.len()
+                            ),
+                        ));
+                    }
+                    let sp = matched_sps[0];
+                    let sem = if kind_l == "room_label" {
+                        recognition::check_space_label_semantic_compatibility(
+                            sp,
+                            &rec.report.fixtures,
+                            &tgt.value,
+                        )
+                    } else {
+                        recognition::check_floor_level_semantic_compatibility(sp, &tgt.value)
+                    };
+                    if !sem.compatible {
+                        return Err(StructuredError::new(
+                            ErrorCode::InvalidParameters,
+                            format!("P0.1 SEMANTIC_MISMATCH: {}", sem.reason),
+                        ));
+                    }
+                    semantic_checks.push(sem);
                     if kind_l == "room_label" {
                         resolved_room_labels.insert(sp.space_id.clone(), tgt.value.clone());
                     } else {
@@ -3566,12 +3663,203 @@ impl AutoCadMcpService {
                     }
                 }
 
-                // 2) If room interior has insufficient clearance (or non-room marker), search concentric neighborhoods
-                //    in `approved_zone` and use native `MLeader` for displaced room annotations so labels NEVER float ambiguously in another room!
+                // 2) If room interior has insufficient clearance (or non-room marker), search directional & concentric
+                //    pockets in `approved_zone`. For MLeader callouts, evaluate EVERY candidate `(arrow_pt, landing_pocket)`
+                //    against DIM, TEXT, symbols, and architectural geometry so the leader line NEVER slashes through DIM/TEXT!
                 let mut found_rect: Option<geometry_core::Rect> = placed_inside_room;
                 let use_mleader_callout = is_room_scoped && target_space.is_some() && placed_inside_room.is_none();
+                let mut best_mleader_pick: Option<(
+                    geometry_core::Rect,
+                    Point3D,
+                    Point3D,
+                    Point3D,
+                    bool,
+                    recognition::LeaderPathAudit,
+                )> = None;
 
-                if found_rect.is_none() && guard.is_some() {
+                let is_strict_forbidden_obs = |obs: &BridgePlacementObstacle| -> bool {
+                    let et = obs.entity_type.to_lowercase();
+                    if matches!(
+                        et.as_str(),
+                        "dimension" | "text" | "m_text" | "m_leader" | "leader" | "table"
+                    ) {
+                        return true;
+                    }
+                    let lyr = obs.layer.to_uppercase();
+                    if lyr.contains("DIM")
+                        || lyr.contains("KICH")
+                        || lyr.contains("TEXT")
+                        || lyr.contains("GHICHU")
+                        || lyr.contains("GHI CHU")
+                        || lyr.contains("KIHIEU")
+                        || lyr.contains("KI HIEU")
+                        || lyr.contains("ANNO")
+                    {
+                        return true;
+                    }
+                    if et == "block_reference" {
+                        let w = obs.bounds.max.x - obs.bounds.min.x;
+                        let h = obs.bounds.max.y - obs.bounds.min.y;
+                        if w.max(h) <= 950.0 {
+                            return true;
+                        }
+                    }
+                    false
+                };
+
+                let audit_mleader_path =
+                    |arrow_pt: Point3D,
+                     dogleg_pt: Point3D,
+                     text_pt: Point3D,
+                     target_handles: &[String]|
+                     -> recognition::LeaderPathAudit {
+                        let path_pad = (eff_clearance * 0.25).min(40.0);
+                        let mut dim_txt_hits = 0usize;
+                        let mut arch_hits = 0usize;
+                        let mut crossed: Vec<String> = Vec::new();
+                        for obs in &scan.obstacles {
+                            let ob_r = geometry_core::Rect::from_bbox_2d(&obs.bounds);
+                            let hit = geometry_core::segment_intersects_rect(
+                                arrow_pt, dogleg_pt, ob_r, path_pad,
+                            ) || geometry_core::segment_intersects_rect(
+                                dogleg_pt, text_pt, ob_r, path_pad,
+                            );
+                            if !hit {
+                                continue;
+                            }
+                            if is_strict_forbidden_obs(obs) {
+                                dim_txt_hits += 1;
+                                if crossed.len() < 8 {
+                                    crossed.push(format!(
+                                        "{}({}/{})",
+                                        obs.handle, obs.entity_type, obs.layer
+                                    ));
+                                }
+                            } else {
+                                let is_own = target_handles
+                                    .iter()
+                                    .any(|th_h| th_h.eq_ignore_ascii_case(&obs.handle));
+                                let ocx = 0.5 * (obs.bounds.min.x + obs.bounds.max.x);
+                                let ocy = 0.5 * (obs.bounds.min.y + obs.bounds.max.y);
+                                let near_arrow =
+                                    (ocx - arrow_pt.x).hypot(ocy - arrow_pt.y) <= 1200.0;
+                                if !is_own && !near_arrow {
+                                    arch_hits += 1;
+                                    if crossed.len() < 8 {
+                                        crossed.push(format!(
+                                            "{}({}/{})",
+                                            obs.handle, obs.entity_type, obs.layer
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        let len = (dogleg_pt.x - arrow_pt.x).hypot(dogleg_pt.y - arrow_pt.y)
+                            + (text_pt.x - dogleg_pt.x).hypot(text_pt.y - dogleg_pt.y);
+                        recognition::LeaderPathAudit {
+                            arrow_point: arrow_pt,
+                            dogleg_point: dogleg_pt,
+                            text_position: text_pt,
+                            leader_length_mm: (len * 10.0).round() / 10.0,
+                            dim_text_symbol_crossings: dim_txt_hits,
+                            architectural_crossings: arch_hits,
+                            crossed_handles: crossed,
+                            path_clear: dim_txt_hits == 0 && arch_hits <= 2,
+                        }
+                    };
+
+                if use_mleader_callout && guard.is_some() {
+                    let sp = target_space.unwrap();
+                    let anchors = recognition::candidate_interior_points_of_space(sp);
+                    let w_req = req_rect.width();
+                    let h_req = req_rect.height();
+                    let gap = (th * 0.8).max(80.0);
+                    // Generate directional landing candidate rects around the target space + concentric zones
+                    let mut cand_rects: Vec<geometry_core::Rect> = Vec::new();
+                    let offsets: [(f64, f64); 12] = [
+                        (0.0, 2200.0),
+                        (0.0, -2200.0),
+                        (-2800.0, 0.0),
+                        (2800.0, 0.0),
+                        (-2200.0, 2400.0),
+                        (2200.0, 2400.0),
+                        (-2200.0, -2400.0),
+                        (2200.0, -2400.0),
+                        (0.0, 4800.0),
+                        (0.0, -4800.0),
+                        (-5200.0, 1200.0),
+                        (5200.0, 1200.0),
+                    ];
+                    let scene_full = geometry_core::Scene {
+                        zone: Some(full_zone_rect),
+                        occupied: &occupied,
+                        complete: scan.complete,
+                        clearance: eff_clearance,
+                    };
+                    if let Ok(p) = scene_full.suggest(req_rect) {
+                        cand_rects.push(p.bounds);
+                    }
+                    for (ox, oy) in offsets {
+                        let shifted = geometry_core::Rect::new(
+                            req_rect.left + ox,
+                            req_rect.bottom + oy,
+                            req_rect.left + ox + w_req,
+                            req_rect.bottom + oy + h_req,
+                        );
+                        if let Ok(p) = scene_full.suggest(shifted) {
+                            if cand_rects.iter().all(|c| {
+                                (c.left - p.bounds.left).abs() > 120.0
+                                    || (c.bottom - p.bounds.bottom).abs() > 120.0
+                            }) {
+                                cand_rects.push(p.bounds);
+                            }
+                        }
+                    }
+
+                    let mut best_score = (usize::MAX, usize::MAX, f64::INFINITY);
+                    for pr in cand_rects {
+                        let mid_y = 0.5 * (pr.bottom + pr.top);
+                        for &ap in &anchors {
+                            let from_right = ap.x > pr.right;
+                            let text_anchor = if from_right {
+                                Point3D::new(pr.right - th * 0.35, mid_y, req_pos.z)
+                            } else {
+                                Point3D::new(pr.left + th * 0.35, mid_y, req_pos.z)
+                            };
+                            let dog_x = if from_right {
+                                text_anchor.x + gap
+                            } else {
+                                text_anchor.x - gap
+                            };
+                            let dog_pt = Point3D::new(dog_x, mid_y, req_pos.z);
+                            let audit = audit_mleader_path(
+                                ap,
+                                dog_pt,
+                                text_anchor,
+                                &sp.source_handles,
+                            );
+                            let sc = (
+                                audit.dim_text_symbol_crossings,
+                                audit.architectural_crossings,
+                                audit.leader_length_mm,
+                            );
+                            if audit.path_clear
+                                && (sc.0 < best_score.0
+                                    || (sc.0 == best_score.0 && sc.1 < best_score.1)
+                                    || (sc.0 == best_score.0
+                                        && sc.1 == best_score.1
+                                        && sc.2 < best_score.2))
+                            {
+                                best_score = sc;
+                                best_mleader_pick =
+                                    Some((pr, ap, dog_pt, text_anchor, from_right, audit));
+                            }
+                        }
+                    }
+                    if let Some((pr, _, _, _, _, _)) = &best_mleader_pick {
+                        found_rect = Some(*pr);
+                    }
+                } else if found_rect.is_none() && guard.is_some() {
                     for radius in [1800.0_f64, 4200.0, 7500.0, f64::INFINITY] {
                         let sub_zone = if radius.is_finite() {
                             geometry_core::Rect {
@@ -3613,21 +3901,13 @@ impl AutoCadMcpService {
                     actions[a_idx].position = p_pos;
                     actions[a_idx].estimated_bounds = p_bb;
 
-                    if use_mleader_callout {
-                        let arrow_pt = target_space
-                            .map(interior_point_of_space)
-                            .or(actions[a_idx].arrow_point)
-                            .unwrap_or(req_pos);
-                        let mid_y = 0.5 * (prop_r.bottom + prop_r.top);
-                        let from_right = arrow_pt.x > prop_r.right;
-                        let text_anchor = if from_right {
-                            Point3D::new(prop_r.right - th * 0.35, mid_y, p_pos.z)
-                        } else {
-                            Point3D::new(prop_r.left + th * 0.35, mid_y, p_pos.z)
-                        };
+                    if let Some((_, arrow_pt, _, text_anchor, from_right, path_audit)) =
+                        best_mleader_pick
+                    {
                         actions[a_idx].placement_mode = "mleader_callout".into();
                         actions[a_idx].inside_target_room = Some(false);
                         actions[a_idx].arrow_point = Some(arrow_pt);
+                        actions[a_idx].leader_path_audit = Some(path_audit);
                         proposed_mleaders.push(MLeaderSpec {
                             arrow_point: arrow_pt,
                             text_position: text_anchor,
@@ -3639,7 +3919,18 @@ impl AutoCadMcpService {
                             layer: Some(actions[a_idx].target_layer.clone()),
                             color_index: Some(7),
                             placement_guard: guard.clone(),
+                            check_leader_path: true,
+                            target_room_boundary_handles: target_space
+                                .map(|s| s.source_handles.clone())
+                                .unwrap_or_default(),
                         });
+                    } else if use_mleader_callout {
+                        // Fail-closed: NEVER emit an MLeader whose leader slashes across DIM/TEXT/symbols!
+                        unplaceable_indices.insert(a_idx);
+                        skipped_existing_items.push(format!(
+                            "{} ({}): no unobstructed MLeader path free of DIM/TEXT/symbol crossings inside approved_zone",
+                            actions[a_idx].target_id, actions[a_idx].text_or_summary
+                        ));
                     } else {
                         if let Some(sp) = target_space {
                             actions[a_idx].placement_mode = "inside_room_polygon".into();
@@ -3665,7 +3956,7 @@ impl AutoCadMcpService {
                 } else {
                     unplaceable_indices.insert(a_idx);
                     skipped_existing_items.push(format!(
-                        "{} ({}): no collision-free pocket inside approved_zone — expand approved_zone margin",
+                        "{} ({}): no collision-free pocket (or clear MLeader path) inside approved_zone — expand approved_zone margin",
                         actions[a_idx].target_id, actions[a_idx].text_or_summary
                     ));
                 }
@@ -3692,6 +3983,7 @@ impl AutoCadMcpService {
             obstacle_scan_complete,
             idempotent_no_new_items: actions.is_empty(),
             skipped_existing_items,
+            semantic_checks,
             proposed_actions: actions,
             proposed_review_lines,
             proposed_texts,
@@ -3729,6 +4021,8 @@ pub struct PlanDrawingCompletionResult {
     pub obstacle_scan_complete: bool,
     pub idempotent_no_new_items: bool,
     pub skipped_existing_items: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub semantic_checks: Vec<recognition::SemanticCompatibilityReport>,
     pub proposed_actions: Vec<recognition::ProposedCompletionAction>,
     pub proposed_review_lines: Vec<LineSpec>,
     pub proposed_texts: Vec<TextSpec>,

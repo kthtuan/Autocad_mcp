@@ -346,6 +346,8 @@ async fn p0_stable_target_id_enforcement_verified_schedule_and_mleader_fallback_
                 layer: Some("KTS_REVIEW_ANNO".into()),
                 color_index: Some(2),
                 placement_guard: Some(ml_guard),
+                check_leader_path: true,
+                target_room_boundary_handles: vec![],
             }],
             false,
             false,
@@ -570,4 +572,435 @@ fn p3_l05_single_line_l07_oblique_l08_curved_and_x_crossed_void() {
             .any(|s| s.proposed_function_code == "thong_tang"),
         "X-crossed bay must classify as thong_tang, not balcony/usable room"
     );
+}
+
+#[tokio::test]
+async fn alpha10_p01_semantic_mismatch_drawing_id_boundary_hash_and_mleader_path_guards() {
+    let bridge = Arc::new(MockAutoCadBridge::new());
+    let svc = AutoCadMcpService::new(bridge, ValidationPolicy::default());
+
+    // Build an enclosed X-crossed void bay (`THÔNG TẦNG`, inner [30200..32200] x [30200..31200])
+    // mirroring the real Corpus-B SP-01 bug where a void was mistakenly labeled "WC PHÒNG NGỦ"!
+    let polys = vec![
+        PolylineSpec {
+            vertices: vec![
+                pv(30000.0, 30000.0),
+                pv(32400.0, 30000.0),
+                pv(32400.0, 31400.0),
+                pv(30000.0, 31400.0),
+            ],
+            closed: true,
+            elevation: 0.0,
+            layer: Some("A-WALL".into()),
+            color_index: Some(1),
+        },
+        PolylineSpec {
+            vertices: vec![
+                pv(30200.0, 30200.0),
+                pv(32200.0, 30200.0),
+                pv(32200.0, 31200.0),
+                pv(30200.0, 31200.0),
+            ],
+            closed: true,
+            elevation: 0.0,
+            layer: Some("A-WALL".into()),
+            color_index: Some(1),
+        },
+    ];
+    svc.create_polylines(None, polys, false, false).await.unwrap();
+    // X-cross diagonals inside the void bay on overlay layer
+    svc.create_lines(
+        None,
+        vec![
+            project_schema::LineSpec {
+                start: Point3D::xy(30200.0, 30200.0),
+                end: Point3D::xy(32200.0, 31200.0),
+                layer: Some("KX- NET DUT".into()),
+                color_index: Some(8),
+            },
+            project_schema::LineSpec {
+                start: Point3D::xy(30200.0, 31200.0),
+                end: Point3D::xy(32200.0, 30200.0),
+                layer: Some("KX- NET DUT".into()),
+                color_index: Some(8),
+            },
+        ],
+        false,
+        false,
+    )
+    .await
+    .unwrap();
+
+    let scope = BoundingBox3D {
+        min: Point3D::xy(29500.0, 29500.0),
+        max: Point3D::xy(33000.0, 32000.0),
+    };
+    let approved_zone = BoundingBox3D {
+        min: Point3D::xy(29000.0, 29000.0),
+        max: Point3D::xy(38000.0, 35000.0),
+    };
+    let rec = svc
+        .recognize_architectural_plan(
+            Some(scope),
+            None,
+            Some("Lầu 1".into()),
+            None,
+            false,
+            false,
+            true,
+            20000,
+            Some(3),
+        )
+        .await
+        .unwrap();
+
+    let void_sp = rec
+        .report
+        .spaces
+        .iter()
+        .find(|s| s.proposed_function_code == "thong_tang")
+        .expect("X-crossed bay on overlay layer KX- NET DUT must be recognized as thong_tang");
+    assert_eq!(void_sp.space_category, recognition::SpaceCategory::Void);
+
+    // 1. Attempting to label the thong_tang void as "WC PHÒNG NGỦ" MUST BE REJECTED with SEMANTIC_MISMATCH!
+    let err_sem = svc
+        .plan_drawing_completion(
+            approved_zone,
+            Some(scope),
+            Some("Lầu 1".into()),
+            None,
+            false,
+            vec![ApprovedCompletionTarget {
+                kind: "room_label".into(),
+                target_id: void_sp.stable_target_id.clone().unwrap(),
+                value: "WC PHÒNG NGỦ".into(),
+            }],
+            BTreeMap::new(),
+            BTreeMap::new(),
+            BTreeMap::new(),
+            Some(200.0),
+            Some(1.0),
+            Some(100.0),
+            true,
+        )
+        .await
+        .expect_err("labeling a thong_tang void as WC PHÒNG NGỦ must fail with SEMANTIC_MISMATCH");
+    assert_eq!(err_sem.code, ErrorCode::InvalidParameters);
+    assert!(
+        err_sem.message.contains("SEMANTIC_MISMATCH"),
+        "expected SEMANTIC_MISMATCH in '{}'",
+        err_sem.message
+    );
+
+    // 2. Wrong drawing_id MUST BE REJECTED with DRAWING_TOKEN_MISMATCH!
+    let mut bad_dwg = void_sp.stable_target_id.clone().unwrap();
+    bad_dwg.drawing_id = "other_drawing_999".into();
+    let err_dwg = svc
+        .plan_drawing_completion(
+            approved_zone,
+            Some(scope),
+            Some("Lầu 1".into()),
+            None,
+            false,
+            vec![ApprovedCompletionTarget {
+                kind: "room_label".into(),
+                target_id: bad_dwg,
+                value: "THÔNG TẦNG".into(),
+            }],
+            BTreeMap::new(),
+            BTreeMap::new(),
+            BTreeMap::new(),
+            Some(200.0),
+            Some(1.0),
+            Some(100.0),
+            true,
+        )
+        .await
+        .expect_err("mismatched drawing_id must be rejected");
+    assert_eq!(err_dwg.code, ErrorCode::DrawingTokenMismatch);
+
+    // 3. Missing boundary_hash on space target MUST BE REJECTED with INVALID_PARAMETERS!
+    let mut no_hash = void_sp.stable_target_id.clone().unwrap();
+    no_hash.boundary_hash = None;
+    let err_nohash = svc
+        .plan_drawing_completion(
+            approved_zone,
+            Some(scope),
+            Some("Lầu 1".into()),
+            None,
+            false,
+            vec![ApprovedCompletionTarget {
+                kind: "room_label".into(),
+                target_id: no_hash,
+                value: "THÔNG TẦNG".into(),
+            }],
+            BTreeMap::new(),
+            BTreeMap::new(),
+            BTreeMap::new(),
+            Some(200.0),
+            Some(1.0),
+            Some(100.0),
+            true,
+        )
+        .await
+        .expect_err("missing boundary_hash on space target must be rejected");
+    assert_eq!(err_nohash.code, ErrorCode::InvalidParameters);
+
+    // 4. Compatible label ("THÔNG TẦNG") succeeds and audits leader path (`dim_text_symbol_crossings == 0`)!
+    let ok_plan = svc
+        .plan_drawing_completion(
+            approved_zone,
+            Some(scope),
+            Some("Lầu 1".into()),
+            None,
+            false,
+            vec![ApprovedCompletionTarget {
+                kind: "room_label".into(),
+                target_id: void_sp.stable_target_id.clone().unwrap(),
+                value: "THÔNG TẦNG".into(),
+            }],
+            BTreeMap::new(),
+            BTreeMap::new(),
+            BTreeMap::new(),
+            Some(200.0),
+            Some(1.0),
+            Some(100.0),
+            true,
+        )
+        .await
+        .expect("compatible THÔNG TẦNG label on void must succeed");
+    assert_eq!(ok_plan.semantic_checks.len(), 1);
+    assert!(ok_plan.semantic_checks[0].compatible);
+    for act in &ok_plan.proposed_actions {
+        if let Some(lpa) = &act.leader_path_audit {
+            assert_eq!(lpa.dim_text_symbol_crossings, 0);
+            assert!(lpa.path_clear);
+        }
+    }
+}
+
+#[test]
+fn alpha10_p02_door_metrics_decouples_swing_arc_and_measures_face_mounted_slider_wall_break() {
+    // 1. 780x780 mm 90-degree single swing door seated in a 100 mm host wall (mirrors Corpus-C 6x 780mm doors):
+    //    frame_depth_mm MUST be 100 mm (from host wall), NEVER 780 mm (swing-arc bbox)!
+    // 2. 1800x245 mm face-mounted sliding door spanning a 1200 mm masonry wall opening (mirrors Corpus-D OP-03):
+    //    opening_width_mm MUST be 1200 mm while block_bbox_width_mm stays 1800 mm!
+    let mut top: Vec<CadEntity> = Vec::new();
+    let mut exp: Vec<CadEntity> = Vec::new();
+
+    // Host wall 1 (100mm thick) with 780mm break at X=[1000..1780], Y=[0..100]
+    top.extend(mk_wall_rect("WL", "A-WALL", 0.0, 0.0, 1000.0, 100.0));
+    top.extend(mk_wall_rect("WR", "A-WALL", 1780.0, 0.0, 3000.0, 100.0));
+    let swing_blk = CadEntity {
+        handle: "D780".into(),
+        persistent_id: None,
+        kts_object_id: None,
+        entity_type: EntityKind::BlockReference,
+        layer: "CUA DI".into(),
+        color_index: Some(7),
+        linetype: Some("Continuous".into()),
+        lineweight: None,
+        space: DrawingSpace::ModelSpace,
+        is_from_xref: false,
+        is_on_locked_layer: false,
+        bounds: Some(BoundingBox3D {
+            min: Point3D::xy(1000.0, 100.0),
+            max: Point3D::xy(1780.0, 880.0),
+        }),
+        geometry: EntityGeometry::BlockReference {
+            block_name: "123123141".into(),
+            insertion: Point3D::xy(1000.0, 100.0),
+            scale: Point3D::new(1.0, 1.0, 1.0),
+            rotation_rad: 0.0,
+            attributes: BTreeMap::new(),
+        },
+        source_entity_handle: None,
+        parent_block_handle: None,
+        parent_block_name: None,
+        block_instance_path: vec![],
+        block_name_path: vec![],
+        block_depth: None,
+        metadata: BTreeMap::new(),
+    };
+    let mut swing_arc = mk_arc_ent("D780:A", "CUA DI", 1000.0, 100.0, 780.0, 0.0, 90.0);
+    swing_arc.parent_block_handle = Some("D780".into());
+    swing_arc.block_instance_path = vec!["D780".into()];
+    let mut swing_leaf = mk_line_ent("D780:L", "CUA DI", 1000.0, 100.0, 1000.0, 880.0);
+    swing_leaf.parent_block_handle = Some("D780".into());
+    swing_leaf.block_instance_path = vec!["D780".into()];
+    top.push(swing_blk.clone());
+    exp.extend(top.clone());
+    exp.push(swing_arc);
+    exp.push(swing_leaf);
+
+    // Host wall 2 (200mm thick) at Y=[5000..5200] with 1200mm masonry opening X=[1000..2200],
+    // covered by an 1800x245 mm face-mounted sliding door block (`*U38`) X=[700..2500]
+    let w2l = mk_wall_rect("SL", "A-WALL", 0.0, 5000.0, 1000.0, 5200.0);
+    let w2r = mk_wall_rect("SR", "A-WALL", 2200.0, 5000.0, 4000.0, 5200.0);
+    top.extend(w2l.clone());
+    top.extend(w2r.clone());
+    exp.extend(w2l);
+    exp.extend(w2r);
+
+    let slider_blk = CadEntity {
+        handle: "S1800".into(),
+        persistent_id: None,
+        kts_object_id: None,
+        entity_type: EntityKind::BlockReference,
+        layer: "NET CUA".into(),
+        color_index: Some(7),
+        linetype: Some("Continuous".into()),
+        lineweight: None,
+        space: DrawingSpace::ModelSpace,
+        is_from_xref: false,
+        is_on_locked_layer: false,
+        bounds: Some(BoundingBox3D {
+            min: Point3D::xy(700.0, 4980.0),
+            max: Point3D::xy(2500.0, 5225.0),
+        }),
+        geometry: EntityGeometry::BlockReference {
+            block_name: "*U38".into(),
+            insertion: Point3D::xy(700.0, 4980.0),
+            scale: Point3D::new(1.0, 1.0, 1.0),
+            rotation_rad: 0.0,
+            attributes: BTreeMap::new(),
+        },
+        source_entity_handle: None,
+        parent_block_handle: None,
+        parent_block_name: None,
+        block_instance_path: vec![],
+        block_name_path: vec![],
+        block_depth: None,
+        metadata: BTreeMap::new(),
+    };
+    let mut sl_track = mk_line_ent("S1800:T", "NET CUA", 700.0, 5225.0, 2500.0, 5225.0);
+    sl_track.parent_block_handle = Some("S1800".into());
+    sl_track.block_instance_path = vec!["S1800".into()];
+    let mut sl_panel = mk_line_ent("S1800:P", "NET CUA", 1000.0, 4980.0, 2200.0, 4980.0);
+    sl_panel.parent_block_handle = Some("S1800".into());
+    sl_panel.block_instance_path = vec!["S1800".into()];
+    top.push(slider_blk);
+    exp.push(sl_track);
+    exp.push(sl_panel);
+
+    let rep = recognize_plan(&top, &exp, &RecognitionOptions::default(), false, vec![]);
+    let d780 = rep
+        .openings
+        .iter()
+        .find(|o| o.provenance.handle == "D780")
+        .expect("780mm swing door recognized");
+    assert!((d780.door_metrics.opening_width_mm.unwrap() - 780.0).abs() <= 2.0);
+    assert!((d780.door_metrics.leaf_width_mm.unwrap() - 780.0).abs() <= 2.0);
+    assert!((d780.door_metrics.block_bbox_width_mm - 780.0).abs() <= 2.0);
+    assert!((d780.door_metrics.block_bbox_depth_mm - 780.0).abs() <= 2.0);
+    // CRITICAL P0.2 ASSERTION: frame_depth MUST NOT be 780 mm! Must be 100 mm (host wall)!
+    let fd = d780.door_metrics.frame_depth_mm.expect("host wall depth resolved");
+    assert!(
+        (fd - 100.0).abs() <= 5.0 && fd < 350.0,
+        "swing door frame_depth must come from 100mm host wall, NOT 780mm swing arc, got {fd}"
+    );
+
+    let s1800 = rep
+        .openings
+        .iter()
+        .find(|o| o.provenance.handle == "S1800")
+        .expect("face-mounted sliding door recognized");
+    assert!(
+        (s1800.door_metrics.opening_width_mm.unwrap() - 1200.0).abs() <= 5.0,
+        "face-mounted slider opening_width must measure 1200mm wall break, got {:?}",
+        s1800.door_metrics
+    );
+    assert!((s1800.door_metrics.block_bbox_width_mm - 1800.0).abs() <= 5.0);
+    assert!((s1800.door_metrics.leaf_width_mm.unwrap() - 1200.0).abs() <= 5.0);
+    // Verify CAD Table door payload matches JSON opening_width & frame_depth
+    let door_tbl = &rep.autocad_tables[1];
+    assert_eq!(door_tbl.headers.len(), 9);
+    assert!(door_tbl.rows.iter().any(|r| r[2] == "1200" && r[6] == "1800x245"));
+    assert!(door_tbl.rows.iter().any(|r| r[2] == "780" && r[5] == "100" && r[6] == "780x780"));
+}
+
+#[test]
+fn alpha10_p03_excludes_hidden_section_line_and_distinguishes_wc03_wc04_wc05() {
+    // Build a 4000x3000 room bisected by a HIDDEN section-cut line (`14B4AC`, layer `3 NETTHAY`, linetype `HIDDEN`)
+    // plus three distinct WCs (`WC 03`, `WC 04`, `WC 05`) to prove HIDDEN line does NOT split room
+    // and all 3 WCs get unique room_codes + disambiguation_signatures!
+    let mut ents: Vec<CadEntity> = Vec::new();
+    ents.extend(mk_wall_rect("RO", "A-WALL", 0.0, 0.0, 4400.0, 3400.0));
+    ents.extend(mk_wall_rect("RI", "A-WALL", 200.0, 200.0, 4200.0, 3200.0));
+    let mut hidden_sec = mk_line_ent("14B4AC", "3 NETTHAY", 2200.0, 0.0, 2200.0, 3400.0);
+    hidden_sec.linetype = Some("HIDDEN".into());
+    ents.push(hidden_sec);
+
+    // Three separate WC enclosures side-by-side: WC 03 (1.6x2.0), WC 04 (1.8x2.1), WC 05 (1.5x2.0)
+    for (idx, (code, x0, w, h)) in [
+        ("WC 03", 6000.0, 1600.0, 2000.0),
+        ("WC 04", 8200.0, 1800.0, 2100.0),
+        ("WC 05", 10600.0, 1500.0, 2000.0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        ents.extend(mk_wall_rect(&format!("WO{idx}"), "A-WALL", x0, 0.0, x0 + w + 400.0, h + 400.0));
+        ents.extend(mk_wall_rect(&format!("WI{idx}"), "A-WALL", x0 + 200.0, 200.0, x0 + w + 200.0, h + 200.0));
+        let tg = EntityGeometry::Text {
+            content: code.into(),
+            plain_text: Some(code.into()),
+            detected_encoding: None,
+            position: Point3D::xy(x0 + 200.0 + w * 0.5, 200.0 + h * 0.5),
+            height: 150.0,
+            rotation_rad: 0.0,
+        };
+        ents.push(CadEntity {
+            handle: format!("TWC{idx}"),
+            persistent_id: None,
+            kts_object_id: None,
+            entity_type: EntityKind::Text,
+            layer: "GHICHU".into(),
+            color_index: Some(7),
+            linetype: Some("Continuous".into()),
+            lineweight: None,
+            space: DrawingSpace::ModelSpace,
+            is_from_xref: false,
+            is_on_locked_layer: false,
+            bounds: geometry_core::compute_bounds(&tg),
+            geometry: tg,
+            source_entity_handle: None,
+            parent_block_handle: None,
+            parent_block_name: None,
+            block_instance_path: vec![],
+            block_name_path: vec![],
+            block_depth: None,
+            metadata: BTreeMap::new(),
+        });
+    }
+
+    let rep = recognize_plan(&ents, &ents, &RecognitionOptions::default(), false, vec![]);
+    let topo = rep.space_topology_audit.as_ref().expect("space_topology_audit present");
+    assert!(
+        topo.excluded_non_boundary_handles.contains(&"14B4AC".to_string()),
+        "HIDDEN section line 14B4AC must be recorded in excluded_non_boundary_handles"
+    );
+    // The 4x3m room must remain ONE single 12.0 m² space (NOT split into two 6.0 m² rooms!)
+    assert!(
+        rep.spaces.iter().any(|s| (s.area_m2 - 12.0).abs() <= 0.3),
+        "4x3m room with HIDDEN section line must NOT be split, got areas {:?}",
+        rep.spaces.iter().map(|s| s.area_m2).collect::<Vec<_>>()
+    );
+    assert!(topo.overlapping_polygon_pairs.is_empty());
+
+    let wc_codes: Vec<String> = rep
+        .spaces
+        .iter()
+        .filter_map(|s| s.room_code.clone())
+        .collect();
+    assert!(wc_codes.contains(&"WC 03".to_string()));
+    assert!(wc_codes.contains(&"WC 04".to_string()));
+    assert!(wc_codes.contains(&"WC 05".to_string()));
+    let wc_sigs: std::collections::BTreeSet<String> = rep
+        .spaces
+        .iter()
+        .filter(|s| s.proposed_function_code == "wc")
+        .map(|s| s.disambiguation_signature.clone())
+        .collect();
+    assert_eq!(wc_sigs.len(), 3, "WC 03, WC 04, WC 05 must have 3 distinct disambiguation_signatures");
 }
