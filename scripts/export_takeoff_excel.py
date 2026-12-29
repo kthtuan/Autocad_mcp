@@ -709,10 +709,19 @@ def build_takeoff_sheets(payload: dict, meta: dict):
 
         verified_door_code, is_verified_mark = format_door_mark_display(op)
         stid = op.get("stable_target_id") or {}
-        stable_str = (
-            f"dwg:{stid.get('drawing_id','')}|rev:{stid.get('revision','')}|h:{stid.get('handle', prov.get('handle',''))}"
-            if stid else prov.get("handle", "")
-        )
+        op_id = str(op.get("opening_id") or "").strip()
+        op_pid = str(op.get("persistent_id") or "").strip()
+        h_raw = str(stid.get("handle") or prov.get("handle") or op.get("source_handle") or "").strip()
+        if stid:
+            stable_str = f"dwg:{stid.get('drawing_id','')}|rev:{stid.get('revision','')}|h:{h_raw}"
+            if op_id:
+                stable_str += f"|id:{op_id}"
+        elif op_id and h_raw:
+            stable_str = f"id:{op_id}|h:{h_raw}"
+        elif op_pid:
+            stable_str = f"pid:{op_pid}|h:{h_raw}" if h_raw else f"pid:{op_pid}"
+        else:
+            stable_str = h_raw or op_id
 
         cua_rows.append([
             Cell.text(floor_label, 0),
@@ -1248,6 +1257,9 @@ def build_takeoff_sheets(payload: dict, meta: dict):
         st = 9 if ver in ("dossier_verified", "architect_confirmed") else (12 if ver == "conflict" else 8)
         zmin = el.get("z_min_mm")
         zmax = el.get("z_max_mm")
+        proj_a = el.get("projection_area_m2")
+        if proj_a is None:
+            proj_a = el.get("area_m2")
         ga = el.get("glass_area_m2")
         fa = el.get("frame_area_m2")
         slp = el.get("slope_deg")
@@ -1256,7 +1268,7 @@ def build_takeoff_sheets(payload: dict, meta: dict):
             Cell.text(el.get("element_type", ""), 0),
             Cell.text(el.get("label", ""), 0),
             Cell.text(el.get("projection_type", ""), 0),
-            Cell.num(round(float(el.get("area_m2", 0.0)), 3), 3),
+            Cell.num(round(float(proj_a), 3), 3) if proj_a is not None else Cell.blank(10),
             Cell.num(round(float(ga), 3), 3) if ga is not None else Cell.blank(10),
             Cell.num(round(float(fa), 3), 3) if fa is not None else Cell.blank(10),
             Cell.num(round(float(zmin), 1), 3) if zmin is not None else Cell.blank(10),
@@ -1270,7 +1282,7 @@ def build_takeoff_sheets(payload: dict, meta: dict):
         ])
         l25_csv.append([
             el.get("element_id", ""), el.get("element_type", ""), el.get("label", ""), el.get("projection_type", ""),
-            f"{float(el.get('area_m2', 0.0)):.3f}",
+            "" if proj_a is None else f"{float(proj_a):.3f}",
             "" if ga is None else f"{float(ga):.3f}",
             "" if fa is None else f"{float(fa):.3f}",
             "" if zmin is None else f"{float(zmin):.1f}",
@@ -1406,17 +1418,42 @@ def _extract_handle_from_stable(val: str) -> str:
     s = str(val or "").strip()
     if "|h:" in s:
         s = s.split("|h:", 1)[1].split("|", 1)[0]
+    elif s.startswith("h:"):
+        s = s[2:].split("|", 1)[0]
+    elif "|id:" in s or s.startswith("id:") or s.startswith("pid:"):
+        # No explicit h: segment -> leave empty for id-based matching
+        return ""
     if "[" in s:
         s = s.split("[", 1)[0]
     return s.strip().upper()
 
 
-def verify_takeoff_excel_against_source(xlsx_path: str, source_json_path: str) -> dict:
+def _extract_id_from_stable(val: str) -> str:
+    s = str(val or "").strip()
+    if "|id:" in s:
+        return s.split("|id:", 1)[1].split("|", 1)[0].strip()
+    if s.startswith("id:"):
+        return s[3:].split("|", 1)[0].strip()
+    if "|pid:" in s:
+        return s.split("|pid:", 1)[1].split("|", 1)[0].strip()
+    if s.startswith("pid:"):
+        return s[4:].split("|", 1)[0].strip()
+    return ""
+
+
+def verify_takeoff_excel_against_source(
+    xlsx_path: str,
+    source_json_path: str,
+    *,
+    allow_empty_approved: bool = False,
+) -> dict:
     """
-    P0.1 & §3.4 MCP Re-Import Governance & ID-Based Cross-Artifact Sync Audit:
+    P0.1, §3.4 & r4 MCP Re-Import Governance & ID-Based Cross-Artifact Sync Audit:
       - Matches Excel rows and CAD Table rows by stable ID / handle (NEVER blind positional index!)
-      - Detects tampered read-only cells, stale boundary_hash, missing rows, extra rows, reordered rows,
-        and mark/width/frame_depth mismatches across JSON == Excel == CAD Table!
+      - Supports multi-opening sheets even when two openings share a block/tag handle via `id:OP-xx|h:...`
+      - Audits 2.5D layered elements (`CauKien_25D`) count & exact projection areas (Item 3)
+      - Zero-Object Guard (Item 2): NEVER reports PASS when 0 objects were verified (unless `allow_empty_approved=True`)
+      - Strictly separated Data Sync Accuracy vs Recognition Accuracy (Item 6)
     """
     with open(source_json_path, "r", encoding="utf-8-sig") as f:
         payload = json.load(f)
@@ -1503,6 +1540,7 @@ def verify_takeoff_excel_against_source(xlsx_path: str, source_json_path: str) -
     door_sync_issues = []
 
     max_cua_r = max((r for (r, _c) in cua_cells.keys()), default=2)
+    xl_cua_by_key = {}
     xl_cua_by_handle = {}
     xl_cua_order = []
     for r in range(3, max_cua_r + 1):
@@ -1513,9 +1551,13 @@ def verify_takeoff_excel_against_source(xlsx_path: str, source_json_path: str) -
         col_c = cua_cells.get((r, "C"), "")
         if not col_s and not col_c:
             continue
-        h_key = _extract_handle_from_stable(col_s) or f"ROW_{r}"
-        xl_cua_by_handle[h_key] = r
-        xl_cua_order.append(h_key)
+        id_k = _extract_id_from_stable(col_s)
+        h_key = _extract_handle_from_stable(col_s)
+        row_key = id_k or h_key or f"ROW_{r}"
+        xl_cua_by_key[row_key] = r
+        if h_key and h_key not in xl_cua_by_handle:
+            xl_cua_by_handle[h_key] = r
+        xl_cua_order.append(row_key)
 
     cad_by_pid = {}
     cad_by_handle = {}
@@ -1528,62 +1570,123 @@ def verify_takeoff_excel_against_source(xlsx_path: str, source_json_path: str) -
                 cad_by_pid[str(crow[pid_col]).strip()] = crow
             if hdl_col is not None and hdl_col < len(crow) and crow[hdl_col]:
                 hk = _extract_handle_from_stable(crow[hdl_col])
-                if hk:
+                if hk and hk not in cad_by_handle:
                     cad_by_handle[hk] = crow
             elif pid_col is None and hdl_col is None and len(crow) >= 10:
                 hk = _extract_handle_from_stable(crow[9])
-                if hk:
+                if hk and hk not in cad_by_handle:
                     cad_by_handle[hk] = crow
 
-    expected_handles = []
+    expected_keys = []
+    used_xl_rows = set()
     for idx_op, op in enumerate(openings):
         prov = op.get("provenance") or {}
-        h_key = str(prov.get("handle") or op.get("source_handle") or f"OP_{idx_op}").strip().upper()
-        expected_handles.append(h_key)
+        op_id = str(op.get("opening_id") or "").strip()
         pid = str(op.get("persistent_id") or "").strip()
+        h_key = str(prov.get("handle") or op.get("source_handle") or "").strip().upper()
+        # Match by opening_id / persistent_id first, fallback to unique handle (handles shared handles cleanly!)
+        r = None
+        matched_key = None
+        for cand_k in (op_id, pid, h_key):
+            if cand_k and cand_k in xl_cua_by_key and xl_cua_by_key[cand_k] not in used_xl_rows:
+                r = xl_cua_by_key[cand_k]
+                matched_key = cand_k
+                break
+        if r is None and h_key and h_key in xl_cua_by_handle and xl_cua_by_handle[h_key] not in used_xl_rows:
+            r = xl_cua_by_handle[h_key]
+            matched_key = h_key
+        expected_keys.append(matched_key or op_id or h_key or f"OP_{idx_op}")
+
         exp_mark, _ = format_door_mark_display(op)
         dm = op.get("door_metrics") or {}
         exp_open_w = round(float(dm.get("opening_width_mm") if dm.get("opening_width_mm") is not None else op.get("width_mm", 0.0)), 1)
         exp_frame_d = round(float(dm["frame_depth_mm"]), 1) if dm.get("frame_depth_mm") is not None else None
 
-        r = xl_cua_by_handle.get(h_key)
         if r is None:
-            door_sync_issues.append(f"MISSING_OPENING_IN_EXCEL: handle='{h_key}' ({op.get('opening_id')}) missing from Cua sheet")
+            door_sync_issues.append(f"MISSING_OPENING_IN_EXCEL: id='{op_id}' handle='{h_key}' missing from Cua sheet")
             continue
+        used_xl_rows.add(r)
 
         xl_mark = cua_cells.get((r, "C"), "")
         xl_g = cua_cells.get((r, "G"), "")
         xl_j = cua_cells.get((r, "J"), "")
         if xl_mark != exp_mark:
-            door_sync_issues.append(f"Cua!C{r} ({h_key}): Excel mark='{xl_mark}' != canonical JSON mark='{exp_mark}'")
+            door_sync_issues.append(f"Cua!C{r} ({op_id or h_key}): Excel mark='{xl_mark}' != canonical JSON mark='{exp_mark}'")
         if xl_g == "" or abs(float(xl_g) - exp_open_w) > 0.5:
-            door_sync_issues.append(f"Cua!G{r} ({h_key}): Excel='{xl_g}' != JSON opening_width={exp_open_w}")
+            door_sync_issues.append(f"Cua!G{r} ({op_id or h_key}): Excel='{xl_g}' != JSON opening_width={exp_open_w}")
         if exp_frame_d is None and xl_j != "":
-            door_sync_issues.append(f"Cua!J{r} ({h_key}): Excel frame_depth='{xl_j}' should be blank when JSON frame_depth_mm=None")
+            door_sync_issues.append(f"Cua!J{r} ({op_id or h_key}): Excel frame_depth='{xl_j}' should be blank when JSON frame_depth_mm=None")
         elif exp_frame_d is not None and (xl_j == "" or abs(float(xl_j) - exp_frame_d) > 0.5):
-            door_sync_issues.append(f"Cua!J{r} ({h_key}): Excel frame_depth='{xl_j}' != JSON {exp_frame_d}")
+            door_sync_issues.append(f"Cua!J{r} ({op_id or h_key}): Excel frame_depth='{xl_j}' != JSON {exp_frame_d}")
 
         if door_cad_tbl is not None:
             cad_row = cad_by_pid.get(pid) or cad_by_handle.get(h_key)
             if cad_row is None:
-                door_sync_issues.append(f"MISSING_OPENING_IN_CAD_TABLE: handle='{h_key}' ({op.get('opening_id')}) missing from CAD Table")
+                door_sync_issues.append(f"MISSING_OPENING_IN_CAD_TABLE: id='{op_id}' handle='{h_key}' missing from CAD Table")
             else:
                 if cad_row and cad_row[0] != xl_mark:
-                    door_sync_issues.append(f"Row {r} ({h_key}): CAD Table mark='{cad_row[0]}' != Excel mark='{xl_mark}'")
+                    door_sync_issues.append(f"Row {r} ({op_id or h_key}): CAD Table mark='{cad_row[0]}' != Excel mark='{xl_mark}'")
                 if len(cad_row) >= 3 and cad_row[2] != f"{exp_open_w:.0f}":
-                    door_sync_issues.append(f"Row {r} ({h_key}): CAD Table opening_w='{cad_row[2]}' != JSON {exp_open_w:.0f}")
+                    door_sync_issues.append(f"Row {r} ({op_id or h_key}): CAD Table opening_w='{cad_row[2]}' != JSON {exp_open_w:.0f}")
 
-    exp_set = set(expected_handles)
+    exp_set = set(expected_keys)
     for eh in xl_cua_order:
         if eh not in exp_set:
-            door_sync_issues.append(f"EXTRA_OPENING_IN_EXCEL: handle='{eh}' not present in source JSON")
-    if set(xl_cua_order) == exp_set and xl_cua_order != expected_handles:
-        door_sync_issues.append(f"REORDERED_OPENINGS_IN_EXCEL: excel_order={xl_cua_order} != json_order={expected_handles}")
+            door_sync_issues.append(f"EXTRA_OPENING_IN_EXCEL: key='{eh}' not present in source JSON")
+    if set(xl_cua_order) == exp_set and xl_cua_order != expected_keys:
+        door_sync_issues.append(f"REORDERED_OPENINGS_IN_EXCEL: excel_order={xl_cua_order} != json_order={expected_keys}")
     if door_cad_tbl is not None and len(door_cad_tbl.get("rows") or []) != len(openings):
         door_sync_issues.append(f"CAD_TABLE_ROW_COUNT_MISMATCH: cad_rows={len(door_cad_tbl.get('rows') or [])} != json_openings={len(openings)}")
 
-    all_sync_issues = space_sync_issues + door_sync_issues
+    # Audit CauKien_25D sheet (Item 3: exact 2D projection area & count parity!)
+    layered_els = report.get("layered_elements") or []
+    l25_cells = _read_xlsx_sheet_cells(xlsx_path, "CauKien_25D")
+    max_l25_r = max((r for (r, _c) in l25_cells.keys()), default=2)
+    xl_l25_by_id = {}
+    for r in range(3, max_l25_r + 1):
+        eid = str(l25_cells.get((r, "A"), "")).strip()
+        if eid:
+            xl_l25_by_id[eid] = r
+    layered_sync_issues = []
+    for el in layered_els:
+        eid = str(el.get("element_id") or "").strip()
+        r = xl_l25_by_id.get(eid)
+        if r is None:
+            layered_sync_issues.append(f"MISSING_LAYERED_25D_IN_EXCEL: '{eid}' missing from CauKien_25D sheet")
+            continue
+        proj_a = el.get("projection_area_m2")
+        if proj_a is None:
+            proj_a = el.get("area_m2")
+        fp = el.get("footprint_polygon") or []
+        xl_e = str(l25_cells.get((r, "E"), "")).strip()
+        if len(fp) >= 3 and (proj_a is None or float(proj_a) <= 0.0001):
+            layered_sync_issues.append(f"ZERO_PROJECTION_AREA_WITH_FOOTPRINT ({eid}): footprint has {len(fp)} pts but area={proj_a}")
+        if proj_a is not None:
+            if xl_e == "":
+                layered_sync_issues.append(f"CauKien_25D!E{r} ({eid}): Excel area blank != JSON {float(proj_a):.3f}")
+            else:
+                try:
+                    if abs(float(xl_e) - float(proj_a)) > 0.02:
+                        layered_sync_issues.append(f"CauKien_25D!E{r} ({eid}): Excel area={xl_e} != JSON {float(proj_a):.3f}")
+                except Exception:
+                    layered_sync_issues.append(f"CauKien_25D!E{r} ({eid}): non-numeric area '{xl_e}'")
+    for extra_eid in [k for k in xl_l25_by_id if k not in {str(e.get("element_id") or "").strip() for e in layered_els}]:
+        layered_sync_issues.append(f"EXTRA_LAYERED_25D_IN_EXCEL: '{extra_eid}'")
+
+    # Item 2 Zero-Object Guard: NEVER return PASS on 0 checked objects!
+    total_checked = len(spaces) + len(openings) + len(layered_els)
+    zero_object_issues = []
+    if total_checked == 0 and not allow_empty_approved:
+        zero_object_issues.append(
+            "ZERO_OBJECTS_CHECKED_INVALID_SYNC: source JSON contains 0 spaces, 0 openings, and 0 layered elements — vacuous PASS forbidden"
+        )
+    zero_object_guard_passed = len(zero_object_issues) == 0
+
+    all_sync_issues = zero_object_issues + space_sync_issues + door_sync_issues + layered_sync_issues
+    sync_ok = (len(all_sync_issues) == 0) and zero_object_guard_passed
+    gov_ok = (len(findings) == 0) and sync_ok
     return {
+        "metric_domain": "data_sync_and_governance_only",
         "xlsx_path": xlsx_path,
         "source_json_path": source_json_path,
         "tamper_or_stale_count": len(findings),
@@ -1594,8 +1697,22 @@ def verify_takeoff_excel_against_source(xlsx_path: str, source_json_path: str) -
         "space_sync_issues": space_sync_issues,
         "door_sync_checked": len(openings),
         "door_sync_issues": door_sync_issues,
-        "sync_pass": len(all_sync_issues) == 0,
-        "governance_pass": len(findings) == 0 and len(all_sync_issues) == 0,
+        "layered_25d_sync_checked": len(layered_els),
+        "layered_25d_sync_issues": layered_sync_issues,
+        "zero_object_guard_passed": zero_object_guard_passed,
+        "zero_object_issues": zero_object_issues,
+        "sync_pass": sync_ok,
+        "governance_pass": gov_ok,
+        "data_sync_accuracy": {
+            "metric_scope": "data_sync_only_not_recognition_accuracy",
+            "sync_verdict": "PASS" if sync_ok else ("FAIL_ZERO_OBJECTS" if not zero_object_guard_passed else "FAIL"),
+            "sync_pass": sync_ok,
+            "zero_object_guard_passed": zero_object_guard_passed,
+            "spaces_checked": len(spaces),
+            "openings_checked": len(openings),
+            "layered_25d_checked": len(layered_els),
+            "total_sync_issues": len(all_sync_issues),
+        },
     }
 
 
@@ -1609,22 +1726,40 @@ def main():
     ap.add_argument("--binary-info", default="", help="Binary hash/version metadata for Nguon_QuyTac")
     ap.add_argument("--verify-excel", default="", help="Run P0.1 MCP re-import governance audit on an edited .xlsx")
     ap.add_argument("--source-json", default="", help="Original recognition JSON for --verify-excel comparison")
-    ap.add_argument("--prediction-json", default="", help="Optional upstream prediction JSON for P0.4 5-stage area parity audit")
+    ap.add_argument("--prediction-json", default="", help="Optional upstream prediction JSON for 5-stage sync integrity audit")
+    ap.add_argument("--overlay-json", default="", help="Optional overlay_data.json for 5-stage sync integrity audit")
+    ap.add_argument("--allow-empty-approved", action="store_true", help="Explicitly allow 0-object check only for empty approved_model verification")
     args = ap.parse_args()
 
     if args.verify_excel:
         if not args.source_json:
             ap.error("--verify-excel requires --source-json")
-        res = verify_takeoff_excel_against_source(args.verify_excel, args.source_json)
+        res = verify_takeoff_excel_against_source(
+            args.verify_excel,
+            args.source_json,
+            allow_empty_approved=args.allow_empty_approved,
+        )
         if args.prediction_json:
             import sync_resolved_model as _sync_mod
             pred_j = json.load(open(args.prediction_json, "r", encoding="utf-8-sig"))
             src_j = json.load(open(args.source_json, "r", encoding="utf-8-sig"))
-            parity = _sync_mod.verify_pipeline_area_parity(pred_j, src_j, excel_path=args.verify_excel)
-            res["area_parity_audit"] = parity
-            if not parity["parity_pass"]:
+            ov_j = json.load(open(args.overlay_json, "r", encoding="utf-8-sig")) if args.overlay_json else None
+            integrity = _sync_mod.verify_pipeline_sync_integrity(
+                pred_j,
+                src_j,
+                excel_path=args.verify_excel,
+                overlay_data=ov_j,
+                allow_empty_approved=args.allow_empty_approved,
+            )
+            res["pipeline_sync_integrity"] = integrity
+            res["area_parity_audit"] = integrity["spaces_parity"]["area_parity_audit"]
+            res["data_sync_accuracy"] = integrity
+            if not integrity["sync_pass"]:
                 res["sync_pass"] = False
                 res["governance_pass"] = False
+                res["zero_object_guard_passed"] = bool(
+                    res.get("zero_object_guard_passed", True) and integrity.get("zero_object_guard_passed", True)
+                )
         print(json.dumps(res, ensure_ascii=False, indent=2))
         if not res["sync_pass"] or not res["governance_pass"]:
             sys.exit(1)

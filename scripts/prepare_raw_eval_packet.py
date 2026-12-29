@@ -109,12 +109,25 @@ def _entity_type_norm(ent: Dict[str, Any]) -> str:
     return et
 
 
+def _decode_vni_d_bar(s: str) -> str:
+    """Decode legacy Vietnamese VNI font 'Ñ'/'ñ' -> Unicode 'Đ'/'đ' in door marks & VN words."""
+    if not s or ("Ñ" not in s and "ñ" not in s):
+        return s
+    # Standalone or token-initial door/window marks like Ñ1, Ñ2, Ñ3, Ñ8, ÑW
+    out = re.sub(r"(?<![A-Za-z0-9])Ñ(?=\d|[Ww]\b|[Ii]\b|[AaEeOoUuYy])", "Đ", s)
+    out = re.sub(r"(?<![A-Za-z0-9])ñ(?=\d|[Ww]\b|[Ii]\b|[AaEeOoUuYy])", "đ", out)
+    # Also common Vietnamese VNI stems (CỬA ÑI, CỐ ÑỊNH, ÑỘ, ÑIỂM)
+    out = out.replace("ÑI", "ĐI").replace("ñi", "đi").replace("ÑỊNH", "ĐỊNH").replace("ñịnh", "định")
+    return out
+
+
 def _normalize_cad_text_for_match(raw: str) -> str:
     s = str(raw or "").strip()
     # Strip AutoCAD MText formatting codes like {\fArial|...;TEXT} or \P
     s = re.sub(r"\\P", " ", s)
     s = re.sub(r"\\[A-Za-z][^;]*;", "", s)
     s = s.replace("{", "").replace("}", "")
+    s = _decode_vni_d_bar(s)
     return re.sub(r"\s+", " ", s).strip()
 
 
@@ -136,11 +149,14 @@ def _is_concrete_data_value(txt: str) -> bool:
     u = _normalize_cad_text_for_match(txt).upper()
     if not u:
         return False
-    # Door/window/louver mark token (e.g. WD-07, DR-03, LV-01, CĐ1, DWC)
-    if re.fullmatch(r"(?:WD|DW|DR|CD|CS|CL|VK|LV|DWC|D|L)\s*-?\s*\d{0,3}[A-Z]?", u):
+    # Door/window/louver mark token (e.g. WD-07, DR-03, LV-01, CĐ1, DWC, Đ2, Đ8, S5, VK4)
+    if re.fullmatch(r"(?:WD|DW|DR|CD|CS|CL|VK|LV|DWC|Đ|D|S|L)\s*-?\s*\d{0,3}[A-Z]?", u):
         return True
-    # Dimensions like 1100x1700 mm
-    if re.fullmatch(r"\d{3,4}(?:\.\d+)?\s*[xX×]\s*\d{3,4}(?:\.\d+)?(?:\s*MM)?", u):
+    # Inline Key : Value specification note on detail drawings (e.g. "SỐ LƯỢNG : 01 BỘ", "VỊ TRÍ : 01 BỘ LẦU (...)")
+    if re.search(r":\s*\S+", u):
+        return True
+    # Explicit WxH dimension pair (e.g. "1100x1700 mm" or "CỬA ĐI 4 CÁNH MỞ ( 4200 X 2950 )")
+    if re.search(r"\d{3,4}(?:\.\d+)?\s*[xX×]\s*\d{3,4}(?:\.\d+)?", u):
         return True
     # Pure numeric value / elevation
     if re.fullmatch(r"[+-]?\d+(?:\.\d+)?(?:\s*MM|\s*M)?", u):
@@ -151,6 +167,9 @@ def _is_concrete_data_value(txt: str) -> bool:
 def _is_header_like_text(txt: str) -> bool:
     u = _normalize_cad_text_for_match(txt).upper()
     if not u or _is_concrete_data_value(u):
+        return False
+    # Real table column headers are short bare field labels, never long detail paragraphs or KEY:VALUE notes
+    if len(u) > 40:
         return False
     return any(tok in u for tok in HEADER_HINT_TOKENS)
 
@@ -254,8 +273,15 @@ def parse_cad_schedule_tables(
             row.sort(key=lambda it: it["x"])
 
         # Detect whether this panel is a key-value vertical schedule card (left col = labels, right col = values)
-        # OR a multi-column horizontal table (top row = headers)
-        left_col_headers = sum(1 for row in rows if row and _is_header_like_text(row[0]["text"]))
+        # OR a multi-column horizontal table (top row = headers).
+        # Require at least 2 multi-cell rows (`len(row) >= 2`) with a short left header + concrete right value
+        # so single-column detail callout blocks (e.g. DOORS_DETAILS) are NEVER misclassified as KV headers!
+        left_col_headers = sum(
+            1 for row in rows
+            if len(row) >= 2
+            and _is_header_like_text(row[0]["text"])
+            and any(_is_concrete_data_value(x["text"]) for x in row[1:])
+        )
         top_row_headers = sum(1 for it in rows[0] if _is_header_like_text(it["text"])) if rows else 0
         is_kv_card = (len(rows) >= 3 and left_col_headers >= 2 and left_col_headers >= top_row_headers)
 
@@ -299,12 +325,13 @@ def parse_cad_schedule_tables(
             if is_kv_card:
                 # Re-merge split glyph runs along the row (e.g., "S" + "Ố" + ... + "NG/ QUANTITY")
                 # to identify the field label on the left vs the concrete value on the right!
-                label_parts = [x["text"] for x in row if not _is_concrete_data_value(x["text"])]
+                label_parts = [x["text"] for x in row if _is_header_like_text(x["text"])]
                 val_items = [x for x in row if _is_concrete_data_value(x["text"])]
                 row_label = " ".join(label_parts).strip() if label_parts else None
                 for c_i, it in enumerate(row):
                     is_val = _is_concrete_data_value(it["text"])
-                    is_hdr_cell = (not is_val) and (row_label is not None)
+                    # Only mark as header cell when this is a multi-cell KV row AND this cell itself is header-like!
+                    is_hdr_cell = (len(row) >= 2) and (not is_val) and _is_header_like_text(it["text"])
                     col_hdr = row_label if (is_val and row_label) else ("FIELD_LABEL" if is_hdr_cell else f"COL_{c_i}")
                     same_row_peers = [x["text"] for j, x in enumerate(row) if j != c_i]
                     meta = {

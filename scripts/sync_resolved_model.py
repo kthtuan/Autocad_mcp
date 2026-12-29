@@ -41,11 +41,75 @@ def _round_bin(val: float, step: float = 50.0) -> int:
     return int(round(float(val) / step) * step)
 
 
+def _pt_xy_dict(p: Any) -> Optional[Dict[str, float]]:
+    if isinstance(p, dict) and "x" in p and "y" in p:
+        return {"x": float(p["x"]), "y": float(p["y"]), "z": float(p.get("z", 0.0))}
+    if isinstance(p, (list, tuple)) and len(p) >= 2:
+        return {"x": float(p[0]), "y": float(p[1]), "z": float(p[2]) if len(p) >= 3 else 0.0}
+    return None
+
+
+def _extract_opening_center_dict(op: Dict[str, Any]) -> Optional[Dict[str, float]]:
+    for k in ("center", "centroid", "position", "location"):
+        v = op.get(k)
+        if v is not None:
+            pt = _pt_xy_dict(v)
+            if pt is not None:
+                return pt
+    bb = op.get("bounds") or op.get("bbox")
+    if isinstance(bb, dict):
+        mn = bb.get("min")
+        mx = bb.get("max")
+        if isinstance(mn, dict) and isinstance(mx, dict) and "x" in mn and "x" in mx:
+            return {
+                "x": 0.5 * (float(mn["x"]) + float(mx["x"])),
+                "y": 0.5 * (float(mn["y"]) + float(mx["y"])),
+                "z": 0.0,
+            }
+        if all(k in bb for k in ("min_x", "min_y", "max_x", "max_y")):
+            return {
+                "x": 0.5 * (float(bb["min_x"]) + float(bb["max_x"])),
+                "y": 0.5 * (float(bb["min_y"]) + float(bb["max_y"])),
+                "z": 0.0,
+            }
+    return None
+
+
+def _extract_opening_handle(op: Dict[str, Any]) -> str:
+    prov = op.get("provenance") or {}
+    for cand in (op.get("source_handle"), op.get("handle"), prov.get("handle")):
+        if cand and str(cand).strip():
+            return str(cand).strip().upper()
+    ev = op.get("evidence") or op.get("source_evidence") or []
+    if isinstance(ev, list):
+        # Prefer plan sheet handle over schedule/detail handle when multiple exist
+        plan_h = None
+        first_h = None
+        for item in ev:
+            if isinstance(item, dict):
+                h = str(item.get("handle") or item.get("source_handle") or "").strip().upper()
+                sh = str(item.get("sheet_id") or item.get("sheet") or "").strip().upper()
+                if not h:
+                    continue
+                if first_h is None:
+                    first_h = h
+                if plan_h is None and not any(tok in sh for tok in ("SCHED", "DETAIL", "TABLE", "6101", "4001")):
+                    plan_h = h
+        if plan_h:
+            return plan_h
+        if first_h:
+            return first_h
+    shs = op.get("source_handles") or []
+    if isinstance(shs, list) and shs:
+        return str(shs[0]).strip().upper()
+    return ""
+
+
 def _space_centroid(sp: Dict[str, Any]) -> Tuple[float, float]:
-    poly = sp.get("boundary_polygon") or []
+    poly = _normalize_ring_pts(sp.get("boundary_polygon") or [])
     if poly:
-        xs = [float(p.get("x", 0.0)) for p in poly]
-        ys = [float(p.get("y", 0.0)) for p in poly]
+        xs = [float(p["x"]) for p in poly]
+        ys = [float(p["y"]) for p in poly]
         return (sum(xs) / len(xs), sum(ys) / len(ys))
     bb = sp.get("bounds") or {}
     mn = bb.get("min") or {}
@@ -60,13 +124,15 @@ def compute_persistent_id(drawing_id: str, category: str, item: Dict[str, Any]) 
     """
     Scan-order-independent persistent ID (P0.6.2).
     Never depends on sequential SP-xx / OP-xx / EL25D-xx display indices!
+    Supports both dict (`{"x", "y"}`) and list (`[x, y]`) polygon/centroid points, and
+    includes Z-level for stacked 2.5D elements at identical XY footprints.
     """
     existing = item.get("persistent_id")
     if existing and isinstance(existing, str) and not existing.startswith(("SP-", "OP-", "FIX-", "WALL-", "COL-", "EL25D-")):
         return existing
 
     prov = item.get("provenance") or {}
-    handle = (prov.get("handle") or item.get("handle") or "").upper()
+    handle = (prov.get("handle") or item.get("source_handle") or item.get("handle") or "").upper()
     path = [str(p).upper() for p in (prov.get("block_instance_path") or [])]
 
     if category == "space":
@@ -76,30 +142,105 @@ def compute_persistent_id(drawing_id: str, category: str, item: Dict[str, Any]) 
     elif category == "layered_25d":
         etype = item.get("element_type") or "unknown"
         evs = sorted(
-            (str(e.get("handle") or "").upper(), str(e.get("layer") or "").upper())
-            for e in (item.get("source_evidence") or [])
+            (
+                str(e.get("handle") or "").upper(),
+                str(e.get("sheet_id") or e.get("layer") or "").upper(),
+            )
+            for e in (item.get("source_evidence") or item.get("evidence") or [])
+            if isinstance(e, dict)
         )
-        fp = item.get("footprint_polygon") or []
-        cx = sum(float(p.get("x", 0.0)) for p in fp) / len(fp) if fp else 0.0
-        cy = sum(float(p.get("y", 0.0)) for p in fp) / len(fp) if fp else 0.0
+        fp = _normalize_ring_pts(item.get("footprint_polygon") or [])
+        cx = sum(p["x"] for p in fp) / len(fp) if fp else 0.0
+        cy = sum(p["y"] for p in fp) / len(fp) if fp else 0.0
+        zmin_k = _round_bin(item["z_min_mm"], 50.0) if item.get("z_min_mm") is not None else "null"
+        zmax_k = _round_bin(item["z_max_mm"], 50.0) if item.get("z_max_mm") is not None else "null"
         ev_sig = ",".join(f"{h}:{l}" for h, l in evs[:8])
-        key = f"{drawing_id}|25d|{etype}|{ev_sig}|{_round_bin(cx, 50.0)},{_round_bin(cy, 50.0)}"
+        lbl_sig = str(item.get("label") or item.get("source_subject_id") or "")[:40]
+        key = f"{drawing_id}|25d|{etype}|{zmin_k}:{zmax_k}|{ev_sig}|{lbl_sig}|{_round_bin(cx, 50.0)},{_round_bin(cy, 50.0)}"
     else:
-        ctr = item.get("center") or {}
-        if not ctr and item.get("bounds"):
-            mn = item["bounds"].get("min") or {}
-            mx = item["bounds"].get("max") or {}
-            ctr = {
-                "x": 0.5 * (float(mn.get("x", 0.0)) + float(mx.get("x", 0.0))),
-                "y": 0.5 * (float(mn.get("y", 0.0)) + float(mx.get("y", 0.0))),
-            }
+        ctr = _extract_opening_center_dict(item) or {"x": 0.0, "y": 0.0}
         cx = _round_bin(float(ctr.get("x", 0.0)), 25.0)
         cy = _round_bin(float(ctr.get("y", 0.0)), 25.0)
         path_sig = "/".join(path)
-        key = f"{drawing_id}|{category}|{handle}|{path_sig}|{cx},{cy}"
+        w_sig = int(round(float((item.get("door_metrics") or {}).get("opening_width_mm") or item.get("rough_opening_width_mm") or item.get("width_mm") or 0.0)))
+        key = f"{drawing_id}|{category}|{handle}|{path_sig}|{cx},{cy}|{w_sig}"
 
     digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
     return f"pid:{category}:{digest}"
+
+
+def _enrich_layered_element_2d_projection(el: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Compute exact analytical 2D projection area for a 2.5D layered element from its
+    `footprint_polygon` (minus any `footprint_holes` / `boundary_holes` / `excluded_notches`).
+    Supports both `[[x, y]]` and `[{"x", "y"}]` coordinates.
+    NEVER fabricates `0.000 m²` when footprint geometry is absent (`None` instead!).
+    """
+    raw_fp = el.get("footprint_polygon") or []
+    norm_fp = _normalize_ring_pts(raw_fp)
+    raw_holes = (
+        list(el.get("footprint_holes") or [])
+        + list(el.get("boundary_holes") or [])
+        + list(el.get("excluded_notches") or [])
+    )
+    norm_holes = [_normalize_ring_pts(h) for h in raw_holes]
+    norm_holes = [h for h in norm_holes if len(h) >= 3]
+
+    supplied_area = el.get("projection_area_m2")
+    if supplied_area is None:
+        supplied_area = el.get("area_m2")
+    if supplied_area is not None:
+        try:
+            supplied_area = float(supplied_area)
+        except Exception:
+            supplied_area = None
+
+    if len(norm_fp) >= 3:
+        am = exact_polygon_minus_exclusions_m2(norm_fp, norm_holes)
+        net_a = round(am["net_plan_area_m2"], 3)
+        gross_a = round(am["gross_envelope_area_m2"], 3)
+        excl_a = round(am["excluded_holes_area_m2"], 3)
+        el["footprint_polygon"] = norm_fp
+        if norm_holes:
+            el["footprint_holes"] = norm_holes
+        el["gross_projection_area_m2"] = gross_a
+        el["excluded_holes_area_m2"] = excl_a
+        el["projection_area_m2"] = net_a
+        el["area_m2"] = net_a
+        el["projection_area_source"] = "computed_from_footprint_polygon"
+        if supplied_area is not None and abs(supplied_area - net_a) > 0.02:
+            el["supplied_area_m2"] = round(supplied_area, 3)
+    else:
+        bb = el.get("footprint_bounds") or el.get("bounds") or el.get("bbox")
+        bb_pts: List[Dict[str, float]] = []
+        if isinstance(bb, dict):
+            if all(k in bb for k in ("min_x", "min_y", "max_x", "max_y")):
+                bb_pts = _normalize_ring_pts([
+                    [bb["min_x"], bb["min_y"]], [bb["max_x"], bb["min_y"]],
+                    [bb["max_x"], bb["max_y"]], [bb["min_x"], bb["max_y"]],
+                ])
+            elif "min" in bb and "max" in bb and isinstance(bb["min"], dict) and isinstance(bb["max"], dict):
+                bb_pts = _normalize_ring_pts([
+                    [bb["min"]["x"], bb["min"]["y"]], [bb["max"]["x"], bb["min"]["y"]],
+                    [bb["max"]["x"], bb["max"]["y"]], [bb["min"]["x"], bb["max"]["y"]],
+                ])
+        if len(bb_pts) >= 3:
+            am = exact_polygon_minus_exclusions_m2(bb_pts, norm_holes)
+            net_a = round(am["net_plan_area_m2"], 3)
+            el["gross_projection_area_m2"] = round(am["gross_envelope_area_m2"], 3)
+            el["excluded_holes_area_m2"] = round(am["excluded_holes_area_m2"], 3)
+            el["projection_area_m2"] = net_a
+            el["area_m2"] = net_a
+            el["projection_area_source"] = "bbox_fallback_estimate"
+        elif supplied_area is not None:
+            el["projection_area_m2"] = round(supplied_area, 3)
+            el["area_m2"] = round(supplied_area, 3)
+            el["projection_area_source"] = "declared_without_polygon"
+        else:
+            el["projection_area_m2"] = None
+            el["area_m2"] = None
+            el["projection_area_source"] = "missing_footprint"
+    return el
 
 
 def _extract_report(payload: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
@@ -121,6 +262,8 @@ def _attach_persistent_ids(report: Dict[str, Any]) -> List[Dict[str, Any]]:
     ]
     for cat, list_key, id_key in buckets:
         for item in (report.get(list_key) or []):
+            if cat == "layered_25d":
+                _enrich_layered_element_2d_projection(item)
             pid = compute_persistent_id(drawing_id, cat, item)
             item["persistent_id"] = pid
             display_id = item.get(id_key) or ""
@@ -130,7 +273,7 @@ def _attach_persistent_ids(report: Dict[str, Any]) -> List[Dict[str, Any]]:
                 "category": cat,
                 "persistent_id": pid,
                 "display_id": display_id,
-                "handle": (item.get("provenance") or {}).get("handle") or "",
+                "handle": (item.get("provenance") or {}).get("handle") or item.get("source_handle") or "",
                 "boundary_hash": item.get("boundary_hash"),
             })
     return mapping
@@ -382,20 +525,24 @@ def _rebuild_autocad_tables(report: Dict[str, Any]) -> List[Dict[str, Any]]:
 
     l25_rows = []
     for el in layered:
+        _enrich_layered_element_2d_projection(el)
         zmin = el.get("z_min_mm")
         zmax = el.get("z_max_mm")
+        proj_a = el.get("projection_area_m2")
+        if proj_a is None:
+            proj_a = el.get("area_m2")
         l25_rows.append([
             el.get("element_id", ""),
             el.get("element_type", ""),
             el.get("label", ""),
-            f"{float(el.get('area_m2', 0.0)):.3f}",
+            "N/A" if proj_a is None else f"{float(proj_a):.3f}",
             "unknown" if zmin is None else f"{float(zmin):.0f}",
             "unknown" if zmax is None else f"{float(zmax):.0f}",
             el.get("verification_status", "unknown"),
         ])
     l25_tbl = {
         "title": f"BẢNG CẤU KIỆN 2.5D [{layer}] - {floor} ({opt})",
-        "headers": ["Mã 2.5D", "Loại", "Mô tả", "DT (m²)", "z_min (mm)", "z_max (mm)", "Xác minh"],
+        "headers": ["Mã 2.5D", "Loại", "Mô tả", "DT hình chiếu (m²)", "z_min (mm)", "z_max (mm)", "Xác minh"],
         "rows": l25_rows,
     }
     return [room_tbl, door_tbl, l25_tbl]
@@ -695,7 +842,9 @@ def _rebuild_sketchup_intermediate(report: Dict[str, Any]) -> Dict[str, Any]:
             "label": el.get("label"),
             "projection_type": el.get("projection_type"),
             "footprint_polygon_mm": el.get("footprint_polygon") or [],
-            "area_m2": el.get("area_m2"),
+            "projection_area_m2": el.get("projection_area_m2", el.get("area_m2")),
+            "area_m2": el.get("projection_area_m2", el.get("area_m2")),
+            "projection_area_source": el.get("projection_area_source"),
             "z_min_mm": zmin,
             "z_max_mm": zmax,
             "verification_status": el.get("verification_status"),
@@ -1097,7 +1246,9 @@ def apply_resolutions(
                     "element_type": el.get("element_type"),
                     "label": el.get("label"),
                     "projection_type": el.get("projection_type"),
-                    "area_m2": el.get("area_m2"),
+                    "projection_area_m2": el.get("projection_area_m2", el.get("area_m2")),
+                    "area_m2": el.get("projection_area_m2", el.get("area_m2")),
+                    "projection_area_source": el.get("projection_area_source"),
                     "z_min_mm": el.get("z_min_mm"),
                     "z_max_mm": el.get("z_max_mm"),
                     "verification_status": el.get("verification_status"),
@@ -1350,55 +1501,135 @@ def apply_prediction_to_raw(
             })
         wrep["spaces"] = reconciled_spaces
 
-    # 3. Reconcile openings purely from prediction_payload["openings"] (preserving relative sill vs WCS datum!)
-    pred_openings = prediction_payload.get("openings") or []
+    # 3. Reconcile openings purely from prediction_payload["openings"] (LOSS-FREE!):
+    #    - Tier 1: match raw opening by exact source_handle
+    #    - Tier 2: match raw opening by nearest 2D centroid (<= 600 mm, crucial for WBLOCK-reminted handles!)
+    #    - NEVER silently drop prediction openings absent from raw MCP! Ingest EVERY remaining prediction
+    #      opening into resolved_model so Prediction -> JSON -> CAD Table -> Excel -> Overlay preserves 100%!
+    pred_openings = prediction_payload.get("openings") or prediction_payload.get("openings_and_doors") or []
     if pred_openings:
-        pred_by_h = {
-            str(o.get("source_handle") or o.get("handle") or "").strip().upper(): o
-            for o in pred_openings
-            if str(o.get("source_handle") or o.get("handle") or "").strip()
-        }
         sp_by_id = {s["space_id"]: s for s in (wrep.get("spaces") or [])}
-        kept_ops = []
-        matched_handles = set()
-        for op in (wrep.get("openings") or []):
-            h = str((op.get("provenance") or {}).get("handle") or "").strip().upper()
-            pid = op.get("persistent_id") or op.get("opening_id")
-            if h not in pred_by_h:
-                op_ex = copy.deepcopy(op)
-                op_ex["exclusion_reason"] = "excluded_not_present_in_verified_prediction"
-                excluded_elements.append({"category": "opening", "item": op_ex})
-                change_log.append({
-                    "change_id": f"CHG-{len(change_log) + 1:04d}",
-                    "timestamp": now_iso,
-                    "layer_from": "raw_model",
-                    "layer_to": "resolved_model",
-                    "actor": pred_actor,
-                    "action": "exclude",
-                    "category": "opening",
-                    "target_persistent_id": pid,
-                    "target_display_id": op.get("opening_id"),
-                    "field": "active_in_model",
-                    "old_value": True,
-                    "new_value": False,
-                    "reason": f"Opening candidate {h} excluded by prediction verification",
-                    "source_evidence": [h],
-                    "reversible": True,
-                })
+        raw_ops = list(wrep.get("openings") or [])
+        drawing_id = str(wrep.get("drawing_id") or wrep.get("source_drawing_name") or "dwg")
+
+        raw_h_list = [_extract_opening_handle(op) for op in raw_ops]
+        raw_c_list = [_extract_opening_center_dict(op) for op in raw_ops]
+        pred_h_list = [_extract_opening_handle(po) for po in pred_openings]
+        pred_c_list = [_extract_opening_center_dict(po) for po in pred_openings]
+
+        raw_to_pred: Dict[int, int] = {}
+        pred_to_raw: Dict[int, int] = {}
+
+        # Pass 1: Exact handle match
+        for pi, ph in enumerate(pred_h_list):
+            if not ph:
                 continue
-            matched_handles.add(h)
-            po = pred_by_h[h]
+            for ri, rh in enumerate(raw_h_list):
+                if ri in raw_to_pred:
+                    continue
+                if rh and rh == ph:
+                    raw_to_pred[ri] = pi
+                    pred_to_raw[pi] = ri
+                    break
+
+        # Pass 2: Nearest 2D centroid fallback (<= 600 mm)
+        cand_pairs: List[Tuple[float, int, int]] = []
+        for pi, pc in enumerate(pred_c_list):
+            if pi in pred_to_raw or pc is None:
+                continue
+            for ri, rc in enumerate(raw_c_list):
+                if ri in raw_to_pred or rc is None:
+                    continue
+                dist = ((pc["x"] - rc["x"]) ** 2 + (pc["y"] - rc["y"]) ** 2) ** 0.5
+                if dist <= 600.0:
+                    cand_pairs.append((dist, pi, ri))
+        cand_pairs.sort(key=lambda x: x[0])
+        for _dist, pi, ri in cand_pairs:
+            if pi not in pred_to_raw and ri not in raw_to_pred:
+                pred_to_raw[pi] = ri
+                raw_to_pred[ri] = pi
+
+        # Move unmatched raw openings into excluded_elements with auditable change_log
+        for ri, op in enumerate(raw_ops):
+            if ri in raw_to_pred:
+                continue
+            h = raw_h_list[ri]
+            pid = op.get("persistent_id") or op.get("opening_id")
+            op_ex = copy.deepcopy(op)
+            op_ex["exclusion_reason"] = "excluded_not_present_in_verified_prediction"
+            excluded_elements.append({"category": "opening", "item": op_ex})
+            change_log.append({
+                "change_id": f"CHG-{len(change_log) + 1:04d}",
+                "timestamp": now_iso,
+                "layer_from": "raw_model",
+                "layer_to": "resolved_model",
+                "actor": pred_actor,
+                "action": "exclude",
+                "category": "opening",
+                "target_persistent_id": pid,
+                "target_display_id": op.get("opening_id"),
+                "field": "active_in_model",
+                "old_value": True,
+                "new_value": False,
+                "reason": f"Opening candidate {h or op.get('opening_id')} excluded by prediction verification",
+                "source_evidence": [h] if h else [],
+                "reversible": True,
+            })
+
+        def _populate_opening_from_pred(op: Dict[str, Any], po: Dict[str, Any], pred_idx: int, matched_raw: bool) -> Dict[str, Any]:
             old_mark = op.get("project_mark")
-            op["project_mark"] = po.get("project_mark")
-            op["mark_status"] = po.get("verification_status") or po.get("mark_status") or "unverified"
+            ph = pred_h_list[pred_idx]
+            pc = pred_c_list[pred_idx]
+            op_id = str(po.get("opening_id") or po.get("id") or op.get("opening_id") or f"OP-{pred_idx + 1:02d}")
+            op["opening_id"] = op_id
+            op["display_id"] = op_id
+            op["sync_origin"] = "raw_matched" if matched_raw else "prediction_reconciled"
+            op["project_mark"] = po.get("project_mark") or po.get("mark") or po.get("door_mark")
+            op["mark_status"] = po.get("mark_status") or po.get("verification_status") or "unverified"
             op["verification_status"] = po.get("verification_status") or op["mark_status"]
             op["architect_approved"] = bool(po.get("architect_approved", False))
-            otype = str(po.get("opening_type") or op.get("opening_role") or "opening").lower()
+            if po.get("opening_scope"):
+                op["opening_scope"] = po.get("opening_scope")
+
+            otype = str(po.get("opening_type") or po.get("opening_role") or op.get("opening_role") or "opening").lower()
             op["opening_role"] = otype
-            if otype == "door":
-                op["opening_kind"] = po.get("opening_kind") or "sliding_door"
-            elif otype == "window":
-                op["opening_kind"] = po.get("opening_kind") or "window"
+            if po.get("opening_kind"):
+                op["opening_kind"] = po.get("opening_kind")
+            elif not op.get("opening_kind"):
+                if otype == "door":
+                    op["opening_kind"] = "single_swing_door"
+                elif otype == "window":
+                    op["opening_kind"] = "window"
+                elif "glazing" in otype or "partition" in otype:
+                    op["opening_kind"] = "glazing_partition"
+                else:
+                    op["opening_kind"] = otype or "unclassified_opening"
+
+            if pc is not None:
+                op["center"] = {"x": round(pc["x"], 2), "y": round(pc["y"], 2), "z": round(pc.get("z", 0.0), 2)}
+            elif op.get("center") is not None:
+                norm_c = _pt_xy_dict(op["center"])
+                if norm_c:
+                    op["center"] = norm_c
+
+            po_w = (
+                po.get("rough_opening_width_mm")
+                if po.get("rough_opening_width_mm") is not None
+                else (
+                    po.get("opening_width_mm")
+                    if po.get("opening_width_mm") is not None
+                    else (
+                        (po.get("door_metrics") or {}).get("opening_width_mm")
+                        if isinstance(po.get("door_metrics"), dict)
+                        else po.get("width_mm")
+                    )
+                )
+            )
+            if po_w is not None:
+                op["width_mm"] = float(po_w)
+            elif op.get("width_mm") is None:
+                op["width_mm"] = 0.0
+
             op["height_mm"] = po.get("height_mm")
             # P0.2: Keep relative sill height STRICTLY in relative_sill_height_mm (NEVER raw sill_z_mm!)
             op["relative_sill_height_mm"] = po.get("relative_sill_height_mm", po.get("sill_height_mm"))
@@ -1418,15 +1649,43 @@ def apply_prediction_to_raw(
                 op["z_datum_status"] = po.get("z_datum_status")
 
             dm = op.setdefault("door_metrics", {})
-            if po.get("opening_width_mm") is not None:
-                dm["opening_width_mm"] = float(po["opening_width_mm"])
-            if po.get("frame_depth_mm") is not None:
-                dm["frame_depth_mm"] = float(po["frame_depth_mm"])
+            po_dm = po.get("door_metrics") if isinstance(po.get("door_metrics"), dict) else {}
+            if po_w is not None:
+                dm["opening_width_mm"] = float(po_w)
+            for dk in ("clear_width_mm", "leaf_width_mm", "frame_depth_mm", "host_wall_thickness_mm", "block_bbox_width_mm", "block_bbox_depth_mm"):
+                dv = po.get(dk) if po.get(dk) is not None else po_dm.get(dk)
+                if dv is not None:
+                    dm[dk] = float(dv)
 
-            adj = list(po.get("adjacent_space_ids") or [])
+            prov = op.setdefault("provenance", {})
+            if ph and not prov.get("handle"):
+                prov["handle"] = ph
+            elif ph and matched_raw and prov.get("handle") != ph:
+                prov["raw_wblock_handle"] = prov.get("handle")
+                prov["handle"] = ph
+            if po.get("layer") and not prov.get("layer"):
+                prov["layer"] = po.get("layer")
+            if po.get("block_name") and not prov.get("block_name"):
+                prov["block_name"] = po.get("block_name")
+            if prov.get("handle"):
+                op["source_handle"] = prov["handle"]
+
+            if po.get("measurement_kind"):
+                op["measurement_kind"] = po["measurement_kind"]
+            elif not op.get("measurement_kind"):
+                op["measurement_kind"] = "direct_measurement" if po_w is not None else "unknown"
+
+            if po.get("confidence") is not None:
+                op["confidence"] = float(po["confidence"])
+            elif op.get("confidence") is None:
+                op["confidence"] = 0.90 if op["verification_status"] == "dossier_verified" else 0.78
+
+            if po.get("evidence") is not None:
+                op["evidence"] = copy.deepcopy(po["evidence"])
+
+            adj = list(po.get("adjacent_space_ids") or op.get("adjacent_space_ids") or [])
             if po.get("host_space_id") and po["host_space_id"] not in adj:
                 adj.insert(0, po["host_space_id"])
-            # Detect split-level balcony door automatically when door connects to balcony space!
             if otype == "door" and len(adj) == 1:
                 ev_l = str(po.get("evidence") or "").lower()
                 for sid_cand, sp_cand in sp_by_id.items():
@@ -1435,33 +1694,82 @@ def apply_prediction_to_raw(
                     ):
                         adj.append(sid_cand)
             op["adjacent_space_ids"] = adj
-            op["host_space_id"] = po.get("host_space_id")
-            kept_ops.append(op)
+            op["host_space_id"] = po.get("host_space_id") or op.get("host_space_id")
+            if not op.get("persistent_id"):
+                op["persistent_id"] = compute_persistent_id(drawing_id, "opening", op)
+
+            ev_handles = [ph] if ph else []
+            for eitem in (po.get("evidence") or []):
+                if isinstance(eitem, dict) and eitem.get("handle"):
+                    eh = str(eitem["handle"]).strip().upper()
+                    if eh not in ev_handles:
+                        ev_handles.append(eh)
             change_log.append({
                 "change_id": f"CHG-{len(change_log) + 1:04d}",
                 "timestamp": now_iso,
                 "layer_from": "raw_model",
                 "layer_to": "resolved_model",
                 "actor": pred_actor,
-                "action": "update",
+                "action": "update" if matched_raw else "add_opening_from_prediction",
                 "category": "opening",
-                "target_persistent_id": pid,
-                "target_display_id": op.get("opening_id"),
-                "field": "project_mark",
-                "old_value": old_mark,
-                "new_value": po.get("project_mark"),
-                "reason": f"Reconciled opening {h} directly from prediction (status={op['mark_status']})",
-                "source_evidence": list(po.get("source_handles") or [h])[:6],
+                "target_persistent_id": op["persistent_id"],
+                "target_display_id": op_id,
+                "field": "project_mark" if matched_raw else "opening_record",
+                "old_value": old_mark if matched_raw else None,
+                "new_value": op.get("project_mark") if matched_raw else {
+                    "project_mark": op.get("project_mark"),
+                    "opening_width_mm": dm.get("opening_width_mm"),
+                    "height_mm": op.get("height_mm"),
+                    "source_handle": op.get("source_handle"),
+                },
+                "reason": (
+                    f"Reconciled opening {op_id} ({ph}) against raw MCP candidate (status={op['mark_status']})"
+                    if matched_raw else
+                    f"Ingested verified prediction opening {op_id} ({ph}) absent from raw MCP (loss-free sync)"
+                ),
+                "source_evidence": ev_handles[:6],
                 "reversible": True,
             })
+            return op
+
+        kept_ops: List[Dict[str, Any]] = []
+        for pi, po in enumerate(pred_openings):
+            if pi in pred_to_raw:
+                base_op = copy.deepcopy(raw_ops[pred_to_raw[pi]])
+                kept_ops.append(_populate_opening_from_pred(base_op, po, pi, matched_raw=True))
+            else:
+                kept_ops.append(_populate_opening_from_pred({}, po, pi, matched_raw=False))
         wrep["openings"] = kept_ops
 
     # 4. Build 2.5D layered elements STRICTLY from prediction spaces, elevations & spatial_relationships!
     #    ZERO hardcoded elevations, ZERO hardcoded areas, ZERO silent relation rewriting!
+    #    Always compute exact analytical 2D projection area from `footprint_polygon` (Item 3)!
     pred_rels = prediction_payload.get("spatial_relationships") or []
     pred_layered = prediction_payload.get("layered_elements") or []
     if pred_layered:
-        wrep["layered_elements"] = copy.deepcopy(pred_layered)
+        enriched_layered: List[Dict[str, Any]] = []
+        for el_raw in pred_layered:
+            el_c = copy.deepcopy(el_raw)
+            # Normalize evidence into source_evidence if only `evidence` was supplied
+            if not el_c.get("source_evidence") and el_c.get("evidence"):
+                el_c["source_evidence"] = copy.deepcopy(el_c["evidence"])
+            # Attach matching spatial_relationships targeting/from this element_id if not already nested
+            el_id = str(el_c.get("element_id") or "").strip()
+            if el_id and not el_c.get("spatial_relationships") and pred_rels:
+                el_c["spatial_relationships"] = [
+                    {
+                        "relation": str(r.get("relation") or "unknown"),
+                        "relation_raw": str(r.get("relation") or "unknown"),
+                        "target_element_id": str(r.get("target_id") or ""),
+                        "xy_overlap_area_m2": r.get("xy_overlap_area_m2"),
+                        "verification_status": str(r.get("verification_status") or el_c.get("verification_status") or "inferred"),
+                    }
+                    for r in pred_rels
+                    if str(r.get("subject_id") or "").strip() == el_id
+                ]
+            _enrich_layered_element_2d_projection(el_c)
+            enriched_layered.append(el_c)
+        wrep["layered_elements"] = enriched_layered
     elif pred_rels:
         sp_by_id = {s["space_id"]: s for s in (wrep.get("spaces") or [])}
         # Collect unique subject elements mentioned in prediction spatial_relationships plus stair core
@@ -1711,6 +2019,305 @@ def verify_pipeline_area_parity(
         "excel_checked": bool(excel_path and os.path.exists(excel_path)),
         "discrepancies": discrepancies,
         "per_space_parity": rows,
+    }
+
+
+def verify_pipeline_sync_integrity(
+    prediction_payload: Dict[str, Any],
+    resolved_payload: Dict[str, Any],
+    *,
+    excel_path: Optional[str] = None,
+    overlay_data: Optional[Dict[str, Any]] = None,
+    tol_m2: float = 0.02,
+    tol_width_mm: float = 2.0,
+    allow_empty_approved: bool = False,
+) -> Dict[str, Any]:
+    """
+    r4 Complete 5-Stage Data Synchronization Integrity Auditor (Items 1, 2, 3, 6):
+      Strictly measures DATA SYNCHRONIZATION ACCURACY across:
+        Prediction -> Resolved JSON -> CAD Table -> Excel (.xlsx) -> Overlay (+ SketchUp)
+      Strictly separated from Architectural Recognition Accuracy against Ground Truth!
+
+      Hard Gates:
+        1. Zero-Object Guard (Item 2): NEVER returns PASS if total checked objects == 0
+           (unless `allow_empty_approved=True`), or if ANY non-empty upstream family
+           (spaces, openings, 2.5D layered_elements) drops to 0 / loses items downstream!
+        2. Opening Parity (Item 1): verifies count, project_mark, and opening_width_mm
+           across Prediction -> Resolved JSON -> CAD Table -> Excel `Cua` -> Overlay -> SketchUp!
+        3. 2.5D Projection Area Parity (Item 3): verifies count & exact analytical 2D projection
+           area (`projection_area_m2` / `area_m2`) across all stages, and rejects `0.000 m²`
+           on any layered element with a valid `footprint_polygon`!
+    """
+    res_rep, _ = _extract_report(resolved_payload)
+    area_parity = verify_pipeline_area_parity(
+        prediction_payload, resolved_payload, excel_path=excel_path, tol_m2=tol_m2
+    )
+
+    pred_spaces = list(prediction_payload.get("spaces") or [])
+    res_spaces = list(res_rep.get("spaces") or [])
+    pred_openings = list(prediction_payload.get("openings") or prediction_payload.get("openings_and_doors") or [])
+    res_openings = list(res_rep.get("openings") or [])
+    pred_layered = list(prediction_payload.get("layered_elements") or [])
+    res_layered = list(res_rep.get("layered_elements") or [])
+
+    cad_tables = res_rep.get("autocad_tables") or []
+    room_cad_tbl = next((t for t in cad_tables if "PHÒNG" in (t.get("title") or "").upper()), cad_tables[0] if cad_tables else None)
+    door_cad_tbl = next((t for t in cad_tables if "CỬA" in (t.get("title") or "").upper()), None)
+    l25_cad_tbl = next((t for t in cad_tables if "2.5D" in (t.get("title") or "").upper()), None)
+
+    su = res_rep.get("sketchup_intermediate") or {}
+    su_objs = su.get("objects") or []
+    su_spaces = [o for o in su_objs if o.get("geometry_role") in ("floor_space_volume", "void_opening_cutout") and o.get("display_id") in {s.get("space_id") for s in res_spaces}]
+    su_openings = [o for o in su_objs if o.get("geometry_role") == "wall_opening"]
+    su_layered = [o for o in su_objs if o.get("display_id") in {e.get("element_id") for e in res_layered}]
+
+    ov_spaces = list((overlay_data or {}).get("spaces") or []) if overlay_data is not None else None
+    ov_openings = list((overlay_data or {}).get("openings") or []) if overlay_data is not None else None
+    ov_layered = list((overlay_data or {}).get("layered_elements") or []) if overlay_data is not None else None
+
+    xl_checked = bool(excel_path and os.path.exists(excel_path))
+    xl_phong_cnt = None
+    xl_cua_rows: Dict[str, Dict[str, str]] = {}
+    xl_cua_cnt = None
+    xl_l25_rows: Dict[str, Dict[str, str]] = {}
+    xl_l25_cnt = None
+
+    if xl_checked:
+        import export_takeoff_excel as exporter
+        p_cells = exporter._read_xlsx_sheet_cells(excel_path, "Phong")
+        p_max = max((r for (r, _c) in p_cells.keys()), default=2)
+        xl_phong_cnt = 0
+        for r in range(3, p_max + 1):
+            ca = str(p_cells.get((r, "A"), "")).strip()
+            if ca.startswith("TỔNG ") or ca.startswith("PHÂN TÁCH "):
+                break
+            if str(p_cells.get((r, "C"), "")).strip():
+                xl_phong_cnt += 1
+
+        c_cells = exporter._read_xlsx_sheet_cells(excel_path, "Cua")
+        c_max = max((r for (r, _c) in c_cells.keys()), default=2)
+        xl_cua_cnt = 0
+        for r in range(3, c_max + 1):
+            ca = str(c_cells.get((r, "A"), "")).strip()
+            if ca.startswith("TỔNG "):
+                break
+            cc = str(c_cells.get((r, "C"), "")).strip()
+            cs = str(c_cells.get((r, "S"), "")).strip()
+            if not cc and not cs:
+                continue
+            xl_cua_cnt += 1
+            xl_cua_rows[f"ROW_{xl_cua_cnt}"] = {
+                "row": str(r),
+                "mark": cc,
+                "width": str(c_cells.get((r, "G"), "")).strip(),
+                "stable": cs,
+            }
+
+        l_cells = exporter._read_xlsx_sheet_cells(excel_path, "CauKien_25D")
+        l_max = max((r for (r, _c) in l_cells.keys()), default=2)
+        xl_l25_cnt = 0
+        for r in range(3, l_max + 1):
+            eid = str(l_cells.get((r, "A"), "")).strip()
+            if not eid:
+                continue
+            xl_l25_cnt += 1
+            xl_l25_rows[eid] = {
+                "row": str(r),
+                "area": str(l_cells.get((r, "E"), "")).strip(),
+                "z_min": str(l_cells.get((r, "H"), "")).strip(),
+                "z_max": str(l_cells.get((r, "I"), "")).strip(),
+            }
+
+    # --- 1. Spaces stage counts & issues ---
+    space_issues: List[str] = []
+    if len(pred_spaces) > 0 and len(res_spaces) == 0:
+        space_issues.append(f"ZERO_OBJECT_SPACE_SYNC_FAILURE: pred={len(pred_spaces)} -> resolved=0")
+    elif len(pred_spaces) != len(res_spaces):
+        space_issues.append(f"SPACE_COUNT_DRIFT: pred={len(pred_spaces)} != resolved={len(res_spaces)}")
+    cad_sp_cnt = len((room_cad_tbl or {}).get("rows") or [])
+    if cad_sp_cnt != len(res_spaces):
+        space_issues.append(f"SPACE_CAD_TABLE_COUNT_MISMATCH: cad={cad_sp_cnt} != resolved={len(res_spaces)}")
+    if xl_checked and xl_phong_cnt != len(res_spaces):
+        space_issues.append(f"SPACE_EXCEL_COUNT_MISMATCH: excel={xl_phong_cnt} != resolved={len(res_spaces)}")
+    if ov_spaces is not None and len(ov_spaces) != len(res_spaces):
+        space_issues.append(f"SPACE_OVERLAY_COUNT_MISMATCH: overlay={len(ov_spaces)} != resolved={len(res_spaces)}")
+
+    # --- 2. Openings stage counts, marks & widths (Item 1 & Item 2!) ---
+    opening_issues: List[str] = []
+    cad_op_rows = list((door_cad_tbl or {}).get("rows") or [])
+    cad_op_cnt = len(cad_op_rows)
+    if len(pred_openings) > 0 and len(res_openings) == 0:
+        opening_issues.append(f"ZERO_OBJECT_OPENING_SYNC_FAILURE: pred={len(pred_openings)} -> resolved=0 (100% door data loss!)")
+    elif len(pred_openings) != len(res_openings):
+        opening_issues.append(f"OPENING_DATA_LOSS: pred={len(pred_openings)} != resolved={len(res_openings)}")
+    if cad_op_cnt != len(res_openings):
+        opening_issues.append(f"OPENING_CAD_TABLE_COUNT_MISMATCH: cad={cad_op_cnt} != resolved={len(res_openings)}")
+    if xl_checked and xl_cua_cnt != len(res_openings):
+        opening_issues.append(f"OPENING_EXCEL_COUNT_MISMATCH: excel={xl_cua_cnt} != resolved={len(res_openings)}")
+    if ov_openings is not None and len(ov_openings) != len(res_openings):
+        opening_issues.append(f"OPENING_OVERLAY_COUNT_MISMATCH: overlay={len(ov_openings)} != resolved={len(res_openings)}")
+    if len(su_openings) != len(res_openings):
+        opening_issues.append(f"OPENING_SKETCHUP_COUNT_MISMATCH: sketchup={len(su_openings)} != resolved={len(res_openings)}")
+
+    # Check per-opening mark & opening_width_mm parity when counts match
+    op_by_id = {str(o.get("opening_id") or o.get("display_id") or ""): o for o in res_openings}
+    ov_op_by_pid = {str(o.get("persistent_id") or o.get("display_id") or ""): o for o in (ov_openings or [])}
+    for idx_p, po in enumerate(pred_openings):
+        oid = str(po.get("opening_id") or po.get("id") or f"OP-{idx_p + 1:02d}")
+        ro = op_by_id.get(oid)
+        if ro is None:
+            opening_issues.append(f"MISSING_OPENING_IN_RESOLVED: '{oid}' present in prediction but missing in resolved_model")
+            continue
+        p_mark = po.get("project_mark") or po.get("mark") or po.get("door_mark")
+        r_mark = ro.get("project_mark")
+        if p_mark and r_mark != p_mark:
+            opening_issues.append(f"OPENING_MARK_DRIFT ({oid}): pred='{p_mark}' != resolved='{r_mark}'")
+        p_w = po.get("rough_opening_width_mm") if po.get("rough_opening_width_mm") is not None else po.get("opening_width_mm")
+        r_w = (ro.get("door_metrics") or {}).get("opening_width_mm", ro.get("width_mm"))
+        if p_w is not None and r_w is not None and abs(float(p_w) - float(r_w)) > tol_width_mm:
+            opening_issues.append(f"OPENING_WIDTH_DRIFT ({oid}): pred={float(p_w):.1f} != resolved={float(r_w):.1f}")
+        if ov_openings is not None:
+            ovo = ov_op_by_pid.get(str(ro.get("persistent_id") or "")) or ov_op_by_pid.get(oid)
+            if ovo is None:
+                opening_issues.append(f"MISSING_OPENING_IN_OVERLAY: '{oid}'")
+            elif ovo.get("center") is None and ro.get("center") is not None:
+                opening_issues.append(f"OPENING_MISSING_CENTER_IN_OVERLAY: '{oid}'")
+
+    # --- 3. 2.5D Layered Elements & Projection Area Parity (Item 3!) ---
+    l25_issues: List[str] = []
+    cad_l25_rows = list((l25_cad_tbl or {}).get("rows") or [])
+    cad_l25_by_id = {str(r[0]): r for r in cad_l25_rows if len(r) >= 4}
+    ov_l25_by_id = {str(o.get("display_id") or ""): o for o in (ov_layered or [])}
+    su_l25_by_id = {str(o.get("display_id") or ""): o for o in su_layered}
+    zero_area_with_poly = 0
+
+    if len(pred_layered) > 0 and len(res_layered) == 0:
+        l25_issues.append(f"ZERO_OBJECT_LAYERED_25D_SYNC_FAILURE: pred={len(pred_layered)} -> resolved=0")
+    elif len(pred_layered) > 0 and len(pred_layered) != len(res_layered):
+        l25_issues.append(f"LAYERED_25D_COUNT_DRIFT: pred={len(pred_layered)} != resolved={len(res_layered)}")
+    if len(cad_l25_rows) != len(res_layered):
+        l25_issues.append(f"LAYERED_25D_CAD_TABLE_COUNT_MISMATCH: cad={len(cad_l25_rows)} != resolved={len(res_layered)}")
+    if xl_checked and xl_l25_cnt != len(res_layered):
+        l25_issues.append(f"LAYERED_25D_EXCEL_COUNT_MISMATCH: excel={xl_l25_cnt} != resolved={len(res_layered)}")
+    if ov_layered is not None and len(ov_layered) != len(res_layered):
+        l25_issues.append(f"LAYERED_25D_OVERLAY_COUNT_MISMATCH: overlay={len(ov_layered)} != resolved={len(res_layered)}")
+
+    for el in res_layered:
+        eid = str(el.get("element_id") or "")
+        fp = _normalize_ring_pts(el.get("footprint_polygon") or [])
+        proj_a = el.get("projection_area_m2")
+        if proj_a is None:
+            proj_a = el.get("area_m2")
+        if len(fp) >= 3:
+            expected_a = round(
+                exact_polygon_minus_exclusions_m2(
+                    fp,
+                    [_normalize_ring_pts(h) for h in (el.get("footprint_holes") or []) if len(_normalize_ring_pts(h)) >= 3],
+                )["net_plan_area_m2"],
+                3,
+            )
+            if proj_a is None or (expected_a > 0.01 and float(proj_a) <= 0.0001):
+                zero_area_with_poly += 1
+                l25_issues.append(f"LAYERED_25D_ZERO_PROJECTION_AREA ({eid}): footprint has {len(fp)} pts (expected={expected_a:.3f} m²) but area_m2={proj_a}")
+            elif abs(float(proj_a) - expected_a) > tol_m2:
+                l25_issues.append(f"LAYERED_25D_AREA_FORMULA_MISMATCH ({eid}): resolved={float(proj_a):.3f} != analytical={expected_a:.3f}")
+        if proj_a is not None:
+            if eid in cad_l25_by_id:
+                try:
+                    cad_a = float(cad_l25_by_id[eid][3])
+                    if abs(cad_a - float(proj_a)) > tol_m2:
+                        l25_issues.append(f"LAYERED_25D_CAD_AREA_DRIFT ({eid}): cad={cad_a:.3f} != resolved={float(proj_a):.3f}")
+                except Exception:
+                    l25_issues.append(f"LAYERED_25D_CAD_AREA_NON_NUMERIC ({eid}): '{cad_l25_by_id[eid][3]}'")
+            if xl_checked and eid in xl_l25_rows:
+                xa_s = xl_l25_rows[eid]["area"]
+                if xa_s == "":
+                    l25_issues.append(f"LAYERED_25D_EXCEL_AREA_BLANK ({eid}): expected={float(proj_a):.3f}")
+                else:
+                    try:
+                        if abs(float(xa_s) - float(proj_a)) > tol_m2:
+                            l25_issues.append(f"LAYERED_25D_EXCEL_AREA_DRIFT ({eid}): excel={float(xa_s):.3f} != resolved={float(proj_a):.3f}")
+                    except Exception:
+                        l25_issues.append(f"LAYERED_25D_EXCEL_AREA_NON_NUMERIC ({eid}): '{xa_s}'")
+            if ov_layered is not None and eid in ov_l25_by_id:
+                ov_a = ov_l25_by_id[eid].get("projection_area_m2", ov_l25_by_id[eid].get("area_m2"))
+                if ov_a is None or abs(float(ov_a) - float(proj_a)) > tol_m2:
+                    l25_issues.append(f"LAYERED_25D_OVERLAY_AREA_DRIFT ({eid}): overlay={ov_a} != resolved={float(proj_a):.3f}")
+            if eid in su_l25_by_id:
+                su_a = su_l25_by_id[eid].get("projection_area_m2", su_l25_by_id[eid].get("area_m2"))
+                if su_a is None or abs(float(su_a) - float(proj_a)) > tol_m2:
+                    l25_issues.append(f"LAYERED_25D_SKETCHUP_AREA_DRIFT ({eid}): sketchup={su_a} != resolved={float(proj_a):.3f}")
+
+    # --- 4. Zero-Object Guard (Item 2) ---
+    total_checked = len(res_spaces) + len(res_openings) + len(res_layered)
+    zero_obj_issues: List[str] = []
+    if total_checked == 0 and not allow_empty_approved:
+        zero_obj_issues.append("ZERO_OBJECTS_CHECKED_INVALID_SYNC: 0 spaces, 0 openings, and 0 layered elements — vacuous PASS forbidden")
+    if len(pred_openings) > 0 and len(res_openings) == 0:
+        zero_obj_issues.append(f"OPENINGS_DROPPED_TO_ZERO: pred={len(pred_openings)} -> resolved=0")
+    if len(pred_spaces) > 0 and len(res_spaces) == 0:
+        zero_obj_issues.append(f"SPACES_DROPPED_TO_ZERO: pred={len(pred_spaces)} -> resolved=0")
+    if len(pred_layered) > 0 and len(res_layered) == 0:
+        zero_obj_issues.append(f"LAYERED_25D_DROPPED_TO_ZERO: pred={len(pred_layered)} -> resolved=0")
+    zero_object_guard_passed = len(zero_obj_issues) == 0
+
+    all_issues = zero_obj_issues + space_issues + opening_issues + l25_issues
+    sync_pass = (len(all_issues) == 0) and area_parity["parity_pass"] and zero_object_guard_passed
+    if not zero_object_guard_passed:
+        verdict = "FAIL_ZERO_OBJECTS"
+    elif not sync_pass:
+        verdict = "FAIL"
+    else:
+        verdict = "PASS"
+
+    return {
+        "metric_domain": "data_sync_accuracy_only",
+        "metric_scope_note": (
+            "DATA SYNCHRONIZATION ACCURACY ONLY — measures lossless pipeline parity across "
+            "Prediction -> Resolved JSON -> CAD Table -> Excel -> Overlay -> SketchUp; "
+            "strictly separate from Architectural Recognition Accuracy against Ground Truth."
+        ),
+        "sync_verdict": verdict,
+        "sync_pass": sync_pass,
+        "zero_object_guard_passed": zero_object_guard_passed,
+        "zero_object_guard_issues": zero_obj_issues,
+        "total_objects_synced": total_checked,
+        "spaces_parity": {
+            "pred_count": len(pred_spaces),
+            "resolved_count": len(res_spaces),
+            "cad_table_count": cad_sp_cnt,
+            "excel_count": xl_phong_cnt,
+            "overlay_count": len(ov_spaces) if ov_spaces is not None else None,
+            "sketchup_count": len(su_spaces),
+            "count_parity_ok": len(space_issues) == 0,
+            "area_parity_ok": area_parity["parity_pass"],
+            "max_delta_m2": area_parity["max_delta_m2"],
+            "issues": space_issues,
+            "area_parity_audit": area_parity,
+        },
+        "openings_parity": {
+            "pred_count": len(pred_openings),
+            "resolved_count": len(res_openings),
+            "cad_table_count": cad_op_cnt,
+            "excel_count": xl_cua_cnt,
+            "overlay_count": len(ov_openings) if ov_openings is not None else None,
+            "sketchup_count": len(su_openings),
+            "data_loss_count": max(0, len(pred_openings) - len(res_openings)),
+            "parity_ok": len(opening_issues) == 0,
+            "issues": opening_issues,
+        },
+        "layered_25d_parity": {
+            "pred_count": len(pred_layered),
+            "resolved_count": len(res_layered),
+            "cad_table_count": len(cad_l25_rows),
+            "excel_count": xl_l25_cnt,
+            "overlay_count": len(ov_layered) if ov_layered is not None else None,
+            "sketchup_count": len(su_layered),
+            "zero_area_with_polygon_count": zero_area_with_poly,
+            "parity_ok": len(l25_issues) == 0,
+            "issues": l25_issues,
+        },
+        "all_issues_count": len(all_issues) + area_parity["discrepancies_count"],
     }
 
 

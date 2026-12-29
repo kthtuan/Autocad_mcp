@@ -62,6 +62,50 @@ def _poly_xy(pts: Sequence[Any]) -> List[Tuple[float, float]]:
     return out
 
 
+def _shoelace_area_m2(pts: Sequence[Any], holes: Sequence[Sequence[Any]] = ()) -> Optional[float]:
+    xy = _poly_xy(pts)
+    if len(xy) < 3:
+        return None
+    def _ring_area(ring: List[Tuple[float, float]]) -> float:
+        s = 0.0
+        n = len(ring)
+        for i in range(n):
+            x1, y1 = ring[i]
+            x2, y2 = ring[(i + 1) % n]
+            s += x1 * y2 - x2 * y1
+        return abs(0.5 * s) / 1_000_000.0
+    outer_a = _ring_area(xy)
+    hole_a = sum(_ring_area(_poly_xy(h)) for h in (holes or []) if len(_poly_xy(h)) >= 3)
+    return round(max(0.0, outer_a - hole_a), 3)
+
+
+def _element_projection_area_m2(el: Dict[str, Any]) -> Optional[float]:
+    pa = el.get("projection_area_m2")
+    if pa is None:
+        pa = el.get("area_m2")
+    if pa is not None:
+        try:
+            v = float(pa)
+            if v > 0.0001 or len(_poly_xy(el.get("footprint_polygon") or [])) < 3:
+                return round(v, 3)
+        except Exception:
+            pass
+    return _shoelace_area_m2(
+        el.get("footprint_polygon") or [],
+        list(el.get("footprint_holes") or []) + list(el.get("boundary_holes") or []),
+    )
+
+
+def _opening_xy(op: Dict[str, Any]) -> Optional[Tuple[float, float]]:
+    for k in ("center", "centroid", "position", "location"):
+        v = op.get(k)
+        if isinstance(v, dict) and "x" in v and "y" in v:
+            return (float(v["x"]), float(v["y"]))
+        if isinstance(v, (list, tuple)) and len(v) >= 2:
+            return (float(v[0]), float(v[1]))
+    return None
+
+
 def _draw_scale_bar(ax, x_min: float, y_min: float, span_x: float, span_y: float, dark_bg: bool = True):
     """Draw a calibrated millimeter scale bar cleanly in the lower-left corner."""
     candidates = [100, 200, 500, 1000, 2000, 5000]
@@ -121,15 +165,17 @@ def render_plan_overlay(model_json: Dict[str, Any], out_png: str, title_prefix: 
         )
 
     for op in openings:
-        ctr = op.get("center") or {}
-        if "x" not in ctr or "y" not in ctr:
+        oxy = _opening_xy(op)
+        if oxy is None:
             continue
-        ox, oy = float(ctr["x"]), float(ctr["y"])
+        ox, oy = oxy
         all_x.append(ox)
         all_y.append(oy)
         ax.plot(ox, oy, marker="s", markersize=5.5, color="#D9534F", zorder=9)
         mark = op.get("project_mark") or op.get("opening_id", "")
-        ow = (op.get("door_metrics") or {}).get("opening_width_mm", op.get("width_mm"))
+        ow = (op.get("door_metrics") or {}).get("opening_width_mm")
+        if ow is None:
+            ow = op.get("rough_opening_width_mm") if op.get("rough_opening_width_mm") is not None else op.get("width_mm")
         ow_s = f"{float(ow):.0f}" if ow is not None else "?"
         ax.annotate(
             f"{mark} ({ow_s})",
@@ -215,13 +261,15 @@ def render_vertical_section_schematic(model_json: Dict[str, Any], out_png: str, 
             eid = str(el.get("element_id") or "")
             etype = str(el.get("element_type") or "")
             vst = str(el.get("verification_status") or "unknown")
+            proj_a = _element_projection_area_m2(el)
+            a_tag = f" | A={proj_a:.2f} m²" if proj_a is not None else ""
 
             if zmin_raw is not None and zmax_raw is not None:
                 z0, z1 = float(zmin_raw), float(zmax_raw)
                 h = max(80.0, z1 - z0)
                 ax_z.add_patch(Rectangle((x0, z0), 1.15, h, facecolor=color, edgecolor="#111111", lw=1.1, alpha=0.45))
                 anchor_y = z0 + 0.5 * h
-                lbl = f"{eid} [{etype}]\nZ=[{z0:.0f}..{z1:.0f}] mm\n({vst})"
+                lbl = f"{eid} [{etype}]\nZ=[{z0:.0f}..{z1:.0f}] mm{a_tag}\n({vst})"
             else:
                 z_datum = float(zmax_raw if zmax_raw is not None else zmin_raw)
                 which = "z_max" if zmax_raw is not None else "z_min"
@@ -229,7 +277,7 @@ def render_vertical_section_schematic(model_json: Dict[str, Any], out_png: str, 
                 ax_z.plot([x0, x0 + 1.15], [z_datum, z_datum], color=color, linestyle="--", linewidth=2.6, zorder=5)
                 ax_z.scatter([x0 + 0.575], [z_datum], color=color, s=36, zorder=6)
                 anchor_y = z_datum
-                lbl = f"{eid} [{etype}]\n{which}={z_datum:.0f} mm\n({missing} | {vst})"
+                lbl = f"{eid} [{etype}]\n{which}={z_datum:.0f} mm{a_tag}\n({missing} | {vst})"
                 partial_z.append(el)
 
             # Deconflict callout Y against ALL previously placed callouts within 2 columns horizontally
@@ -269,12 +317,15 @@ def render_vertical_section_schematic(model_json: Dict[str, Any], out_png: str, 
     ax_u.set_title(f"Elements Missing Full Z Bounds ({len(missing_any)})", fontsize=9.8, fontweight="bold", pad=10)
     ax_u.axis("off")
     if missing_any:
-        lines = [
-            f"- {el.get('element_id')} [{el.get('element_type')}]:\n"
-            f"    A={float(el.get('area_m2') or 0.0):.3f} m², z_min={el.get('z_min_mm')}, z_max={el.get('z_max_mm')}\n"
-            f"    status={el.get('verification_status')}"
-            for el in missing_any[:14]
-        ]
+        lines = []
+        for el in missing_any[:14]:
+            pa = _element_projection_area_m2(el)
+            pa_s = f"{pa:.3f} m²" if pa is not None else "N/A (thiếu ranh 2D)"
+            lines.append(
+                f"- {el.get('element_id')} [{el.get('element_type')}]:\n"
+                f"    A={pa_s}, z_min={el.get('z_min_mm')}, z_max={el.get('z_max_mm')}\n"
+                f"    status={el.get('verification_status')}"
+            )
         ax_u.text(
             0.02, 0.97, "\n".join(lines),
             va="top", ha="left", fontsize=7.6, family="sans-serif",
