@@ -451,31 +451,31 @@ fn extract_sheet_p03_metadata(
             || ly_u.contains("KIHIEU")
             || ly_u.contains("KI HIEU");
         let trimmed = clean.trim();
-        if trimmed.len() <= 3 {
+        if trimmed.len() <= 4 {
             let is_single_letter = trimmed.len() == 1
-                && trimmed.chars().all(|c| ('A'..='K').contains(&c));
+                && trimmed.chars().all(|c| ('A'..='Z').contains(&c));
             let is_axis_num = !trimmed.is_empty()
                 && trimmed.chars().next().is_some_and(|c| c.is_ascii_digit())
-                && trimmed.chars().all(|c| c.is_ascii_digit() || matches!(c, 'a' | 'b' | 'A' | 'B' | '\''));
+                && trimmed.chars().all(|c| c.is_ascii_alphanumeric() || c == '\'');
             if is_axis_layer && (is_single_letter || is_axis_num) {
-                axes.insert(trimmed.to_string());
+                axes.insert(trimmed.to_uppercase());
             }
         }
-        for kw in ["TRUC ", "MAT DUNG "] {
+        for kw in ["TRUC ", "AXIS ", "GRID ", "MAT DUNG "] {
             if let Some(pos) = up.find(kw) {
                 let tail = &up[pos + kw.len()..];
                 if let Some(tok) = tail.split_whitespace().next() {
                     let clean_tok = tok.trim_matches(|c: char| matches!(c, ',' | '.' | ':' | '(' | ')'));
-                    if !clean_tok.is_empty() && clean_tok.len() <= 10 {
-                        if kw == "TRUC " {
+                    if !clean_tok.is_empty() && clean_tok.len() <= 12 {
+                        if kw == "MAT DUNG " {
+                            section_callouts.insert(format!("MĐ {clean_tok}"));
+                        } else {
                             for part in clean_tok.split(|c: char| matches!(c, '-' | '–' | '/')) {
                                 let p = part.trim();
-                                if !p.is_empty() && p.len() <= 3 {
+                                if !p.is_empty() && p.len() <= 4 {
                                     axes.insert(p.to_string());
                                 }
                             }
-                        } else {
-                            section_callouts.insert(format!("MĐ {clean_tok}"));
                         }
                     }
                 }
@@ -487,9 +487,15 @@ fn extract_sheet_p03_metadata(
             if line.len() <= 80 {
                 section_callouts.insert(line.to_string());
             }
-        } else if (up == "A-A" || up == "B-B" || up == "C-C" || up == "1-1" || up == "2-2" || up == "3-3")
-            && clean.len() <= 6
+        } else if clean.len() <= 7
+            && clean.contains('-')
+            && clean
+                .split('-')
+                .collect::<Vec<_>>()
+                .windows(2)
+                .any(|w| !w[0].is_empty() && w[0].eq_ignore_ascii_case(w[1]))
         {
+            // Repeated pair like "A-A", "B-B", "1-1", "2-2" is a SECTION cut mark — NEVER a grid axis!
             section_callouts.insert(clean.clone());
         }
 
@@ -570,15 +576,38 @@ fn extract_sheet_p03_metadata(
     )
 }
 
-/// P0.3: Cross-drawing architectural element grouping with strict Anti-False-Identity guard.
-/// NEVER equates two elements merely because they share a name or material (e.g. `"mái kính"`);
-/// requires compatible grid axes, floor/level scope, or explicit section/detail cross-references!
+/// Extract dynamic room/zone anchor tokens appearing in a sheet's title (e.g. any `WC\d+`,
+/// `SANH`, `GIENG TROI`, `BAN CONG`) without hardcoding any sample-project IDs.
+fn extract_dynamic_zone_anchor(up_title: &str) -> Option<String> {
+    for tok in up_title.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if tok.starts_with("WC") && tok.len() >= 3 && tok[2..].chars().all(|c| c.is_ascii_digit()) {
+            return Some(format!("zone:{tok}"));
+        }
+    }
+    if up_title.contains("GIENG TROI") || up_title.contains("SKYLIGHT") {
+        return Some("zone:skylight".into());
+    }
+    None
+}
+
+/// P0.2.1 & P0.3: General cross-drawing architectural element grouping with strict Anti-False-Identity guard.
+/// ZERO hardcoded sample-project strings (`WC01`, `TRUC 5`, `TRUC 1-1A`, `1-1`, etc.).
+/// Groups sheets ONLY when they share:
+///   (a) overlapping grid axes (distinct from section callouts like `1-1`/`2-2`), OR
+///   (b) matching explicit section/detail cross-references, OR
+///   (c) compatible floor scope + bay span dimensions (within 5%),
+/// and separates distinct elements sharing the same material into `non_equivalent_same_material_separations`.
 fn build_cross_drawing_alignment(sheets: &[ClassifiedDossierSheet]) -> CrossDrawingAlignmentReport {
     struct Cand<'a> {
         sh: &'a ClassifiedDossierSheet,
         element_kind: &'static str,
-        loc_bucket: String,
+        axes: BTreeSet<String>,
+        callouts: BTreeSet<String>,
+        floor_bucket: Option<String>,
+        zone_anchor: Option<String>,
+        major_dims: Vec<f64>,
     }
+
     let mut cands: Vec<Cand<'_>> = Vec::new();
     for sh in sheets {
         let up_title = upper_vi_ascii_hint(&sh.title);
@@ -600,55 +629,136 @@ fn build_cross_drawing_alignment(sheets: &[ClassifiedDossierSheet]) -> CrossDraw
         };
         let Some(kind) = el_kind else { continue; };
 
-        let axes_u: BTreeSet<String> = sh.grid_axes.iter().map(|a| a.to_uppercase()).collect();
-        let has_roof = up_all.contains("TANG MAI")
-            || up_all.contains("SAN THUONG")
-            || up_all.contains("MAI TANG")
+        let axes: BTreeSet<String> = sh.grid_axes.iter().map(|a| a.to_uppercase()).collect();
+        let mut callouts: BTreeSet<String> = BTreeSet::new();
+        for sc in &sh.section_callouts {
+            // Normalize section markers like "MẶT CẮT 1-1" -> "1-1"
+            let u = upper_vi_ascii_hint(sc);
+            for tok in u.split_whitespace() {
+                if tok.contains('-') && tok.len() <= 7 {
+                    callouts.insert(tok.to_string());
+                }
+            }
+        }
+        let is_roof_level = up_title.contains("TANG MAI")
+            || up_title.contains("SAN THUONG")
             || sh.floor_hint.as_deref().is_some_and(|f| upper_vi_ascii_hint(f).contains("MAI"));
-        let has_wc01_or_axis5 = up_all.contains("WC01")
-            || up_all.contains("WC 01")
-            || up_all.contains("TRUC 5")
-            || (axes_u.contains("5") && !axes_u.contains("1A"));
-        let has_axis_ab_1 = (axes_u.contains("A") && axes_u.contains("B"))
-            || axes_u.contains("1A")
-            || up_all.contains("TRUC A-B")
-            || up_all.contains("TRUC 1-1A")
-            || up_all.contains("1-1")
-            || up_all.contains("2-2");
-
-        let loc_bucket = if has_roof {
-            "level:Tầng Mái (skylight/roof)".to_string()
-        } else if has_wc01_or_axis5 {
-            "axis:Trục 5 / WC01".to_string()
-        } else if has_axis_ab_1 {
-            "axis:Trục 1-1a / A-B (front canopy)".to_string()
-        } else if !sh.grid_axes.is_empty() {
-            format!("axis:{}", sh.grid_axes.join("-"))
-        } else if let Some(fl) = &sh.floor_hint {
-            format!("level:{fl}")
+        let floor_bucket = if is_roof_level {
+            Some("level:roof".to_string())
         } else {
-            format!("sheet:{}", sh.sheet_id)
+            sh.floor_hint.as_ref().map(|f| format!("level:{}", upper_vi_ascii_hint(f)))
         };
+        let zone_anchor = extract_dynamic_zone_anchor(&up_title);
+        let major_dims: Vec<f64> = sh
+            .key_dimensions_mm
+            .iter()
+            .copied()
+            .filter(|&d| d >= 1000.0)
+            .take(8)
+            .collect();
 
         cands.push(Cand {
             sh,
             element_kind: kind,
-            loc_bucket,
+            axes,
+            callouts,
+            floor_bucket,
+            zone_anchor,
+            major_dims,
         });
     }
 
-    let mut grouped: BTreeMap<(String, String), Vec<&ClassifiedDossierSheet>> = BTreeMap::new();
-    for c in cands {
-        grouped
-            .entry((c.element_kind.to_string(), c.loc_bucket))
-            .or_default()
-            .push(c.sh);
+    // Connected-component clustering within each architectural element_kind using ONLY geometric/callout/axis/level compatibility
+    let can_link = |a: &Cand<'_>, b: &Cand<'_>| -> bool {
+        if a.element_kind != b.element_kind {
+            return false;
+        }
+        // Distinct explicit floor levels (e.g. Roof vs Ground/Level 1) are NEVER the same element!
+        if let (Some(fa), Some(fb)) = (&a.floor_bucket, &b.floor_bucket) {
+            if fa != fb {
+                return false;
+            }
+        }
+        // Distinct dynamic zone anchors (e.g. WC01 vs skylight) are NEVER the same element!
+        if let (Some(za), Some(zb)) = (&a.zone_anchor, &b.zone_anchor) {
+            if za != zb {
+                return false;
+            }
+        }
+        // If BOTH sheets declare grid axes, require >=1 overlapping grid axis (disjoint axes -> distinct elements!)
+        if !a.axes.is_empty() && !b.axes.is_empty() {
+            let shared = a.axes.intersection(&b.axes).count();
+            return shared >= 1;
+        }
+        // If one sheet is a section/detail referencing a shared section callout (e.g. MC 1-1 referenced on plan & detail)
+        if !a.callouts.is_empty() && !b.callouts.is_empty() && a.callouts.intersection(&b.callouts).count() >= 1 {
+            return true;
+        }
+        // Compatible major bay span dimensions (within 4% tolerance) when both belong to compatible/unspecified floor
+        if !a.major_dims.is_empty() && !b.major_dims.is_empty() {
+            let dim_matches = a.major_dims.iter().filter(|&&da| {
+                b.major_dims.iter().any(|&db| (da - db).abs() <= da.max(db) * 0.04 + 25.0)
+            }).count();
+            if dim_matches >= 2 && a.zone_anchor == b.zone_anchor {
+                return true;
+            }
+        }
+        false
+    };
+
+    let n = cands.len();
+    let mut visited = vec![false; n];
+    let mut grouped: Vec<(String, String, Vec<&ClassifiedDossierSheet>)> = Vec::new();
+    for i in 0..n {
+        if visited[i] {
+            continue;
+        }
+        visited[i] = true;
+        let mut stack = vec![i];
+        let mut comp = vec![i];
+        while let Some(u) = stack.pop() {
+            for v in 0..n {
+                if !visited[v] && can_link(&cands[u], &cands[v]) {
+                    visited[v] = true;
+                    stack.push(v);
+                    comp.push(v);
+                }
+            }
+        }
+        let mut comp_axes: BTreeSet<String> = BTreeSet::new();
+        let mut comp_floor: Option<String> = None;
+        let mut comp_zone: Option<String> = None;
+        let mut members: Vec<&ClassifiedDossierSheet> = Vec::new();
+        for idx in comp {
+            comp_axes.extend(cands[idx].axes.iter().cloned());
+            if comp_floor.is_none() {
+                comp_floor = cands[idx].floor_bucket.clone();
+            }
+            if comp_zone.is_none() {
+                comp_zone = cands[idx].zone_anchor.clone();
+            }
+            members.push(cands[idx].sh);
+        }
+        let loc_desc = if let Some(z) = comp_zone {
+            if !comp_axes.is_empty() {
+                format!("{z}|axes:{}", comp_axes.into_iter().collect::<Vec<_>>().join("-"))
+            } else {
+                z
+            }
+        } else if !comp_axes.is_empty() {
+            format!("axes:{}", comp_axes.into_iter().collect::<Vec<_>>().join("-"))
+        } else if let Some(fl) = comp_floor {
+            fl
+        } else {
+            format!("sheet:{}", members[0].sheet_id)
+        };
+        grouped.push((cands[i].element_kind.to_string(), loc_desc, members));
     }
 
     let mut element_groups: Vec<CrossSheetElementGroup> = Vec::new();
     let mut kinds_to_groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
-    for (idx, ((kind, loc), members)) in grouped.into_iter().enumerate() {
+    for (idx, (kind, loc, members)) in grouped.into_iter().enumerate() {
         let gid = format!("XEL-{:02}", idx + 1);
         let mut shared_axes: BTreeSet<String> = BTreeSet::new();
         let mut refs: BTreeSet<String> = BTreeSet::new();
@@ -874,14 +984,18 @@ fn segment_drawing_sheets(dwg: &DossierDrawingScan, sheet_seq: &mut usize) -> Ve
                 100
             } else if up.contains("CHI TIET CUA") || up.contains("CHI TIET VACH KINH") || up.contains("DOOR DETAIL") {
                 95
+            } else if up.contains("BO TRI CUA") || up.contains("MAT BANG CUA") || up.contains("DINH VI CUA") || up.contains("DOOR PLAN") {
+                93
             } else if up.contains("MAT CAT") || up.contains("SECTION") {
                 90
             } else if up.contains("MAT DUNG") || up.contains("ELEVATION") {
                 88
-            } else if up.contains("GHI CHU CHUNG") || up.contains("QUY UOC") || up.contains("GENERAL NOTES") {
+            } else if up.contains("GHI CHU CHUNG") || up.contains("GHI CHU CAU TAO") || up.contains("QUY UOC") || up.contains("GENERAL NOTES") {
                 85
             } else if up.contains("MAT BANG") || up.contains("FLOOR PLAN") {
                 82
+            } else if dwg.texts[ti].source_kind == "block_attr" && clean.len() >= 5 && clean.len() <= 80 && !up.contains("KTS") && !up.contains("CHU DAU TU") {
+                45
             } else {
                 0
             };
@@ -905,6 +1019,37 @@ fn segment_drawing_sheets(dwg: &DossierDrawingScan, sheet_seq: &mut usize) -> Ve
             flat.contains("CUA") || flat.contains("DOOR")
         });
 
+        // P0.5.5: Detect door construction detail sheets & door layout plans even when titleblock uses custom sheet codes (`KT-C1..C6`, `C1..C6`)
+        // or door spec blocks (`CỬA NHÔM KÍNH`, `CỬA LÙA`, `CỬA GỖ` + `SỐ LƯỢNG` / `SL:` / `W x H`)!
+        let door_material_hits = text_buckets[fi]
+            .iter()
+            .filter(|&&ti| {
+                let u = upper_vi_ascii_hint(&dwg.texts[ti].text);
+                u.contains("CUA NHOM")
+                    || u.contains("CUA LUA")
+                    || u.contains("CUA GO")
+                    || u.contains("CUA KINH")
+                    || u.contains("CUA DI")
+                    || u.contains("CUA SO")
+                    || u.contains("VACH KINH")
+            })
+            .count();
+        let has_door_sheet_code = text_buckets[fi].iter().any(|&ti| {
+            let u = upper_vi_ascii_hint(&dwg.texts[ti].text);
+            let t = u.trim();
+            (t.starts_with("KT-C") || t.starts_with("KTC") || t.starts_with("CD-"))
+                && t.len() <= 8
+                && t.chars().last().is_some_and(|c| c.is_ascii_digit())
+        });
+        let has_qty_or_wh = combined_upper.contains("SO LUONG")
+            || combined_upper.contains("SL:")
+            || combined_upper.contains("SL :")
+            || text_buckets[fi].iter().any(|&ti| parse_w_x_h_mm(&dwg.texts[ti].text).is_some());
+        let has_door_plan_marks = text_buckets[fi]
+            .iter()
+            .filter(|&&ti| parse_door_or_glazing_mark(&dwg.texts[ti].text, &dwg.texts[ti].layer).is_some())
+            .count();
+
         let sheet_kind = if combined_upper.contains("DANH MUC BAN VE")
             || combined_upper.contains("MUC LUC BAN VE")
             || combined_upper.contains("DRAWING LIST")
@@ -921,6 +1066,8 @@ fn segment_drawing_sheets(dwg: &DossierDrawingScan, sheet_seq: &mut usize) -> Ve
             || combined_upper.contains("CHI TIET VACH KINH")
             || combined_upper.contains("KICH THUOC CHI TIET")
             || combined_upper.contains("DOOR DETAIL")
+            || (has_door_sheet_code && (door_material_hits >= 1 || has_qty_or_wh))
+            || (door_material_hits >= 2 && has_qty_or_wh && !combined_upper.contains("MAT BANG"))
         {
             "door_detail"
         } else if combined_upper.contains("MAT CAT") || combined_upper.contains("SECTION") {
@@ -928,11 +1075,17 @@ fn segment_drawing_sheets(dwg: &DossierDrawingScan, sheet_seq: &mut usize) -> Ve
         } else if combined_upper.contains("MAT DUNG") || combined_upper.contains("ELEVATION") {
             "elevation"
         } else if combined_upper.contains("GHI CHU CHUNG")
+            || combined_upper.contains("GHI CHU CAU TAO")
             || combined_upper.contains("QUY UOC")
             || combined_upper.contains("GENERAL NOTES")
         {
             "general_notes"
-        } else if combined_upper.contains("MAT BANG") || combined_upper.contains("FLOOR PLAN") {
+        } else if combined_upper.contains("MAT BANG")
+            || combined_upper.contains("FLOOR PLAN")
+            || combined_upper.contains("BO TRI CUA")
+            || combined_upper.contains("DINH VI CUA")
+            || (has_door_plan_marks >= 4 && !has_door_sheet_code && !combined_upper.contains("SO LUONG"))
+        {
             "floor_plan"
         } else {
             "other"
@@ -1319,7 +1472,7 @@ pub fn run_full_dossier_search(
                     marks_here.push(m);
                 } else {
                     let up = upper_vi_ascii_hint(&t.text);
-                    if up.contains("CHI TIET CUA") || up.contains("CHI TIET VACH") || up.contains("VK2") {
+                    if up.contains("CHI TIET CUA") || up.contains("CHI TIET VACH") || up.contains("DOOR DETAIL") {
                         marks_here.extend(extract_marks_from_heading(&t.text));
                     }
                 }
@@ -2114,6 +2267,8 @@ mod tests {
         };
 
         let active_rep = RecognitionReport {
+            data_layer: project_schema::DataLayerKind::RawModel,
+            project_context: None,
             source_drawing_name: "L12_FULL_DOSSIER.dwg".into(),
             drawing_id: "dwg_l12".into(),
             drawing_revision: "rev:1".into(),
@@ -2150,12 +2305,15 @@ mod tests {
                 depth_mm: 200.0,
                 door_metrics: DoorMetrics {
                     opening_width_mm: Some(900.0),
+                    rough_opening_width_mm: Some(900.0),
                     clear_width_mm: None,
                     leaf_width_mm: Some(900.0),
+                    frame_width_mm: None,
                     frame_depth_mm: Some(200.0),
                     host_wall_thickness_mm: None,
                     block_bbox_width_mm: 900.0,
                     block_bbox_depth_mm: 900.0,
+                    swing_envelope_mm: Some(900.0),
                     metric_basis: "test_fixture".into(),
                 },
                 measurement_kind: MeasurementKind::DirectMeasurement,

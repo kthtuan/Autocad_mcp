@@ -129,7 +129,7 @@ pub fn extract_and_infer_spaces(
             let dx = cp2.x - cp1.x;
             let dy = cp2.y - cp1.y;
             let l = dx.hypot(dy).max(1.0);
-            let ext = cell_mm * 3.0;
+            let ext = (cell_mm * 5.5).max(140.0);
             let ep1 = Point3D::xy(cp1.x - (dx / l) * ext, cp1.y - (dy / l) * ext);
             let ep2 = Point3D::xy(cp2.x + (dx / l) * ext, cp2.y + (dy / l) * ext);
             rasterize_segment(&mut grid, ep1, ep2, 1);
@@ -1669,10 +1669,12 @@ fn infer_space_function(
             ));
         } else if at_right_edge && (wide_gate || greenery_cnt >= 2) {
             let mut s: f64 = 0.50;
-            let mut ev = vec!["Nằm ở biên mặt tiền công trình, không có nội thất trong nhà".into()];
+            let mut ev = vec![
+                "Nằm ở biên ngoài công trình, không có nội thất trong nhà (chưa khẳng định mặt tiền/mặt sau khi chưa có chứng cứ đường/mặt đứng)".into(),
+            ];
             if wide_gate {
                 s += 0.28;
-                ev.push("Tiếp giáp cửa mặt tiền rộng (>=2200 mm)".into());
+                ev.push("Tiếp giáp cửa đi rộng (>=2200 mm)".into());
             }
             if greenery_cnt > 0 {
                 s += 0.14;
@@ -1680,7 +1682,7 @@ fn infer_space_function(
             }
             scores.push((
                 "ban_cong",
-                "Ban công / Sân mặt tiền",
+                "Ban công / Lô gia",
                 SpaceCategory::BalconyTerrace,
                 s.min(0.88),
                 ev,

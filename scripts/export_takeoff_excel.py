@@ -384,6 +384,11 @@ def build_takeoff_sheets(payload: dict, meta: dict):
     else:
         pass_banner = "[LƯỢT A - ĐẦY ĐỦ]"
 
+    let_layer_banner = report.get("data_layer") or meta.get("data_layer") or "raw_model"
+    snap_rev = report.get("snapshot_revision") or meta.get("snapshot_revision") or "rev-0"
+    excluded_els = report.get("excluded_elements") or []
+    change_log = report.get("change_log") or []
+
     spaces = report.get("spaces") or []
     openings = report.get("openings") or []
     fixtures = report.get("fixtures") or []
@@ -668,7 +673,8 @@ def build_takeoff_sheets(payload: dict, meta: dict):
 
         mark_status = (op.get("mark_status") or "").strip().lower()
         proj_mark = (op.get("project_mark") or "").strip()
-        if mark_status == "matched" and proj_mark:
+        is_verified_mark = mark_status in ("matched", "verified", "dossier_verified", "architect_confirmed") and bool(proj_mark)
+        if is_verified_mark:
             verified_door_code = proj_mark
         elif mark_status == "conflict" and proj_mark:
             verified_door_code = f"Xung đột ({proj_mark})"
@@ -685,7 +691,7 @@ def build_takeoff_sheets(payload: dict, meta: dict):
         cua_rows.append([
             Cell.text(floor_label, 0),
             Cell.text(option_label, 0),
-            Cell.text(verified_door_code, 9 if (mark_status == "matched" and proj_mark) else 8),
+            Cell.text(verified_door_code, 9 if is_verified_mark else 8),
             Cell.text(opening_kind_vi(op.get("opening_kind") or op.get("kind", "")), 0),
             Cell.text(mk_vi, 9 if mk_vi == "Đo trực tiếp" else 11),
             Cell.integer(1, 4),
@@ -1155,6 +1161,10 @@ def build_takeoff_sheets(payload: dict, meta: dict):
     dup_walls_cnt = sum(1 for w in walls if w.get("overlap_status") == "exact_duplicate_excluded")
     ov_walls_cnt = sum(1 for w in walls if w.get("overlap_status") == "overlap_conflict_needs_review")
     nq_entries = [
+        ("Lớp dữ liệu (data_layer)", str(let_layer_banner), "Tách biệt 3 lớp: raw_model -> resolved_model -> approved_model"),
+        ("Snapshot Revision", str(snap_rev), "Đồng bộ cùng phiên bản giữa JSON, Excel, CAD Table, Overlay và SketchUp intermediate"),
+        ("Đối tượng đã loại trừ (excluded)", f"{len(excluded_els)} đối tượng loại khỏi BOQ chính thức ({len(change_log)} mục nhật ký thay đổi)",
+         "Đối tượng false positive hoặc trùng Xref được tách khỏi bảng chính và ghi nhận tại sheet NhatKy_ThayDoi"),
         ("File DWG nguồn", dwg_name, "Làm việc trên bản sao độc lập; không sửa đổi file gốc"),
         ("Tầng / Phương án (Phạm vi tính)", f"{floor_label} — {option_label}", "Chỉ tổng hợp trong phạm vi đã chọn; loại trừ phương án/tầng khác"),
         ("Cửa sổ tọa độ WCS phạm vi", win_str, "Khóa phạm vi chống đếm trùng giữa nhiều mặt bằng trong cùng ModelSpace"),
@@ -1243,6 +1253,42 @@ def build_takeoff_sheets(payload: dict, meta: dict):
             el.get("drainage_direction") or "", rels, ver, evs, uncs
         ])
 
+    # -------------------------------------------------------------------------
+    # Sheet 8: NhatKy_ThayDoi (P0.6 Auditable Change Log)
+    # -------------------------------------------------------------------------
+    cl_headers = [
+        "Mã thay đổi", "Thời điểm", "Lớp nguồn -> đích", "Nguồn thực hiện",
+        "Hành động", "Nhóm", "Persistent ID", "Display ID", "Trường",
+        "Giá trị cũ", "Giá trị mới", "Lý do & Bằng chứng"
+    ]
+    cl_rows = [
+        [Cell.text(f"NHẬT KÝ THAY ĐỔI & ĐỒNG BỘ 3 LỚP ({let_layer_banner} | {snap_rev}) — {len(change_log)} mục, {len(excluded_els)} loại trừ", 2)]
+        + [Cell.blank(2) for _ in range(len(cl_headers) - 1)],
+        [Cell.text(h, 1) for h in cl_headers],
+    ]
+    cl_csv = [cl_headers]
+    for chg in change_log:
+        st_c = 12 if chg.get("action") in ("exclude", "exclude_duplicate") else (9 if chg.get("action") == "approve" else 0)
+        reason_ev = f"{chg.get('reason', '')}" + (
+            f" | EV: {', '.join(str(x) for x in (chg.get('source_evidence') or []))}" if chg.get("source_evidence") else ""
+        )
+        row_vals = [
+            chg.get("change_id", ""),
+            chg.get("timestamp", ""),
+            f"{chg.get('layer_from', '')} -> {chg.get('layer_to', '')}",
+            chg.get("actor", ""),
+            chg.get("action", ""),
+            chg.get("category", ""),
+            chg.get("target_persistent_id") or "",
+            chg.get("target_display_id") or "",
+            chg.get("field", ""),
+            "" if chg.get("old_value") is None else str(chg.get("old_value")),
+            "" if chg.get("new_value") is None else str(chg.get("new_value")),
+            reason_ev,
+        ]
+        cl_rows.append([Cell.text(v, st_c) for v in row_vals])
+        cl_csv.append(row_vals)
+
     sheets = [
         ("Phong", phong_rows, [11, 13, 9, 16, 22, 20, 20, 14, 11, 22, 20, 16, 24, 11, 16, 16, 14, 20, 18, 12, 38, 28], 2),
         ("Cua", cua_rows, [11, 13, 18, 22, 18, 12, 14, 14, 14, 14, 14, 16, 16, 24, 24, 12, 22, 18, 24, 22, 22], 2),
@@ -1251,6 +1297,7 @@ def build_takeoff_sheets(payload: dict, meta: dict):
         ("CauKien_25D", l25_rows, [14, 16, 30, 18, 14, 14, 14, 12, 12, 11, 16, 42, 16, 34, 42], 2),
         ("Can_XacNhan", nc_rows, [10, 10, 22, 16, 56, 26, 20, 22], 2),
         ("Nguon_QuyTac", nq_rows, [32, 54, 54], 2),
+        ("NhatKy_ThayDoi", cl_rows, [12, 20, 22, 20, 16, 14, 24, 12, 20, 18, 18, 44], 2),
     ]
     csv_map = {
         "Phong": phong_csv,
@@ -1260,6 +1307,7 @@ def build_takeoff_sheets(payload: dict, meta: dict):
         "CauKien_25D": l25_csv,
         "Can_XacNhan": nc_csv,
         "Nguon_QuyTac": nq_csv,
+        "NhatKy_ThayDoi": cl_csv,
     }
 
     cad_tables = report.get("autocad_tables") or []
@@ -1333,6 +1381,11 @@ def verify_takeoff_excel_against_source(xlsx_path: str, source_json_path: str) -
     with open(source_json_path, "r", encoding="utf-8-sig") as f:
         payload = json.load(f)
     report = payload.get("report", payload)
+    let_layer_banner = report.get("data_layer") or meta.get("data_layer") or "raw_model"
+    snap_rev = report.get("snapshot_revision") or meta.get("snapshot_revision") or "rev-0"
+    excluded_els = report.get("excluded_elements") or []
+    change_log = report.get("change_log") or []
+
     spaces = report.get("spaces") or []
     cells = _read_xlsx_sheet_cells(xlsx_path, "Phong")
     findings = []

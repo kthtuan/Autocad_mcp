@@ -43,9 +43,9 @@ pub enum KtsObjectType {
     Generic,
 }
 
-/// P0.2: Distinguishes exact architectural vertical elevation references
+/// P0.3.3: Distinguishes exact architectural vertical elevation references
 /// (never conflating finished floor, structural slab, slab soffit, beam soffit,
-/// roof top, steel-frame bottom, or connection elevation).
+/// ceiling, roof top/bottom, steel-frame top/bottom, parapet, window sill, door head, or connection elevation).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum VerticalDatumKind {
@@ -53,8 +53,14 @@ pub enum VerticalDatumKind {
     StructuralSlabSsl,
     SlabSoffit,
     BeamSoffit,
+    CeilingLevel,
     RoofTop,
+    RoofBottom,
+    SteelFrameTop,
     SteelFrameBottom,
+    ParapetTop,
+    WindowSill,
+    DoorHead,
     ConnectionElevation,
     Unspecified,
 }
@@ -97,43 +103,102 @@ pub enum VerificationStatus25D {
     Conflict,
 }
 
-/// P0.1 / P0.2: Independent layered architectural element category (multiple elements may share XY footprint at distinct Z).
+/// P0.3.2: Independent layered architectural element category (multiple elements may share XY footprint at distinct Z).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum LayeredElementType {
-    GlassRoof,
-    Canopy,
-    RoofOverhang,
-    Pergola,
+    Wall,
+    Slab,
+    Beam,
+    Column,
     Balcony,
     Loggia,
     Terrace,
-    Slab,
-    Beam,
+    Roof,
+    GlassRoof,
+    Canopy,
+    RoofOverhang,
+    SteelFrame,
+    Pergola,
     Awning,
     SunLouver,
-    SkylightVoid,
-    AtriumVoid,
-    OpenVoid,
     StairFlight,
     StairLanding,
     StairUpperRun,
     StairLowerRun,
-    SteelFrame,
+    SkylightVoid,
+    AtriumVoid,
+    OpenVoid,
+    Railing,
+    Parapet,
+    Door,
+    Window,
+    GlazingPartition,
+    Ceiling,
+    FloorFinish,
 }
 
-/// P0.2: Directed 2.5D spatial relationship between two layered architectural elements.
+/// P0.3.2: Directed 2.5D spatial relationship between two layered architectural elements.
+/// XY overlap ONLY proves `OverlapsXy`; structural/vertical relations require independent evidence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum SpatialRelationKind {
     Above,
     Below,
+    BelowSlab,
+    Overhead,
     FlushWith,
     OverlapsXy,
-    Covers,
-    SupportedBy,
+    Intersects3d,
     AttachedTo,
+    SupportedBy,
+    Supports,
+    Covers,
+    ContainedIn,
+    AdjacentTo,
+    ConnectedTo,
+    Penetrates,
+    OpensInto,
     BoundedBy,
+    Unknown,
+}
+
+/// P0.4.4: Explicit measurement accuracy tier — never promotes estimates to exact numbers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AccuracyClass {
+    ExactNative,
+    ExactAnalytic,
+    BoundedApproximation,
+    GridEstimate,
+    Inferred,
+    Unknown,
+}
+
+/// P0.6.1: Explicit 3-layer data provenance separating raw MCP extraction, AI/dossier resolution, and architect sign-off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DataLayerKind {
+    RawModel,
+    ResolvedModel,
+    ApprovedModel,
+}
+
+/// P0.6.2: Auditable resolution change log entry linking raw MCP objects to resolved/approved states.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ResolutionChangeEntry {
+    pub persistent_id: String,
+    pub original_class: String,
+    pub resolved_class: String,
+    pub resolution_status: VerificationStatus25D,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence: Vec<SpatialEvidenceRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_value: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_value: Option<serde_json::Value>,
+    pub requires_approval: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -160,19 +225,36 @@ pub struct SpatialEvidenceRef {
     pub geometry_note: String,
 }
 
-/// P0.2: Layered 2.5D architectural element allowing coexisting XY footprints at different Z levels.
+/// P0.2 / P0.4.4 / P0.6.4: Layered 2.5D architectural element allowing coexisting XY footprints
+/// at different Z levels with stable persistent identity and explicit measurement provenance.
 /// Missing vertical evidence (`z_min_mm`, `z_max_mm`, `reference_level`) MUST remain `None` (`null`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct LayeredArchitecturalElement {
     pub element_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persistent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
     pub element_type: LayeredElementType,
     pub label: String,
     pub footprint_polygon: Vec<Point3D>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub footprint_holes: Vec<Vec<Point3D>>,
     pub area_m2: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub glass_area_m2: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frame_area_m2: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measurement_method: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measurement_basis: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accuracy_class: Option<AccuracyClass>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tolerance_mm: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub z_min_mm: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -225,10 +307,13 @@ pub struct SketchUpIntermediateElement {
     pub metadata: BTreeMap<String, serde_json::Value>,
 }
 
-/// P2: Complete `MCP_SketchUp`-compatible intermediate envelope prepared from 2.5D recognition.
+/// P2 / P0.6.3: Complete `MCP_SketchUp`-compatible intermediate envelope prepared from 2.5D recognition.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SketchUpIntermediateExport {
     pub schema_version: String,
+    pub data_layer: DataLayerKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_revision: Option<String>,
     pub source_drawing: String,
     pub floor_label: String,
     pub units: CadUnit,

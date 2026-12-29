@@ -904,6 +904,9 @@ impl StableTargetId {
 pub struct MLeaderSpec {
     /// Arrowhead target point in WCS (typically inside a small room polygon or pointing at a door/gap).
     pub arrow_point: Point3D,
+    /// Optional intermediate leader bend waypoints in WCS (P0.5.6 multi-segment detour routing around DIM/TEXT/obstacles).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waypoints: Vec<Point3D>,
     /// Landing text position in WCS (verified collision-free via `placement_guard`).
     pub text_position: Point3D,
     /// Callout MText content string.

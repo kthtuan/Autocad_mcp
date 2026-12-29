@@ -106,6 +106,10 @@ fn default_unknown_measurement() -> MeasurementKind {
     MeasurementKind::Unknown
 }
 
+fn default_raw_layer() -> project_schema::DataLayerKind {
+    project_schema::DataLayerKind::RawModel
+}
+
 fn default_grid_estimate() -> MeasurementKind {
     MeasurementKind::GridEstimate
 }
@@ -255,21 +259,28 @@ pub enum OpeningKind {
     UnclassifiedOpening,
 }
 
-/// P0.2: Separated door/window geometric measurements so swing-arc bounding depth, face-mounted rail width,
-/// or host wall thickness is NEVER conflated with structural frame depth or clear masonry opening width.
+/// P0.2 / P0.5.3: Separated door/window geometric measurements so swing-arc bounding depth,
+/// face-mounted rail width, floating sliding arrows, or host wall thickness are NEVER conflated
+/// with structural frame depth or clear masonry opening width.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct DoorMetrics {
     /// Structural masonry/wall opening width between wall jambs (mm), when directly measurable from wall faces or outer jambs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opening_width_mm: Option<f64>,
+    /// Explicit rough masonry opening width alias (mm) separated from clear/leaf/block bbox.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rough_opening_width_mm: Option<f64>,
     /// Net clear passage width (mm) between inner jambs / clear leaf opening (None when frame/jamb detail is absent).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clear_width_mm: Option<f64>,
     /// Door leaf width (mm) measured from swing arc radius / leaf line / sliding leaf panel.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub leaf_width_mm: Option<f64>,
+    /// Structural outer frame width (mm) when directly measurable from jamb profiles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_width_mm: Option<f64>,
     /// Structural door/window frame depth directly measured from jamb/frame geometry (mm) —
-    /// NEVER populated from swing-arc bounding box and NEVER defaulted to host wall thickness!
+    /// NEVER populated from swing-arc bounding box, floating arrows, or host wall thickness!
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frame_depth_mm: Option<f64>,
     /// Touching host wall thickness (mm) recorded separately for architectural reference without overwriting `frame_depth_mm`.
@@ -279,6 +290,9 @@ pub struct DoorMetrics {
     pub block_bbox_width_mm: f64,
     /// Raw block oriented bounding box short span (mm), kept explicitly separate from `frame_depth_mm`.
     pub block_bbox_depth_mm: f64,
+    /// Swing arc sweep depth / envelope (mm) recorded separately for swing doors (None for sliders/windows).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swing_envelope_mm: Option<f64>,
     /// Short audit note documenting how each metric was obtained or why an attribute was left `None`.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub metric_basis: String,
@@ -745,8 +759,14 @@ pub struct ProposedCompletionAction {
     pub inside_target_room: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arrow_point: Option<Point3D>,
+    /// P0.5.6: Optional multi-segment leader detour waypoints in WCS.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waypoints: Vec<Point3D>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub leader_path_audit: Option<LeaderPathAudit>,
+    /// P0.5.6: Explicit placement outcome (`"already_exists"` | `"created"` | `"no_safe_placement"` | `"rejected"` | `"needs_confirmation"` | `"planned"`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub placement_status: String,
     pub is_review_only_overlay: bool,
     pub requires_architect_approval: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -756,6 +776,12 @@ pub struct ProposedCompletionAction {
 /// Complete structured output of `recognize_architectural_plan`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct RecognitionReport {
+    /// P0.6.1: Data layer provenance — raw MCP extraction always emits `raw_model`.
+    #[serde(default = "default_raw_layer")]
+    pub data_layer: project_schema::DataLayerKind,
+    /// P0.2.2: Dynamic per-project coordinate, grid, level, layer, block, symbol, material & encoding context.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_context: Option<crate::project_context::ProjectContext>,
     pub source_drawing_name: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub drawing_id: String,

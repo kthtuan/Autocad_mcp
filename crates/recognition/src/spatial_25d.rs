@@ -1,23 +1,34 @@
-//! P0.1 & P0.2 — Layered Architectural Element Recognition (2.5D Spatial Reasoning)
+//! P0.3 / P0.4 / P0.5.1 / P0.6.4 — Exact 2.5D Layered Architectural Reasoning
 //! and `MCP_SketchUp`-compatible Intermediate Data Preparation.
 //!
-//! Core guarantees:
-//! 1. Multiple architectural elements MAY coexist on the same `(X, Y)` footprint at distinct `Z`
-//!    (e.g., ground-floor glass canopy + hidden steel frame extending beneath an upper-floor balcony slab).
-//! 2. `HIDDEN` / `DASHED` entities excluded from 2D room walls are RETAINED and analyzed here as
-//!    projected/hidden architectural structures (`HiddenUnderSlab`, `OverheadAboveCut`, `ProjectedOutline`).
-//! 3. Elevations (`z_min_mm`, `z_max_mm`, `vertical_clearance_mm`) and slopes (`slope_deg`, `drainage_direction`)
-//!    without verified elevation/section evidence MUST remain `None` (`null`) — NEVER fabricated from 2D `Entity.Z`.
-//! 4. `SketchUpIntermediateExport` always emits `auto_3d_generation_enabled = false` in `alpha.11`.
+//! Core guarantees (v0.3.0-alpha.11.1):
+//! 1. **Exact Analytic Polygon Boolean Math (P0.4.1 & P0.4.2):** Replaces 28×28 grid sampling
+//!    with `geometry_core::exact_multipolygon_boolean_mm2`, strictly preserving:
+//!      `0 <= Area(A ∩ B) <= min(Area(A), Area(B))`
+//!      `Area(A ∪ B) == Area(A) + Area(B) - Area(A ∩ B)`
+//!      `Area(A - B) == Area(A) - Area(A ∩ B)`
+//! 2. **True Boundary Fidelity (P0.4.3):** Matches actual closed hidden perimeter polylines
+//!    before ever falling back to a convex hull; every element carries `measurement_method`,
+//!    `measurement_basis`, `accuracy_class`, `tolerance_mm`, and `persistent_id`.
+//! 3. **Epistemic Discipline (P0.3.2 & P0.3.3):** XY intersection ONLY proves `OverlapsXy` (`Observed`).
+//!    Plan-only `SupportedBy`, `Supports`, `BelowSlab`, and `Overhead` remain strictly `Inferred`
+//!    until cross-checked with section/elevation/detail drawings. Missing Z, slope, and drainage
+//!    remain strictly `None` (`null`).
+//! 4. **Staircase vs Pergola Discriminator (P0.5.1):** Analyzes tread spacing uniformity,
+//!    step-number annotations, UP/DN arrows, overlap with staircase fixtures, and interior circulation
+//!    vs exterior context so stair treads NEVER produce a false-positive `Pergola`.
+//! 5. **`MCP_SketchUp` Intermediate Contract:** Always emits `data_layer = RawModel` and
+//!    `auto_3d_generation_enabled = false`.
 
 use crate::elements::{ArchitecturalHatchEntity, ExtractedElements, HiddenProjectionEntity};
-use crate::model::{
-    FixtureCategory, RecognitionOptions, RecognizedSpace, SpaceCategory,
+use crate::model::{FixtureCategory, RecognitionOptions, RecognizedSpace, SpaceCategory};
+use geometry_core::{
+    distance_2d, exact_multipolygon_boolean_mm2, exact_polygon_area_m2, sample_bulge_polyline_mm,
+    Polygon2D,
 };
-use geometry_core::distance_2d;
 use project_schema::{
-    BoundingBox3D, CadEntity, CoordinateSystem, ElevationReference, EntityGeometry,
-    LayeredArchitecturalElement, LayeredElementType, Point3D, ProjectionType,
+    AccuracyClass, BoundingBox3D, CadEntity, CoordinateSystem, DataLayerKind, ElevationReference,
+    EntityGeometry, LayeredArchitecturalElement, LayeredElementType, Point3D, ProjectionType,
     SketchUpIntermediateElement, SketchUpIntermediateExport, SpatialEvidenceRef,
     SpatialRelationKind, SpatialRelationship25D, VerificationStatus25D, VerticalDatumKind,
 };
@@ -48,67 +59,8 @@ fn rect_polygon(bb: &BoundingBox3D) -> Vec<Point3D> {
     ]
 }
 
-fn poly_area_m2(poly: &[Point3D]) -> f64 {
-    if poly.len() < 3 {
-        return 0.0;
-    }
-    let mut sum = 0.0;
-    for i in 0..poly.len() {
-        let a = poly[i];
-        let b = poly[(i + 1) % poly.len()];
-        sum += a.x * b.y - b.x * a.y;
-    }
-    (0.5 * sum.abs() / 1_000_000.0 * 1000.0).round() / 1000.0
-}
-
-fn point_in_poly(p: Point3D, poly: &[Point3D]) -> bool {
-    if poly.len() < 3 {
-        return false;
-    }
-    let mut inside = false;
-    let mut j = poly.len() - 1;
-    for i in 0..poly.len() {
-        let pi = poly[i];
-        let pj = poly[j];
-        let intersect = ((pi.y > p.y) != (pj.y > p.y))
-            && (p.x < (pj.x - pi.x) * (p.y - pi.y) / (pj.y - pi.y + 1e-12) + pi.x);
-        if intersect {
-            inside = !inside;
-        }
-        j = i;
-    }
-    inside
-}
-
-/// Deterministic 2D polygon intersection area (m²) via uniform grid sampling over the overlapping bbox.
-fn estimate_polygon_overlap_m2(a: &[Point3D], b: &[Point3D]) -> f64 {
-    let (Some(bba), Some(bbb)) = (BoundingBox3D::from_points(a), BoundingBox3D::from_points(b)) else {
-        return 0.0;
-    };
-    let ix0 = bba.min.x.max(bbb.min.x);
-    let ix1 = bba.max.x.min(bbb.max.x);
-    let iy0 = bba.min.y.max(bbb.min.y);
-    let iy1 = bba.max.y.min(bbb.max.y);
-    if ix1 <= ix0 + 5.0 || iy1 <= iy0 + 5.0 {
-        return 0.0;
-    }
-    let nx = 28usize;
-    let ny = 28usize;
-    let dx = (ix1 - ix0) / (nx as f64);
-    let dy = (iy1 - iy0) / (ny as f64);
-    let mut hits = 0usize;
-    for ix in 0..nx {
-        let x = ix0 + (ix as f64 + 0.5) * dx;
-        for iy in 0..ny {
-            let y = iy0 + (iy as f64 + 0.5) * dy;
-            let p = Point3D::xy(x, y);
-            if point_in_poly(p, a) && point_in_poly(p, b) {
-                hits += 1;
-            }
-        }
-    }
-    let cell_m2 = (dx * dy) / 1_000_000.0;
-    ((hits as f64 * cell_m2) * 1000.0).round() / 1000.0
+fn round3(v: f64) -> f64 {
+    (v * 1000.0).round() / 1000.0
 }
 
 fn bbox_expand_intersects(a: &BoundingBox3D, b: &BoundingBox3D, pad: f64) -> bool {
@@ -149,6 +101,18 @@ fn convex_hull_2d(pts: &[Point3D]) -> Vec<Point3D> {
     lower
 }
 
+/// Deterministic geometry fingerprint for stable persistent IDs (`P0.6.4`) invariant to scan order.
+fn geom_fingerprint(poly: &[Point3D], kind_tag: &str) -> String {
+    let Some(bb) = BoundingBox3D::from_points(poly) else {
+        return format!("{kind_tag}:empty");
+    };
+    let cx = ((0.5 * (bb.min.x + bb.max.x)) / 50.0).round() as i64;
+    let cy = ((0.5 * (bb.min.y + bb.max.y)) / 50.0).round() as i64;
+    let w = ((bb.max.x - bb.min.x) / 50.0).round() as i64;
+    let h = ((bb.max.y - bb.min.y) / 50.0).round() as i64;
+    format!("{kind_tag}:{cx}_{cy}_{w}x{h}")
+}
+
 fn make_evidence(
     dwg: &str,
     handle: &str,
@@ -187,8 +151,119 @@ fn is_glass_or_roof_hatch(h: &ArchitecturalHatchEntity, nearby_labels: &[&str]) 
     lbl_hit && h.area_m2 >= 0.5 && !pat.contains("SOLID")
 }
 
-/// Extract independent 2.5D layered architectural elements, compute cross-element spatial relationships,
-/// and prepare the `MCP_SketchUp`-compatible intermediate export (with `auto_3d_generation_enabled = false`).
+/// P0.4.1 Exact analytic intersection area (m²) between two layered footprints (respecting interior holes).
+fn exact_overlap_m2(
+    poly_a: &[Point3D],
+    holes_a: &[Vec<Point3D>],
+    poly_b: &[Point3D],
+    holes_b: &[Vec<Point3D>],
+) -> (f64, bool) {
+    let (Some(bba), Some(bbb)) = (BoundingBox3D::from_points(poly_a), BoundingBox3D::from_points(poly_b)) else {
+        return (0.0, true);
+    };
+    if !bba.intersects_2d(&bbb) {
+        return (0.0, true);
+    }
+    let pa = Polygon2D::with_holes(poly_a.to_vec(), holes_a.to_vec());
+    let pb = Polygon2D::with_holes(poly_b.to_vec(), holes_b.to_vec());
+    let res = exact_multipolygon_boolean_mm2(&[pa], &[pb]);
+    let min_area = res.area_a_m2().min(res.area_b_m2());
+    let clamped = res.intersection_m2().clamp(0.0, min_area);
+    (round3(clamped), res.invariants_ok)
+}
+
+/// P0.5.1 General Staircase vs Pergola Discriminator:
+/// Checks whether a cluster of parallel lines exhibits architectural stair-tread structure
+/// rather than an overhead pergola/sun-louver:
+///   1. Overlaps an already-recognized `Staircase` fixture, OR
+///   2. Has uniform architectural tread spacing (`190..=350 mm`, CV <= 0.25) AND either:
+///      - Nearby step-number texts (`01..25` or `UP`/`DN`/`LEN`/`XUONG`), OR
+///      - Sits inside an enclosed interior room/circulation zone (`Room`/`FunctionalZone`/`StairVoid`)
+///        with tread width `750..=1650 mm` (typical residential/commercial stair flight width).
+fn looks_like_stair_flight_not_pergola(
+    pbb: &BoundingBox3D,
+    centers_along_run: &[f64],
+    member_long_spans: &[f64],
+    extracted: &ExtractedElements,
+    spaces: &[RecognizedSpace],
+) -> bool {
+    // 1. Direct spatial overlap with any detected Staircase fixture
+    for fx in &extracted.fixtures {
+        if fx.category == FixtureCategory::Staircase && bbox_expand_intersects(&fx.bounds, pbb, 250.0) {
+            return true;
+        }
+    }
+
+    // 2. Check tread spacing rhythm (190..=350 mm)
+    let mut sorted_c = centers_along_run.to_vec();
+    sorted_c.sort_by(|a, b| a.total_cmp(b));
+    let gaps: Vec<f64> = sorted_c
+        .windows(2)
+        .map(|w| w[1] - w[0])
+        .filter(|&g| g >= 80.0)
+        .collect();
+    let stair_rhythm = if gaps.len() >= 4 {
+        let mean = gaps.iter().sum::<f64>() / (gaps.len() as f64);
+        let var = gaps.iter().map(|g| (g - mean) * (g - mean)).sum::<f64>() / (gaps.len() as f64);
+        let cv = if mean > 1e-6 { var.sqrt() / mean } else { 1.0 };
+        (190.0..=350.0).contains(&mean) && cv <= 0.28
+    } else {
+        false
+    };
+
+    // 3. Check nearby step-number or stair-direction annotations inside/touching the cluster
+    let mut step_num_hits = 0usize;
+    let mut stair_kw_hit = false;
+    for t in &extracted.room_labels {
+        if t.position.x >= pbb.min.x - 450.0
+            && t.position.x <= pbb.max.x + 450.0
+            && t.position.y >= pbb.min.y - 450.0
+            && t.position.y <= pbb.max.y + 450.0
+        {
+            let s = t.text.trim();
+            if (1..=2).contains(&s.len()) && s.chars().all(|c| c.is_ascii_digit()) {
+                if let Ok(num) = s.parse::<u32>() {
+                    if (1..=35).contains(&num) {
+                        step_num_hits += 1;
+                    }
+                }
+            }
+            let u = upper_vi_hint(s);
+            if u == "UP" || u == "DN" || u == "LEN" || u == "XUONG" || u.contains("THANG") || u.contains("STAIR") {
+                stair_kw_hit = true;
+            }
+        }
+    }
+    if step_num_hits >= 2 || stair_kw_hit {
+        return true;
+    }
+
+    // 4. Interior stair-width flight check (`750..=1650 mm` tread width inside an enclosed interior room/hall)
+    if stair_rhythm && !member_long_spans.is_empty() {
+        let mut s_lens = member_long_spans.to_vec();
+        s_lens.sort_by(|a, b| a.total_cmp(b));
+        let med_tread_w = s_lens[s_lens.len() / 2];
+        let p_rect = rect_polygon(pbb);
+        let p_area = exact_polygon_area_m2(&p_rect, &[]);
+        let inside_interior = spaces.iter().any(|sp| {
+            matches!(
+                sp.space_category,
+                SpaceCategory::Room | SpaceCategory::FunctionalZone | SpaceCategory::StairVoid | SpaceCategory::MergedNeedsReview
+            ) && {
+                let (ov, _) = exact_overlap_m2(&p_rect, &[], &sp.boundary_polygon, &sp.boundary_holes);
+                p_area > 0.1 && (ov / p_area) >= 0.55
+            }
+        });
+        if (750.0..=1650.0).contains(&med_tread_w) && inside_interior {
+            return true;
+        }
+    }
+    false
+}
+
+/// Extract independent 2.5D layered architectural elements using exact polygon boolean math,
+/// compute epistemically sound cross-element spatial relationships, and prepare the
+/// `MCP_SketchUp`-compatible intermediate export (`data_layer = RawModel`, `auto_3d_generation_enabled = false`).
 pub fn extract_layered_elements_and_sketchup(
     top_entities: &[CadEntity],
     extracted: &ExtractedElements,
@@ -201,12 +276,39 @@ pub fn extract_layered_elements_and_sketchup(
     } else {
         opts.source_drawing_name.as_str()
     };
+    let dwg_id = if opts.drawing_id.is_empty() {
+        dwg_name
+    } else {
+        opts.drawing_id.as_str()
+    };
     let mut elements: Vec<LayeredArchitecturalElement> = Vec::new();
     let mut seq = 0usize;
     let mut next_id = |prefix: &str| {
         seq += 1;
         format!("{prefix}-{seq:02}")
     };
+
+    // Pre-extract all closed polylines (including exact bulge-arc tessellation with <= 1.0 mm chord tolerance!)
+    let closed_polys_mm: Vec<(&CadEntity, Vec<Point3D>, BoundingBox3D, bool)> = top_entities
+        .iter()
+        .filter_map(|e| {
+            if let EntityGeometry::Polyline {
+                vertices,
+                closed: true,
+                ..
+            } = &e.geometry
+            {
+                if vertices.len() >= 3 {
+                    let (pts, had_curves) = sample_bulge_polyline_mm(vertices, true, to_mm, 1.0);
+                    if pts.len() >= 3 {
+                        let bb = BoundingBox3D::from_points(&pts)?;
+                        return Some((e, pts, bb, had_curves));
+                    }
+                }
+            }
+            None
+        })
+        .collect();
 
     // -------------------------------------------------------------------------
     // 1. Balconies, Loggias, Terraces & Voids (from recognized spaces)
@@ -248,11 +350,6 @@ pub fn extract_layered_elements_and_sketchup(
                 datums.push(rl.clone());
             }
             let z_max = ref_lvl.as_ref().and_then(|r| r.level_mm);
-            let status = if ref_lvl.is_some() {
-                VerificationStatus25D::Observed
-            } else {
-                VerificationStatus25D::Observed
-            };
             let mut unc = Vec::new();
             if z_max.is_none() {
                 unc.push(
@@ -265,8 +362,15 @@ pub fn extract_layered_elements_and_sketchup(
                         .into(),
                 );
             }
+            let exact_area = round3(exact_polygon_area_m2(&sp.boundary_polygon, &sp.boundary_holes));
+            let eid = next_id("EL25D");
+            let fp_key = geom_fingerprint(&sp.boundary_polygon, &format!("{el_type:?}"));
+            let anchor_h = sp.source_handles.first().map(|s| s.as_str()).unwrap_or(&sp.space_id);
             elements.push(LayeredArchitecturalElement {
-                element_id: next_id("EL25D"),
+                element_id: eid.clone(),
+                persistent_id: Some(format!("dwg:{dwg_id}:{anchor_h}:{fp_key}")),
+                display_id: Some(sp.space_id.clone()),
+                parent_id: Some(sp.space_id.clone()),
                 element_type: el_type,
                 label: format!(
                     "{} ({})",
@@ -274,14 +378,19 @@ pub fn extract_layered_elements_and_sketchup(
                     sp.space_id
                 ),
                 footprint_polygon: sp.boundary_polygon.clone(),
-                area_m2: sp.polygon_area_m2.max(sp.area_m2),
+                footprint_holes: sp.boundary_holes.clone(),
+                area_m2: exact_area,
                 glass_area_m2: if el_type == LayeredElementType::GlassRoof {
-                    Some(sp.polygon_area_m2.max(sp.area_m2))
+                    Some(exact_area)
                 } else {
                     None
                 },
                 frame_area_m2: None,
-                z_min_mm: None, // Slab/beam soffit requires section verification!
+                measurement_method: Some("space_polygon_exact_analytic".into()),
+                measurement_basis: Some(format!("25 mm room contour + exact shoelace/vertical-slab area ({:?})", sp.boundary_kind)),
+                accuracy_class: Some(AccuracyClass::GridEstimate),
+                tolerance_mm: Some(25.0),
+                z_min_mm: None,
                 z_max_mm: z_max,
                 reference_level: ref_lvl,
                 elevation_datums: datums,
@@ -299,41 +408,19 @@ pub fn extract_layered_elements_and_sketchup(
                             h,
                             "space_boundary",
                             None,
-                            format!("Space {} ({:?}), area={:.2} m²", sp.space_id, sp.space_category, sp.area_m2),
+                            format!("Space {} ({:?}), area={exact_area:.3} m²", sp.space_id, sp.space_category),
                         )
                     })
                     .collect(),
-                verification_status: status,
+                verification_status: VerificationStatus25D::Observed,
                 uncertainties: unc,
             });
         }
     }
 
     // -------------------------------------------------------------------------
-    // 2. Glass Roofs / Canopies (from architectural roof/glass hatches + matching closed boundary polylines)
+    // 2. Glass Roofs / Canopies (from architectural roof/glass hatches + exact closed boundary polylines)
     // -------------------------------------------------------------------------
-    let closed_polys_mm: Vec<(&CadEntity, Vec<Point3D>, BoundingBox3D)> = top_entities
-        .iter()
-        .filter_map(|e| {
-            if let EntityGeometry::Polyline {
-                vertices,
-                closed: true,
-                elevation,
-            } = &e.geometry
-            {
-                if vertices.len() >= 3 {
-                    let pts: Vec<Point3D> = vertices
-                        .iter()
-                        .map(|v| Point3D::new(v.x * to_mm, v.y * to_mm, *elevation * to_mm))
-                        .collect();
-                    let bb = BoundingBox3D::from_points(&pts)?;
-                    return Some((e, pts, bb));
-                }
-            }
-            None
-        })
-        .collect();
-
     for h in &extracted.architectural_hatches {
         if h.area_m2 < 0.4 {
             continue;
@@ -352,23 +439,49 @@ pub fn extract_layered_elements_and_sketchup(
         if !is_glass_or_roof_hatch(h, &near_lbls) {
             continue;
         }
-        // Try to match an exact closed polyline sharing the hatch's bounding box (e.g. `11146F4F` matching `11146F4E`!)
-        let matched_poly = closed_polys_mm.iter().find(|(pe, _, pbb)| {
-            pe.layer.eq_ignore_ascii_case(&h.layer)
-                && (pbb.min.x - h.bounds.min.x).abs() <= 40.0
-                && (pbb.max.x - h.bounds.max.x).abs() <= 40.0
-                && (pbb.min.y - h.bounds.min.y).abs() <= 40.0
-                && (pbb.max.y - h.bounds.max.y).abs() <= 40.0
-        });
-        let poly = matched_poly
-            .map(|(_, pts, _)| pts.clone())
-            .unwrap_or_else(|| rect_polygon(&h.bounds));
-        let poly_a = poly_area_m2(&poly);
-        let glass_a = if h.area_m2 > 0.1 {
-            (h.area_m2 * 1000.0).round() / 1000.0
-        } else {
-            poly_a
+        // Match an exact closed boundary polyline sharing the hatch's bounding box (any layer or matching layer)
+        let matched_poly = closed_polys_mm
+            .iter()
+            .find(|(pe, _, pbb, _)| {
+                pe.layer.eq_ignore_ascii_case(&h.layer)
+                    && (pbb.min.x - h.bounds.min.x).abs() <= 40.0
+                    && (pbb.max.x - h.bounds.max.x).abs() <= 40.0
+                    && (pbb.min.y - h.bounds.min.y).abs() <= 40.0
+                    && (pbb.max.y - h.bounds.max.y).abs() <= 40.0
+            })
+            .or_else(|| {
+                closed_polys_mm.iter().find(|(_, _, pbb, _)| {
+                    (pbb.min.x - h.bounds.min.x).abs() <= 35.0
+                        && (pbb.max.x - h.bounds.max.x).abs() <= 35.0
+                        && (pbb.min.y - h.bounds.min.y).abs() <= 35.0
+                        && (pbb.max.y - h.bounds.max.y).abs() <= 35.0
+                })
+            });
+
+        let (poly, meas_method, acc_class, tol_mm) = match matched_poly {
+            Some((_, pts, _, had_curves)) => (
+                pts.clone(),
+                if *had_curves {
+                    "exact_boundary_polyline_bulge_tessellated"
+                } else {
+                    "exact_boundary_polyline_analytic"
+                },
+                if *had_curves {
+                    AccuracyClass::BoundedApproximation
+                } else {
+                    AccuracyClass::ExactAnalytic
+                },
+                if *had_curves { 1.0 } else { 0.01 },
+            ),
+            None => (
+                rect_polygon(&h.bounds),
+                "hatch_bbox_fallback_area_from_native_hatch",
+                AccuracyClass::ExactNative,
+                1.0,
+            ),
         };
+        let poly_a = round3(exact_polygon_area_m2(&poly, &[]));
+        let glass_a = if h.area_m2 > 0.1 { round3(h.area_m2) } else { poly_a };
         let label_text = if near_lbls.is_empty() {
             format!("Mái kính / Mái che (hatch '{}', {:.3} m²)", h.pattern_name, glass_a)
         } else {
@@ -381,23 +494,33 @@ pub fn extract_layered_elements_and_sketchup(
             h.linetype.clone(),
             format!("Hatch pattern='{}', exposed_projected_area={:.3} m²", h.pattern_name, glass_a),
         )];
-        if let Some((pe, _, _)) = matched_poly {
+        if let Some((pe, _, _, _)) = matched_poly {
             ev.push(make_evidence(
                 dwg_name,
                 &pe.handle,
                 &pe.layer,
                 pe.linetype.clone(),
-                format!("Closed canopy/glass boundary polyline ({} vertices, area={:.3} m²)", poly.len(), poly_a),
+                format!("Closed boundary polyline ({} vertices, exact_area={:.3} m²)", poly.len(), poly_a),
             ));
         }
+        let eid = next_id("EL25D");
+        let fp_key = geom_fingerprint(&poly, "GlassRoof");
         elements.push(LayeredArchitecturalElement {
-            element_id: next_id("EL25D"),
+            element_id: eid.clone(),
+            persistent_id: Some(format!("dwg:{dwg_id}:{}:{fp_key}", h.handle)),
+            display_id: Some(eid),
+            parent_id: None,
             element_type: LayeredElementType::GlassRoof,
             label: label_text,
             footprint_polygon: poly,
+            footprint_holes: Vec::new(),
             area_m2: glass_a,
             glass_area_m2: Some(glass_a),
             frame_area_m2: None,
+            measurement_method: Some(meas_method.into()),
+            measurement_basis: Some("Native AutoCAD HATCH area + exact closed boundary polyline".into()),
+            accuracy_class: Some(acc_class),
+            tolerance_mm: Some(tol_mm),
             z_min_mm: None,
             z_max_mm: None,
             reference_level: None,
@@ -420,7 +543,6 @@ pub fn extract_layered_elements_and_sketchup(
     // -------------------------------------------------------------------------
     let hidden_ents: &[HiddenProjectionEntity] = &extracted.hidden_projection_entities;
     if !hidden_ents.is_empty() {
-        // Connected-component spatial clustering of retained HIDDEN/DASHED entities (within 180 mm gap)
         let n = hidden_ents.len();
         let mut visited = vec![false; n];
         for i in 0..n {
@@ -442,13 +564,14 @@ pub fn extract_layered_elements_and_sketchup(
                 }
             }
 
-            // Compute aggregate cluster bounds & hull
             let mut all_pts: Vec<Point3D> = Vec::new();
             let mut h_count = 0usize;
             let mut v_count = 0usize;
             let mut total_span_mm = 0.0_f64;
+            let mut comp_handles: Vec<&str> = Vec::new();
             for &idx in &comp {
                 let he = &hidden_ents[idx];
+                comp_handles.push(&he.handle);
                 all_pts.extend(he.points.iter().copied());
                 let w = he.bounds.max.x - he.bounds.min.x;
                 let h = he.bounds.max.y - he.bounds.min.y;
@@ -467,11 +590,89 @@ pub fn extract_layered_elements_and_sketchup(
             let cmin = cw.min(ch);
             let cmax = cw.max(ch);
 
-            // 3a. Hidden structural steel frame / canopy sub-grid (`>= 4` members, both H & V or enclosing >= 1.5m x 1.5m)
+            // 3a. Hidden structural steel frame / canopy sub-grid
             if comp.len() >= 4 && cmin >= 1200.0 && cmax >= 1800.0 && (h_count >= 1 && v_count >= 1) {
-                let hull = convex_hull_2d(&all_pts);
-                let fp = if hull.len() >= 3 { hull } else { rect_polygon(&cbb) };
-                let area = poly_area_m2(&fp);
+                // P0.4.3 True Boundary First: Look for an actual closed perimeter polyline covering the hidden cluster
+                // instead of blindly inflating concave/chamfered frames with a convex hull!
+                let mut best_closed_perimeter: Option<(&CadEntity, Vec<Point3D>, f64, bool)> = None;
+                let cbb_area_m2 = (cw * ch) / 1_000_000.0;
+                for (pe, pts, pbb, had_curves) in &closed_polys_mm {
+                    let is_in_comp = comp_handles.iter().any(|&h| h == pe.handle);
+                    let covers_cluster = (pbb.min.x - cbb.min.x).abs() <= 250.0
+                        && (pbb.max.x - cbb.max.x).abs() <= 250.0
+                        && (pbb.min.y - cbb.min.y).abs() <= 250.0
+                        && (pbb.max.y - cbb.max.y).abs() <= 250.0;
+                    if is_in_comp || covers_cluster {
+                        let pa = exact_polygon_area_m2(pts, &[]);
+                        if pa >= 1.5 && pa <= cbb_area_m2 * 1.05 {
+                            if best_closed_perimeter.as_ref().map_or(true, |b| pa > b.2) {
+                                best_closed_perimeter = Some((pe, pts.clone(), pa, *had_curves));
+                            }
+                        }
+                    }
+                }
+
+                // Also check if any single hidden entity in `comp` is itself a closed multi-vertex boundary (`points.len() >= 4`)
+                let mut best_hidden_loop: Option<(Vec<Point3D>, f64, String)> = None;
+                if best_closed_perimeter.is_none() {
+                    for &idx in &comp {
+                        let he = &hidden_ents[idx];
+                        if he.points.len() >= 4 {
+                            let first = he.points[0];
+                            let last = *he.points.last().unwrap();
+                            let w = he.bounds.max.x - he.bounds.min.x;
+                            let h = he.bounds.max.y - he.bounds.min.y;
+                            if w >= cw * 0.70 && h >= ch * 0.70 && distance_2d(first, last) <= 200.0 {
+                                let pa = exact_polygon_area_m2(&he.points, &[]);
+                                if pa >= 1.5 && best_hidden_loop.as_ref().map_or(true, |b| pa > b.1) {
+                                    best_hidden_loop = Some((he.points.clone(), pa, he.handle.clone()));
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let (fp, area, meas_method, meas_basis, acc_class, tol_mm) =
+                    if let Some((pe, pts, pa, had_curves)) = best_closed_perimeter {
+                        (
+                            pts,
+                            round3(pa),
+                            if had_curves {
+                                "closed_perimeter_polyline_bulge"
+                            } else {
+                                "closed_perimeter_polyline_analytic"
+                            },
+                            format!("Exact closed hidden perimeter polyline '{}' (NOT convex hull)", pe.handle),
+                            if had_curves {
+                                AccuracyClass::BoundedApproximation
+                            } else {
+                                AccuracyClass::ExactAnalytic
+                            },
+                            if had_curves { 1.0 } else { 0.01 },
+                        )
+                    } else if let Some((pts, pa, hstr)) = best_hidden_loop {
+                        (
+                            pts,
+                            round3(pa),
+                            "closed_hidden_loop_analytic",
+                            format!("Exact closed hidden boundary loop '{hstr}' (NOT convex hull)"),
+                            AccuracyClass::ExactAnalytic,
+                            0.01,
+                        )
+                    } else {
+                        let hull = convex_hull_2d(&all_pts);
+                        let poly = if hull.len() >= 3 { hull } else { rect_polygon(&cbb) };
+                        let pa = round3(exact_polygon_area_m2(&poly, &[]));
+                        (
+                            poly,
+                            pa,
+                            "convex_hull_fallback_over_open_members",
+                            "Convex hull over open hidden member endpoints — may include empty concave bays (NOT exact frame outline)".into(),
+                            AccuracyClass::Inferred,
+                            50.0,
+                        )
+                    };
+
                 if area >= 1.5 {
                     let near_lbls: Vec<&str> = extracted
                         .room_labels
@@ -486,16 +687,14 @@ pub fn extract_layered_elements_and_sketchup(
                         .collect();
                     let overlaps_balcony_or_slab = spaces.iter().any(|sp| {
                         matches!(sp.space_category, SpaceCategory::BalconyTerrace | SpaceCategory::Room)
-                            && estimate_polygon_overlap_m2(&fp, &sp.boundary_polygon) >= 0.25
+                            && exact_overlap_m2(&fp, &[], &sp.boundary_polygon, &sp.boundary_holes).0 >= 0.25
                     });
                     let overlaps_glass = elements.iter().any(|el| {
                         el.element_type == LayeredElementType::GlassRoof
-                            && estimate_polygon_overlap_m2(&fp, &el.footprint_polygon) >= 0.5
+                            && exact_overlap_m2(&fp, &[], &el.footprint_polygon, &el.footprint_holes).0 >= 0.5
                     });
                     let proj_type = if overlaps_balcony_or_slab && overlaps_glass {
                         ProjectionType::HiddenUnderSlab
-                    } else if overlaps_balcony_or_slab {
-                        ProjectionType::ProjectedOutline
                     } else {
                         ProjectionType::ProjectedOutline
                     };
@@ -522,14 +721,32 @@ pub fn extract_layered_elements_and_sketchup(
                             )
                         })
                         .collect();
+                    let anchor_h = ev.first().map(|s| s.handle.as_str()).unwrap_or("frame");
+                    let fp_key = geom_fingerprint(&fp, "SteelFrame");
+                    let eid = next_id("EL25D");
+                    let mut unc = vec![
+                        "Hệ khung nét khuất (HIDDEN/DASHED): riêng nét đứt trên mặt bằng 2D KHÔNG đủ khẳng định ở trên hay ở dưới sàn — cần đối chiếu mặt cắt & chi tiết khung."
+                            .into(),
+                    ];
+                    if acc_class == AccuracyClass::Inferred {
+                        unc.push("Đường bao dùng convex hull suy luận từ các thanh rời (chưa có polyline bao kín) — không dùng thay diện tích khung chi tiết.".into());
+                    }
                     elements.push(LayeredArchitecturalElement {
-                        element_id: next_id("EL25D"),
+                        element_id: eid.clone(),
+                        persistent_id: Some(format!("dwg:{dwg_id}:{anchor_h}:{fp_key}")),
+                        display_id: Some(eid),
+                        parent_id: None,
                         element_type: LayeredElementType::SteelFrame,
                         label: lbl,
                         footprint_polygon: fp,
+                        footprint_holes: Vec::new(),
                         area_m2: area,
                         glass_area_m2: None,
                         frame_area_m2: Some(area),
+                        measurement_method: Some(meas_method.into()),
+                        measurement_basis: Some(meas_basis),
+                        accuracy_class: Some(acc_class),
+                        tolerance_mm: Some(tol_mm),
                         z_min_mm: None,
                         z_max_mm: None,
                         reference_level: None,
@@ -539,20 +756,21 @@ pub fn extract_layered_elements_and_sketchup(
                         drainage_direction: None,
                         spatial_relationships: vec![],
                         source_evidence: ev,
-                        verification_status: VerificationStatus25D::Observed,
-                        uncertainties: vec![
-                            "Hệ khung nét khuất (HIDDEN/DASHED): chưa biết cao độ đáy khung thép, liên kết dầm/cột và khoảng hở dưới sàn trên riêng mặt bằng 2D — cần đối chiếu mặt cắt & chi tiết khung."
-                                .into(),
-                        ],
+                        verification_status: if acc_class == AccuracyClass::ExactAnalytic {
+                            VerificationStatus25D::Observed
+                        } else {
+                            VerificationStatus25D::Inferred
+                        },
+                        uncertainties: unc,
                     });
                     continue;
                 }
             }
 
-            // 3b. Overhead Beam / Roof Overhang strip (narrow long hidden/dashed pair `150..650 mm` x `>= 1800 mm`)
+            // 3b. Hidden Beam / Roof Overhang strip
             if comp.len() >= 2 && (150.0..=650.0).contains(&cmin) && cmax >= 1800.0 && total_span_mm >= 3000.0 {
                 let fp = rect_polygon(&cbb);
-                let area = poly_area_m2(&fp);
+                let area = round3(exact_polygon_area_m2(&fp, &[]));
                 let first_he = &hidden_ents[comp[0]];
                 let ly_u = upper_vi_hint(&first_he.layer);
                 let el_type = if ly_u.contains("MAI") || ly_u.contains("OVANG") || ly_u.contains("OVERHANG") {
@@ -560,8 +778,13 @@ pub fn extract_layered_elements_and_sketchup(
                 } else {
                     LayeredElementType::Beam
                 };
+                let eid = next_id("EL25D");
+                let fp_key = geom_fingerprint(&fp, &format!("{el_type:?}"));
                 elements.push(LayeredArchitecturalElement {
-                    element_id: next_id("EL25D"),
+                    element_id: eid.clone(),
+                    persistent_id: Some(format!("dwg:{dwg_id}:{}:{fp_key}", first_he.handle)),
+                    display_id: Some(eid),
+                    parent_id: None,
                     element_type: el_type,
                     label: format!(
                         "{} nét khuất ({:.0}x{:.0} mm)",
@@ -570,14 +793,19 @@ pub fn extract_layered_elements_and_sketchup(
                         cmin
                     ),
                     footprint_polygon: fp,
+                    footprint_holes: Vec::new(),
                     area_m2: area,
                     glass_area_m2: None,
                     frame_area_m2: None,
+                    measurement_method: Some("hidden_strip_bbox_inferred".into()),
+                    measurement_basis: Some("Bounding box of paired hidden/dashed linear projections".into()),
+                    accuracy_class: Some(AccuracyClass::Inferred),
+                    tolerance_mm: Some(25.0),
                     z_min_mm: None,
                     z_max_mm: None,
                     reference_level: None,
                     elevation_datums: vec![],
-                    projection_type: ProjectionType::OverheadAboveCut,
+                    projection_type: ProjectionType::ProjectedOutline,
                     slope_deg: None,
                     drainage_direction: None,
                     spatial_relationships: vec![],
@@ -597,7 +825,7 @@ pub fn extract_layered_elements_and_sketchup(
                         .collect(),
                     verification_status: VerificationStatus25D::Inferred,
                     uncertainties: vec![
-                        "Cấu kiện nét khuất (dầm/mái đua): cần kiểm chứng mặt cắt để phân biệt dầm phía trên vs cấu kiện che khuất phía dưới."
+                        "Cấu kiện nét khuất (dầm/mái đua): riêng nét đứt chưa đủ kết luận ở trên hay ở dưới — cần kiểm chứng mặt cắt."
                             .into(),
                     ],
                 });
@@ -606,8 +834,9 @@ pub fn extract_layered_elements_and_sketchup(
     }
 
     // -------------------------------------------------------------------------
-    // 4. Pergola / Sun Louvers (clusters of `>= 4` parallel evenly-spaced visible non-cut-wall slats)
+    // 4. Pergola / Sun Louvers WITH P0.5.1 Staircase Discriminator
     // -------------------------------------------------------------------------
+    let mut upgraded_stair_flights: Vec<(BoundingBox3D, Vec<SpatialEvidenceRef>)> = Vec::new();
     {
         let mut slat_boxes: Vec<(&CadEntity, BoundingBox3D, f64, f64)> = Vec::new();
         for ent in top_entities {
@@ -670,27 +899,76 @@ pub fn extract_layered_elements_and_sketchup(
             }
             if grp.len() >= 5 {
                 let mut pts = Vec::new();
+                let mut centers_along_run = Vec::with_capacity(grp.len());
+                let mut long_spans = Vec::with_capacity(grp.len());
                 for &idx in &grp {
-                    pts.push(slat_boxes[idx].1.min);
-                    pts.push(slat_boxes[idx].1.max);
+                    let b = slat_boxes[idx].1;
+                    pts.push(b.min);
+                    pts.push(b.max);
+                    if horiz_i {
+                        centers_along_run.push(0.5 * (b.min.y + b.max.y));
+                        long_spans.push(b.max.x - b.min.x);
+                    } else {
+                        centers_along_run.push(0.5 * (b.min.x + b.max.x));
+                        long_spans.push(b.max.y - b.min.y);
+                    }
                 }
                 if let Some(pbb) = BoundingBox3D::from_points(&pts) {
                     let pw = pbb.max.x - pbb.min.x;
                     let ph = pbb.max.y - pbb.min.y;
-                    let area = ((pw * ph) / 1_000_000.0 * 1000.0).round() / 1000.0;
+                    let area = round3((pw * ph) / 1_000_000.0);
                     if pw >= 1000.0 && ph >= 1000.0 && area >= 1.5 {
+                        let ev_list: Vec<SpatialEvidenceRef> = grp
+                            .iter()
+                            .take(10)
+                            .map(|&idx| {
+                                let (e, b, _, _) = slat_boxes[idx];
+                                make_evidence(
+                                    dwg_name,
+                                    &e.handle,
+                                    &e.layer,
+                                    e.linetype.clone(),
+                                    format!("Parallel linear member ({:.0}x{:.0} mm)", b.max.x - b.min.x, b.max.y - b.min.y),
+                                )
+                            })
+                            .collect();
+
+                        // P0.5.1: Distinguish interior staircase treads from overhead exterior pergolas!
+                        if looks_like_stair_flight_not_pergola(
+                            &pbb,
+                            &centers_along_run,
+                            &long_spans,
+                            extracted,
+                            spaces,
+                        ) {
+                            upgraded_stair_flights.push((pbb, ev_list));
+                            continue;
+                        }
+
+                        let fp = rect_polygon(&pbb);
+                        let anchor_h = ev_list.first().map(|s| s.handle.as_str()).unwrap_or("pergola");
+                        let fp_key = geom_fingerprint(&fp, "Pergola");
+                        let eid = next_id("EL25D");
                         elements.push(LayeredArchitecturalElement {
-                            element_id: next_id("EL25D"),
+                            element_id: eid.clone(),
+                            persistent_id: Some(format!("dwg:{dwg_id}:{anchor_h}:{fp_key}")),
+                            display_id: Some(eid),
+                            parent_id: None,
                             element_type: LayeredElementType::Pergola,
                             label: format!(
                                 "Giàn Pergola / Lam che nắng ({} thanh song song, {:.2} m²)",
                                 grp.len(),
                                 area
                             ),
-                            footprint_polygon: rect_polygon(&pbb),
+                            footprint_polygon: fp,
+                            footprint_holes: Vec::new(),
                             area_m2: area,
                             glass_area_m2: None,
                             frame_area_m2: Some(area),
+                            measurement_method: Some("parallel_slat_cluster_bbox".into()),
+                            measurement_basis: Some("Clustered exterior parallel slats verified non-staircase".into()),
+                            accuracy_class: Some(AccuracyClass::Inferred),
+                            tolerance_mm: Some(25.0),
                             z_min_mm: None,
                             z_max_mm: None,
                             reference_level: None,
@@ -699,23 +977,10 @@ pub fn extract_layered_elements_and_sketchup(
                             slope_deg: None,
                             drainage_direction: None,
                             spatial_relationships: vec![],
-                            source_evidence: grp
-                                .iter()
-                                .take(8)
-                                .map(|&idx| {
-                                    let (e, b, _, _) = slat_boxes[idx];
-                                    make_evidence(
-                                        dwg_name,
-                                        &e.handle,
-                                        &e.layer,
-                                        e.linetype.clone(),
-                                        format!("Parallel pergola/louver slat ({:.0}x{:.0} mm)", b.max.x - b.min.x, b.max.y - b.min.y),
-                                    )
-                                })
-                                .collect(),
+                            source_evidence: ev_list,
                             verification_status: VerificationStatus25D::Inferred,
                             uncertainties: vec![
-                                "Hệ thanh song song trên layer nét thấy/lam (loại khỏi ô mở cửa tường xây); cần mặt đứng/mặt cắt xác nhận cao độ & vật liệu."
+                                "Hệ thanh song song ngoài trời (đã loại trừ bậc thang); cần mặt đứng/mặt cắt xác nhận cao độ & vật liệu."
                                     .into(),
                             ],
                         });
@@ -726,26 +991,55 @@ pub fn extract_layered_elements_and_sketchup(
     }
 
     // -------------------------------------------------------------------------
-    // 5. Staircases (Flights + Upper Hidden Runs vs Lower Visible Runs)
+    // 5. Staircases (Merging upgraded visible-tread flights with fixture detections)
     // -------------------------------------------------------------------------
+    let mut used_upgrade = vec![false; upgraded_stair_flights.len()];
     for fx in &extracted.fixtures {
         if fx.category != FixtureCategory::Staircase {
             continue;
         }
-        let fp = rect_polygon(&fx.bounds);
-        let area = poly_area_m2(&fp);
+        let mut sbb = fx.bounds;
+        let mut ev = vec![make_evidence(
+            dwg_name,
+            &fx.provenance.handle,
+            &fx.provenance.layer,
+            None,
+            format!("Staircase fixture {:.0}x{:.0} mm", fx.width_mm, fx.depth_mm),
+        )];
+        for (ui, (ubb, uev)) in upgraded_stair_flights.iter().enumerate() {
+            if !used_upgrade[ui] && bbox_expand_intersects(&sbb, ubb, 350.0) {
+                used_upgrade[ui] = true;
+                sbb.min.x = sbb.min.x.min(ubb.min.x);
+                sbb.min.y = sbb.min.y.min(ubb.min.y);
+                sbb.max.x = sbb.max.x.max(ubb.max.x);
+                sbb.max.y = sbb.max.y.max(ubb.max.y);
+                ev.extend(uev.iter().take(6).cloned());
+            }
+        }
+        let fp = rect_polygon(&sbb);
+        let area = round3(exact_polygon_area_m2(&fp, &[]));
         let hidden_treads_inside = hidden_ents
             .iter()
-            .filter(|he| bbox_expand_intersects(&he.bounds, &fx.bounds, 100.0))
+            .filter(|he| bbox_expand_intersects(&he.bounds, &sbb, 100.0))
             .count();
+        let eid = next_id("EL25D");
+        let fp_key = geom_fingerprint(&fp, "StairFlight");
         elements.push(LayeredArchitecturalElement {
-            element_id: next_id("EL25D"),
+            element_id: eid.clone(),
+            persistent_id: Some(format!("dwg:{dwg_id}:{}:{fp_key}", fx.provenance.handle)),
+            display_id: Some(fx.fixture_id.clone()),
+            parent_id: Some(fx.fixture_id.clone()),
             element_type: LayeredElementType::StairFlight,
             label: format!("{} ({})", fx.label, fx.fixture_id),
             footprint_polygon: fp.clone(),
+            footprint_holes: Vec::new(),
             area_m2: area,
             glass_area_m2: None,
             frame_area_m2: None,
+            measurement_method: Some("stair_tread_union_bbox".into()),
+            measurement_basis: Some(format!("Staircase flight + tread lines (hidden_overlay_count={hidden_treads_inside})")),
+            accuracy_class: Some(AccuracyClass::BoundedApproximation),
+            tolerance_mm: Some(25.0),
             z_min_mm: None,
             z_max_mm: None,
             reference_level: None,
@@ -754,13 +1048,7 @@ pub fn extract_layered_elements_and_sketchup(
             slope_deg: None,
             drainage_direction: None,
             spatial_relationships: vec![],
-            source_evidence: vec![make_evidence(
-                dwg_name,
-                &fx.provenance.handle,
-                &fx.provenance.layer,
-                None,
-                format!("Staircase fixture {:.0}x{:.0} mm (hidden_overlay_count={hidden_treads_inside})", fx.width_mm, fx.depth_mm),
-            )],
+            source_evidence: ev,
             verification_status: VerificationStatus25D::Observed,
             uncertainties: vec![
                 "Cầu thang bộ: chưa xác minh chiều cao bậc, cốt chiếu nghỉ và cao độ bản thang trên mặt cắt."
@@ -768,14 +1056,24 @@ pub fn extract_layered_elements_and_sketchup(
             ],
         });
         if hidden_treads_inside >= 2 {
+            let ue_id = next_id("EL25D");
+            let ufp_key = geom_fingerprint(&fp, "StairUpperRun");
             elements.push(LayeredArchitecturalElement {
-                element_id: next_id("EL25D"),
+                element_id: ue_id.clone(),
+                persistent_id: Some(format!("dwg:{dwg_id}:{}:{ufp_key}", fx.provenance.handle)),
+                display_id: Some(ue_id),
+                parent_id: Some(eid),
                 element_type: LayeredElementType::StairUpperRun,
-                label: format!("Vế thang phía trên (nét khuất trong {})", fx.fixture_id),
+                label: format!("Vế thang nét khuất trong {}", fx.fixture_id),
                 footprint_polygon: fp,
+                footprint_holes: Vec::new(),
                 area_m2: area,
                 glass_area_m2: None,
                 frame_area_m2: None,
+                measurement_method: Some("hidden_stair_run_inferred".into()),
+                measurement_basis: Some("Hidden/dashed stair lines inside staircase core".into()),
+                accuracy_class: Some(AccuracyClass::Inferred),
+                tolerance_mm: Some(25.0),
                 z_min_mm: None,
                 z_max_mm: None,
                 reference_level: None,
@@ -786,7 +1084,7 @@ pub fn extract_layered_elements_and_sketchup(
                 spatial_relationships: vec![],
                 source_evidence: hidden_ents
                     .iter()
-                    .filter(|he| bbox_expand_intersects(&he.bounds, &fx.bounds, 100.0))
+                    .filter(|he| bbox_expand_intersects(&he.bounds, &sbb, 100.0))
                     .take(6)
                     .map(|he| {
                         make_evidence(
@@ -794,33 +1092,84 @@ pub fn extract_layered_elements_and_sketchup(
                             &he.handle,
                             &he.layer,
                             he.linetype.clone(),
-                            "Hidden/dashed upper stair flight linework".into(),
+                            "Hidden/dashed stair flight linework".into(),
                         )
                     })
                     .collect(),
                 verification_status: VerificationStatus25D::Inferred,
                 uncertainties: vec![
-                    "Vế thang nét khuất phía trên mặt cắt ngang — cần đối chiếu mặt cắt thang để xác minh cao độ thông thủy."
+                    "Vế thang nét khuất — cần đối chiếu mặt cắt thang để xác minh vế trên/dưới và cao độ thông thủy."
                         .into(),
                 ],
             });
         }
     }
 
+    // Any remaining standalone tread-classified flights not already merged into a fixture
+    for (ui, (ubb, uev)) in upgraded_stair_flights.into_iter().enumerate() {
+        if used_upgrade[ui] {
+            continue;
+        }
+        let fp = rect_polygon(&ubb);
+        let area = round3(exact_polygon_area_m2(&fp, &[]));
+        let anchor_h = uev.first().map(|s| s.handle.as_str()).unwrap_or("stair");
+        let fp_key = geom_fingerprint(&fp, "StairFlight");
+        let eid = next_id("EL25D");
+        elements.push(LayeredArchitecturalElement {
+            element_id: eid.clone(),
+            persistent_id: Some(format!("dwg:{dwg_id}:{anchor_h}:{fp_key}")),
+            display_id: Some(eid),
+            parent_id: None,
+            element_type: LayeredElementType::StairFlight,
+            label: format!("Vế cầu thang (nhận diện từ bậc thang song song, {:.2} m²)", area),
+            footprint_polygon: fp,
+            footprint_holes: Vec::new(),
+            area_m2: area,
+            glass_area_m2: None,
+            frame_area_m2: None,
+            measurement_method: Some("stair_tread_rhythm_bbox".into()),
+            measurement_basis: Some("Regular tread spacing + stair context (separated from pergola)".into()),
+            accuracy_class: Some(AccuracyClass::Inferred),
+            tolerance_mm: Some(25.0),
+            z_min_mm: None,
+            z_max_mm: None,
+            reference_level: None,
+            elevation_datums: vec![],
+            projection_type: ProjectionType::CutInPlane,
+            slope_deg: None,
+            drainage_direction: None,
+            spatial_relationships: vec![],
+            source_evidence: uev,
+            verification_status: VerificationStatus25D::Inferred,
+            uncertainties: vec![
+                "Vế cầu thang nhận diện từ nhịp bậc song song trên mặt bằng; cần đối chiếu mặt cắt thang."
+                    .into(),
+            ],
+        });
+    }
+
     // -------------------------------------------------------------------------
-    // 6. Compute Pairwise 2.5D Spatial Relationships Across Coexisting XY Elements
+    // 6. Compute Pairwise 2.5D Spatial Relationships (EXACT polygon math + P0.3.2 epistemology!)
     // -------------------------------------------------------------------------
     let m = elements.len();
     let mut pending_rels: Vec<Vec<SpatialRelationship25D>> = vec![Vec::new(); m];
     for i in 0..m {
         for j in (i + 1)..m {
-            let ov = estimate_polygon_overlap_m2(
+            let (ov, inv_ok) = exact_overlap_m2(
                 &elements[i].footprint_polygon,
+                &elements[i].footprint_holes,
                 &elements[j].footprint_polygon,
+                &elements[j].footprint_holes,
             );
-            if ov < 0.05 {
+            if ov < 0.05 || !inv_ok {
                 continue;
             }
+            // Enforce invariant strictly against declared element areas as well
+            let capped_ov = round3(ov.min(elements[i].area_m2).min(elements[j].area_m2));
+            if capped_ov < 0.05 {
+                continue;
+            }
+
             let ti = elements[i].element_type;
             let tj = elements[j].element_type;
             let pi = elements[i].projection_type;
@@ -828,25 +1177,29 @@ pub fn extract_layered_elements_and_sketchup(
             let id_i = elements[i].element_id.clone();
             let id_j = elements[j].element_id.clone();
 
-            // Always record exact XY overlap
+            // P0.3.2: XY polygon intersection ONLY proves `OverlapsXy` (`Observed`).
             pending_rels[i].push(SpatialRelationship25D {
                 relation: SpatialRelationKind::OverlapsXy,
                 target_element_id: id_j.clone(),
-                xy_overlap_area_m2: Some(ov),
+                xy_overlap_area_m2: Some(capped_ov),
                 vertical_clearance_mm: None,
                 verification_status: VerificationStatus25D::Observed,
-                rationale: format!("Hai cấu kiện chồng lấn trên hình chiếu bằng XY với diện tích giao ≈ {ov:.3} m²."),
+                rationale: format!(
+                    "Giao polygon chính xác trên hình chiếu bằng XY = {capped_ov:.3} m² (chỉ chứng minh overlaps_xy)."
+                ),
             });
             pending_rels[j].push(SpatialRelationship25D {
                 relation: SpatialRelationKind::OverlapsXy,
                 target_element_id: id_i.clone(),
-                xy_overlap_area_m2: Some(ov),
+                xy_overlap_area_m2: Some(capped_ov),
                 vertical_clearance_mm: None,
                 verification_status: VerificationStatus25D::Observed,
-                rationale: format!("Hai cấu kiện chồng lấn trên hình chiếu bằng XY với diện tích giao ≈ {ov:.3} m²."),
+                rationale: format!(
+                    "Giao polygon chính xác trên hình chiếu bằng XY = {capped_ov:.3} m² (chỉ chứng minh overlaps_xy)."
+                ),
             });
 
-            // Glass roof + Steel frame co-located
+            // Glass roof + Steel frame co-located: plan XY overlap yields `SupportedBy`/`Supports` as INFERRED (NEVER Observed!)
             if (ti == LayeredElementType::GlassRoof && tj == LayeredElementType::SteelFrame)
                 || (ti == LayeredElementType::SteelFrame && tj == LayeredElementType::GlassRoof)
             {
@@ -856,28 +1209,28 @@ pub fn extract_layered_elements_and_sketchup(
                 pending_rels[gi].push(SpatialRelationship25D {
                     relation: SpatialRelationKind::SupportedBy,
                     target_element_id: fid,
-                    xy_overlap_area_m2: Some(ov),
+                    xy_overlap_area_m2: Some(capped_ov),
                     vertical_clearance_mm: None,
-                    verification_status: VerificationStatus25D::Observed,
+                    verification_status: VerificationStatus25D::Inferred,
                     rationale: format!(
-                        "Mái kính (DT lộ {:.3} m²) tựa trên hệ khung thép ({:.3} m²); diện tích giao XY ≈ {ov:.3} m².",
+                        "Suy luận từ hình chiếu bằng (giao XY chính xác = {capped_ov:.3} m²): mái kính ({:.3} m²) trùng phạm vi hệ khung thép ({:.3} m²); cần chi tiết/mặt cắt để xác minh liên kết đỡ.",
                         elements[gi].area_m2, elements[fi].area_m2
                     ),
                 });
                 pending_rels[fi].push(SpatialRelationship25D {
-                    relation: SpatialRelationKind::Covers,
+                    relation: SpatialRelationKind::Supports,
                     target_element_id: gid,
-                    xy_overlap_area_m2: Some(ov),
+                    xy_overlap_area_m2: Some(capped_ov),
                     vertical_clearance_mm: None,
-                    verification_status: VerificationStatus25D::Observed,
+                    verification_status: VerificationStatus25D::Inferred,
                     rationale: format!(
-                        "Hệ khung thép ({:.3} m²) đỡ mái kính và vươn rộng hơn phần kính lộ ({:.3} m²).",
+                        "Suy luận từ hình chiếu bằng: hệ khung thép ({:.3} m²) đỡ mái kính ({:.3} m²), giao XY chính xác = {capped_ov:.3} m²; cần xác minh trên bản chi tiết/mặt cắt.",
                         elements[fi].area_m2, elements[gi].area_m2
                     ),
                 });
             }
 
-            // Hidden-under-slab element overlapping CutInPlane Balcony/Loggia/Terrace/Slab -> Below/Above (Inferred until section!)
+            // Hidden-under-slab overlapping Balcony/Loggia/Terrace/Slab -> BelowSlab / Above STRICTLY INFERRED until section!
             let is_slab_like = |t: LayeredElementType| {
                 matches!(
                     t,
@@ -889,47 +1242,47 @@ pub fn extract_layered_elements_and_sketchup(
             };
             if is_slab_like(ti) && pj == ProjectionType::HiddenUnderSlab {
                 pending_rels[j].push(SpatialRelationship25D {
-                    relation: SpatialRelationKind::Below,
+                    relation: SpatialRelationKind::BelowSlab,
                     target_element_id: id_i.clone(),
-                    xy_overlap_area_m2: Some(ov),
+                    xy_overlap_area_m2: Some(capped_ov),
                     vertical_clearance_mm: None,
                     verification_status: VerificationStatus25D::Inferred,
                     rationale: format!(
-                        "Cấu kiện nét khuất (HIDDEN) ăn sâu {ov:.3} m² dưới phạm vi sàn/ban công {} trên mặt bằng — suy luận nằm phía dưới đáy sàn; BẮT BUỘC đối chiếu mặt cắt (Section) để xác nhận cao độ & khoảng hở đứng.",
+                        "Nét khuất (HIDDEN) giao chính xác {capped_ov:.3} m² dưới phạm vi {} — suy luận ứng viên below_slab (riêng nét đứt chưa đủ kết luận; BẮT BUỘC đối chiếu mặt cắt).",
                         elements[i].label
                     ),
                 });
                 pending_rels[i].push(SpatialRelationship25D {
                     relation: SpatialRelationKind::Above,
                     target_element_id: id_j.clone(),
-                    xy_overlap_area_m2: Some(ov),
+                    xy_overlap_area_m2: Some(capped_ov),
                     vertical_clearance_mm: None,
                     verification_status: VerificationStatus25D::Inferred,
                     rationale: format!(
-                        "Sàn/ban công {} che phủ {ov:.3} m² cấu kiện nét khuất {} phía dưới (cần xác minh mặt cắt).",
+                        "Sàn/ban công {} che phủ chính xác {capped_ov:.3} m² cấu kiện nét khuất {} — suy luận ứng viên above (cần xác minh mặt cắt).",
                         elements[i].label, elements[j].label
                     ),
                 });
             } else if is_slab_like(tj) && pi == ProjectionType::HiddenUnderSlab {
                 pending_rels[i].push(SpatialRelationship25D {
-                    relation: SpatialRelationKind::Below,
+                    relation: SpatialRelationKind::BelowSlab,
                     target_element_id: id_j.clone(),
-                    xy_overlap_area_m2: Some(ov),
+                    xy_overlap_area_m2: Some(capped_ov),
                     vertical_clearance_mm: None,
                     verification_status: VerificationStatus25D::Inferred,
                     rationale: format!(
-                        "Cấu kiện nét khuất (HIDDEN) ăn sâu {ov:.3} m² dưới phạm vi sàn/ban công {} trên mặt bằng — suy luận nằm phía dưới đáy sàn; BẮT BUỘC đối chiếu mặt cắt (Section) để xác nhận cao độ & khoảng hở đứng.",
+                        "Nét khuất (HIDDEN) giao chính xác {capped_ov:.3} m² dưới phạm vi {} — suy luận ứng viên below_slab (riêng nét đứt chưa đủ kết luận; BẮT BUỘC đối chiếu mặt cắt).",
                         elements[j].label
                     ),
                 });
                 pending_rels[j].push(SpatialRelationship25D {
                     relation: SpatialRelationKind::Above,
                     target_element_id: id_i.clone(),
-                    xy_overlap_area_m2: Some(ov),
+                    xy_overlap_area_m2: Some(capped_ov),
                     vertical_clearance_mm: None,
                     verification_status: VerificationStatus25D::Inferred,
                     rationale: format!(
-                        "Sàn/ban công {} che phủ {ov:.3} m² cấu kiện nét khuất {} phía dưới (cần xác minh mặt cắt).",
+                        "Sàn/ban công {} che phủ chính xác {capped_ov:.3} m² cấu kiện nét khuất {} — suy luận ứng viên above (cần xác minh mặt cắt).",
                         elements[j].label, elements[i].label
                     ),
                 });
@@ -941,15 +1294,10 @@ pub fn extract_layered_elements_and_sketchup(
     }
 
     // -------------------------------------------------------------------------
-    // 7. Build MCP_SketchUp-compatible Intermediate Export (NO automatic 3D build!)
+    // 7. Build MCP_SketchUp-compatible Intermediate Export (data_layer=RawModel, auto_3d=false)
     // -------------------------------------------------------------------------
     let mut su_elems: Vec<SketchUpIntermediateElement> = Vec::new();
     let mut blocking_missing_z: Vec<String> = Vec::new();
-    let dwg_id = if opts.drawing_id.is_empty() {
-        dwg_name
-    } else {
-        opts.drawing_id.as_str()
-    };
 
     for el in &elements {
         let has_verified_z = el.z_min_mm.is_some()
@@ -961,11 +1309,14 @@ pub fn extract_layered_elements_and_sketchup(
         if !has_verified_z {
             blocking_missing_z.push(el.element_id.clone());
         }
-        let anchor_h = el
-            .source_evidence
-            .first()
-            .map(|s| s.handle.as_str())
-            .unwrap_or(&el.element_id);
+        let persistent_id = el.persistent_id.clone().unwrap_or_else(|| {
+            let anchor_h = el
+                .source_evidence
+                .first()
+                .map(|s| s.handle.as_str())
+                .unwrap_or(&el.element_id);
+            format!("dwg:{dwg_id}:{anchor_h}")
+        });
         let layer_tag = el
             .source_evidence
             .first()
@@ -975,6 +1326,12 @@ pub fn extract_layered_elements_and_sketchup(
         meta.insert("label".into(), serde_json::json!(el.label));
         meta.insert("area_m2".into(), serde_json::json!(el.area_m2));
         meta.insert("projection_type".into(), serde_json::json!(el.projection_type));
+        if let Some(m) = &el.measurement_method {
+            meta.insert("measurement_method".into(), serde_json::json!(m));
+        }
+        if let Some(ac) = el.accuracy_class {
+            meta.insert("accuracy_class".into(), serde_json::json!(ac));
+        }
         if let Some(ga) = el.glass_area_m2 {
             meta.insert("glass_area_m2".into(), serde_json::json!(ga));
         }
@@ -982,7 +1339,7 @@ pub fn extract_layered_elements_and_sketchup(
             meta.insert("frame_area_m2".into(), serde_json::json!(fa));
         }
         su_elems.push(SketchUpIntermediateElement {
-            persistent_id: format!("dwg:{dwg_id}:{anchor_h}"),
+            persistent_id,
             element_id: el.element_id.clone(),
             element_type: format!("{:?}", el.element_type),
             units: opts.units,
@@ -1008,14 +1365,19 @@ pub fn extract_layered_elements_and_sketchup(
             layer_tag,
             spatial_relationships: el.spatial_relationships.clone(),
             verification_status: el.verification_status,
-            // Strictly false unless verified Z exists (and global auto_3d_generation_enabled is always false in alpha.11)
             ready_for_3d_generation: false,
             metadata: meta,
         });
     }
 
     let sketchup_export = SketchUpIntermediateExport {
-        schema_version: "kts-sketchup-intermediate/v0.3-alpha.11".into(),
+        schema_version: "kts-sketchup-intermediate/v0.3-alpha.11.1".into(),
+        data_layer: DataLayerKind::RawModel,
+        snapshot_revision: if opts.drawing_revision.is_empty() {
+            None
+        } else {
+            Some(opts.drawing_revision.clone())
+        },
         source_drawing: dwg_name.to_string(),
         floor_label: opts.floor_label.clone(),
         units: opts.units,

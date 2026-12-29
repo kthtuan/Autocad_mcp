@@ -337,6 +337,7 @@ async fn p0_stable_target_id_enforcement_verified_schedule_and_mleader_fallback_
             None,
             vec![MLeaderSpec {
                 arrow_point: Point3D::xy(24750.0, 20650.0),
+                waypoints: vec![],
                 text_position: Point3D::xy(27200.0, 22000.0),
                 content: "PHÒNG KHO RẤT HẸP".into(),
                 text_height: 220.0,

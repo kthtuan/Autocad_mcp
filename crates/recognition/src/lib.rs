@@ -9,9 +9,12 @@ pub mod dossier;
 pub mod elements;
 pub mod layout;
 pub mod model;
+pub mod project_context;
 pub mod rough_doors_levels;
 pub mod spaces;
 pub mod spatial_25d;
+
+pub use project_context::{build_project_context, ProjectContext};
 
 pub use dossier::{
     run_full_dossier_search, CrossDrawingAlignmentReport, CrossSheetElementGroup, DossierBlockItem,
@@ -632,13 +635,18 @@ pub fn recognize_plan(
         recommended_column_widths: door_col_widths,
     };
 
-    // P0.1 / P0.2 / P2: Extract layered 2.5D architectural elements (retaining HIDDEN/DASHED entities)
-    // and prepare MCP_SketchUp-compatible intermediate payload (`auto_3d_generation_enabled = false`).
+    // P0.2.2: Build dynamic per-project coordinate, grid, level, layer, block, symbol, material & encoding context
+    let project_context = project_context::build_project_context(&proc_top, &extracted, opts);
+
+    // P0.1 / P0.2 / P0.4: Extract layered 2.5D architectural elements with exact analytic polygon math
+    // and prepare MCP_SketchUp-compatible intermediate payload (`data_layer = RawModel`, `auto_3d_generation_enabled = false`).
     let hidden_projection_entities_count = extracted.hidden_projection_entities.len();
     let (layered_elements, sketchup_intermediate) =
         spatial_25d::extract_layered_elements_and_sketchup(&proc_top, &extracted, &spaces, opts);
 
     RecognitionReport {
+        data_layer: project_schema::DataLayerKind::RawModel,
+        project_context: Some(project_context),
         source_drawing_name: opts.source_drawing_name.clone(),
         drawing_id: dwg_id,
         drawing_revision: rev_str,
@@ -2046,8 +2054,21 @@ mod tests {
         assert_eq!(steel.projection_type, project_schema::ProjectionType::HiddenUnderSlab);
         assert!(steel.z_min_mm.is_none() && steel.z_max_mm.is_none(), "missing Z evidence MUST stay null!");
         assert!(
-            steel.spatial_relationships.iter().any(|r| r.relation == project_schema::SpatialRelationKind::Below),
-            "SteelFrame overlapping Balcony must emit inferred Below spatial relationship"
+            steel.spatial_relationships.iter().any(|r| {
+                matches!(
+                    r.relation,
+                    project_schema::SpatialRelationKind::BelowSlab
+                        | project_schema::SpatialRelationKind::Below
+                ) && r.verification_status == project_schema::VerificationStatus25D::Inferred
+            }),
+            "SteelFrame overlapping Balcony must emit Inferred BelowSlab/Below spatial relationship (never Observed without section proof)"
+        );
+        assert!(
+            steel.spatial_relationships.iter().any(|r| {
+                r.relation == project_schema::SpatialRelationKind::OverlapsXy
+                    && r.verification_status == project_schema::VerificationStatus25D::Observed
+            }),
+            "SteelFrame overlapping Balcony must emit Observed OverlapsXy"
         );
         let su = rep.sketchup_intermediate.as_ref().expect("SketchUp intermediate export present");
         assert!(!su.auto_3d_generation_enabled, "alpha.11 must NEVER auto-build 3D");
@@ -2105,8 +2126,8 @@ mod tests {
         let front = align
             .element_groups
             .iter()
-            .find(|g| g.location_signature.contains("1-1a"))
-            .expect("front canopy group");
+            .find(|g| g.shared_grid_axes.iter().any(|a| a.eq_ignore_ascii_case("1A")))
+            .expect("front canopy group by dynamic axis 1A");
         assert_eq!(front.linked_sheet_ids.len(), 2, "plan + section of front canopy must link together");
     }
 

@@ -827,9 +827,28 @@ public static class WriteHandlers
             ml.MText = mt;
             ml.TextAlignmentType = anchorRight ? TextAlignmentType.RightAlignment : TextAlignmentType.LeftAlignment;
 
+            var waypoints = new List<Point3d>();
+            if (item.TryGetProperty("waypoints", out var wpArr) && wpArr.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var wpEl in wpArr.EnumerateArray())
+                {
+                    if (wpEl.ValueKind == JsonValueKind.Object)
+                    {
+                        waypoints.Add(new Point3d(
+                            wpEl.GetProperty("x").GetDouble(),
+                            wpEl.GetProperty("y").GetDouble(),
+                            wpEl.TryGetProperty("z", out var zp) && zp.ValueKind == JsonValueKind.Number ? zp.GetDouble() : arrowPt.Z));
+                    }
+                }
+            }
+
             int ldrIdx = ml.AddLeader();
             int lineIdx = ml.AddLeaderLine(ldrIdx);
             ml.AddFirstVertex(lineIdx, arrowPt);
+            foreach (var wp in waypoints)
+            {
+                ml.AddLastVertex(lineIdx, wp);
+            }
             double dogX = anchorRight ? (textPos.X + gap) : (textPos.X - gap);
             ml.AddLastVertex(lineIdx, new Point3d(dogX, textPos.Y, textPos.Z));
             ml.SetDogleg(ldrIdx, anchorRight ? -Vector3d.XAxis : Vector3d.XAxis);
@@ -862,8 +881,8 @@ public static class WriteHandlers
 
             if (item.TryGetProperty("placement_guard", out var mlGuard) && mlGuard.ValueKind == JsonValueKind.Object)
             {
-                // Verify BOTH the MLeader landing MText box AND (when check_leader_path != false) the leader segments
-                // against DIM, TEXT, MTEXT, MLeader, symbols, and non-target architectural geometry!
+                // Verify BOTH the MLeader landing MText box AND (when check_leader_path != false) EVERY leader segment
+                // (including multi-segment waypoints) against DIM, TEXT, MTEXT, MLeader, symbols, and non-target geometry!
                 BoundingBox3DDto? textBoxBounds = null;
                 Point3d actualDoglegPt = new Point3d(dogX, textPos.Y, textPos.Z);
                 Point3d actualTextPt = textPos;
@@ -900,11 +919,13 @@ public static class WriteHandlers
                 HashSet<string>? targetBoundaryHandles = null;
                 if (checkLeaderPath)
                 {
-                    leaderSegs = new List<(Point3d, Point3d)>
-                    {
-                        (arrowPt, actualDoglegPt),
-                        (actualDoglegPt, actualTextPt)
-                    };
+                    var chain = new List<Point3d>(waypoints.Count + 3) { arrowPt };
+                    chain.AddRange(waypoints);
+                    chain.Add(actualDoglegPt);
+                    chain.Add(actualTextPt);
+                    leaderSegs = new List<(Point3d, Point3d)>(chain.Count - 1);
+                    for (int sIdx = 0; sIdx < chain.Count - 1; sIdx++)
+                        leaderSegs.Add((chain[sIdx], chain[sIdx + 1]));
                     if (item.TryGetProperty("target_room_boundary_handles", out var tbh) && tbh.ValueKind == JsonValueKind.Array)
                     {
                         targetBoundaryHandles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);

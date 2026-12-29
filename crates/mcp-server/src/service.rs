@@ -3671,6 +3671,7 @@ impl AutoCadMcpService {
                 let mut best_mleader_pick: Option<(
                     geometry_core::Rect,
                     Point3D,
+                    Vec<Point3D>,
                     Point3D,
                     Point3D,
                     bool,
@@ -3709,21 +3710,26 @@ impl AutoCadMcpService {
 
                 let audit_mleader_path =
                     |arrow_pt: Point3D,
+                     waypoints: &[Point3D],
                      dogleg_pt: Point3D,
                      text_pt: Point3D,
                      target_handles: &[String]|
                      -> recognition::LeaderPathAudit {
                         let path_pad = (eff_clearance * 0.25).min(40.0);
+                        let mut pts = Vec::with_capacity(waypoints.len() + 3);
+                        pts.push(arrow_pt);
+                        pts.extend_from_slice(waypoints);
+                        pts.push(dogleg_pt);
+                        pts.push(text_pt);
+
                         let mut dim_txt_hits = 0usize;
                         let mut arch_hits = 0usize;
                         let mut crossed: Vec<String> = Vec::new();
                         for obs in &scan.obstacles {
                             let ob_r = geometry_core::Rect::from_bbox_2d(&obs.bounds);
-                            let hit = geometry_core::segment_intersects_rect(
-                                arrow_pt, dogleg_pt, ob_r, path_pad,
-                            ) || geometry_core::segment_intersects_rect(
-                                dogleg_pt, text_pt, ob_r, path_pad,
-                            );
+                            let hit = pts.windows(2).any(|seg| {
+                                geometry_core::segment_intersects_rect(seg[0], seg[1], ob_r, path_pad)
+                            });
                             if !hit {
                                 continue;
                             }
@@ -3754,8 +3760,10 @@ impl AutoCadMcpService {
                                 }
                             }
                         }
-                        let len = (dogleg_pt.x - arrow_pt.x).hypot(dogleg_pt.y - arrow_pt.y)
-                            + (text_pt.x - dogleg_pt.x).hypot(text_pt.y - dogleg_pt.y);
+                        let len: f64 = pts
+                            .windows(2)
+                            .map(|seg| (seg[1].x - seg[0].x).hypot(seg[1].y - seg[0].y))
+                            .sum();
                         recognition::LeaderPathAudit {
                             arrow_point: arrow_pt,
                             dogleg_point: dogleg_pt,
@@ -3774,7 +3782,6 @@ impl AutoCadMcpService {
                     let w_req = req_rect.width();
                     let h_req = req_rect.height();
                     let gap = (th * 0.8).max(80.0);
-                    // Generate directional landing candidate rects around the target space + concentric zones
                     let mut cand_rects: Vec<geometry_core::Rect> = Vec::new();
                     let offsets: [(f64, f64); 12] = [
                         (0.0, 2200.0),
@@ -3816,7 +3823,7 @@ impl AutoCadMcpService {
                         }
                     }
 
-                    let mut best_score = (usize::MAX, usize::MAX, f64::INFINITY);
+                    let mut best_score = (usize::MAX, usize::MAX, usize::MAX, f64::INFINITY);
                     for pr in cand_rects {
                         let mid_y = 0.5 * (pr.bottom + pr.top);
                         for &ap in &anchors {
@@ -3832,31 +3839,57 @@ impl AutoCadMcpService {
                                 text_anchor.x - gap
                             };
                             let dog_pt = Point3D::new(dog_x, mid_y, req_pos.z);
-                            let audit = audit_mleader_path(
-                                ap,
-                                dog_pt,
-                                text_anchor,
-                                &sp.source_handles,
-                            );
-                            let sc = (
-                                audit.dim_text_symbol_crossings,
-                                audit.architectural_crossings,
-                                audit.leader_length_mm,
-                            );
-                            if audit.path_clear
-                                && (sc.0 < best_score.0
-                                    || (sc.0 == best_score.0 && sc.1 < best_score.1)
-                                    || (sc.0 == best_score.0
-                                        && sc.1 == best_score.1
-                                        && sc.2 < best_score.2))
-                            {
-                                best_score = sc;
-                                best_mleader_pick =
-                                    Some((pr, ap, dog_pt, text_anchor, from_right, audit));
+
+                            // P0.5.6: Evaluate straight path PLUS multi-segment L-detour & U-detour waypoints around DIM/TEXT obstacles!
+                            let mut route_candidates: Vec<Vec<Point3D>> = vec![
+                                vec![],                                                     // direct
+                                vec![Point3D::new(dog_pt.x, ap.y, req_pos.z)],             // horizontal-then-vertical L-detour
+                                vec![Point3D::new(ap.x, dog_pt.y, req_pos.z)],             // vertical-then-horizontal L-detour
+                            ];
+                            let mid_x = 0.5 * (ap.x + dog_pt.x);
+                            let mid_y_avg = 0.5 * (ap.y + dog_pt.y);
+                            for offset in [-900.0_f64, 900.0, -1800.0, 1800.0] {
+                                route_candidates.push(vec![
+                                    Point3D::new(ap.x, ap.y + offset, req_pos.z),
+                                    Point3D::new(dog_pt.x, ap.y + offset, req_pos.z),
+                                ]);
+                                route_candidates.push(vec![
+                                    Point3D::new(ap.x + offset, ap.y, req_pos.z),
+                                    Point3D::new(ap.x + offset, dog_pt.y, req_pos.z),
+                                ]);
+                                route_candidates.push(vec![Point3D::new(mid_x + offset, mid_y_avg, req_pos.z)]);
+                            }
+
+                            for wps in route_candidates {
+                                let audit = audit_mleader_path(
+                                    ap,
+                                    &wps,
+                                    dog_pt,
+                                    text_anchor,
+                                    &sp.source_handles,
+                                );
+                                let sc = (
+                                    audit.dim_text_symbol_crossings,
+                                    audit.architectural_crossings,
+                                    wps.len(),
+                                    audit.leader_length_mm,
+                                );
+                                if audit.path_clear && sc < best_score {
+                                    best_score = sc;
+                                    best_mleader_pick = Some((
+                                        pr,
+                                        ap,
+                                        wps,
+                                        dog_pt,
+                                        text_anchor,
+                                        from_right,
+                                        audit,
+                                    ));
+                                }
                             }
                         }
                     }
-                    if let Some((pr, _, _, _, _, _)) = &best_mleader_pick {
+                    if let Some((pr, _, _, _, _, _, _)) = &best_mleader_pick {
                         found_rect = Some(*pr);
                     }
                 } else if found_rect.is_none() && guard.is_some() {
@@ -3901,15 +3934,22 @@ impl AutoCadMcpService {
                     actions[a_idx].position = p_pos;
                     actions[a_idx].estimated_bounds = p_bb;
 
-                    if let Some((_, arrow_pt, _, text_anchor, from_right, path_audit)) =
+                    if let Some((_, arrow_pt, wps, _, text_anchor, from_right, path_audit)) =
                         best_mleader_pick
                     {
-                        actions[a_idx].placement_mode = "mleader_callout".into();
+                        actions[a_idx].placement_mode = if wps.is_empty() {
+                            "mleader_callout".into()
+                        } else {
+                            "mleader_detour_callout".into()
+                        };
+                        actions[a_idx].placement_status = "needs_confirmation".into();
                         actions[a_idx].inside_target_room = Some(false);
                         actions[a_idx].arrow_point = Some(arrow_pt);
+                        actions[a_idx].waypoints = wps.clone();
                         actions[a_idx].leader_path_audit = Some(path_audit);
                         proposed_mleaders.push(MLeaderSpec {
                             arrow_point: arrow_pt,
+                            waypoints: wps,
                             text_position: text_anchor,
                             content: actions[a_idx].text_or_summary.clone(),
                             text_height: th,
@@ -3926,12 +3966,18 @@ impl AutoCadMcpService {
                         });
                     } else if use_mleader_callout {
                         // Fail-closed: NEVER emit an MLeader whose leader slashes across DIM/TEXT/symbols!
+                        actions[a_idx].placement_status = "no_safe_placement".into();
                         unplaceable_indices.insert(a_idx);
                         skipped_existing_items.push(format!(
-                            "{} ({}): no unobstructed MLeader path free of DIM/TEXT/symbol crossings inside approved_zone",
+                            "no_safe_placement: {} ({}) — no unobstructed straight or detour MLeader path free of DIM/TEXT/symbol crossings inside approved_zone",
                             actions[a_idx].target_id, actions[a_idx].text_or_summary
                         ));
                     } else {
+                        actions[a_idx].placement_status = if actions[a_idx].requires_architect_approval {
+                            "needs_confirmation".into()
+                        } else {
+                            "planned".into()
+                        };
                         if let Some(sp) = target_space {
                             actions[a_idx].placement_mode = "inside_room_polygon".into();
                             actions[a_idx].inside_target_room =

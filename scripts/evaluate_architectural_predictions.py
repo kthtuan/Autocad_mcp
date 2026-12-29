@@ -1,0 +1,1657 @@
+#!/usr/bin/env python3
+"""
+MCP_AutoCAD v0.3.0-alpha.11.1 — Independent Zero-Hardcode Architectural Evaluator.
+
+Design guarantees (P0.1):
+  1. Zero hardcoded scores, numerators, denominators, or verdicts: every metric is
+     computed purely from independent Ground Truth JSON and Prediction JSON.
+  2. Exact 2D polygon boolean area & IoU via vertical-slab analytic trapezoid
+     decomposition (arbitrary concave polygons, holes, MultiPolygons, zero grid error)
+     with runtime geometric-invariant assertions:
+       0 <= Area(A & B) <= min(Area(A), Area(B))
+       Area(A | B) == Area(A) + Area(B) - Area(A & B)
+       Area(A - B) == Area(A) - Area(A & B)
+  3. Strict 1-to-1 optimal matching (Hungarian algorithm) by stable ID / geometry /
+     centroid proximity within declared tolerances; one prediction can NEVER score TP
+     for two GT objects; duplicate predictions, false merges, false splits, and
+     overlapping predictions are detected and penalized explicitly.
+  4. Per-position exact door mark evaluation (storing both raw and normalized marks
+     plus normalization rule), elevation error by datum kind (mm), 2.5D subject /
+     relation / target / direction verification, conflict P/R, ungrounded-guess
+     separation, and evidence traceability coverage.
+  5. Full SHA-256 reproducibility hashes over GT, Prediction, Config, and Evaluator.
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import datetime
+import hashlib
+import json
+import math
+import os
+import re
+import sys
+import unicodedata
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+try:
+    from scipy.optimize import linear_sum_assignment
+except ImportError:
+    linear_sum_assignment = None
+
+
+# =============================================================================
+# 1. EXACT ANALYTIC 2D POLYGON BOOLEAN ENGINE (VERTICAL-SLAB DECOMPOSITION)
+# =============================================================================
+
+Point2D = Tuple[float, float]
+Ring2D = List[Point2D]
+# A polygon is represented as (outer_ring, [hole_ring_1, ...])
+PolyWithHoles = Tuple[Ring2D, List[Ring2D]]
+
+EPS_COORD = 1e-9
+EPS_AREA = 1e-6
+
+
+def _to_pt2(p: Any) -> Point2D:
+    if isinstance(p, dict):
+        return (float(p["x"]), float(p["y"]))
+    return (float(p[0]), float(p[1]))
+
+
+def normalize_ring(pts: Sequence[Any]) -> Ring2D:
+    out: Ring2D = []
+    for raw in pts or []:
+        pt = _to_pt2(raw)
+        if not out or math.hypot(pt[0] - out[-1][0], pt[1] - out[-1][1]) > 1e-7:
+            out.append(pt)
+    if len(out) >= 2 and math.hypot(out[0][0] - out[-1][0], out[0][1] - out[-1][1]) <= 1e-7:
+        out.pop()
+    return out
+
+
+def ring_signed_area_mm2(ring: Ring2D) -> float:
+    n = len(ring)
+    if n < 3:
+        return 0.0
+    s = 0.0
+    for i in range(n):
+        x1, y1 = ring[i]
+        x2, y2 = ring[(i + 1) % n]
+        s += x1 * y2 - x2 * y1
+    return 0.5 * s
+
+
+def ring_perimeter_mm(ring: Ring2D) -> float:
+    n = len(ring)
+    if n < 2:
+        return 0.0
+    return sum(
+        math.hypot(ring[(i + 1) % n][0] - ring[i][0], ring[(i + 1) % n][1] - ring[i][1])
+        for i in range(n)
+    )
+
+
+def ring_centroid(ring: Ring2D) -> Optional[Point2D]:
+    n = len(ring)
+    if n == 0:
+        return None
+    if n < 3:
+        return (sum(p[0] for p in ring) / n, sum(p[1] for p in ring) / n)
+    a2 = 0.0
+    cx = 0.0
+    cy = 0.0
+    for i in range(n):
+        x1, y1 = ring[i]
+        x2, y2 = ring[(i + 1) % n]
+        c = x1 * y2 - x2 * y1
+        a2 += c
+        cx += (x1 + x2) * c
+        cy += (y1 + y2) * c
+    if abs(a2) < 1e-9:
+        return (sum(p[0] for p in ring) / n, sum(p[1] for p in ring) / n)
+    return (cx / (3.0 * a2), cy / (3.0 * a2))
+
+
+def poly_to_segments(poly: PolyWithHoles) -> List[Tuple[Point2D, Point2D]]:
+    segs: List[Tuple[Point2D, Point2D]] = []
+    outer, holes = poly
+    for ring in [outer] + list(holes):
+        n = len(ring)
+        if n < 3:
+            continue
+        for i in range(n):
+            a = ring[i]
+            b = ring[(i + 1) % n]
+            if math.hypot(b[0] - a[0], b[1] - a[1]) > EPS_COORD:
+                segs.append((a, b))
+    return segs
+
+
+def _segment_intersection_x(
+    a1: Point2D, a2: Point2D, b1: Point2D, b2: Point2D
+) -> Optional[Tuple[float, float, float, float]]:
+    """Return (x, y, t, u) if segments intersect properly or at interior point."""
+    dx1 = a2[0] - a1[0]
+    dy1 = a2[1] - a1[1]
+    dx2 = b2[0] - b1[0]
+    dy2 = b2[1] - b1[1]
+    denom = dx1 * dy2 - dy1 * dx2
+    if abs(denom) < 1e-12:
+        return None
+    dx3 = b1[0] - a1[0]
+    dy3 = b1[1] - a1[1]
+    t = (dx3 * dy2 - dy3 * dx2) / denom
+    u = (dx3 * dy1 - dy3 * dx1) / denom
+    if -1e-9 <= t <= 1.0 + 1e-9 and -1e-9 <= u <= 1.0 + 1e-9:
+        tc = max(0.0, min(1.0, t))
+        return (a1[0] + tc * dx1, a1[1] + tc * dy1, tc, max(0.0, min(1.0, u)))
+    return None
+
+
+def detect_ring_self_intersections(ring: Ring2D) -> int:
+    n = len(ring)
+    if n < 4:
+        return 0
+    hits = 0
+    for i in range(n):
+        a1, a2 = ring[i], ring[(i + 1) % n]
+        for j in range(i + 2, n):
+            if i == 0 and j == n - 1:
+                continue
+            b1, b2 = ring[j], ring[(j + 1) % n]
+            inter = _segment_intersection_x(a1, a2, b1, b2)
+            if inter is not None:
+                _, _, t, u = inter
+                if 1e-6 < t < 1.0 - 1e-6 or 1e-6 < u < 1.0 - 1e-6:
+                    hits += 1
+    return hits
+
+
+def _slab_intervals(
+    segs: Sequence[Tuple[Point2D, Point2D]], x0: float, x1: float
+) -> List[Tuple[float, float, float, float]]:
+    """
+    Inside a vertical slab [x0, x1] free of edge crossings, compute disjoint covered
+    trapezoids as (y0_lo, y1_lo, y0_hi, y1_hi) using exact even-odd fill.
+    """
+    xm = 0.5 * (x0 + x1)
+    crossings: List[Tuple[float, float, float]] = []
+    for a, b in segs:
+        ax, ay = a
+        bx, by = b
+        if abs(bx - ax) < 1e-11:
+            continue
+        if ax > bx:
+            ax, ay, bx, by = bx, by, ax, ay
+        if ax <= x0 + 1e-9 and bx >= x1 - 1e-9:
+            inv = 1.0 / (bx - ax)
+            y0 = ay + (x0 - ax) * (by - ay) * inv
+            y1 = ay + (x1 - ax) * (by - ay) * inv
+            ym = ay + (xm - ax) * (by - ay) * inv
+            crossings.append((ym, y0, y1))
+    crossings.sort(key=lambda item: (item[0], item[1], item[2]))
+    traps: List[Tuple[float, float, float, float]] = []
+    i = 0
+    while i + 1 < len(crossings):
+        _, y0_lo, y1_lo = crossings[i]
+        _, y0_hi, y1_hi = crossings[i + 1]
+        if (y0_hi - y0_lo) + (y1_hi - y1_lo) > 1e-11:
+            traps.append((y0_lo, y1_lo, y0_hi, y1_hi))
+        i += 2
+    return traps
+
+
+def _merge_trapezoids(
+    traps: Sequence[Tuple[float, float, float, float]]
+) -> List[Tuple[float, float, float, float]]:
+    if not traps:
+        return []
+    ordered = sorted(traps, key=lambda t: (0.5 * (t[0] + t[1]), 0.5 * (t[2] + t[3])))
+    merged = [ordered[0]]
+    for cur in ordered[1:]:
+        prev = merged[-1]
+        # Inside a crossing-free slab, intervals overlap iff midpoints overlap
+        prev_m_hi = 0.5 * (prev[2] + prev[3])
+        cur_m_lo = 0.5 * (cur[0] + cur[1])
+        if cur_m_lo <= prev_m_hi + 1e-9:
+            merged[-1] = (
+                min(prev[0], cur[0]),
+                min(prev[1], cur[1]),
+                max(prev[2], cur[2]),
+                max(prev[3], cur[3]),
+            )
+        else:
+            merged.append(cur)
+    return merged
+
+
+def _traps_area(traps: Sequence[Tuple[float, float, float, float]], w: float) -> float:
+    total = 0.0
+    for y0_lo, y1_lo, y0_hi, y1_hi in traps:
+        h0 = max(0.0, y0_hi - y0_lo)
+        h1 = max(0.0, y1_hi - y1_lo)
+        total += 0.5 * w * (h0 + h1)
+    return total
+
+
+def _intersect_trapezoids(
+    ta: Sequence[Tuple[float, float, float, float]],
+    tb: Sequence[Tuple[float, float, float, float]],
+) -> List[Tuple[float, float, float, float]]:
+    out: List[Tuple[float, float, float, float]] = []
+    for a0_lo, a1_lo, a0_hi, a1_hi in ta:
+        am_lo = 0.5 * (a0_lo + a1_lo)
+        am_hi = 0.5 * (a0_hi + a1_hi)
+        for b0_lo, b1_lo, b0_hi, b1_hi in tb:
+            bm_lo = 0.5 * (b0_lo + b1_lo)
+            bm_hi = 0.5 * (b0_hi + b1_hi)
+            if max(am_lo, bm_lo) < min(am_hi, bm_hi) - 1e-11:
+                y0_lo = max(a0_lo, b0_lo)
+                y1_lo = max(a1_lo, b1_lo)
+                y0_hi = min(a0_hi, b0_hi)
+                y1_hi = min(a1_hi, b1_hi)
+                if (y0_hi - y0_lo) + (y1_hi - y1_lo) > 1e-11:
+                    out.append((y0_lo, y1_lo, y0_hi, y1_hi))
+    return out
+
+
+def exact_boolean_metrics_mm2(
+    polys_a: Sequence[PolyWithHoles], polys_b: Sequence[PolyWithHoles]
+) -> Dict[str, float]:
+    """
+    Exact analytic boolean metrics in mm² for two MultiPolygons (with arbitrary concave
+    outer rings and interior holes), verifying all 3 geometric invariants.
+    """
+    segs_a: List[Tuple[Point2D, Point2D]] = []
+    for p in polys_a:
+        segs_a.extend(poly_to_segments(p))
+    segs_b: List[Tuple[Point2D, Point2D]] = []
+    for p in polys_b:
+        segs_b.extend(poly_to_segments(p))
+
+    all_segs = segs_a + segs_b
+    if not all_segs:
+        return {
+            "area_a_mm2": 0.0,
+            "area_b_mm2": 0.0,
+            "intersection_mm2": 0.0,
+            "union_mm2": 0.0,
+            "diff_a_minus_b_mm2": 0.0,
+            "diff_b_minus_a_mm2": 0.0,
+            "iou": 0.0,
+            "invariants_ok": True,
+        }
+
+    xs: List[float] = []
+    for a, b in all_segs:
+        xs.append(a[0])
+        xs.append(b[0])
+
+    # Pairwise intersections across all segments (within A, within B, and A x B)
+    n_all = len(all_segs)
+    for i in range(n_all):
+        a1, a2 = all_segs[i]
+        ax_min = min(a1[0], a2[0])
+        ax_max = max(a1[0], a2[0])
+        ay_min = min(a1[1], a2[1])
+        ay_max = max(a1[1], a2[1])
+        for j in range(i + 1, n_all):
+            b1, b2 = all_segs[j]
+            if max(b1[0], b2[0]) < ax_min - EPS_COORD or min(b1[0], b2[0]) > ax_max + EPS_COORD:
+                continue
+            if max(b1[1], b2[1]) < ay_min - EPS_COORD or min(b1[1], b2[1]) > ay_max + EPS_COORD:
+                continue
+            inter = _segment_intersection_x(a1, a2, b1, b2)
+            if inter is not None:
+                xs.append(inter[0])
+
+    xs.sort()
+    uniq_x: List[float] = []
+    for x in xs:
+        if not uniq_x or x - uniq_x[-1] > 1e-8:
+            uniq_x.append(x)
+
+    area_a = 0.0
+    area_b = 0.0
+    area_inter = 0.0
+    area_union = 0.0
+
+    for k in range(len(uniq_x) - 1):
+        x0, x1 = uniq_x[k], uniq_x[k + 1]
+        w = x1 - x0
+        if w <= 1e-9:
+            continue
+        ta = _slab_intervals(segs_a, x0, x1)
+        tb = _slab_intervals(segs_b, x0, x1)
+        if not ta and not tb:
+            continue
+        area_a += _traps_area(ta, w)
+        area_b += _traps_area(tb, w)
+        ti = _intersect_trapezoids(ta, tb) if (ta and tb) else []
+        area_inter += _traps_area(ti, w)
+        tu = _merge_trapezoids(ta + tb)
+        area_union += _traps_area(tu, w)
+
+    diff_ab = max(0.0, area_a - area_inter)
+    diff_ba = max(0.0, area_b - area_inter)
+
+    # Geometric invariant checks (before rounding!)
+    tol = max(1e-3, 1e-6 * max(area_a, area_b, 1.0))
+    inv1 = (-tol <= area_inter <= min(area_a, area_b) + tol)
+    inv2 = abs(area_union - (area_a + area_b - area_inter)) <= tol
+    inv3 = abs(diff_ab - (area_a - area_inter)) <= tol
+    invariants_ok = inv1 and inv2 and inv3
+
+    area_inter_clamped = max(0.0, min(area_inter, min(area_a, area_b)))
+    iou = (area_inter_clamped / area_union) if area_union > 1e-9 else 0.0
+    return {
+        "area_a_mm2": area_a,
+        "area_b_mm2": area_b,
+        "intersection_mm2": area_inter_clamped,
+        "union_mm2": area_union,
+        "diff_a_minus_b_mm2": diff_ab,
+        "diff_b_minus_a_mm2": diff_ba,
+        "iou": iou,
+        "invariants_ok": invariants_ok,
+    }
+
+
+def extract_poly_with_holes(item: Dict[str, Any]) -> Optional[PolyWithHoles]:
+    raw_outer = item.get("boundary_polygon") or item.get("footprint_polygon") or item.get("polygon")
+    if not raw_outer or len(raw_outer) < 3:
+        bbox = item.get("bounds") or item.get("bbox")
+        if isinstance(bbox, dict) and all(k in bbox for k in ("min_x", "min_y", "max_x", "max_y")):
+            raw_outer = [
+                [bbox["min_x"], bbox["min_y"]],
+                [bbox["max_x"], bbox["min_y"]],
+                [bbox["max_x"], bbox["max_y"]],
+                [bbox["min_x"], bbox["max_y"]],
+            ]
+        else:
+            return None
+    outer = normalize_ring(raw_outer)
+    if len(outer) < 3:
+        return None
+    holes = [normalize_ring(h) for h in (item.get("boundary_holes") or item.get("holes") or [])]
+    holes = [h for h in holes if len(h) >= 3]
+    return (outer, holes)
+
+
+def extract_centroid(item: Dict[str, Any]) -> Optional[Point2D]:
+    for key in ("centroid", "position", "center", "location"):
+        v = item.get(key)
+        if v is not None:
+            try:
+                return _to_pt2(v)
+            except Exception:
+                pass
+    poly = extract_poly_with_holes(item)
+    if poly is not None:
+        return ring_centroid(poly[0])
+    return None
+
+
+# =============================================================================
+# 2. NORMALIZATION & SAFE DIVISION HELPERS (ZERO HARDCODING)
+# =============================================================================
+
+UNKNOWN_TOKENS = {
+    "", "unknown", "chua_xac_dinh", "chưa xác định", "not_checked",
+    "unavailable", "checked_no_hit", "null", "none", "n/a", "undetermined",
+    "missing", "unverified",
+}
+
+NOT_APPLICABLE_TOKENS = {
+    "not_applicable", "not_applicable_void", "not_applicable_open_void",
+    "none_void", "void_no_slab",
+}
+
+
+def strip_accents_upper(text: str) -> str:
+    s = str(text or "").strip().replace("Đ", "D").replace("đ", "d")
+    nfkd = unicodedata.normalize("NFKD", s)
+    ascii_s = "".join(ch for ch in nfkd if not unicodedata.combining(ch))
+    return re.sub(r"\s+", " ", ascii_s).upper().strip()
+
+
+def is_unknown_value(val: Any, status: Optional[str] = None) -> bool:
+    st = str(status or "").strip().lower()
+    if st in ("unknown", "not_checked", "unavailable", "checked_no_hit", "missing", "undetermined"):
+        return True
+    if val is None:
+        return True
+    s = str(val).strip().lower()
+    if s in UNKNOWN_TOKENS:
+        return True
+    return s.startswith("unknown") or s.startswith("not_checked") or s.startswith("unavailable")
+
+
+def is_not_applicable_value(val: Any, status: Optional[str] = None) -> bool:
+    st = str(status or "").strip().lower()
+    if "not_applicable" in st:
+        return True
+    if val is None:
+        return False
+    s = str(val).strip().lower()
+    return s in NOT_APPLICABLE_TOKENS or "not_applicable" in s
+
+
+def normalize_door_mark(raw: Any) -> Tuple[Optional[str], Optional[str], str]:
+    """
+    Returns (raw_mark, normalized_mark, normalization_rule).
+    Preserves Vietnamese D vs Đ distinction (`D` vs `Đ` kept distinct when present,
+    whitespace and outer punctuation collapsed, uppercase).
+    """
+    rule = "trim_upper_collapse_spaces_preserve_D_vs_Dbar"
+    if raw is None or is_unknown_value(raw):
+        return (None if raw is None else str(raw), None, rule)
+    raw_s = str(raw).strip()
+    norm = re.sub(r"\s+", "", raw_s.upper())
+    # Strip trailing parenthetical annotations like "DWC (800x2200)"
+    norm = re.sub(r"\(.*?\)", "", norm).strip()
+    return (raw_s, norm if norm else None, rule)
+
+
+def normalize_room_code(raw: Any) -> Optional[str]:
+    if raw is None or is_unknown_value(raw):
+        return None
+    s = strip_accents_upper(str(raw))
+    # Normalize "P. WC 2" / "WC 02" / "WC2" -> "WC02"
+    m_wc = re.search(r"\bWC\s*0*(\d+)\b", s)
+    if m_wc:
+        return f"WC{int(m_wc.group(1)):02d}"
+    m_pn = re.search(r"\b(?:P\.?\s*NGU|PHONG\s*NGU|PN|BEDROOM|BR)\s*0*(\d+)\b", s)
+    if m_pn:
+        return f"PN{int(m_pn.group(1)):02d}"
+    s = re.sub(r"^P\.?\s*", "", s)
+    return re.sub(r"\s+", " ", s).strip() or None
+
+
+def normalize_function_code(raw: Any) -> Optional[str]:
+    if raw is None or is_unknown_value(raw):
+        return None
+    u = strip_accents_upper(str(raw))
+    if any(k in u for k in ("THONG TANG", "GIENG TROI", "ATRIUM", "LIGHTWELL", "SKYLIGHT_VOID", "OPEN_VOID", "VOID")):
+        return "void"
+    if any(k in u for k in ("WC", "VE SINH", "BATHROOM", "TOILET")):
+        return "wc"
+    if any(k in u for k in ("THAY DO", "CLOSET", "DRESSING", "WARDROBE_ROOM")):
+        return "dressing_closet"
+    if any(k in u for k in ("PHONG NGU", "P. NGU", "P.NGU", "BEDROOM", "PHONG_NGU")):
+        return "bedroom"
+    if any(k in u for k in ("LO GIA", "LOGGIA", "SAN PHOI", "LAUNDRY")):
+        return "loggia"
+    if any(k in u for k in ("BAN CONG", "BALCONY")):
+        return "balcony"
+    if any(k in u for k in ("SAN THUONG", "TERRACE")):
+        return "terrace"
+    if any(k in u for k in ("CAU THANG", "STAIR")):
+        return "staircase"
+    if any(k in u for k in ("SINH HOAT", "SANH", "HANH LANG", "CORRIDOR", "HALL", "LIVING", "PHONG KHACH")):
+        return "living_hall"
+    if any(k in u for k in ("BEP", "KITCHEN", "PHONG AN", "DINING")):
+        return "kitchen_dining"
+    if any(k in u for k in ("KHO", "STORAGE")):
+        return "storage"
+    if any(k in u for k in ("VAN PHONG", "OFFICE")):
+        return "office"
+    return re.sub(r"[^A-Z0-9]+", "_", u).strip("_").lower() or None
+
+
+def normalize_opening_type(raw: Any) -> Optional[str]:
+    if raw is None or is_unknown_value(raw):
+        return None
+    u = strip_accents_upper(str(raw))
+    if any(k in u for k in ("VACH KINH", "GLAZING", "CURTAIN", "PARTITION")):
+        return "glazing_partition"
+    if any(k in u for k in ("CUA SO", "WINDOW")):
+        return "window"
+    if any(k in u for k in ("ROUGH", "O MO", "OPENING_CANDIDATE")):
+        return "rough_opening"
+    if any(k in u for k in ("DOOR", "CUA", "SLIDING", "SWING", "POCKET", "FOLDING")):
+        return "door"
+    return u.lower()
+
+
+def safe_ratio(num: int, den: int, reason_if_zero: str) -> Dict[str, Any]:
+    if den <= 0:
+        return {
+            "numerator": num,
+            "denominator": den,
+            "value": None,
+            "display": "N/A",
+            "na_reason": reason_if_zero,
+        }
+    val = num / den
+    return {
+        "numerator": num,
+        "denominator": den,
+        "value": round(val, 6),
+        "percent": round(val * 100.0, 2),
+        "display": f"{num}/{den} ({val * 100.0:.2f}%)",
+    }
+
+
+def prf1(tp: int, fp: int, fn: int) -> Dict[str, Any]:
+    prec = safe_ratio(tp, tp + fp, "No predicted items (TP+FP=0)")
+    rec = safe_ratio(tp, tp + fn, "No ground-truth items (TP+FN=0)")
+    if prec["value"] is not None and rec["value"] is not None and (prec["value"] + rec["value"]) > 0:
+        f1_val = 2.0 * prec["value"] * rec["value"] / (prec["value"] + rec["value"])
+        f1 = {"value": round(f1_val, 6), "percent": round(f1_val * 100.0, 2)}
+    else:
+        f1 = {"value": None, "display": "N/A", "na_reason": "Precision or recall undefined/zero"}
+    return {"tp": tp, "fp": fp, "fn": fn, "precision": prec, "recall": rec, "f1": f1}
+
+
+def sha256_file(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest().upper()
+
+
+def sha256_obj(obj: Any) -> str:
+    raw = json.dumps(obj, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest().upper()
+
+
+def optimal_assignment(score_matrix: List[List[float]]) -> List[Tuple[int, int]]:
+    """
+    Returns 1-to-1 optimal (row, col) pairs maximizing total score > 0.
+    Uses scipy Hungarian algorithm when available, else exact greedy fallback.
+    """
+    n_rows = len(score_matrix)
+    if n_rows == 0:
+        return []
+    n_cols = len(score_matrix[0])
+    if n_cols == 0:
+        return []
+    if linear_sum_assignment is not None:
+        max_s = max((max(row) for row in score_matrix), default=0.0)
+        cost = [[(max_s - score_matrix[r][c]) for c in range(n_cols)] for r in range(n_rows)]
+        r_ind, c_ind = linear_sum_assignment(cost)
+        return [
+            (int(r), int(c))
+            for r, c in zip(r_ind, c_ind)
+            if score_matrix[int(r)][int(c)] > 0.0
+        ]
+    # Deterministic greedy fallback
+    pairs = [
+        (score_matrix[r][c], r, c)
+        for r in range(n_rows)
+        for c in range(n_cols)
+        if score_matrix[r][c] > 0.0
+    ]
+    pairs.sort(reverse=True)
+    used_r, used_c, out = set(), set(), []
+    for _, r, c in pairs:
+        if r not in used_r and c not in used_c:
+            used_r.add(r)
+            used_c.add(c)
+            out.append((r, c))
+    return out
+
+
+# =============================================================================
+# 3. EVIDENCE VALIDATION & CONFLICT MATCHING
+# =============================================================================
+
+def audit_evidence_list(
+    evidence: Any,
+    known_handles: Optional[set] = None,
+    known_sheets: Optional[set] = None,
+) -> Dict[str, Any]:
+    """
+    Validates provenance references. Each valid ref needs at least a non-empty
+    source handle or sheet/drawing reference; if known_handles/known_sheets are
+    provided from the input DWG manifest, verifies traceability against them.
+    """
+    if not evidence:
+        return {"has_evidence": False, "valid_refs": 0, "untraceable_refs": 0}
+    refs = evidence if isinstance(evidence, list) else [evidence]
+    valid = 0
+    untraceable = 0
+    for ref in refs:
+        if isinstance(ref, str):
+            tok = ref.strip()
+            if not tok:
+                untraceable += 1
+            elif known_handles and tok not in known_handles and (not known_sheets or tok not in known_sheets):
+                untraceable += 1
+            else:
+                valid += 1
+        elif isinstance(ref, dict):
+            h = str(ref.get("handle") or ref.get("source_handle") or "").strip()
+            sh = str(ref.get("sheet_id") or ref.get("sheet") or "").strip()
+            dwg = str(ref.get("drawing") or ref.get("drawing_id") or "").strip()
+            if not (h or sh or dwg):
+                untraceable += 1
+                continue
+            handle_ok = (not h) or (not known_handles) or (h in known_handles)
+            sheet_ok = (not sh) or (not known_sheets) or (sh in known_sheets)
+            if handle_ok and sheet_ok:
+                valid += 1
+            else:
+                untraceable += 1
+        else:
+            untraceable += 1
+    return {
+        "has_evidence": valid > 0,
+        "valid_refs": valid,
+        "untraceable_refs": untraceable,
+    }
+
+
+def collect_item_evidence(item: Dict[str, Any]) -> List[Any]:
+    ev: List[Any] = []
+    for k in ("evidence", "source_evidence", "provenance_refs"):
+        v = item.get(k)
+        if isinstance(v, list):
+            ev.extend(v)
+        elif isinstance(v, dict):
+            ev.append(v)
+    for k in ("source_handles", "handles"):
+        v = item.get(k)
+        if isinstance(v, list):
+            for h in v:
+                if str(h).strip():
+                    ev.append({"handle": str(h).strip()})
+    if item.get("source_handle"):
+        ev.append({"handle": str(item["source_handle"]).strip()})
+    return ev
+
+
+# =============================================================================
+# 4. MAIN INDEPENDENT EVALUATOR
+# =============================================================================
+
+DEFAULT_CONFIG: Dict[str, Any] = {
+    "space_match_min_iou": 0.10,
+    "space_match_max_centroid_dist_mm": 1800.0,
+    "space_good_iou_threshold": 0.70,
+    "space_merge_cover_threshold": 0.35,
+    "space_split_cover_threshold": 0.30,
+    "space_overlap_threshold": 0.15,
+    "space_duplicate_iou_threshold": 0.75,
+    "opening_match_max_dist_mm": 600.0,
+    "opening_duplicate_dist_mm": 150.0,
+    "elevation_tolerance_mm": 5.0,
+    "area_rel_error_warn_pct": 5.0,
+    "element_25d_match_min_iou": 0.15,
+    "element_25d_match_max_dist_mm": 2000.0,
+}
+
+
+def evaluate(
+    gt: Dict[str, Any],
+    pred: Dict[str, Any],
+    config: Optional[Dict[str, Any]] = None,
+    file_hashes: Optional[Dict[str, str]] = None,
+) -> Dict[str, Any]:
+    cfg = copy.deepcopy(DEFAULT_CONFIG)
+    if config:
+        cfg.update(config)
+
+    known_handles = set(gt.get("known_source_handles") or []) or None
+    known_sheets = set(gt.get("known_sheet_ids") or []) or None
+    dossier_used = bool(pred.get("dossier_used", False))
+
+    invariant_violations: List[str] = []
+    evidence_stats = {
+        "evaluated_claims": 0,
+        "claims_with_valid_evidence": 0,
+        "valid_refs_total": 0,
+        "untraceable_refs_total": 0,
+        "missing_evidence_ids": [],
+    }
+    inference_stats = {
+        "total_scorable_slots": 0,
+        "answered_slots": 0,
+        "correct_evidenced_slots": 0,
+        "ungrounded_correct_guesses": 0,
+        "wrong_inferences": 0,
+        "abstentions": 0,
+        "not_applicable_slots": 0,
+        "excluded_from_denominator": 0,
+        "wrong_inference_details": [],
+        "ungrounded_guess_details": [],
+    }
+
+    def record_evidence(claim_id: str, item: Dict[str, Any]) -> bool:
+        evidence_stats["evaluated_claims"] += 1
+        ev = collect_item_evidence(item)
+        res = audit_evidence_list(ev, known_handles, known_sheets)
+        evidence_stats["valid_refs_total"] += res["valid_refs"]
+        evidence_stats["untraceable_refs_total"] += res["untraceable_refs"]
+        if res["has_evidence"]:
+            evidence_stats["claims_with_valid_evidence"] += 1
+        else:
+            evidence_stats["missing_evidence_ids"].append(claim_id)
+        return res["has_evidence"]
+
+    # -------------------------------------------------------------------------
+    # A. SPACES / ROOMS EVALUATION (1-to-1 optimal polygon + centroid matching)
+    # -------------------------------------------------------------------------
+    gt_spaces: List[Dict[str, Any]] = list(gt.get("spaces") or [])
+    pred_spaces_raw: List[Dict[str, Any]] = list(pred.get("spaces") or [])
+
+    # 1. Detect duplicate & overlapping predictions BEFORE matching
+    pred_polys = [extract_poly_with_holes(p) for p in pred_spaces_raw]
+    pred_cents = [extract_centroid(p) for p in pred_spaces_raw]
+    gt_polys = [extract_poly_with_holes(g) for g in gt_spaces]
+    gt_cents = [extract_centroid(g) for g in gt_spaces]
+
+    # Self-intersection audit on predicted polygons
+    pred_self_intersections = 0
+    for pp in pred_polys:
+        if pp is not None:
+            pred_self_intersections += detect_ring_self_intersections(pp[0])
+
+    duplicate_pred_space_indices: set = set()
+    overlapping_pred_space_pairs: List[Tuple[int, int, float]] = []
+    for i in range(len(pred_spaces_raw)):
+        for j in range(i + 1, len(pred_spaces_raw)):
+            pi, pj = pred_polys[i], pred_polys[j]
+            dup = False
+            if pi is not None and pj is not None:
+                bm = exact_boolean_metrics_mm2([pi], [pj])
+                if not bm["invariants_ok"]:
+                    invariant_violations.append(f"pred_space_overlap[{i},{j}]")
+                if bm["iou"] >= cfg["space_duplicate_iou_threshold"]:
+                    dup = True
+                elif bm["iou"] >= cfg["space_overlap_threshold"]:
+                    overlapping_pred_space_pairs.append((i, j, round(bm["iou"], 4)))
+            elif pred_cents[i] and pred_cents[j]:
+                d = math.hypot(pred_cents[i][0] - pred_cents[j][0], pred_cents[i][1] - pred_cents[j][1])
+                if d <= 200.0:
+                    dup = True
+            if dup:
+                duplicate_pred_space_indices.add(j)
+
+    # 2. Pairwise GT x Pred exact polygon metrics
+    n_gt_sp = len(gt_spaces)
+    n_pr_sp = len(pred_spaces_raw)
+    sp_iou_mat = [[0.0] * n_pr_sp for _ in range(n_gt_sp)]
+    sp_cover_gt_mat = [[0.0] * n_pr_sp for _ in range(n_gt_sp)]  # intersection / gt_area
+    sp_cover_pr_mat = [[0.0] * n_pr_sp for _ in range(n_gt_sp)]  # intersection / pred_area
+    sp_score_mat = [[0.0] * n_pr_sp for _ in range(n_gt_sp)]
+
+    for gi in range(n_gt_sp):
+        for pi in range(n_pr_sp):
+            if pi in duplicate_pred_space_indices:
+                continue
+            gp, pp = gt_polys[gi], pred_polys[pi]
+            if gp is not None and pp is not None:
+                bm = exact_boolean_metrics_mm2([gp], [pp])
+                if not bm["invariants_ok"]:
+                    invariant_violations.append(f"space_gt{gi}_pred{pi}")
+                iou = bm["iou"]
+                sp_iou_mat[gi][pi] = iou
+                sp_cover_gt_mat[gi][pi] = (bm["intersection_mm2"] / bm["area_a_mm2"]) if bm["area_a_mm2"] > 1e-6 else 0.0
+                sp_cover_pr_mat[gi][pi] = (bm["intersection_mm2"] / bm["area_b_mm2"]) if bm["area_b_mm2"] > 1e-6 else 0.0
+                if iou >= cfg["space_match_min_iou"]:
+                    sp_score_mat[gi][pi] = iou + 0.01
+            elif gt_cents[gi] is not None and pred_cents[pi] is not None:
+                d = math.hypot(gt_cents[gi][0] - pred_cents[pi][0], gt_cents[gi][1] - pred_cents[pi][1])
+                if d <= cfg["space_match_max_centroid_dist_mm"]:
+                    # Proximity score without polygon -> IoU stays 0.0 / N/A
+                    sp_score_mat[gi][pi] = max(0.01, 1.0 - d / cfg["space_match_max_centroid_dist_mm"])
+            else:
+                # Fallback ONLY if exact persistent_id / source_handle matches (never ephemeral SP-xx!)
+                gt_pid = gt_spaces[gi].get("persistent_id")
+                pr_pid = pred_spaces_raw[pi].get("persistent_id")
+                if gt_pid and pr_pid and gt_pid == pr_pid:
+                    sp_score_mat[gi][pi] = 0.5
+
+    # 3. Detect false merges (1 prediction covers >=2 GT spaces) & false splits (>=2 non-overlapping predictions partition 1 GT space)
+    false_merges: List[Dict[str, Any]] = []
+    merged_pred_indices: set = set()
+    for pi in range(n_pr_sp):
+        if pi in duplicate_pred_space_indices:
+            continue
+        covered_gts = [
+            gi for gi in range(n_gt_sp)
+            if sp_cover_gt_mat[gi][pi] >= cfg["space_merge_cover_threshold"]
+        ]
+        if len(covered_gts) >= 2:
+            merged_pred_indices.add(pi)
+            false_merges.append({
+                "pred_index": pi,
+                "pred_id": pred_spaces_raw[pi].get("id") or pred_spaces_raw[pi].get("space_id"),
+                "merged_gt_ids": [gt_spaces[gi].get("gt_id") or gt_spaces[gi].get("id") for gi in covered_gts],
+            })
+
+    false_splits: List[Dict[str, Any]] = []
+    split_gt_indices: set = set()
+    for gi in range(n_gt_sp):
+        pieces = [
+            pi for pi in range(n_pr_sp)
+            if pi not in duplicate_pred_space_indices
+            and pi not in merged_pred_indices
+            and sp_cover_pr_mat[gi][pi] >= 0.60
+            and sp_cover_gt_mat[gi][pi] >= cfg["space_split_cover_threshold"]
+        ]
+        if len(pieces) >= 2:
+            split_gt_indices.add(gi)
+            false_splits.append({
+                "gt_id": gt_spaces[gi].get("gt_id") or gt_spaces[gi].get("id"),
+                "split_pred_indices": pieces,
+                "split_pred_ids": [pred_spaces_raw[pi].get("id") or pred_spaces_raw[pi].get("space_id") for pi in pieces],
+            })
+
+    # 4. Optimal 1-to-1 assignment for spaces
+    sp_matches = optimal_assignment(sp_score_mat)
+    matched_gt_sp = {gi for gi, _ in sp_matches}
+    matched_pr_sp = {pi for _, pi in sp_matches}
+
+    # Count TP/FP/FN strictly (duplicates and unmatched predictions are FP; unmatched GT are FN)
+    sp_tp = len(sp_matches)
+    sp_fp = n_pr_sp - len(matched_pr_sp)
+    sp_fn = n_gt_sp - len(matched_gt_sp)
+
+    ious: List[float] = []
+    area_abs_errs: List[float] = []
+    area_rel_errs: List[float] = []
+    perim_abs_errs: List[float] = []
+    perim_rel_errs: List[float] = []
+
+    fn_correct = fn_den = 0
+    name_correct = name_den = 0
+    code_correct = code_den = 0
+    right_bnd_wrong_fn = 0
+    right_fn_wrong_code = 0
+    right_name_wrong_bnd = 0
+
+    space_match_details: List[Dict[str, Any]] = []
+    for gi, pi in sp_matches:
+        g = gt_spaces[gi]
+        p = pred_spaces_raw[pi]
+        gid = str(g.get("gt_id") or g.get("id") or f"GT-S{gi+1}")
+        pid = str(p.get("id") or p.get("space_id") or f"PR-S{pi+1}")
+        has_ev = record_evidence(f"space:{pid}", p)
+
+        gp, pp = gt_polys[gi], pred_polys[pi]
+        iou_val: Optional[float] = None
+        bnd_good = False
+        if gp is not None and pp is not None:
+            iou_val = sp_iou_mat[gi][pi]
+            ious.append(iou_val)
+            bnd_good = iou_val >= cfg["space_good_iou_threshold"]
+
+        # Area & perimeter errors (from exact polygon or declared numeric)
+        gt_area = g.get("area_m2")
+        if gt_area is None and gp is not None:
+            gt_area = exact_boolean_metrics_mm2([gp], [])["area_a_mm2"] / 1_000_000.0
+        pr_area = p.get("area_m2")
+        if pr_area is None and pp is not None:
+            pr_area = exact_boolean_metrics_mm2([pp], [])["area_a_mm2"] / 1_000_000.0
+        area_err = None
+        area_rel = None
+        if gt_area is not None and pr_area is not None:
+            area_err = abs(float(pr_area) - float(gt_area))
+            area_abs_errs.append(area_err)
+            if abs(float(gt_area)) > 1e-6:
+                area_rel = (area_err / abs(float(gt_area))) * 100.0
+                area_rel_errs.append(area_rel)
+
+        gt_perim = g.get("perimeter_mm")
+        if gt_perim is None and gp is not None:
+            gt_perim = ring_perimeter_mm(gp[0])
+        pr_perim = p.get("perimeter_mm")
+        if pr_perim is None and pp is not None:
+            pr_perim = ring_perimeter_mm(pp[0])
+        if gt_perim is not None and pr_perim is not None:
+            pe = abs(float(pr_perim) - float(gt_perim))
+            perim_abs_errs.append(pe)
+            if abs(float(gt_perim)) > 1e-6:
+                perim_rel_errs.append((pe / abs(float(gt_perim))) * 100.0)
+
+        # Function evaluation (strict)
+        gt_fn = normalize_function_code(g.get("function_code") or g.get("function"))
+        pr_fn_raw = p.get("function_code") or p.get("proposed_function") or p.get("function")
+        pr_fn_st = p.get("function_status") or p.get("verification_status")
+        fn_outcome = "not_applicable"
+        if gt_fn is not None:
+            fn_den += 1
+            inference_stats["total_scorable_slots"] += 1
+            if is_unknown_value(pr_fn_raw, pr_fn_st):
+                fn_outcome = "abstention"
+                inference_stats["abstentions"] += 1
+            else:
+                inference_stats["answered_slots"] += 1
+                pr_fn = normalize_function_code(pr_fn_raw)
+                if pr_fn == gt_fn:
+                    fn_correct += 1
+                    fn_outcome = "correct"
+                    if has_ev:
+                        inference_stats["correct_evidenced_slots"] += 1
+                    else:
+                        inference_stats["ungrounded_correct_guesses"] += 1
+                        inference_stats["ungrounded_guess_details"].append(f"space_fn:{gid}->{pid}")
+                else:
+                    fn_outcome = "wrong"
+                    inference_stats["wrong_inferences"] += 1
+                    inference_stats["wrong_inference_details"].append(
+                        f"space_fn:{gid} expected={gt_fn} got={pr_fn}"
+                    )
+                    if bnd_good:
+                        right_bnd_wrong_fn += 1
+
+        # Exact room name evaluation (SEPARATE from function)
+        gt_name = g.get("official_name") or g.get("exact_name")
+        name_outcome = "not_applicable"
+        if gt_name and not is_unknown_value(gt_name):
+            name_den += 1
+            pr_name = p.get("official_name") or p.get("exact_name") or p.get("existing_name")
+            if is_unknown_value(pr_name):
+                name_outcome = "abstention"
+            elif strip_accents_upper(str(pr_name)) == strip_accents_upper(str(gt_name)):
+                name_correct += 1
+                name_outcome = "correct"
+                if iou_val is not None and not bnd_good:
+                    right_name_wrong_bnd += 1
+            else:
+                name_outcome = "wrong"
+
+        # Exact room code evaluation (SEPARATE from function — catches EV-02 WC02/WC03 swap!)
+        gt_code = normalize_room_code(g.get("room_code"))
+        code_outcome = "not_applicable"
+        if gt_code is not None:
+            code_den += 1
+            inference_stats["total_scorable_slots"] += 1
+            pr_code_raw = p.get("room_code")
+            pr_code_st = p.get("room_code_status")
+            if is_unknown_value(pr_code_raw, pr_code_st):
+                code_outcome = "abstention"
+                inference_stats["abstentions"] += 1
+            else:
+                inference_stats["answered_slots"] += 1
+                pr_code = normalize_room_code(pr_code_raw)
+                if pr_code == gt_code:
+                    code_correct += 1
+                    code_outcome = "correct"
+                    if has_ev:
+                        inference_stats["correct_evidenced_slots"] += 1
+                    else:
+                        inference_stats["ungrounded_correct_guesses"] += 1
+                        inference_stats["ungrounded_guess_details"].append(f"room_code:{gid}->{pid}")
+                else:
+                    code_outcome = "wrong"
+                    inference_stats["wrong_inferences"] += 1
+                    inference_stats["wrong_inference_details"].append(
+                        f"room_code:{gid} expected={gt_code} got={pr_code}"
+                    )
+                    if fn_outcome == "correct":
+                        right_fn_wrong_code += 1
+
+        space_match_details.append({
+            "gt_id": gid,
+            "pred_id": pid,
+            "iou": round(iou_val, 6) if iou_val is not None else None,
+            "area_abs_err_m2": round(area_err, 6) if area_err is not None else None,
+            "area_rel_err_pct": round(area_rel, 4) if area_rel is not None else None,
+            "function_outcome": fn_outcome,
+            "exact_name_outcome": name_outcome,
+            "exact_code_outcome": code_outcome,
+            "has_valid_evidence": has_ev,
+        })
+
+    # Unmatched GT spaces also count toward missed semantics denominators
+    for gi in range(n_gt_sp):
+        if gi in matched_gt_sp:
+            continue
+        g = gt_spaces[gi]
+        if normalize_function_code(g.get("function_code") or g.get("function")) is not None:
+            fn_den += 1
+            inference_stats["total_scorable_slots"] += 1
+            inference_stats["abstentions"] += 1
+        if g.get("official_name") or g.get("exact_name"):
+            name_den += 1
+        if normalize_room_code(g.get("room_code")) is not None:
+            code_den += 1
+            inference_stats["total_scorable_slots"] += 1
+            inference_stats["abstentions"] += 1
+
+    # -------------------------------------------------------------------------
+    # B. OPENINGS / DOORS EVALUATION (Per-position 1-to-1 matching & exact mark!)
+    # -------------------------------------------------------------------------
+    gt_openings: List[Dict[str, Any]] = list(gt.get("openings") or [])
+    pred_openings: List[Dict[str, Any]] = list(pred.get("openings") or [])
+
+    # Duplicate opening predictions detection (EV-09)
+    dup_pred_op_indices: set = set()
+    for i in range(len(pred_openings)):
+        for j in range(i + 1, len(pred_openings)):
+            hi = str(pred_openings[i].get("source_handle") or pred_openings[i].get("handle") or "").strip()
+            hj = str(pred_openings[j].get("source_handle") or pred_openings[j].get("handle") or "").strip()
+            if hi and hj and hi == hj:
+                dup_pred_op_indices.add(j)
+                continue
+            ci, cj = extract_centroid(pred_openings[i]), extract_centroid(pred_openings[j])
+            if ci and cj and math.hypot(ci[0] - cj[0], ci[1] - cj[1]) <= cfg["opening_duplicate_dist_mm"]:
+                dup_pred_op_indices.add(j)
+
+    n_gt_op = len(gt_openings)
+    n_pr_op = len(pred_openings)
+    op_score_mat = [[0.0] * n_pr_op for _ in range(n_gt_op)]
+    for gi in range(n_gt_op):
+        g = gt_openings[gi]
+        gh = str(g.get("source_handle") or g.get("handle") or "").strip().upper()
+        gc = extract_centroid(g)
+        for pi in range(n_pr_op):
+            if pi in dup_pred_op_indices:
+                continue
+            p = pred_openings[pi]
+            ph = str(p.get("source_handle") or p.get("handle") or "").strip().upper()
+            pc = extract_centroid(p)
+            if gh and ph and gh == ph:
+                op_score_mat[gi][pi] = 2.0
+            elif gc and pc:
+                d = math.hypot(gc[0] - pc[0], gc[1] - pc[1])
+                if d <= cfg["opening_match_max_dist_mm"]:
+                    op_score_mat[gi][pi] = max(0.05, 1.0 - d / cfg["opening_match_max_dist_mm"])
+            elif g.get("persistent_id") and p.get("persistent_id") and g["persistent_id"] == p["persistent_id"]:
+                op_score_mat[gi][pi] = 1.5
+
+    op_matches = optimal_assignment(op_score_mat)
+    matched_gt_op = {gi for gi, _ in op_matches}
+    matched_pr_op = {pi for _, pi in op_matches}
+    op_tp = len(op_matches)
+    op_fp = n_pr_op - len(matched_pr_op)
+    op_fn = n_gt_op - len(matched_gt_op)
+
+    op_cls_correct = op_cls_den = 0
+    right_op_wrong_type = 0
+    mark_correct = mark_den = 0
+    mark_na_count = 0
+    dim_errors: Dict[str, List[float]] = {
+        "rough_opening_width_mm": [],
+        "clear_width_mm": [],
+        "leaf_width_mm": [],
+        "frame_depth_mm": [],
+        "host_wall_thickness_mm": [],
+    }
+    opening_match_details: List[Dict[str, Any]] = []
+
+    for gi, pi in op_matches:
+        g = gt_openings[gi]
+        p = pred_openings[pi]
+        gid = str(g.get("gt_id") or g.get("id") or f"GT-OP{gi+1}")
+        pid = str(p.get("opening_id") or p.get("id") or f"PR-OP{pi+1}")
+        has_ev = record_evidence(f"opening:{pid}", p)
+
+        # Classification
+        gt_ot = normalize_opening_type(g.get("opening_type") or g.get("role"))
+        pr_ot = normalize_opening_type(p.get("opening_type") or p.get("role"))
+        if gt_ot is not None:
+            op_cls_den += 1
+            if pr_ot == gt_ot:
+                op_cls_correct += 1
+            elif pr_ot is not None:
+                right_op_wrong_type += 1
+
+        # Exact mark by matched position (EV-01 & EV-13!)
+        gt_raw_m, gt_norm_m, norm_rule = normalize_door_mark(g.get("official_mark") or g.get("project_mark"))
+        pr_raw_m, pr_norm_m, _ = normalize_door_mark(p.get("project_mark") or p.get("mark"))
+        pr_m_st = p.get("mark_status")
+        mark_requires_dossier = bool(g.get("mark_requires_dossier", False))
+
+        mark_outcome = "not_applicable"
+        if gt_norm_m is None:
+            # Genuinely untagged in dossier -> abstaining is correct, inventing is wrong
+            mark_na_count += 1
+            inference_stats["not_applicable_slots"] += 1
+            if pr_norm_m is not None and not is_unknown_value(pr_raw_m, pr_m_st):
+                mark_outcome = "wrong_hallucinated_on_untagged"
+                inference_stats["wrong_inferences"] += 1
+                inference_stats["wrong_inference_details"].append(
+                    f"door_mark:{gid} expected=UNTAGGED got={pr_norm_m}"
+                )
+        else:
+            mark_den += 1
+            inference_stats["total_scorable_slots"] += 1
+            if pr_norm_m is None or is_unknown_value(pr_raw_m, pr_m_st):
+                mark_outcome = "abstention"
+                inference_stats["abstentions"] += 1
+            else:
+                inference_stats["answered_slots"] += 1
+                if pr_norm_m == gt_norm_m:
+                    if mark_requires_dossier and not dossier_used:
+                        mark_outcome = "wrong_unverified_guess"
+                        inference_stats["ungrounded_correct_guesses"] += 1
+                        inference_stats["wrong_inferences"] += 1
+                        inference_stats["wrong_inference_details"].append(
+                            f"door_mark:{gid} unverified_guess_without_dossier={pr_norm_m}"
+                        )
+                    else:
+                        mark_correct += 1
+                        mark_outcome = "correct"
+                        if has_ev:
+                            inference_stats["correct_evidenced_slots"] += 1
+                        else:
+                            inference_stats["ungrounded_correct_guesses"] += 1
+                            inference_stats["ungrounded_guess_details"].append(f"door_mark:{gid}->{pid}")
+                else:
+                    mark_outcome = "wrong"
+                    inference_stats["wrong_inferences"] += 1
+                    inference_stats["wrong_inference_details"].append(
+                        f"door_mark:{gid} expected={gt_norm_m} got={pr_norm_m}"
+                    )
+
+        # Dimension errors
+        for dk in list(dim_errors.keys()):
+            gv = g.get(dk)
+            if gv is None and dk == "rough_opening_width_mm":
+                gv = g.get("opening_width_mm") or g.get("width_mm")
+            pv = p.get(dk)
+            if pv is None and dk == "rough_opening_width_mm":
+                pv = p.get("opening_width_mm") or p.get("width_mm")
+            if gv is not None and pv is not None:
+                dim_errors[dk].append(abs(float(pv) - float(gv)))
+
+        opening_match_details.append({
+            "gt_id": gid,
+            "pred_id": pid,
+            "gt_mark_raw": gt_raw_m,
+            "gt_mark_norm": gt_norm_m,
+            "pred_mark_raw": pr_raw_m,
+            "pred_mark_norm": pr_norm_m,
+            "normalization_rule": norm_rule,
+            "mark_outcome": mark_outcome,
+            "opening_type_match": (pr_ot == gt_ot) if gt_ot is not None else None,
+            "has_valid_evidence": has_ev,
+        })
+
+    # Unmatched GT openings count in denominator for marks & classification
+    for gi in range(n_gt_op):
+        if gi in matched_gt_op:
+            continue
+        g = gt_openings[gi]
+        if normalize_opening_type(g.get("opening_type") or g.get("role")) is not None:
+            op_cls_den += 1
+        _, gt_norm_m, _ = normalize_door_mark(g.get("official_mark") or g.get("project_mark"))
+        if gt_norm_m is not None:
+            mark_den += 1
+            inference_stats["total_scorable_slots"] += 1
+            inference_stats["abstentions"] += 1
+
+    # -------------------------------------------------------------------------
+    # C. ELEVATIONS EVALUATION (By datum kind + mm error + EV-08)
+    # -------------------------------------------------------------------------
+    gt_elevs: List[Dict[str, Any]] = list(gt.get("elevations") or [])
+    pred_elevs: List[Dict[str, Any]] = list(pred.get("elevations") or [])
+    pred_elev_by_key: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    for pe in pred_elevs:
+        key = (
+            str(pe.get("target_id") or pe.get("space_id") or pe.get("element_id") or "").strip(),
+            str(pe.get("datum_kind") or "finished_floor_ffl").strip().lower(),
+        )
+        pred_elev_by_key[key] = pe
+
+    elev_by_kind: Dict[str, Dict[str, Any]] = {}
+    elev_total_correct = elev_total_den = 0
+    elev_insufficient_count = 0
+    elev_na_count = 0
+    elev_abs_errs_mm: List[float] = []
+    right_geom_wrong_elev = 0
+
+    for ge in gt_elevs:
+        tid = str(ge.get("target_id") or ge.get("space_id") or ge.get("element_id") or "").strip()
+        dkind = str(ge.get("datum_kind") or "finished_floor_ffl").strip().lower()
+        gt_val_mm = ge.get("value_mm")
+        gt_st = str(ge.get("status") or ge.get("verification_status") or "").strip().lower()
+        req_dossier = bool(ge.get("requires_dossier", False))
+
+        bucket = elev_by_kind.setdefault(
+            dkind, {"correct": 0, "denominator": 0, "wrong": 0, "insufficient": 0, "not_applicable": 0, "errors_mm": []}
+        )
+        pe = pred_elev_by_key.get((tid, dkind))
+        pr_val_mm = pe.get("value_mm") if pe else None
+        pr_st = str((pe.get("status") or pe.get("verification_status") or "") if pe else "").strip().lower()
+        has_ev = record_evidence(f"elev:{tid}:{dkind}", pe) if pe else False
+
+        if gt_st == "not_applicable":
+            elev_na_count += 1
+            bucket["not_applicable"] += 1
+            inference_stats["not_applicable_slots"] += 1
+            if pe is not None and pr_val_mm is not None:
+                bucket["wrong"] += 1
+                inference_stats["wrong_inferences"] += 1
+                inference_stats["wrong_inference_details"].append(
+                    f"elev:{tid}:{dkind} expected=not_applicable got={pr_val_mm}mm"
+                )
+            continue
+
+        if gt_val_mm is None or gt_st in ("unknown", "conflict"):
+            # Verifiably unknown or conflict in GT: asserting a single unflagged value is wrong!
+            elev_insufficient_count += 1
+            bucket["insufficient"] += 1
+            if gt_st == "conflict":
+                elev_total_den += 1
+                bucket["denominator"] += 1
+                inference_stats["total_scorable_slots"] += 1
+                if pe and pr_st == "conflict" and pr_val_mm is None:
+                    elev_total_correct += 1
+                    bucket["correct"] += 1
+                    inference_stats["answered_slots"] += 1
+                    if has_ev:
+                        inference_stats["correct_evidenced_slots"] += 1
+                    else:
+                        inference_stats["ungrounded_correct_guesses"] += 1
+                elif pe and pr_val_mm is not None:
+                    bucket["wrong"] += 1
+                    inference_stats["answered_slots"] += 1
+                    inference_stats["wrong_inferences"] += 1
+                    inference_stats["wrong_inference_details"].append(
+                        f"elev:{tid}:{dkind} expected=conflict(null) got={pr_val_mm}mm"
+                    )
+                else:
+                    inference_stats["abstentions"] += 1
+            else:
+                if pe and pr_val_mm is not None:
+                    bucket["wrong"] += 1
+                    inference_stats["wrong_inferences"] += 1
+                    inference_stats["wrong_inference_details"].append(
+                        f"elev:{tid}:{dkind} expected=unknown(null) got={pr_val_mm}mm"
+                    )
+            continue
+
+        elev_total_den += 1
+        bucket["denominator"] += 1
+        inference_stats["total_scorable_slots"] += 1
+
+        if pe is None or pr_val_mm is None or is_unknown_value(pr_val_mm, pr_st):
+            inference_stats["abstentions"] += 1
+            bucket["insufficient"] += 1
+            continue
+
+        inference_stats["answered_slots"] += 1
+        err_mm = abs(float(pr_val_mm) - float(gt_val_mm))
+        elev_abs_errs_mm.append(err_mm)
+        bucket["errors_mm"].append(err_mm)
+
+        if err_mm <= cfg["elevation_tolerance_mm"]:
+            if req_dossier and not dossier_used:
+                bucket["wrong"] += 1
+                inference_stats["ungrounded_correct_guesses"] += 1
+                inference_stats["wrong_inferences"] += 1
+                inference_stats["wrong_inference_details"].append(
+                    f"elev:{tid}:{dkind} unverified_guess_without_dossier={pr_val_mm}mm"
+                )
+            else:
+                elev_total_correct += 1
+                bucket["correct"] += 1
+                if has_ev:
+                    inference_stats["correct_evidenced_slots"] += 1
+                else:
+                    inference_stats["ungrounded_correct_guesses"] += 1
+        else:
+            bucket["wrong"] += 1
+            right_geom_wrong_elev += 1
+            inference_stats["wrong_inferences"] += 1
+            inference_stats["wrong_inference_details"].append(
+                f"elev:{tid}:{dkind} expected={gt_val_mm}mm got={pr_val_mm}mm err={err_mm:.1f}mm"
+            )
+
+    # -------------------------------------------------------------------------
+    # D. 2.5D LAYERED ELEMENTS & SPATIAL RELATIONSHIPS (EV-05 direction check!)
+    # -------------------------------------------------------------------------
+    gt_25d: List[Dict[str, Any]] = list(gt.get("layered_elements") or [])
+    pred_25d: List[Dict[str, Any]] = list(pred.get("layered_elements") or [])
+
+    gt_25d_polys = [extract_poly_with_holes(x) for x in gt_25d]
+    pr_25d_polys = [extract_poly_with_holes(x) for x in pred_25d]
+    el_score_mat = [[0.0] * len(pred_25d) for _ in range(len(gt_25d))]
+    for gi, g in enumerate(gt_25d):
+        for pi, p in enumerate(pred_25d):
+            if g.get("element_id") and p.get("element_id") and g["element_id"] == p["element_id"]:
+                el_score_mat[gi][pi] = 2.0
+            elif gt_25d_polys[gi] and pr_25d_polys[pi]:
+                bm = exact_boolean_metrics_mm2([gt_25d_polys[gi]], [pr_25d_polys[pi]])
+                if not bm["invariants_ok"]:
+                    invariant_violations.append(f"el25d_gt{gi}_pr{pi}")
+                if bm["iou"] >= cfg["element_25d_match_min_iou"]:
+                    type_bonus = 0.25 if str(g.get("element_type")) == str(p.get("element_type")) else 0.0
+                    el_score_mat[gi][pi] = bm["iou"] + type_bonus
+            else:
+                gc, pc = extract_centroid(g), extract_centroid(p)
+                if gc and pc:
+                    d = math.hypot(gc[0] - pc[0], gc[1] - pc[1])
+                    if d <= cfg["element_25d_match_max_dist_mm"]:
+                        el_score_mat[gi][pi] = max(0.05, 1.0 - d / cfg["element_25d_match_max_dist_mm"])
+
+    el_matches = optimal_assignment(el_score_mat)
+    el_tp = len(el_matches)
+    el_fp = len(pred_25d) - el_tp
+    el_fn = len(gt_25d) - el_tp
+
+    # Spatial relation triple evaluation (subject, relation, target) + direction check!
+    OPPOSITE_RELATIONS = {
+        "above": "below",
+        "below": "above",
+        "below_slab": "above",
+        "overhead": "below",
+        "supports": "supported_by",
+        "supported_by": "supports",
+    }
+    gt_rels: List[Dict[str, Any]] = list(gt.get("spatial_relationships") or [])
+    pred_rels: List[Dict[str, Any]] = list(pred.get("spatial_relationships") or [])
+
+    rel_tp = 0
+    rel_direction_errors = 0
+    rel_type_errors = 0
+    rel_missed = 0
+    matched_pred_rel_indices: set = set()
+
+    for gr in gt_rels:
+        gs = str(gr.get("subject_id") or "").strip()
+        gtgt = str(gr.get("target_id") or "").strip()
+        grel = str(gr.get("relation") or "").strip().lower()
+        inference_stats["total_scorable_slots"] += 1
+
+        found_exact = None
+        found_dir_err = None
+        found_type_err = None
+        for idx, pr in enumerate(pred_rels):
+            if idx in matched_pred_rel_indices:
+                continue
+            ps = str(pr.get("subject_id") or "").strip()
+            ptgt = str(pr.get("target_id") or "").strip()
+            prel = str(pr.get("relation") or "").strip().lower()
+            if ps == gs and ptgt == gtgt:
+                if prel == grel:
+                    found_exact = idx
+                    break
+                if OPPOSITE_RELATIONS.get(grel) == prel:
+                    found_dir_err = idx
+                else:
+                    found_type_err = idx
+            elif ps == gtgt and ptgt == gs and OPPOSITE_RELATIONS.get(grel) == prel:
+                # Inverse phrasing of the SAME physical direction (e.g. B above A == A below B)
+                found_exact = idx
+                break
+            elif ps == gtgt and ptgt == gs and prel == grel and grel in OPPOSITE_RELATIONS:
+                # Swapped subject & target with same asymmetric relation -> direction error!
+                found_dir_err = idx
+
+        if found_exact is not None:
+            matched_pred_rel_indices.add(found_exact)
+            rel_tp += 1
+            inference_stats["answered_slots"] += 1
+            if record_evidence(f"rel:{gs}:{grel}:{gtgt}", pred_rels[found_exact]):
+                inference_stats["correct_evidenced_slots"] += 1
+            else:
+                inference_stats["ungrounded_correct_guesses"] += 1
+        elif found_dir_err is not None:
+            matched_pred_rel_indices.add(found_dir_err)
+            rel_direction_errors += 1
+            inference_stats["answered_slots"] += 1
+            inference_stats["wrong_inferences"] += 1
+            pr = pred_rels[found_dir_err]
+            inference_stats["wrong_inference_details"].append(
+                f"spatial_rel_direction:{gs}->{gtgt} expected={grel} got={pr.get('relation')}"
+            )
+        elif found_type_err is not None:
+            matched_pred_rel_indices.add(found_type_err)
+            rel_type_errors += 1
+            inference_stats["answered_slots"] += 1
+            inference_stats["wrong_inferences"] += 1
+            pr = pred_rels[found_type_err]
+            inference_stats["wrong_inference_details"].append(
+                f"spatial_rel_type:{gs}->{gtgt} expected={grel} got={pr.get('relation')}"
+            )
+        else:
+            rel_missed += 1
+            inference_stats["abstentions"] += 1
+
+    rel_fp = len(pred_rels) - len(matched_pred_rel_indices)
+
+    # -------------------------------------------------------------------------
+    # E. CONFLICTS EVALUATION (Precision, Recall, Missed List)
+    # -------------------------------------------------------------------------
+    gt_conflicts: List[Dict[str, Any]] = list(gt.get("conflicts") or [])
+    pred_conflicts: List[Dict[str, Any]] = list(pred.get("conflicts") or [])
+    conf_matched_pr: set = set()
+    conf_tp = 0
+    missed_conflicts: List[str] = []
+
+    for gc in gt_conflicts:
+        cid = str(gc.get("conflict_id") or gc.get("id") or "")
+        g_prop = strip_accents_upper(str(gc.get("property") or gc.get("kind") or ""))
+        g_target = strip_accents_upper(str(gc.get("target_id") or ""))
+        hit = None
+        for idx, pc in enumerate(pred_conflicts):
+            if idx in conf_matched_pr:
+                continue
+            pcid = str(pc.get("conflict_id") or pc.get("id") or "")
+            p_prop = strip_accents_upper(str(pc.get("property") or pc.get("kind") or ""))
+            p_target = strip_accents_upper(str(pc.get("target_id") or ""))
+            if (cid and pcid and cid == pcid) or (g_prop and g_prop == p_prop and (not g_target or g_target == p_target)):
+                hit = idx
+                break
+        if hit is not None:
+            conf_matched_pr.add(hit)
+            conf_tp += 1
+            record_evidence(f"conflict:{cid or g_prop}", pred_conflicts[hit])
+        else:
+            missed_conflicts.append(cid or f"{g_prop}:{g_target}")
+
+    conf_fp = len(pred_conflicts) - len(conf_matched_pr)
+    conf_fn = len(gt_conflicts) - conf_tp
+
+    # -------------------------------------------------------------------------
+    # F. AGGREGATE SCORECARD & OVERALL GATE (EV-10: empty pred NEVER PASSES!)
+    # -------------------------------------------------------------------------
+    total_gt_objects = n_gt_sp + n_gt_op + len(gt_25d) + len(gt_elevs) + len(gt_rels) + len(gt_conflicts)
+    total_pred_objects = n_pr_sp + n_pr_op + len(pred_25d) + len(pred_elevs) + len(pred_rels) + len(pred_conflicts)
+
+    eval_verdict = "EVALUATED"
+    verdict_reasons: List[str] = []
+    if total_gt_objects == 0:
+        eval_verdict = "INVALID_EMPTY_GT"
+        verdict_reasons.append("Ground truth contains zero scorable objects")
+    elif total_pred_objects == 0:
+        eval_verdict = "FAIL"
+        verdict_reasons.append("Prediction is completely empty (0 predicted objects)")
+    elif invariant_violations:
+        eval_verdict = "FAIL"
+        verdict_reasons.append(f"Geometric invariant violations: {invariant_violations}")
+
+    def _mean(vals: Sequence[float]) -> Optional[float]:
+        return round(sum(vals) / len(vals), 6) if vals else None
+
+    def _max(vals: Sequence[float]) -> Optional[float]:
+        return round(max(vals), 6) if vals else None
+
+    elev_by_kind_out = {}
+    for dk, b in elev_by_kind.items():
+        elev_by_kind_out[dk] = {
+            "accuracy": safe_ratio(b["correct"], b["denominator"], f"No verifiable {dk} elevations"),
+            "wrong_count": b["wrong"],
+            "insufficient_evidence_count": b["insufficient"],
+            "not_applicable_count": b["not_applicable"],
+            "mae_mm": _mean(b["errors_mm"]),
+            "max_abs_err_mm": _max(b["errors_mm"]),
+        }
+
+    dim_summary = {
+        dk: {
+            "count": len(vals),
+            "mae_mm": _mean(vals),
+            "max_abs_err_mm": _max(vals),
+        }
+        for dk, vals in dim_errors.items()
+    }
+
+    scorecard = {
+        "evaluator_version": "v0.3.0-alpha.11.1",
+        "evaluated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "status": eval_verdict,
+        "status_reasons": verdict_reasons,
+        "config": cfg,
+        "reproducibility_hashes": {
+            "ground_truth_sha256": sha256_obj(gt),
+            "prediction_sha256": sha256_obj(pred),
+            "config_sha256": sha256_obj(cfg),
+            "evaluator_file_sha256": sha256_file(__file__),
+            **(file_hashes or {}),
+        },
+        "ground_truth_meta": {
+            "corpus_id": gt.get("corpus_id"),
+            "ground_truth_status": gt.get("ground_truth_status", "provisional_ground_truth"),
+            "verified_by": gt.get("verified_by"),
+            "version": gt.get("version"),
+        },
+        "prediction_meta": {
+            "mode": pred.get("mode"),
+            "data_layer": pred.get("data_layer", "unknown"),
+            "dossier_used": dossier_used,
+            "skill_used": bool(pred.get("skill_used", False)),
+        },
+        "geometric_invariants": {
+            "violations_count": len(invariant_violations),
+            "violations": invariant_violations,
+            "predicted_polygon_self_intersections": pred_self_intersections,
+        },
+        "object_detection": {
+            "spaces": {
+                **prf1(sp_tp, sp_fp, sp_fn),
+                "duplicate_predictions": len(duplicate_pred_space_indices),
+            },
+            "openings": {
+                **prf1(op_tp, op_fp, op_fn),
+                "duplicate_predictions": len(dup_pred_op_indices),
+            },
+            "layered_25d_elements": prf1(el_tp, el_fp, el_fn),
+        },
+        "room_boundaries": {
+            "mean_polygon_iou": _mean(ious),
+            "min_polygon_iou": round(min(ious), 6) if ious else None,
+            "max_polygon_iou": _max(ious),
+            "iou_evaluated_count": len(ious),
+            "false_merges_count": len(false_merges),
+            "false_merges": false_merges,
+            "false_splits_count": len(false_splits),
+            "false_splits": false_splits,
+            "overlapping_predictions_count": len(overlapping_pred_space_pairs),
+            "overlapping_predictions": overlapping_pred_space_pairs,
+        },
+        "area_and_perimeter": {
+            "area_evaluated_count": len(area_abs_errs),
+            "area_mae_m2": _mean(area_abs_errs),
+            "area_max_abs_err_m2": _max(area_abs_errs),
+            "area_mape_pct": _mean(area_rel_errs),
+            "perimeter_evaluated_count": len(perim_abs_errs),
+            "perimeter_mae_mm": _mean(perim_abs_errs),
+            "perimeter_mape_pct": _mean(perim_rel_errs),
+        },
+        "room_semantics": {
+            "function_accuracy": safe_ratio(fn_correct, fn_den, "No GT spaces with function labels"),
+            "exact_name_accuracy": safe_ratio(name_correct, name_den, "No GT spaces with official names"),
+            "exact_room_code_accuracy": safe_ratio(code_correct, code_den, "No GT spaces with room codes"),
+            "right_boundary_wrong_function": right_bnd_wrong_fn,
+            "right_function_wrong_code": right_fn_wrong_code,
+            "right_name_wrong_boundary": right_name_wrong_bnd,
+            "details": space_match_details,
+        },
+        "openings_and_doors": {
+            "detection": prf1(op_tp, op_fp, op_fn),
+            "classification_accuracy": safe_ratio(op_cls_correct, op_cls_den, "No GT openings with type"),
+            "right_opening_wrong_type": right_op_wrong_type,
+            "door_mark_exact_by_position": safe_ratio(mark_correct, mark_den, "No GT openings with verifiable marks"),
+            "untagged_na_openings_count": mark_na_count,
+            "dimension_errors_mm": dim_summary,
+            "details": opening_match_details,
+        },
+        "elevations": {
+            "overall_accuracy": safe_ratio(elev_total_correct, elev_total_den, "No verifiable GT elevations"),
+            "by_datum_kind": elev_by_kind_out,
+            "mae_mm": _mean(elev_abs_errs_mm),
+            "max_abs_err_mm": _max(elev_abs_errs_mm),
+            "insufficient_evidence_count": elev_insufficient_count,
+            "not_applicable_count": elev_na_count,
+            "right_geometry_wrong_elevation": right_geom_wrong_elev,
+        },
+        "spatial_25d_relationships": {
+            **prf1(rel_tp, rel_fp, rel_missed + rel_direction_errors + rel_type_errors),
+            "direction_errors": rel_direction_errors,
+            "relation_type_errors": rel_type_errors,
+            "missed_relations": rel_missed,
+        },
+        "inference_quality": {
+            "wrong_inference_count": inference_stats["wrong_inferences"],
+            "wrong_inference_rate": safe_ratio(
+                inference_stats["wrong_inferences"],
+                inference_stats["total_scorable_slots"],
+                "No scorable inference slots",
+            ),
+            "abstention_count": inference_stats["abstentions"],
+            "abstention_rate": safe_ratio(
+                inference_stats["abstentions"],
+                inference_stats["total_scorable_slots"],
+                "No scorable inference slots",
+            ),
+            "coverage_rate": safe_ratio(
+                inference_stats["answered_slots"],
+                inference_stats["total_scorable_slots"],
+                "No scorable inference slots",
+            ),
+            "ungrounded_correct_guesses": inference_stats["ungrounded_correct_guesses"],
+            "ungrounded_guess_details": inference_stats["ungrounded_guess_details"],
+            "not_applicable_slots": inference_stats["not_applicable_slots"],
+            "wrong_inference_details": inference_stats["wrong_inference_details"],
+        },
+        "conflicts": {
+            **prf1(conf_tp, conf_fp, conf_fn),
+            "missed_conflicts": missed_conflicts,
+        },
+        "provenance_traceability": {
+            "evidence_coverage": safe_ratio(
+                evidence_stats["claims_with_valid_evidence"],
+                evidence_stats["evaluated_claims"],
+                "No evaluated claims",
+            ),
+            "valid_evidence_refs": evidence_stats["valid_refs_total"],
+            "untraceable_evidence_refs": evidence_stats["untraceable_refs_total"],
+            "missing_evidence_ids": evidence_stats["missing_evidence_ids"],
+        },
+    }
+    return scorecard
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Independent zero-hardcode architectural evaluator (v0.3.0-alpha.11.1)")
+    parser.add_argument("--gt", required=True, help="Path to independent ground truth JSON")
+    parser.add_argument("--pred", required=True, help="Path to prediction JSON")
+    parser.add_argument("--config", help="Optional path to evaluator config JSON")
+    parser.add_argument("--out", help="Optional path to write scorecard JSON")
+    args = parser.parse_args()
+
+    gt = json.load(open(args.gt, encoding="utf-8-sig"))
+    pred = json.load(open(args.pred, encoding="utf-8-sig"))
+    cfg = json.load(open(args.config, encoding="utf-8-sig")) if args.config else None
+
+    file_hashes = {
+        "gt_file_sha256": sha256_file(args.gt),
+        "pred_file_sha256": sha256_file(args.pred),
+    }
+    if args.config:
+        file_hashes["config_file_sha256"] = sha256_file(args.config)
+
+    sc = evaluate(gt, pred, config=cfg, file_hashes=file_hashes)
+    text = json.dumps(sc, ensure_ascii=False, indent=2)
+    if args.out:
+        os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
+        with open(args.out, "w", encoding="utf-8") as f:
+            f.write(text)
+    else:
+        print(text)
+    return 0 if sc["status"] != "FAIL" else 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

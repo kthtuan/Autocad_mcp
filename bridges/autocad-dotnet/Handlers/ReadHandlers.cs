@@ -3019,6 +3019,82 @@ public static class ReadHandlers
                                         });
                                     }
                                 }
+                                else if (ce is BlockReference nestedBr && ce is not Table)
+                                {
+                                    // P0.5.5: Extract depth-2 nested titleblock attributes & texts inside sheet frame blocks
+                                    var nestedName = GetEffectiveBlockName(nestedBr, tr);
+                                    var nestedXf = xf.PreMultiplyBy(nestedBr.BlockTransform);
+                                    foreach (ObjectId nAttId in nestedBr.AttributeCollection)
+                                    {
+                                        if (nAttId.IsErased) continue;
+                                        if (tr.GetObject(nAttId, OpenMode.ForRead, false) is AttributeReference nar)
+                                        {
+                                            var nval = nar.TextString?.Trim() ?? string.Empty;
+                                            if (!string.IsNullOrEmpty(nval))
+                                            {
+                                                var npos = nar.Position.TransformBy(xf);
+                                                dto.Texts.Add(new DossierTextItemDto
+                                                {
+                                                    Handle = $"{handle}:{nestedBr.Handle}:{nar.Handle}",
+                                                    Layer = nar.Layer == "0" ? ent.Layer : nar.Layer,
+                                                    Text = nval,
+                                                    Position = ToDto(npos),
+                                                    Bounds = TryComputeFastBounds(nar, xf) ?? bb,
+                                                    Height = nar.Height * UniformScaleApprox(xf),
+                                                    SourceKind = "block_attr",
+                                                    ParentBlockHandle = $"{handle}:{nestedBr.Handle}",
+                                                    ParentBlockName = nestedName
+                                                });
+                                            }
+                                        }
+                                    }
+                                    if (nestedBr.BlockTableRecord.IsValid && tr.GetObject(nestedBr.BlockTableRecord, OpenMode.ForRead) is BlockTableRecord nbtr && !nbtr.IsUnloaded)
+                                    {
+                                        int ncnt = 0;
+                                        foreach (ObjectId ncid in nbtr)
+                                        {
+                                            if (ncid.IsErased || ++ncnt > 80) break;
+                                            if (tr.GetObject(ncid, OpenMode.ForRead, false) is DBText ndt)
+                                            {
+                                                var nt = ndt.TextString?.Trim() ?? string.Empty;
+                                                if (!string.IsNullOrEmpty(nt))
+                                                {
+                                                    dto.Texts.Add(new DossierTextItemDto
+                                                    {
+                                                        Handle = $"{handle}:{nestedBr.Handle}:{ndt.Handle}",
+                                                        Layer = ndt.Layer == "0" ? ent.Layer : ndt.Layer,
+                                                        Text = nt,
+                                                        Position = ToDto(ndt.Position.TransformBy(nestedXf)),
+                                                        Bounds = TryComputeFastBounds(ndt, nestedXf) ?? bb,
+                                                        Height = ndt.Height * UniformScaleApprox(nestedXf),
+                                                        SourceKind = "nested_block_text",
+                                                        ParentBlockHandle = $"{handle}:{nestedBr.Handle}",
+                                                        ParentBlockName = nestedName
+                                                    });
+                                                }
+                                            }
+                                            else if (tr.GetObject(ncid, OpenMode.ForRead, false) is MText nmt)
+                                            {
+                                                var nt = nmt.Text?.Trim() ?? string.Empty;
+                                                if (!string.IsNullOrEmpty(nt))
+                                                {
+                                                    dto.Texts.Add(new DossierTextItemDto
+                                                    {
+                                                        Handle = $"{handle}:{nestedBr.Handle}:{nmt.Handle}",
+                                                        Layer = nmt.Layer == "0" ? ent.Layer : nmt.Layer,
+                                                        Text = nt,
+                                                        Position = ToDto(nmt.Location.TransformBy(nestedXf)),
+                                                        Bounds = TryComputeFastBounds(nmt, nestedXf) ?? bb,
+                                                        Height = nmt.TextHeight * UniformScaleApprox(nestedXf),
+                                                        SourceKind = "nested_block_text",
+                                                        ParentBlockHandle = $"{handle}:{nestedBr.Handle}",
+                                                        ParentBlockName = nestedName
+                                                    });
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
