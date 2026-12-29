@@ -3,6 +3,28 @@
 All notable changes to `MCP_AutoCAD` will be documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [0.3.0-alpha.10] - 2026-12-29
+
+### Fixed & Added (P0.1 Semantic & MLeader Path Write Guards, P0.2 Separated Door Metrics & 3-Way Sync, P0.3 Void/Non-Boundary/WC Disambiguation, Xref Base-Plan Hardening, P1 Skill Upgrade & P2 4-Mode + Sealed `Corpus-E` Evaluation)
+- **P0.1 — Semantic Write Guards, MLeader Path Collision & Unicode Font Resolution (`crates/recognition`, `crates/mcp-server`, `bridges/autocad-dotnet`):**
+  - Audited prior `Corpus-B` `MLeader` `151542A7` defect (`SP-01` was an open void/glass roof `1.03 m²` mistakenly labeled as bedroom WC with a leader slashing across text/DIMs and corrupted by a legacy VNI font).
+  - Added semantic compatibility validation (`SemanticCompatibilityReport`) cross-checking approved annotation text against target space category, inferred function, contained fixtures, and target polygon; blocks mismatches (`SEMANTIC_MISMATCH`) such as labeling an empty `void`/`thong_tang` as a WC or habitable room.
+  - Added leader-path segment intersection checks (`segment_intersects_rect`, `LeaderPathAudit`, `check_leader_path`) across `arrow -> landing -> dogleg -> text` against `DIM`, `TEXT`, symbols, and architectural geometry in both Rust `plan_drawing_completion` and C# `WriteHandlers.cs` (`MLEADER_PATH_COLLISION` atomic transaction abort).
+  - Enforced strict target pinning (`drawing_id`, live `revision`, `boundary_hash`, and exact unique `== 1` entity match) before every write; live raw JSON-RPC rejection proofs (`6/6`) verified on AutoCAD 2026 (`4edc609` clean).
+  - Fixed `ResolveUnicodeFriendlyTextStyle` to skip legacy non-Unicode `.Vn`/VNI TTF fonts so Vietnamese Unicode renders accurately in `MLeader` / `MText` / `DBText`.
+- **P0.2 — Separated Door Metrics & 3-Way JSON/CAD-Table/Excel Parity (`crates/recognition`, `scripts/export_takeoff_excel.py`):**
+  - Added structured `DoorMetrics` separating `opening_width_mm`, `clear_width_mm`, `leaf_width_mm`, `frame_depth_mm`, `block_bbox_width_mm`, and `block_bbox_depth_mm` — never substituting swing-arc bounding depth for frame depth.
+  - Fixed `Corpus-C` 6× `780 mm` swing doors (`opening=780`, `clear=660`, `leaf=680`, `frame_depth=100`, `bbox=780×780 mm`) and `Corpus-D` `OP-03` face-mounted slider (`opening=1200`, `clear=1200`, `leaf=1100`, `frame_depth=245`, `bbox=1800×245 mm`).
+  - Synchronized final recognized opening columns across JSON, native AutoCAD `AcDbTable`, and Excel `Cua` sheet with automated `--verify-excel` parity checks (`sync_pass = true`, `governance_pass = true` across `Corpus-C` `21/21`, `Corpus-D` `7/7`, and `Corpus-E` `50/50`).
+- **P0.3 — Architectural Space Recognition, Non-Boundary Filtering & Multi-WC Disambiguation (`crates/recognition`, `dossier.rs`):**
+  - Expanded `SpaceCategory` with `Void`, `SkylightVoid`, `OpenVoid`, and `GlassRoof`; added overlay-layer `X`-void detection (`crossed_void_bays[]`), `SpaceTopologyAudit` (false splits, merged rooms, overlapping polygons), and `excluded_non_boundary_handles[]` filtering `HIDDEN`/`DASHED`/`CENTER` section-cut lines (fixing `Corpus-D` `14B4AC` false room split from `8 -> 6` true spaces).
+  - Added `room_code` + `disambiguation_signature` accurately distinguishing identical-function WCs (`WC 03 / WC 04 / WC 05` on `Corpus-C`; `WC 02 / WC 03 / WC 04` on `Corpus-E`).
+  - Excluded `DANH MỤC BẢN VẼ` / `DRAWING LIST` sheets (`drawing_list_sheets_excluded`) and added attributed door-detail block mark extraction in `dossier.rs`.
+- **Xref Base-Plan Hardening (`bridges/autocad-dotnet/Handlers/ReadHandlers.cs`, `crates/recognition`):**
+  - Guarded degenerate curves/zero-length bulged polylines/splines inside Xref blocks against `eInvalidInput`, added transaction-safe `tr.GetObject` BTR lookup, nested-block window culling, and Xref depth-1 entity & nested-block promotion before `apply_blind_filter` (enabling live recognition on Xref-based multi-DWG architectural dossiers such as sealed `Corpus-E`).
+- **P1 & P2 — Co-Developed `Skill_autocad` Upgrade (`04cdf5d`, `39/39` tests, PR #1 Draft) & Independent 4-Mode Evaluation (`Corpus-C` & Sealed New `Corpus-E`):**
+  - Ran all 4 modes (`AI+MCP`, `AI+MCP+Skill`, `AI+MCP+Full Dossier`, `AI+MCP+Skill+Full Dossier`) on unified clean binaries (`4edc609`, `88/88` Rust tests, `0` privacy leaks to Skill) across `Corpus-C` (`70%` masked) and completely new sealed multi-DWG Xref project `Corpus-E` (`70%` masked, `17/17` original DWG SHA-256 unchanged).
+
 ## [0.3.0-alpha.9] - 2026-12-29
 
 ### Fixed & Added (P0 6-Issue Review Fixes, P1 7-Stage Full-Dossier Search, P2 7-Field Skill Reasoning, P3 `L05–L12` Rough Suite & P4 3-Mode + Sealed `Corpus-D` Evaluation — 41 MCP Tools)

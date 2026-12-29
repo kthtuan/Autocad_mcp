@@ -671,7 +671,7 @@ def build_takeoff_sheets(payload: dict, meta: dict):
         elif mark_status == "conflict" and proj_mark:
             verified_door_code = f"Xung đột ({proj_mark})"
         elif op.get("is_rough_candidate"):
-            verified_door_code = "Chưa xác nhận (ô mở sơ phác)"
+            verified_door_code = "Chưa xác nhận (ô mở)"
         else:
             verified_door_code = "Chưa có mã (chờ KTS)"
         stid = op.get("stable_target_id") or {}

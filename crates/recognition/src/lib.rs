@@ -62,7 +62,7 @@ pub fn recognize_plan(
 
     // Promote direct ModelSpace entities of attached Xref base plans (`is_from_xref=true`, depth 1)
     // into `non_review_top` so architectural walls, room labels, columns, and nested door/fixture
-    // blocks placed inside an Xref base plan (e.g. `MB-GOC.dwg`) are analyzed identically to native
+    // blocks placed inside an Xref base plan (e.g. an attached base-plan Xref DWG) are analyzed identically to native
     // ModelSpace entities while preserving full Xref provenance (`is_from_xref=true` & `block_instance_path`)
     // and passing through `apply_blind_filter` cleanly!
     let xref_root_handles: std::collections::HashSet<String> = non_review_top

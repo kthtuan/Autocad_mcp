@@ -113,4 +113,25 @@ Corpus-D Holdout : Untouched sealed 27-sheet DWG (5529 ents; SourceSHA256=2158EC
                    Mode1(AI+MCP): Read=2/2(100%), Recov=10/17(58.8% [0/7 doors, 8/8 rooms w/ empty-room guesses, 2/2 lvls]), Wrong=0/23(0%), Undet=11/23(47.8%), Geo=0.00m2/0.0mm
                    Mode2(AI+MCP+Skill): Read=2/2(100%), Recov=5/17(29.4% [0/7 doors, 5/8 rooms, 0/2 lvls]), Wrong=0/23(0%), Undet=16/23(69.6%), Geo=0.00m2/0.0mm, P2=True, Leaks=0
                    Mode3(AI+MCP+Skill+Dossier): Read=2/2(100%), Recov=16/17(94.1% [7/7 doors L1-L3/DWC/DR, 8/8 rooms, 1/2 dry lvls +3.900]), Wrong=0/23(0%, rejected SH-13 Drawing List trap & abstained 4/4 flat wet lvls), Undet=5/23(21.7%), Geo=0.00m2 (OP-03 slider raw OBB 1800mm vs clear 1200mm documented), P2=True, Leaks=0
+
+--- [v0.3.0-alpha.10 P0.1/P0.2/P0.3/XREF/P1 & P2 4-MODE EVALUATION ON CORPUS-C & SEALED NEW CORPUS-E (2026-12-29T08:55..09:36+07:00)] ---
+Autocad_mcp SHA  : 4edc609c34853afcd6dcb89a6ff9102da19afc41428c039a49d4bb572db8b4d7 (tree=clean, unified server==bridge, 41 MCP tools, 88/88 Rust tests PASS, C# 0 warnings/errors)
+Skill_autocad SHA: 04cdf5d69890e83a6533d5b2bf807b5d1f8c71660d8a7cf7ca536168dd02a162 (tree=clean, PR #1 DRAFT, 6 read-only MCP tools, 39/39 Node tests PASS, Worker=388.5 kB)
+Server Binary    : autocad-mcp-server.exe (SHA-256: 249732582ADF3E82F06D66B0E6165F86CAE20839EBABF2B9997FFE0083757ADC)
+Bridge Binary    : AutoCadMcpBridge.dll   (SHA-256: 8004EF114F15214863DAA302318AF8C8CA7FDCDF5EE9BFB3E5F0141D5CF7F6E6)
+AutoCAD Runtime  : AutoCAD 2026 (25.1.0.0, simulated=false, remote_status unified_clean_match=True)
+P0.1 Corpus-B    : R1(bare SP-01)=-32602 InvalidParameters | R2(SP-01 void as WC)=-32602 P0.1 SEMANTIC_MISMATCH | R3(wrong drawing_id)=-32602 DrawingTokenMismatch | R4(stale rev)=-32602 DrawingTokenMismatch | R5(missing boundary_hash)=-32602 InvalidParameters | R6(MLeader slashes DIM 11146B77)=-32602 P0.1 MLEADER_PATH_COLLISION (aborted) -> 6/6 REJECTED LIVE
+                   Positive(5c8e115 clean, identical WriteHandlers.cs): WC03(SP-05) semantic=ok failed-closed honestly (dense DIM/TEXT surround); clean MLeader 151542A7 Unicode verified + fresh reopen=PASS + separate rollback=True
+P0.2/P0.3 C/D/E  : Corpus-C: 6/6 780mm doors(open=780,clr=660,leaf=680,frame=100,bbox=780x780,any_frame_780=False) | 3/3 WCs(WC05/04/03) | 4 crossed_void_bays | ExcelSync=21/21 PASS
+                   Corpus-D: OP-03(14B12F *U38: open=1200,clr=1200,leaf=1100,frame=245,bbox=1800x245) | 14B4AC HIDDEN excluded (spaces 8->6 + VOID-01 2.50m2) | SH-13 DrawingList excluded=1 | ExcelSync=7/7 PASS
+                   Corpus-E (Xref): zero eInvalidInput (64 walls, 26 cols, 40 fixtures, 10 spaces, 23 door tags) | Dw=800/680/100, Dg3=1300/1220/100 | ExcelSync=50/50 PASS | OrigSHA256=17/17 UNCHANGED
+P2 4-Mode C (70%): M1(AI+MCP):         geom=0.0m2/0.0mm | fn=10/14(71.4%) | code=0/4(0.0%)   | door=6/21(28.6%)  | lvl=7/14(50.0%)  | wrong=0/53(0.0%) | unk=31/53(58.5%) | leaks=N/A
+                   M2(AI+MCP+Skill):   geom=0.0m2/0.0mm | fn=10/14(71.4%) | code=0/4(0.0%)   | door=6/21(28.6%)  | lvl=7/14(50.0%)  | wrong=0/53(0.0%) | unk=31/53(58.5%) | p1=100%/100% | leaks=0
+                   M3(AI+MCP+Dossier): geom=0.0m2/0.0mm | fn=14/14(100%)  | code=4/4(100%)   | door=21/21(100%)  | lvl=8/14(57.1%)  | wrong=0/53(0.0%) | unk=7/53(13.2%)  | p1=0%/0%     | leaks=N/A
+                   M4(Full+Skill):     geom=0.0m2/0.0mm | fn=14/14(100%)  | code=4/4(100%)   | door=21/21(100%)  | lvl=14/14(100%)  | wrong=0/53(0.0%) | unk=1/53(1.9%)   | p1=100%/100% | leaks=0
+P2 4-Mode E (70%): M1(AI+MCP):         geom=0.0m2/0.0mm | fn=10/10(100%)  | code=1/6(16.7%)  | door=5/19(26.3%)  | lvl=2/10(20.0%)  | wrong=1/45(2.2%)*| unk=26/45(57.8%) | leaks=N/A
+                   M2(AI+MCP+Skill):   geom=0.0m2/0.0mm | fn=10/10(100%)  | code=1/6(16.7%)  | door=5/19(26.3%)  | lvl=3/10(30.0%)  | wrong=0/45(0.0%) | unk=26/45(57.8%) | p1=100%/100% | leaks=0
+                   M3(AI+MCP+Dossier): geom=0.0m2/0.0mm | fn=10/10(100%)  | code=1/6(16.7%)  | door=17/19(89.5%) | lvl=9/10(90.0%)  | wrong=1/45(2.2%)*| unk=7/45(15.6%)  | p1=0%/0%     | leaks=N/A
+                   M4(Full+Skill):     geom=0.0m2/0.0mm | fn=10/10(100%)  | code=6/6(100%)   | door=19/19(100%)  | lvl=10/10(100%)  | wrong=0/45(0.0%) | unk=0/45(0.0%)   | p1=100%/100% | leaks=0
+                   (*Note: SP-08 1.45m2 curved-balustrade sliver inside void X-line bbox logged honestly as curved-void boundary limitation.)
 ========================================================================
