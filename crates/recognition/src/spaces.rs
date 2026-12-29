@@ -1100,6 +1100,7 @@ pub fn extract_and_infer_spaces(
             env_min_y,
             env_max_y,
             opts.blind_mode,
+            Some(opts.floor_label.as_str()),
         );
         let sp_ctr = Point3D::xy(
             0.5 * (sp.bounds.min.x + sp.bounds.max.x),
@@ -1201,6 +1202,33 @@ pub fn extract_and_infer_spaces(
     kept_spaces
 }
 
+fn is_upper_floor_label(floor_label: Option<&str>) -> bool {
+    let Some(raw) = floor_label else {
+        return false;
+    };
+    let u = raw.to_uppercase();
+    if u.contains("TRỆT") || u.contains("TRET") || u.contains("GROUND") || u.contains("TẦNG 1") || u.contains("TANG 1") || u.contains("LEVEL 1") || u.contains("FLOOR 1") {
+        return false;
+    }
+    u.contains("LẦU")
+        || u.contains("LAU")
+        || u.contains("TẦNG 2")
+        || u.contains("TANG 2")
+        || u.contains("TẦNG 3")
+        || u.contains("TANG 3")
+        || u.contains("LEVEL 2")
+        || u.contains("LEVEL 3")
+        || u.contains("FLOOR 2")
+        || u.contains("FLOOR 3")
+        || u.contains("LỬNG")
+        || u.contains("LUNG")
+        || u.contains("MEZZ")
+        || u.contains("THƯỢNG")
+        || u.contains("THUONG")
+        || u.contains("MÁI")
+        || u.contains("MAI")
+}
+
 #[allow(clippy::too_many_arguments)]
 fn infer_space_function(
     sp: &mut RecognizedSpace,
@@ -1210,6 +1238,7 @@ fn infer_space_function(
     env_min_y: f64,
     env_max_y: f64,
     blind_mode: bool,
+    floor_label: Option<&str>,
 ) {
     let mut scores: Vec<(&'static str, &'static str, SpaceCategory, f64, Vec<String>)> = Vec::new();
     let my_fixtures: Vec<_> = elems
@@ -1330,7 +1359,12 @@ fn infer_space_function(
     if label_has_worship {
         conflict_groups.push(("Phòng Thờ", "nhãn Phòng Thờ".into()));
     }
-    if has_cooktop || has_sink || label_has_kitchen {
+    // A sink without a cooktop inside a compact bathroom (< 8 m²) containing a toilet/shower is a
+    // bathroom vanity lavabo, NOT a conflicting kitchen!
+    let kitchen_conflict_evidence = has_cooktop
+        || label_has_kitchen
+        || (has_sink && !(sp.area_m2 < 8.0 && (has_toilet || has_shower)));
+    if kitchen_conflict_evidence {
         let mut detail = Vec::new();
         if has_cooktop || has_sink {
             detail.push("Bếp/Chậu rửa bếp");
@@ -1659,14 +1693,26 @@ fn infer_space_function(
                 s += 0.25;
                 ev.push("Tiếp giáp cửa rộng (>=2200 mm)".into());
             }
-            // Never guess front vs rear yard (`san_truoc` vs `san_sau`) when street/entrance direction is unknown!
-            scores.push((
-                "san_ngoai_troi",
-                "Sân ngoài trời / Khoảng thông thoáng",
-                SpaceCategory::BalconyTerrace,
-                s.min(0.88),
-                ev,
-            ));
+            // On an upper floor (Lầu 1+, Level 2+, Mezzanine), an exterior perimeter zone adjacent
+            // to a wide door is a balcony/terrace (`ban_cong`), never a ground yard (`san_ngoai_troi`).
+            if is_upper_floor_label(floor_label) {
+                scores.push((
+                    "ban_cong",
+                    "Ban công / Lô gia",
+                    SpaceCategory::BalconyTerrace,
+                    s.min(0.88),
+                    ev,
+                ));
+            } else {
+                // Never guess front vs rear yard (`san_truoc` vs `san_sau`) when street/entrance direction is unknown!
+                scores.push((
+                    "san_ngoai_troi",
+                    "Sân ngoài trời / Khoảng thông thoáng",
+                    SpaceCategory::BalconyTerrace,
+                    s.min(0.88),
+                    ev,
+                ));
+            }
         } else if at_right_edge && (wide_gate || greenery_cnt >= 2) {
             let mut s: f64 = 0.50;
             let mut ev = vec![

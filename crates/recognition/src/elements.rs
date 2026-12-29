@@ -776,6 +776,226 @@ fn children_union_bounds_mm(children: &[&CadEntity], to_mm: f64) -> Option<Bound
     }
 }
 
+/// Identify top-level architectural base-plan container blocks:
+///   (a) Attached Xref base plans (`is_from_xref = true`), OR
+///   (b) Large non-Xref multi-layer architectural floor-plan container blocks (e.g. BIM/Revit exported
+///       base-plan blocks spanning >= 5000x4000 mm with >= 40 expanded children across >= 3 distinct
+///       non-"0" layers including at least 1 architectural wall/partition layer).
+/// Project-agnostic: relies strictly on geometry extents, child count, and layer diversity.
+pub(crate) fn detect_base_plan_container_handles(
+    top_entities: &[CadEntity],
+    expanded_entities: &[CadEntity],
+    to_mm: f64,
+) -> HashSet<String> {
+    let mut containers: HashSet<String> = top_entities
+        .iter()
+        .filter(|e| {
+            e.is_from_xref
+                && e.block_instance_path.is_empty()
+                && matches!(e.geometry, EntityGeometry::BlockReference { .. })
+        })
+        .map(|e| e.handle.to_uppercase())
+        .collect();
+
+    let mut kids_by_top: HashMap<String, (usize, HashSet<String>, bool)> = HashMap::new();
+    for ch in expanded_entities {
+        if let Some(first_h) = ch.block_instance_path.first() {
+            let entry = kids_by_top
+                .entry(first_h.to_uppercase())
+                .or_insert_with(|| (0, HashSet::new(), false));
+            entry.0 += 1;
+            let lu = upper_ascii(&ch.layer);
+            if lu != "0" && !lu.is_empty() {
+                entry.1.insert(lu);
+            }
+            if is_cut_wall_layer(&ch.layer) {
+                entry.2 = true;
+            }
+        }
+    }
+
+    for e in top_entities {
+        if !e.block_instance_path.is_empty()
+            || !matches!(e.geometry, EntityGeometry::BlockReference { .. })
+        {
+            continue;
+        }
+        let hu = e.handle.to_uppercase();
+        if containers.contains(&hu) {
+            continue;
+        }
+        if let Some((cnt, distinct_layers, has_wall_layer)) = kids_by_top.get(&hu) {
+            if *cnt >= 40 && distinct_layers.len() >= 3 && *has_wall_layer {
+                if let Some(bb) = entity_bounds_mm(e, to_mm) {
+                    let w = bb.max.x - bb.min.x;
+                    let h = bb.max.y - bb.min.y;
+                    if w.max(h) >= 5000.0 && w.min(h) >= 4000.0 {
+                        containers.insert(hu);
+                    }
+                }
+            }
+        }
+    }
+    containers
+}
+
+/// Detect wall layers whose dashed/hidden linework forms paired parallel double-line interior partitions
+/// (>= 4 segments yielding >= 2 parallel opposing face pairs spaced 80..320 mm apart) inside a promoted
+/// architectural container block — separating BIM interior dashed partitions (e.g. `I-WALL`) from isolated
+/// single-line `HIDDEN` section cuts (like `14B4AC`) and overhead canopy frames!
+fn detect_paired_dashed_partition_layers(
+    top_entities: &[CadEntity],
+    to_mm: f64,
+    scope_mm: Option<BoundingBox3D>,
+) -> HashSet<String> {
+    let mut segs_by_layer: HashMap<String, Vec<(Point3D, Point3D)>> = HashMap::new();
+    for ent in top_entities {
+        if ent.block_instance_path.is_empty() {
+            continue; // Only evaluate promoted container-hosted interior partitions
+        }
+        let ly_u = upper_ascii(&ent.layer);
+        if !is_cut_wall_layer(&ent.layer)
+            || ly_u.contains("HIDDEN")
+            || ly_u.contains("NET DUT")
+            || ly_u.contains("NETDUT")
+            || ly_u.contains("OVERHEAD")
+            || ly_u.contains("ROOF")
+            || ly_u.contains("CANOPY")
+            || is_section_or_symbol_layer(&ent.layer)
+        {
+            continue;
+        }
+        if !is_non_boundary_linetype(ent.linetype.as_deref()) {
+            continue;
+        }
+        if let Some(bb) = entity_bounds_mm(ent, to_mm) {
+            if let Some(sw) = scope_mm {
+                if !bb.intersects_2d(&sw) {
+                    continue;
+                }
+            }
+        }
+        match &ent.geometry {
+            EntityGeometry::Line { start, end } => {
+                let a = Point3D::xy(start.x * to_mm, start.y * to_mm);
+                let b = Point3D::xy(end.x * to_mm, end.y * to_mm);
+                if distance_2d(a, b) >= 250.0 {
+                    segs_by_layer.entry(ly_u).or_default().push((a, b));
+                }
+            }
+            EntityGeometry::Polyline { vertices, closed, .. } => {
+                let n = vertices.len();
+                let cnt = if *closed && n >= 2 { n } else { n.saturating_sub(1) };
+                for i in 0..cnt {
+                    let a = Point3D::xy(vertices[i].x * to_mm, vertices[i].y * to_mm);
+                    let b = Point3D::xy(vertices[(i + 1) % n].x * to_mm, vertices[(i + 1) % n].y * to_mm);
+                    if distance_2d(a, b) >= 250.0 {
+                        segs_by_layer.entry(ly_u.clone()).or_default().push((a, b));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut paired_layers = HashSet::new();
+    for (ly_u, segs) in segs_by_layer {
+        if segs.len() < 2 {
+            continue;
+        }
+        let mut parallel_wall_pairs = 0usize;
+        for i in 0..segs.len() {
+            let (a1, a2) = segs[i];
+            let l1 = distance_2d(a1, a2);
+            let ux = (a2.x - a1.x) / l1;
+            let uy = (a2.y - a1.y) / l1;
+            for &(b1, b2) in &segs[i + 1..] {
+                let l2 = distance_2d(b1, b2);
+                let vx = (b2.x - b1.x) / l2;
+                let vy = (b2.y - b1.y) / l2;
+                if (ux * vx + uy * vy).abs() < 0.985 {
+                    continue;
+                }
+                let perp = ((b1.x - a1.x) * (-uy) + (b1.y - a1.y) * ux).abs();
+                if !(75.0..=320.0).contains(&perp) {
+                    continue;
+                }
+                let t1 = (b1.x - a1.x) * ux + (b1.y - a1.y) * uy;
+                let t2 = (b2.x - a1.x) * ux + (b2.y - a1.y) * uy;
+                let ov = l1.min(t1.max(t2)) - 0.0_f64.max(t1.min(t2));
+                if ov >= 200.0 {
+                    parallel_wall_pairs += 1;
+                    break;
+                }
+            }
+            if parallel_wall_pairs >= 1 {
+                paired_layers.insert(ly_u);
+                break;
+            }
+        }
+    }
+    paired_layers
+}
+
+/// Topological decorative exterior facade trim suppression (NOT a fixed-thickness cutoff!):
+/// Removes an opening candidate `A` ONLY when another thicker parallel opening `B`
+/// (`depth_B >= 2.0 * depth_A && depth_B >= 100 mm`) sits immediately behind `A`
+/// (lateral overlap >= 75% of min width, perpendicular offset 40..280 mm).
+/// Standalone thin glazing partitions with no parallel host window behind them are 100% preserved!
+fn filter_paired_exterior_facade_trims(openings: &mut Vec<RecognizedOpening>) {
+    if openings.len() < 2 {
+        return;
+    }
+    let mut drop_indices: HashSet<usize> = HashSet::new();
+    for i in 0..openings.len() {
+        let a = &openings[i];
+        let a_bw = a.bounds.max.x - a.bounds.min.x;
+        let a_bh = a.bounds.max.y - a.bounds.min.y;
+        let a_horiz = a_bw >= a_bh;
+        let a_len = a_bw.max(a_bh);
+        let a_dep = a_bw.min(a_bh);
+        if a_dep > 85.0 {
+            continue;
+        }
+        for j in 0..openings.len() {
+            if i == j {
+                continue;
+            }
+            let b = &openings[j];
+            let b_bw = b.bounds.max.x - b.bounds.min.x;
+            let b_bh = b.bounds.max.y - b.bounds.min.y;
+            let b_horiz = b_bw >= b_bh;
+            let b_len = b_bw.max(b_bh);
+            let b_dep = b_bw.min(b_bh);
+            if a_horiz != b_horiz || b_dep < 100.0 || b_dep < a_dep * 2.0 {
+                continue;
+            }
+            let (lat_ov, perp_dist) = if a_horiz {
+                let ov = a.bounds.max.x.min(b.bounds.max.x) - a.bounds.min.x.max(b.bounds.min.x);
+                let pd = (a.center.y - b.center.y).abs();
+                (ov, pd)
+            } else {
+                let ov = a.bounds.max.y.min(b.bounds.max.y) - a.bounds.min.y.max(b.bounds.min.y);
+                let pd = (a.center.x - b.center.x).abs();
+                (ov, pd)
+            };
+            if lat_ov >= 0.75 * a_len.min(b_len) && (40.0..=280.0).contains(&perp_dist) {
+                drop_indices.insert(i);
+                break;
+            }
+        }
+    }
+    if !drop_indices.is_empty() {
+        let mut kept = Vec::with_capacity(openings.len() - drop_indices.len());
+        for (idx, op) in openings.drain(..).enumerate() {
+            if !drop_indices.contains(&idx) {
+                kept.push(op);
+            }
+        }
+        *openings = kept;
+    }
+}
+
 /// Extract columns, walls, doors/windows, fixtures/furniture, and (in Pass A) room label hints.
 pub fn extract_elements(
     top_entities: &[CadEntity],
@@ -791,26 +1011,19 @@ pub fn extract_elements(
     });
     let scope_span = scope_mm.map(|w| (w.max.x - w.min.x, w.max.y - w.min.y));
 
-    // Identify top-level attached Xref roots so nested door/fixture blocks inside an Xref
-    // (`block_instance_path = [xref_h, nested_blk_h, ...]`) group under `"{xref_h}:{nested_blk_h}"`
-    // rather than collapsing into the giant Xref container itself.
-    let xref_root_handles: std::collections::HashSet<String> = top_entities
-        .iter()
-        .filter(|e| {
-            e.is_from_xref
-                && e.block_instance_path.is_empty()
-                && matches!(e.geometry, EntityGeometry::BlockReference { .. })
-        })
-        .map(|e| e.handle.to_uppercase())
-        .collect();
+    // Identify top-level architectural base-plan container blocks (attached Xrefs + giant BIM/Revit containers)
+    // so nested door/fixture blocks inside them (`block_instance_path = [root_h, nested_blk_h, ...]`)
+    // group under `"{root_h}:{nested_blk_h}"` rather than collapsing into the giant container itself.
+    let container_root_handles = detect_base_plan_container_handles(top_entities, expanded_entities, to_mm);
+    let paired_dashed_wall_layers = detect_paired_dashed_partition_layers(top_entities, to_mm, scope_mm);
 
     // Group expanded child entities by outermost architectural BlockReference handle
-    // (or `"{xref_h}:{nested_h}"` when hosted inside an attached Xref base plan).
+    // (or `"{root_h}:{nested_h}"` when hosted inside a base-plan container).
     let mut children_by_root: HashMap<String, Vec<&CadEntity>> = HashMap::new();
     for ch in expanded_entities {
         if let Some(first_h) = ch.block_instance_path.first() {
             let first_u = first_h.to_uppercase();
-            if xref_root_handles.contains(&first_u) {
+            if container_root_handles.contains(&first_u) {
                 if let Some(second_h) = ch.block_instance_path.get(1) {
                     let key = format!("{}:{}", first_u, second_h.to_uppercase());
                     children_by_root.entry(key).or_default().push(ch);
@@ -997,6 +1210,12 @@ pub fn extract_elements(
                     attributes,
                     ..
                 } => {
+                    // Never classify a promoted base-plan container (Xref or giant Revit floor-plan block) as a single fixture/opening!
+                    if ent.block_instance_path.is_empty()
+                        && container_root_handles.contains(&ent.handle.to_uppercase())
+                    {
+                        continue;
+                    }
                     let w = bb.max.x - bb.min.x;
                     let h = bb.max.y - bb.min.y;
                     let min_s = w.min(h);
@@ -1595,12 +1814,16 @@ pub fn extract_elements(
                     elevation,
                 } => {
                     // P0.1: Retain HIDDEN/DASHED polylines for 2.5D layered/projection analysis
-                    // BEFORE excluding them from 2D cut-wall room boundaries!
+                    // BEFORE excluding them from 2D cut-wall room boundaries — EXCEPT paired double-line
+                    // interior partition walls hosted inside a promoted container block (e.g. BIM `I-WALL`)!
                     let ly_u = upper_ascii(&ent.layer);
-                    let is_hidden_proj = is_non_boundary_linetype(ent.linetype.as_deref())
-                        || ly_u.contains("NET DUT")
-                        || ly_u.contains("NETDUT")
-                        || ly_u.contains("HIDDEN");
+                    let is_paired_dashed_partition = !ent.block_instance_path.is_empty()
+                        && paired_dashed_wall_layers.contains(&ly_u);
+                    let is_hidden_proj = !is_paired_dashed_partition
+                        && (is_non_boundary_linetype(ent.linetype.as_deref())
+                            || ly_u.contains("NET DUT")
+                            || ly_u.contains("NETDUT")
+                            || ly_u.contains("HIDDEN"));
                     if is_hidden_proj && !is_section_or_symbol_layer(&ent.layer) {
                         if !out.excluded_non_boundary_handles.contains(&ent.handle) {
                             out.excluded_non_boundary_handles.push(ent.handle.clone());
@@ -1897,10 +2120,13 @@ pub fn extract_elements(
                 EntityGeometry::Line { start, end } => {
                     let is_stair_tread = stair_tread_handles.contains(&ent.handle.to_uppercase());
                     let ly_u = upper_ascii(&ent.layer);
-                    let is_hidden_proj = is_non_boundary_linetype(ent.linetype.as_deref())
-                        || ly_u.contains("NET DUT")
-                        || ly_u.contains("NETDUT")
-                        || ly_u.contains("HIDDEN");
+                    let is_paired_dashed_partition = !ent.block_instance_path.is_empty()
+                        && paired_dashed_wall_layers.contains(&ly_u);
+                    let is_hidden_proj = !is_paired_dashed_partition
+                        && (is_non_boundary_linetype(ent.linetype.as_deref())
+                            || ly_u.contains("NET DUT")
+                            || ly_u.contains("NETDUT")
+                            || ly_u.contains("HIDDEN"));
                     if is_hidden_proj || is_section_or_symbol_layer(&ent.layer) {
                         if !out.excluded_non_boundary_handles.contains(&ent.handle) {
                             out.excluded_non_boundary_handles.push(ent.handle.clone());
@@ -2111,6 +2337,10 @@ pub fn extract_elements(
     for (i, c) in out.columns.iter_mut().enumerate() {
         c.column_id = format!("COL-{:02}", i + 1);
     }
+    // Filter decorative exterior facade trim moldings paired parallel outside thicker real windows/doors
+    // (pure topological pairing rule — preserves standalone thin glazing partitions!)
+    filter_paired_exterior_facade_trims(&mut out.openings);
+
     out.openings.sort_by(|a, b| {
         a.center
             .x

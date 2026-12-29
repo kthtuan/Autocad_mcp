@@ -34,6 +34,22 @@ import xml.etree.ElementTree as ET
 import zipfile
 from xml.sax.saxutils import escape
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+try:
+    from sync_resolved_model import format_door_mark_display
+except ImportError:
+    def format_door_mark_display(op: dict):
+        ms = (op.get("mark_status") or "").strip().lower()
+        pm = (op.get("project_mark") or "").strip()
+        ok = ms in ("matched", "verified", "dossier_verified", "architect_confirmed") and bool(pm)
+        if ok:
+            return (pm, True)
+        if ms == "conflict" and pm:
+            return (f"Xung đột ({pm})", False)
+        if op.get("is_rough_candidate"):
+            return ("Chưa xác nhận (ô mở)", False)
+        return ("Chưa có mã (chờ KTS)", False)
+
 
 def col_letter(idx_1based: int) -> str:
     res = ""
@@ -671,17 +687,7 @@ def build_takeoff_sheets(payload: dict, meta: dict):
             f'F{r}*G{r}*M{r}/1000000,""))'
         )
 
-        mark_status = (op.get("mark_status") or "").strip().lower()
-        proj_mark = (op.get("project_mark") or "").strip()
-        is_verified_mark = mark_status in ("matched", "verified", "dossier_verified", "architect_confirmed") and bool(proj_mark)
-        if is_verified_mark:
-            verified_door_code = proj_mark
-        elif mark_status == "conflict" and proj_mark:
-            verified_door_code = f"Xung đột ({proj_mark})"
-        elif op.get("is_rough_candidate"):
-            verified_door_code = "Chưa xác nhận (ô mở)"
-        else:
-            verified_door_code = "Chưa có mã (chờ KTS)"
+        verified_door_code, is_verified_mark = format_door_mark_display(op)
         stid = op.get("stable_target_id") or {}
         stable_str = (
             f"dwg:{stid.get('drawing_id','')}|rev:{stid.get('revision','')}|h:{stid.get('handle', prov.get('handle',''))}"
@@ -1376,25 +1382,58 @@ def _read_xlsx_sheet_cells(xlsx_path: str, target_sheet_name: str) -> dict:
         return cells
 
 
+def _extract_handle_from_stable(val: str) -> str:
+    s = str(val or "").strip()
+    if "|h:" in s:
+        s = s.split("|h:", 1)[1].split("|", 1)[0]
+    if "[" in s:
+        s = s.split("[", 1)[0]
+    return s.strip().upper()
+
+
 def verify_takeoff_excel_against_source(xlsx_path: str, source_json_path: str) -> dict:
-    """P0.1 MCP Re-Import Governance Audit: detects tampered read-only cells or stale boundary_hash!"""
+    """
+    P0.1 & §3.4 MCP Re-Import Governance & ID-Based Cross-Artifact Sync Audit:
+      - Matches Excel rows and CAD Table rows by stable ID / handle (NEVER blind positional index!)
+      - Detects tampered read-only cells, stale boundary_hash, missing rows, extra rows, reordered rows,
+        and mark/width/frame_depth mismatches across JSON == Excel == CAD Table!
+    """
     with open(source_json_path, "r", encoding="utf-8-sig") as f:
         payload = json.load(f)
     report = payload.get("report", payload)
-    let_layer_banner = report.get("data_layer") or meta.get("data_layer") or "raw_model"
-    snap_rev = report.get("snapshot_revision") or meta.get("snapshot_revision") or "rev-0"
-    excluded_els = report.get("excluded_elements") or []
-    change_log = report.get("change_log") or []
 
     spaces = report.get("spaces") or []
     cells = _read_xlsx_sheet_cells(xlsx_path, "Phong")
     findings = []
     accepted_rows = []
     rejected_rows = []
+    space_sync_issues = []
 
-    for idx, sp in enumerate(spaces):
-        r = 3 + idx
+    xl_phong_by_id = {}
+    xl_phong_order = []
+    max_phong_r = max((r for (r, _c) in cells.keys()), default=2)
+    for r in range(3, max_phong_r + 1):
+        col_a = str(cells.get((r, "A"), "")).strip()
+        col_c = str(cells.get((r, "C"), "")).strip()
+        if col_a.startswith("TỔNG ") or col_a.startswith("PHÂN TÁCH "):
+            break
+        if col_c:
+            xl_phong_by_id[col_c] = r
+            xl_phong_order.append(col_c)
+
+    expected_space_ids = [sp.get("space_id", "") for sp in spaces]
+    if xl_phong_order != expected_space_ids and set(xl_phong_order) == set(expected_space_ids):
+        space_sync_issues.append(f"REORDERED_SPACES: excel={xl_phong_order} != json={expected_space_ids}")
+    for extra_sid in [sid for sid in xl_phong_order if sid not in set(expected_space_ids)]:
+        space_sync_issues.append(f"EXTRA_SPACE_IN_EXCEL: '{extra_sid}' not present in source JSON")
+
+    for sp in spaces:
         sid = sp.get("space_id", "")
+        r = xl_phong_by_id.get(sid)
+        if r is None:
+            space_sync_issues.append(f"MISSING_SPACE_IN_EXCEL: '{sid}' missing from Phong sheet")
+            rejected_rows.append(sid)
+            continue
         bhash = sp.get("boundary_hash") or "nohash"
         mk = sp.get("measurement_kind") or "unknown"
         expected_mk_vi = measurement_kind_vi(mk)
@@ -1423,33 +1462,93 @@ def verify_takeoff_excel_against_source(xlsx_path: str, source_json_path: str) -
         elif q_val == "Đã duyệt" and s_val not in ("", None):
             accepted_rows.append({"space_id": sid, "row": r, "approved_area_m2": s_val})
 
-    # P0.2 Cross-artifact sync check: verify Excel `Cua` sheet == JSON `openings[]` == `autocad_tables` Door Table!
     cua_cells = _read_xlsx_sheet_cells(xlsx_path, "Cua")
     openings = report.get("openings") or []
     cad_tables = report.get("autocad_tables") or []
     door_cad_tbl = next((t for t in cad_tables if "CỬA" in (t.get("title") or "").upper()), None)
     door_sync_issues = []
+
+    max_cua_r = max((r for (r, _c) in cua_cells.keys()), default=2)
+    xl_cua_by_handle = {}
+    xl_cua_order = []
+    for r in range(3, max_cua_r + 1):
+        col_a = str(cua_cells.get((r, "A"), "")).strip()
+        if col_a.startswith("TỔNG "):
+            break
+        col_s = cua_cells.get((r, "S"), "")
+        col_c = cua_cells.get((r, "C"), "")
+        if not col_s and not col_c:
+            continue
+        h_key = _extract_handle_from_stable(col_s) or f"ROW_{r}"
+        xl_cua_by_handle[h_key] = r
+        xl_cua_order.append(h_key)
+
+    cad_by_pid = {}
+    cad_by_handle = {}
+    if door_cad_tbl:
+        hdrs = [str(h).lower() for h in (door_cad_tbl.get("headers") or [])]
+        pid_col = next((i for i, h in enumerate(hdrs) if "persistent" in h), None)
+        hdl_col = next((i for i, h in enumerate(hdrs) if "handle" in h or "truy vết" in h), None)
+        for crow in (door_cad_tbl.get("rows") or []):
+            if pid_col is not None and pid_col < len(crow) and crow[pid_col]:
+                cad_by_pid[str(crow[pid_col]).strip()] = crow
+            if hdl_col is not None and hdl_col < len(crow) and crow[hdl_col]:
+                hk = _extract_handle_from_stable(crow[hdl_col])
+                if hk:
+                    cad_by_handle[hk] = crow
+            elif pid_col is None and hdl_col is None and len(crow) >= 10:
+                hk = _extract_handle_from_stable(crow[9])
+                if hk:
+                    cad_by_handle[hk] = crow
+
+    expected_handles = []
     for idx_op, op in enumerate(openings):
-        r = 3 + idx_op
+        prov = op.get("provenance") or {}
+        h_key = str(prov.get("handle") or op.get("source_handle") or f"OP_{idx_op}").strip().upper()
+        expected_handles.append(h_key)
+        pid = str(op.get("persistent_id") or "").strip()
+        exp_mark, _ = format_door_mark_display(op)
         dm = op.get("door_metrics") or {}
         exp_open_w = round(float(dm.get("opening_width_mm") if dm.get("opening_width_mm") is not None else op.get("width_mm", 0.0)), 1)
         exp_frame_d = round(float(dm["frame_depth_mm"]), 1) if dm.get("frame_depth_mm") is not None else None
+
+        r = xl_cua_by_handle.get(h_key)
+        if r is None:
+            door_sync_issues.append(f"MISSING_OPENING_IN_EXCEL: handle='{h_key}' ({op.get('opening_id')}) missing from Cua sheet")
+            continue
+
+        xl_mark = cua_cells.get((r, "C"), "")
         xl_g = cua_cells.get((r, "G"), "")
         xl_j = cua_cells.get((r, "J"), "")
+        if xl_mark != exp_mark:
+            door_sync_issues.append(f"Cua!C{r} ({h_key}): Excel mark='{xl_mark}' != canonical JSON mark='{exp_mark}'")
         if xl_g == "" or abs(float(xl_g) - exp_open_w) > 0.5:
-            door_sync_issues.append(f"Cua!G{r} ({op.get('opening_id')}): Excel='{xl_g}' != JSON opening_width={exp_open_w}")
+            door_sync_issues.append(f"Cua!G{r} ({h_key}): Excel='{xl_g}' != JSON opening_width={exp_open_w}")
         if exp_frame_d is None and xl_j != "":
-            door_sync_issues.append(f"Cua!J{r} ({op.get('opening_id')}): Excel frame_depth='{xl_j}' should be blank when JSON frame_depth_mm=None")
+            door_sync_issues.append(f"Cua!J{r} ({h_key}): Excel frame_depth='{xl_j}' should be blank when JSON frame_depth_mm=None")
         elif exp_frame_d is not None and (xl_j == "" or abs(float(xl_j) - exp_frame_d) > 0.5):
-            door_sync_issues.append(f"Cua!J{r} ({op.get('opening_id')}): Excel frame_depth='{xl_j}' != JSON {exp_frame_d}")
-        if door_cad_tbl and idx_op < len(door_cad_tbl.get("rows") or []):
-            cad_row = door_cad_tbl["rows"][idx_op]
-            xl_mark = cua_cells.get((r, "C"), "")
-            if cad_row and cad_row[0] != xl_mark:
-                door_sync_issues.append(f"Row {r} ({op.get('opening_id')}): CAD Table mark='{cad_row[0]}' != Excel mark='{xl_mark}'")
-            if len(cad_row) >= 3 and cad_row[2] != f"{exp_open_w:.0f}":
-                door_sync_issues.append(f"Row {r} ({op.get('opening_id')}): CAD Table opening_w='{cad_row[2]}' != JSON {exp_open_w:.0f}")
+            door_sync_issues.append(f"Cua!J{r} ({h_key}): Excel frame_depth='{xl_j}' != JSON {exp_frame_d}")
 
+        if door_cad_tbl is not None:
+            cad_row = cad_by_pid.get(pid) or cad_by_handle.get(h_key)
+            if cad_row is None:
+                door_sync_issues.append(f"MISSING_OPENING_IN_CAD_TABLE: handle='{h_key}' ({op.get('opening_id')}) missing from CAD Table")
+            else:
+                if cad_row and cad_row[0] != xl_mark:
+                    door_sync_issues.append(f"Row {r} ({h_key}): CAD Table mark='{cad_row[0]}' != Excel mark='{xl_mark}'")
+                if len(cad_row) >= 3 and cad_row[2] != f"{exp_open_w:.0f}":
+                    door_sync_issues.append(f"Row {r} ({h_key}): CAD Table opening_w='{cad_row[2]}' != JSON {exp_open_w:.0f}")
+
+    exp_set = set(expected_handles)
+    for eh in xl_cua_order:
+        if eh not in exp_set:
+            door_sync_issues.append(f"EXTRA_OPENING_IN_EXCEL: handle='{eh}' not present in source JSON")
+    if set(xl_cua_order) == exp_set and xl_cua_order != expected_handles:
+        door_sync_issues.append(f"REORDERED_OPENINGS_IN_EXCEL: excel_order={xl_cua_order} != json_order={expected_handles}")
+    if door_cad_tbl is not None and len(door_cad_tbl.get("rows") or []) != len(openings):
+        door_sync_issues.append(f"CAD_TABLE_ROW_COUNT_MISMATCH: cad_rows={len(door_cad_tbl.get('rows') or [])} != json_openings={len(openings)}")
+
+    all_sync_issues = space_sync_issues + door_sync_issues
     return {
         "xlsx_path": xlsx_path,
         "source_json_path": source_json_path,
@@ -1457,15 +1556,17 @@ def verify_takeoff_excel_against_source(xlsx_path: str, source_json_path: str) -
         "accepted_approved_rows": accepted_rows,
         "rejected_rows": rejected_rows,
         "findings": findings,
+        "space_sync_checked": len(spaces),
+        "space_sync_issues": space_sync_issues,
         "door_sync_checked": len(openings),
         "door_sync_issues": door_sync_issues,
-        "sync_pass": len(door_sync_issues) == 0,
-        "governance_pass": len(findings) == 0 and len(door_sync_issues) == 0,
+        "sync_pass": len(all_sync_issues) == 0,
+        "governance_pass": len(findings) == 0 and len(all_sync_issues) == 0,
     }
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Export MCP_AutoCAD recognition report to 6-sheet Excel (.xlsx) & verify P0.1 governance.")
+    ap = argparse.ArgumentParser(description="Export MCP_AutoCAD recognition report to 8-sheet Excel (.xlsx) & verify P0.1 governance.")
     ap.add_argument("--input", help="Path to RecognizeArchitecturalPlanResult JSON")
     ap.add_argument("--out-dir", help="Output directory")
     ap.add_argument("--prefix", default="takeoff", help="Output filename prefix")
@@ -1481,6 +1582,8 @@ def main():
             ap.error("--verify-excel requires --source-json")
         res = verify_takeoff_excel_against_source(args.verify_excel, args.source_json)
         print(json.dumps(res, ensure_ascii=False, indent=2))
+        if not res["sync_pass"] or not res["governance_pass"]:
+            sys.exit(1)
         return
 
     if not args.input or not args.out_dir:

@@ -462,17 +462,44 @@ fn extract_sheet_p03_metadata(
             }
         }
         for kw in ["TRUC ", "AXIS ", "GRID ", "MAT DUNG "] {
-            if let Some(pos) = up.find(kw) {
+            let mut search_from = 0usize;
+            while let Some(rel) = up[search_from..].find(kw) {
+                let pos = search_from + rel;
+                search_from = pos + kw.len();
+                // Require strict word boundary before keyword so "KIEN TRUC XAY DUNG" NEVER matches "TRUC "!
+                if pos > 0 {
+                    let prev_ch = up[..pos].chars().next_back().unwrap_or(' ');
+                    if prev_ch.is_ascii_alphanumeric() {
+                        continue;
+                    }
+                }
                 let tail = &up[pos + kw.len()..];
-                if let Some(tok) = tail.split_whitespace().next() {
-                    let clean_tok = tok.trim_matches(|c: char| matches!(c, ',' | '.' | ':' | '(' | ')'));
-                    if !clean_tok.is_empty() && clean_tok.len() <= 12 {
+                let tail_toks: Vec<&str> = tail.split_whitespace().take(3).collect();
+                if let Some(&first_tok) = tail_toks.first() {
+                    let combined_tok = if tail_toks.len() >= 3 && matches!(tail_toks[1], "-" | "–" | "/") {
+                        format!("{}{}{}", first_tok, tail_toks[1], tail_toks[2])
+                    } else {
+                        first_tok.to_string()
+                    };
+                    let clean_tok = combined_tok.trim_matches(|c: char| matches!(c, ',' | '.' | ':' | '(' | ')'));
+                    if !clean_tok.is_empty() && clean_tok.len() <= 14 {
                         if kw == "MAT DUNG " {
                             section_callouts.insert(format!("MĐ {clean_tok}"));
                         } else {
                             for part in clean_tok.split(|c: char| matches!(c, '-' | '–' | '/')) {
                                 let p = part.trim();
-                                if !p.is_empty() && p.len() <= 4 {
+                                // Strict grid-axis token validator: single letter A..Z (+ optional ')
+                                // OR 1..2 digits (+ optional single letter/'), rejecting Vietnamese words like XAY/XINH!
+                                let is_letter_axis = (p.len() == 1 && p.chars().all(|c| ('A'..='Z').contains(&c)))
+                                    || (p.len() == 2
+                                        && p.as_bytes()[0].is_ascii_uppercase()
+                                        && p.as_bytes()[1] == b'\'');
+                                let is_num_axis = !p.is_empty()
+                                    && p.len() <= 3
+                                    && p.chars().next().is_some_and(|c| c.is_ascii_digit())
+                                    && p.chars().filter(|c| c.is_ascii_digit()).count() <= 2
+                                    && p.chars().all(|c| c.is_ascii_alphanumeric() || c == '\'');
+                                if is_letter_axis || is_num_axis {
                                     axes.insert(p.to_string());
                                 }
                             }
@@ -2427,5 +2454,52 @@ mod tests {
         let lvl_res = rep.target_resolutions.iter().find(|r| r.claim_kind == "floor_level").unwrap();
         assert_eq!(lvl_res.recovered_value.as_deref(), Some("NT ±0.000"));
         assert_eq!(lvl_res.status, "verified_from_dossier");
+    }
+
+    #[test]
+    fn alpha11_1_r2_kien_truc_phrase_never_pollutes_grid_axes() {
+        let mk_txt = |h: &str, s: &str| DossierTextItem {
+            handle: h.into(),
+            layer: "TEXT".into(),
+            text: s.into(),
+            position: Point3D::xy(0.0, 0.0),
+            bounds: None,
+            height: 200.0,
+            source_kind: "text".into(),
+            parent_block_handle: None,
+            parent_block_name: None,
+        };
+        let dwg = DossierDrawingScan {
+            drawing_name: "test.dwg".into(),
+            drawing_id: "dwg_test".into(),
+            units: "mm".into(),
+            is_active_drawing: true,
+            entity_count: 4,
+            texts: vec![
+                mk_txt("T1", "CÔNG TY THIẾT KẾ KIẾN TRÚC XÂY DỰNG XYZ"),
+                mk_txt("T2", "KIẾN TRÚC XINH - BẢN VẼ THI CÔNG"),
+                mk_txt("T3", "TRỤC 1 - 1A"),
+                mk_txt("T4", "TRỤC A-B"),
+            ],
+            tables: vec![],
+            dimensions: vec![],
+            blocks: vec![],
+            hatches: vec![],
+            frame_candidates: vec![],
+            warnings: vec![],
+        };
+        let frame = BoundingBox3D {
+            min: Point3D::xy(-1000.0, -1000.0),
+            max: Point3D::xy(1000.0, 1000.0),
+        };
+        let (axes, _, _, _, _, _) = extract_sheet_p03_metadata(&dwg, &[0, 1, 2, 3], &frame);
+        assert!(
+            !axes.iter().any(|a| a == "XAY" || a == "XINH" || a == "DUNG"),
+            "KIEN TRUC XAY/XINH must NEVER pollute grid_axes, got {axes:?}"
+        );
+        assert!(axes.contains(&"1".to_string()), "axis 1 missing: {axes:?}");
+        assert!(axes.contains(&"1A".to_string()), "axis 1A missing: {axes:?}");
+        assert!(axes.contains(&"A".to_string()), "axis A missing: {axes:?}");
+        assert!(axes.contains(&"B".to_string()), "axis B missing: {axes:?}");
     }
 }

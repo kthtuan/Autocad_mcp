@@ -600,30 +600,143 @@ def optimal_assignment(score_matrix: List[List[float]]) -> List[Tuple[int, int]]
 # 3. EVIDENCE VALIDATION & CONFLICT MATCHING
 # =============================================================================
 
+def _normalize_handle_token(raw: str) -> str:
+    s = str(raw or "").strip().upper()
+    if ":" in s and not s.startswith("SHEET "):
+        # Accept composite nested handles like "BA:BCE" or "BA/CEA:8CA" (also check leaf if needed)
+        return s
+    return s
+
+
+def _looks_like_structured_ref_string(tok: str) -> bool:
+    """
+    Reject vague free-form prose strings (e.g. 'looks like a bedroom') when validating evidence.
+    A structured ref token must resemble a CAD handle (hex / composite), sheet ID (SH-xx / Sheet xxx),
+    or drawing ref.
+    """
+    t = tok.strip()
+    if not t or len(t) > 96:
+        return False
+    u = t.upper()
+    # Hex CAD handle (e.g. 25F, 11146F4E) or composite path (BA:BCE, BA/CEA:8CA, 404F22:1B28)
+    if re.fullmatch(r"[0-9A-F]{2,16}(?:[:/][0-9A-F]{2,16})*", u):
+        return True
+    # Explicit sheet reference (e.g. SH-22, Sheet 301, Sheet 4001 (02/4001))
+    if re.match(r"^(?:SH-\d+|SHEET\s+\d+)", u):
+        return True
+    # Persistent ID / DWG ref (dwg:... or pid:...)
+    if u.startswith(("DWG:", "PID:")):
+        return True
+    return False
+
+
 def audit_evidence_list(
     evidence: Any,
     known_handles: Optional[set] = None,
     known_sheets: Optional[set] = None,
+    known_sheet_handle_pairs: Optional[set] = None,
 ) -> Dict[str, Any]:
     """
-    Validates provenance references. Each valid ref needs at least a non-empty
-    source handle or sheet/drawing reference; if known_handles/known_sheets are
-    provided from the input DWG manifest, verifies traceability against them.
+    §3.3 Strict provenance verification:
+      - Rejects empty references and unstructured prose-only strings (EV-16 fake-source mutation!).
+      - When `known_handles` / `known_sheets` / `known_sheet_handle_pairs` are supplied from GT/DWG
+        manifests, verifies exact handle existence (EV-17), exact sheet existence (EV-18), AND exact
+        `(sheet, handle)` co-location pair validity (EV-19)!
     """
     if not evidence:
-        return {"has_evidence": False, "valid_refs": 0, "untraceable_refs": 0}
+        return {
+            "has_evidence": False,
+            "valid_refs": 0,
+            "untraceable_refs": 0,
+            "unstructured_prose": 0,
+            "invalid_handles": 0,
+            "invalid_sheets": 0,
+            "invalid_pairs": 0,
+            "provenance_mode": "empty",
+        }
     refs = evidence if isinstance(evidence, list) else [evidence]
+    kh_u = {str(x).strip().upper() for x in (known_handles or set()) if str(x).strip()}
+    ks_u = {str(x).strip().upper() for x in (known_sheets or set()) if str(x).strip()}
+    kpair_u = {
+        (str(sh).strip().upper(), str(h).strip().upper())
+        for (sh, h) in (known_sheet_handle_pairs or set())
+        if str(sh).strip() and str(h).strip()
+    }
+    strict_manifest = bool(kh_u or ks_u or kpair_u)
+
+    def _sheet_matches(sh_raw: str) -> Optional[str]:
+        su = sh_raw.strip().upper()
+        if not su:
+            return None
+        if not ks_u:
+            return su
+        if su in ks_u:
+            return su
+        # Match leading sheet code e.g. "SHEET 4001 (02/4001)" -> "4001" or "SHEET 4001"
+        m = re.match(r"^(?:SH-|SHEET\s+)(\d+)", su)
+        if m:
+            num = m.group(1)
+            for cand in (num, f"SH-{num}", f"SHEET {num}"):
+                if cand in ks_u:
+                    return cand
+        return None
+
+    def _handle_matches(h_raw: str) -> Optional[str]:
+        hu = _normalize_handle_token(h_raw)
+        if not hu:
+            return None
+        if not kh_u:
+            return hu if _looks_like_structured_ref_string(hu) else None
+        if hu in kh_u:
+            return hu
+        if ":" in hu:
+            leaf = hu.rsplit(":", 1)[-1]
+            if leaf in kh_u:
+                return leaf
+        return None
+
     valid = 0
     untraceable = 0
+    unstructured_prose = 0
+    invalid_handles = 0
+    invalid_sheets = 0
+    invalid_pairs = 0
     for ref in refs:
         if isinstance(ref, str):
             tok = ref.strip()
-            if not tok:
+            if not tok or not _looks_like_structured_ref_string(tok):
                 untraceable += 1
-            elif known_handles and tok not in known_handles and (not known_sheets or tok not in known_sheets):
-                untraceable += 1
-            else:
+                if tok:
+                    unstructured_prose += 1
+                continue
+            tu = tok.upper()
+            # Check sheet-plus-handle embedded string like "Sheet 6101 (685)"
+            m_sh = re.match(r"^(?:SH-|SHEET\s+)(\d+)", tu)
+            if m_sh:
+                matched_sh = _sheet_matches(tu)
+                if ks_u and matched_sh is None:
+                    untraceable += 1
+                    invalid_sheets += 1
+                    continue
+                # If parenthetical handles exist inside the string AND kpair_u is provided, verify them!
+                paren = re.search(r"\(([^)]+)\)", tu)
+                if paren and kpair_u:
+                    inner_hex = re.findall(r"\b[0-9A-F]{3,12}\b", paren.group(1))
+                    if inner_hex and matched_sh:
+                        if any((matched_sh, hx) in kpair_u for hx in inner_hex):
+                            valid += 1
+                        else:
+                            untraceable += 1
+                            invalid_pairs += 1
+                        continue
                 valid += 1
+            else:
+                mh = _handle_matches(tu)
+                if mh is not None:
+                    valid += 1
+                else:
+                    untraceable += 1
+                    invalid_handles += 1
         elif isinstance(ref, dict):
             h = str(ref.get("handle") or ref.get("source_handle") or "").strip()
             sh = str(ref.get("sheet_id") or ref.get("sheet") or "").strip()
@@ -631,18 +744,35 @@ def audit_evidence_list(
             if not (h or sh or dwg):
                 untraceable += 1
                 continue
-            handle_ok = (not h) or (not known_handles) or (h in known_handles)
-            sheet_ok = (not sh) or (not known_sheets) or (sh in known_sheets)
-            if handle_ok and sheet_ok:
+            mh = _handle_matches(h) if h else None
+            msh = _sheet_matches(sh) if sh else None
+            handle_ok = (not h) or (mh is not None)
+            sheet_ok = (not sh) or (msh is not None)
+            pair_ok = True
+            if h and sh and kpair_u and handle_ok and sheet_ok:
+                pair_ok = bool(msh and mh and ((msh, mh) in kpair_u or (msh, h.upper()) in kpair_u))
+            if handle_ok and sheet_ok and pair_ok and (mh or msh or (dwg and not strict_manifest)):
                 valid += 1
             else:
                 untraceable += 1
+                if h and not handle_ok:
+                    invalid_handles += 1
+                if sh and not sheet_ok:
+                    invalid_sheets += 1
+                if handle_ok and sheet_ok and not pair_ok:
+                    invalid_pairs += 1
         else:
             untraceable += 1
     return {
-        "has_evidence": valid > 0,
+        "has_evidence": valid > 0 and (not strict_manifest or untraceable == 0),
+        "strict_manifest_verified": strict_manifest,
         "valid_refs": valid,
         "untraceable_refs": untraceable,
+        "unstructured_prose": unstructured_prose,
+        "invalid_handles": invalid_handles,
+        "invalid_sheets": invalid_sheets,
+        "invalid_pairs": invalid_pairs,
+        "provenance_mode": "manifest_verified" if strict_manifest else "format_only_no_gt_manifest",
     }
 
 
@@ -698,6 +828,16 @@ def evaluate(
 
     known_handles = set(gt.get("known_source_handles") or []) or None
     known_sheets = set(gt.get("known_sheet_ids") or []) or None
+    raw_pairs = gt.get("known_sheet_handle_pairs") or []
+    known_pairs = set()
+    for p in raw_pairs:
+        if isinstance(p, (list, tuple)) and len(p) >= 2:
+            known_pairs.add((str(p[0]).strip(), str(p[1]).strip()))
+        elif isinstance(p, str) and ":" in p:
+            sh_p, h_p = p.split(":", 1)
+            if sh_p.strip() and h_p.strip():
+                known_pairs.add((sh_p.strip(), h_p.strip()))
+    known_pairs = known_pairs or None
     dossier_used = bool(pred.get("dossier_used", False))
 
     invariant_violations: List[str] = []
@@ -706,7 +846,12 @@ def evaluate(
         "claims_with_valid_evidence": 0,
         "valid_refs_total": 0,
         "untraceable_refs_total": 0,
+        "unstructured_prose_evidence": 0,
+        "invalid_source_handles": 0,
+        "invalid_sheet_ids": 0,
+        "invalid_sheet_handle_pairs": 0,
         "missing_evidence_ids": [],
+        "manifest_verified_against_gt": bool(known_handles or known_sheets or known_pairs),
     }
     inference_stats = {
         "total_scorable_slots": 0,
@@ -724,9 +869,13 @@ def evaluate(
     def record_evidence(claim_id: str, item: Dict[str, Any]) -> bool:
         evidence_stats["evaluated_claims"] += 1
         ev = collect_item_evidence(item)
-        res = audit_evidence_list(ev, known_handles, known_sheets)
+        res = audit_evidence_list(ev, known_handles, known_sheets, known_pairs)
         evidence_stats["valid_refs_total"] += res["valid_refs"]
         evidence_stats["untraceable_refs_total"] += res["untraceable_refs"]
+        evidence_stats["unstructured_prose_evidence"] += res.get("unstructured_prose", 0)
+        evidence_stats["invalid_source_handles"] += res.get("invalid_handles", 0)
+        evidence_stats["invalid_sheet_ids"] += res.get("invalid_sheets", 0)
+        evidence_stats["invalid_sheet_handle_pairs"] += res.get("invalid_pairs", 0)
         if res["has_evidence"]:
             evidence_stats["claims_with_valid_evidence"] += 1
         else:
@@ -1329,23 +1478,52 @@ def evaluate(
     el_fp = len(pred_25d) - el_tp
     el_fn = len(gt_25d) - el_tp
 
-    # Spatial relation triple evaluation (subject, relation, target) + direction check!
+    # Spatial relation triple evaluation (§3.3: separates lexical exact, semantic canonical,
+    # direction errors, wrong-type-in-scope, and out-of-GT-scope extra relations!)
     OPPOSITE_RELATIONS = {
         "above": "below",
+        "directly_above": "below",
         "below": "above",
         "below_slab": "above",
         "overhead": "below",
         "supports": "supported_by",
         "supported_by": "supports",
     }
+    # Explicit semantic canonical equivalences (ONLY when architectural definition truly matches):
+    # - `directly_above` -> `above` ONLY when prediction explicitly supplies XY projection/alignment overlap proof
+    # - `cuts_through` -> `penetrates` ONLY for void/opening-through-slab penetration pairs
+    def _semantic_match_rule(grel: str, prel: str, pr_obj: Dict[str, Any]) -> Optional[str]:
+        if prel == grel:
+            return "lexical_exact"
+        if grel == "above" and prel == "directly_above":
+            ov_val = pr_obj.get("xy_overlap_area_m2")
+            if ov_val is not None:
+                if float(ov_val) > 1e-4:
+                    return "semantic:directly_above_with_xy_overlap->above"
+                return None
+            ev_txt = str(pr_obj.get("evidence") or "").lower()
+            has_overlap_proof = any(
+                k in ev_txt for k in ("footprint", "overlap", "align", "directly above", "same axes", "identical axes", "bay")
+            )
+            if has_overlap_proof:
+                return "semantic:directly_above_with_xy_overlap->above"
+        if grel == "penetrates" and prel == "cuts_through":
+            return "semantic:cuts_through->penetrates"
+        if grel == "below" and prel == "below_slab":
+            return "semantic:below_slab->below"
+        return None
+
     gt_rels: List[Dict[str, Any]] = list(gt.get("spatial_relationships") or [])
     pred_rels: List[Dict[str, Any]] = list(pred.get("spatial_relationships") or [])
 
     rel_tp = 0
+    rel_semantic_tp = 0
     rel_direction_errors = 0
     rel_type_errors = 0
+    rel_directly_above_missing_xy = 0
     rel_missed = 0
     matched_pred_rel_indices: set = set()
+    rel_match_details: List[Dict[str, Any]] = []
 
     for gr in gt_rels:
         gs = str(gr.get("subject_id") or "").strip()
@@ -1371,21 +1549,26 @@ def evaluate(
                 else:
                     found_type_err = idx
             elif ps == gtgt and ptgt == gs and OPPOSITE_RELATIONS.get(grel) == prel:
-                # Inverse phrasing of the SAME physical direction (e.g. B above A == A below B)
                 found_exact = idx
                 break
             elif ps == gtgt and ptgt == gs and prel == grel and grel in OPPOSITE_RELATIONS:
-                # Swapped subject & target with same asymmetric relation -> direction error!
                 found_dir_err = idx
 
         if found_exact is not None:
             matched_pred_rel_indices.add(found_exact)
             rel_tp += 1
+            rel_semantic_tp += 1
             inference_stats["answered_slots"] += 1
-            if record_evidence(f"rel:{gs}:{grel}:{gtgt}", pred_rels[found_exact]):
+            has_ev = record_evidence(f"rel:{gs}:{grel}:{gtgt}", pred_rels[found_exact])
+            if has_ev:
                 inference_stats["correct_evidenced_slots"] += 1
             else:
                 inference_stats["ungrounded_correct_guesses"] += 1
+            rel_match_details.append({
+                "subject_id": gs, "target_id": gtgt, "gt_relation": grel,
+                "pred_relation": pred_rels[found_exact].get("relation"),
+                "lexical_outcome": "exact", "semantic_outcome": "exact", "has_valid_evidence": has_ev,
+            })
         elif found_dir_err is not None:
             matched_pred_rel_indices.add(found_dir_err)
             rel_direction_errors += 1
@@ -1395,20 +1578,58 @@ def evaluate(
             inference_stats["wrong_inference_details"].append(
                 f"spatial_rel_direction:{gs}->{gtgt} expected={grel} got={pr.get('relation')}"
             )
+            rel_match_details.append({
+                "subject_id": gs, "target_id": gtgt, "gt_relation": grel,
+                "pred_relation": pr.get("relation"),
+                "lexical_outcome": "direction_error", "semantic_outcome": "direction_error",
+            })
         elif found_type_err is not None:
             matched_pred_rel_indices.add(found_type_err)
             rel_type_errors += 1
+            pr = pred_rels[found_type_err]
+            prel_l = str(pr.get("relation") or "").strip().lower()
+            sem_rule = _semantic_match_rule(grel, prel_l, pr)
+            if prel_l in ("directly_above", "directly_below") and sem_rule is None:
+                rel_directly_above_missing_xy += 1
+            has_ev = record_evidence(f"rel:{gs}:{grel}:{gtgt}", pr)
+            if sem_rule is not None:
+                rel_semantic_tp += 1
             inference_stats["answered_slots"] += 1
             inference_stats["wrong_inferences"] += 1
-            pr = pred_rels[found_type_err]
             inference_stats["wrong_inference_details"].append(
                 f"spatial_rel_type:{gs}->{gtgt} expected={grel} got={pr.get('relation')}"
+                + (f" ({sem_rule})" if sem_rule else "")
             )
+            rel_match_details.append({
+                "subject_id": gs, "target_id": gtgt, "gt_relation": grel,
+                "pred_relation": pr.get("relation"),
+                "lexical_outcome": "wrong_type",
+                "semantic_outcome": "semantic_equivalent" if sem_rule else "wrong_type",
+                "semantic_rule": sem_rule,
+                "has_valid_evidence": has_ev,
+            })
         else:
             rel_missed += 1
             inference_stats["abstentions"] += 1
+            rel_match_details.append({
+                "subject_id": gs, "target_id": gtgt, "gt_relation": grel,
+                "pred_relation": None, "lexical_outcome": "missed", "semantic_outcome": "missed",
+            })
 
-    rel_fp = len(pred_rels) - len(matched_pred_rel_indices)
+    out_of_gt_scope_extra_rels = [
+        {
+            "subject_id": pred_rels[i].get("subject_id"),
+            "relation": pred_rels[i].get("relation"),
+            "target_id": pred_rels[i].get("target_id"),
+        }
+        for i in range(len(pred_rels))
+        if i not in matched_pred_rel_indices
+    ]
+    rel_out_of_scope_fp = len(out_of_gt_scope_extra_rels)
+    # Strict lexical FP counts BOTH wrong-type/direction predictions on GT pairs AND extra out-of-scope predictions!
+    rel_lexical_fp = rel_out_of_scope_fp + rel_direction_errors + rel_type_errors
+    rel_semantic_fp = rel_out_of_scope_fp + rel_direction_errors + (len(gt_rels) - rel_semantic_tp - rel_missed)
+    rel_fp = rel_lexical_fp
 
     # -------------------------------------------------------------------------
     # E. CONFLICTS EVALUATION (Precision, Recall, Missed List)
@@ -1577,10 +1798,17 @@ def evaluate(
             "right_geometry_wrong_elevation": right_geom_wrong_elev,
         },
         "spatial_25d_relationships": {
-            **prf1(rel_tp, rel_fp, rel_missed + rel_direction_errors + rel_type_errors),
+            **prf1(rel_tp, rel_lexical_fp, rel_missed + rel_direction_errors + rel_type_errors),
+            "lexical_exact": prf1(rel_tp, rel_lexical_fp, rel_missed + rel_direction_errors + rel_type_errors),
+            "semantic_canonical": prf1(rel_semantic_tp, max(0, rel_semantic_fp), len(gt_rels) - rel_semantic_tp),
             "direction_errors": rel_direction_errors,
+            "wrong_type_in_scope": rel_type_errors,
             "relation_type_errors": rel_type_errors,
+            "directly_above_missing_xy_proof": rel_directly_above_missing_xy,
+            "out_of_gt_scope_extra_count": rel_out_of_scope_fp,
+            "out_of_gt_scope_extra_relations": out_of_gt_scope_extra_rels,
             "missed_relations": rel_missed,
+            "details": rel_match_details,
         },
         "inference_quality": {
             "wrong_inference_count": inference_stats["wrong_inferences"],
@@ -1615,8 +1843,13 @@ def evaluate(
                 evidence_stats["evaluated_claims"],
                 "No evaluated claims",
             ),
+            "manifest_verified_against_gt": evidence_stats["manifest_verified_against_gt"],
             "valid_evidence_refs": evidence_stats["valid_refs_total"],
             "untraceable_evidence_refs": evidence_stats["untraceable_refs_total"],
+            "unstructured_prose_evidence": evidence_stats["unstructured_prose_evidence"],
+            "invalid_source_handles": evidence_stats["invalid_source_handles"],
+            "invalid_sheet_ids": evidence_stats["invalid_sheet_ids"],
+            "invalid_sheet_handle_pairs": evidence_stats["invalid_sheet_handle_pairs"],
             "missing_evidence_ids": evidence_stats["missing_evidence_ids"],
         },
     }

@@ -65,22 +65,18 @@ pub fn recognize_plan(
         .collect();
 
     // Promote direct ModelSpace entities of attached Xref base plans (`is_from_xref=true`, depth 1)
-    // into `non_review_top` so architectural walls, room labels, columns, and nested door/fixture
-    // blocks placed inside an Xref base plan (e.g. an attached base-plan Xref DWG) are analyzed identically to native
-    // ModelSpace entities while preserving full Xref provenance (`is_from_xref=true` & `block_instance_path`)
-    // and passing through `apply_blind_filter` cleanly!
-    let xref_root_handles: std::collections::HashSet<String> = non_review_top
-        .iter()
-        .filter(|e| {
-            e.is_from_xref && matches!(e.geometry, project_schema::EntityGeometry::BlockReference { .. })
-        })
-        .map(|e| e.handle.to_uppercase())
-        .collect();
-    if !xref_root_handles.is_empty() {
+    // AND large multi-layer architectural floor-plan container blocks (e.g. BIM/Revit exported base-plan
+    // blocks spanning >= 5000x4000 mm with >= 40 children across >= 3 distinct layers including walls)
+    // into `non_review_top` so architectural walls, interior partitions, room labels, columns, and nested
+    // door/fixture blocks are analyzed identically to native ModelSpace entities while preserving full
+    // `block_instance_path` provenance and passing cleanly through `apply_blind_filter`!
+    let to_mm = opts.units.to_mm_factor();
+    let container_root_handles =
+        elements::detect_base_plan_container_handles(&non_review_top, &non_review_exp, to_mm);
+    if !container_root_handles.is_empty() {
         for ch in &non_review_exp {
-            if ch.is_from_xref
-                && ch.block_instance_path.len() == 1
-                && xref_root_handles.contains(&ch.block_instance_path[0].to_uppercase())
+            if ch.block_instance_path.len() == 1
+                && container_root_handles.contains(&ch.block_instance_path[0].to_uppercase())
             {
                 non_review_top.push(ch.clone());
             }
@@ -2286,6 +2282,201 @@ mod tests {
             void_spaces.len(),
             1,
             "ONLY the true atrium containing the X-cross center/diagonals may be Void — adjacent pocket must NOT be misclassified!"
+        );
+    }
+
+    #[test]
+    fn alpha11_1_r2_bim_container_block_promoted_with_paired_iwall_and_standalone_hidden_excluded() {
+        // Non-xref BIM container block `PLAN_BLOCK` (12m x 8m, >=40 children, >=3 layers incl. wall)
+        // containing an outer wall enclosure, a paired dashed `I-WALL` interior divider, and an isolated
+        // `HIDDEN` ceiling soffit line. Container must be promoted, `I-WALL` divides into 2 rooms,
+        // isolated `HIDDEN` line stays excluded!
+        let container_ref = CadEntity {
+            handle: "BA".into(),
+            persistent_id: None,
+            kts_object_id: None,
+            entity_type: EntityKind::BlockReference,
+            layer: "0".into(),
+            color_index: None,
+            linetype: None,
+            lineweight: None,
+            space: DrawingSpace::ModelSpace,
+            is_from_xref: false,
+            is_on_locked_layer: false,
+            bounds: Some(project_schema::BoundingBox3D {
+                min: Point3D::xy(0.0, 0.0),
+                max: Point3D::xy(12000.0, 8000.0),
+            }),
+            geometry: EntityGeometry::BlockReference {
+                block_name: "REVIT_LVL2_PLAN".into(),
+                insertion: Point3D::xy(0.0, 0.0),
+                scale: Point3D::new(1.0, 1.0, 1.0),
+                rotation_rad: 0.0,
+                attributes: BTreeMap::new(),
+            },
+            source_entity_handle: None,
+            parent_block_handle: None,
+            parent_block_name: None,
+            block_instance_path: vec![],
+            block_name_path: vec![],
+            block_depth: None,
+            metadata: BTreeMap::new(),
+        };
+        let child_tag = |mut e: CadEntity, layer: &str, lt: Option<&str>| {
+            e.layer = layer.into();
+            e.linetype = lt.map(|s| s.to_string());
+            e.parent_block_handle = Some("BA".into());
+            e.parent_block_name = Some("REVIT_LVL2_PLAN".into());
+            e.block_instance_path = vec!["BA".into()];
+            e.block_name_path = vec!["REVIT_LVL2_PLAN".into()];
+            e.block_depth = Some(1);
+            e
+        };
+        let mut expanded = vec![
+            child_tag(
+                make_poly("BA:W_OUT", "A-WALL", &[(0.0, 0.0), (10000.0, 0.0), (10000.0, 6000.0), (0.0, 6000.0)], true),
+                "A-WALL",
+                None,
+            ),
+            // Paired double-line interior partition on dashed `I-WALL` at x=5000 / x=5120 (120 mm wall)
+            child_tag(
+                make_poly("BA:IW1", "I-WALL", &[(5000.0, 0.0), (5000.0, 6000.0)], false),
+                "I-WALL",
+                Some("DASHED"),
+            ),
+            child_tag(
+                make_poly("BA:IW2", "I-WALL", &[(5120.0, 0.0), (5120.0, 6000.0)], false),
+                "I-WALL",
+                Some("DASHED"),
+            ),
+            // Isolated HIDDEN overhead soffit line at y=3000 (MUST NOT split rooms!)
+            child_tag(
+                make_poly("BA:HID1", "NET_KHUAT", &[(0.0, 3000.0), (10000.0, 3000.0)], false),
+                "NET_KHUAT",
+                Some("HIDDEN"),
+            ),
+        ];
+        // Add >=38 auxiliary non-wall child entities across multiple layers so container passes >=40 children & >=3 layers heuristic
+        for i in 0..40 {
+            let x = 500.0 + (i as f64) * 200.0;
+            expanded.push(child_tag(
+                make_poly(
+                    &format!("BA:DIM{i}"),
+                    if i % 2 == 0 { "A-ANNO-DIMS" } else { "A-GRID" },
+                    &[(x, 7000.0), (x + 100.0, 7000.0)],
+                    false,
+                ),
+                if i % 2 == 0 { "A-ANNO-DIMS" } else { "A-GRID" },
+                None,
+            ));
+        }
+
+        let rep = recognize_plan(&[container_ref], &expanded, &RecognitionOptions::default(), false, vec![]);
+        assert!(
+            rep.fixtures.iter().all(|f| f.provenance.handle != "BA"),
+            "promoted BIM container block BA must NOT become a giant fake fixture"
+        );
+        assert!(
+            rep.spaces.len() == 2,
+            "paired dashed I-WALL inside promoted container must split enclosure into exactly 2 rooms (isolated HIDDEN ignored), got {}",
+            rep.spaces.len()
+        );
+    }
+
+    #[test]
+    fn alpha11_1_r2_topological_facade_trim_filter_preserves_standalone_thin_glazing() {
+        // 1. Thick host window block (1400 x 150) + parallel exterior facade molding block (1400 x 50) offset 90 mm outward -> molding filtered, host kept.
+        // 2. Standalone interior thin glass partition block (1600 x 45) far away -> MUST be preserved!
+        let wall = make_poly("W1", "A-WALL", &[(0.0, 0.0), (8000.0, 0.0), (8000.0, 5000.0), (0.0, 5000.0)], true);
+        let mk_open_blk = |h: &str, layer: &str, name: &str, x0: f64, y0: f64, x1: f64, y1: f64| CadEntity {
+            handle: h.into(),
+            persistent_id: None,
+            kts_object_id: None,
+            entity_type: EntityKind::BlockReference,
+            layer: layer.into(),
+            color_index: None,
+            linetype: None,
+            lineweight: None,
+            space: DrawingSpace::ModelSpace,
+            is_from_xref: false,
+            is_on_locked_layer: false,
+            bounds: Some(project_schema::BoundingBox3D {
+                min: Point3D::xy(x0, y0),
+                max: Point3D::xy(x1, y1),
+            }),
+            geometry: EntityGeometry::BlockReference {
+                block_name: name.into(),
+                insertion: Point3D::xy(0.5 * (x0 + x1), 0.5 * (y0 + y1)),
+                scale: Point3D::new(1.0, 1.0, 1.0),
+                rotation_rad: 0.0,
+                attributes: BTreeMap::new(),
+            },
+            source_entity_handle: None,
+            parent_block_handle: None,
+            parent_block_name: None,
+            block_instance_path: vec![],
+            block_name_path: vec![],
+            block_depth: None,
+            metadata: BTreeMap::new(),
+        };
+        let host_win = mk_open_blk("WIN_HOST", "A-GLAZ-WIND", "WD06_HOST", 1000.0, 0.0, 2400.0, 150.0);
+        let trim_molding = mk_open_blk("WIN_TRIM", "A-GLAZ-WIND", "WIN_FACADE_TRIM", 1000.0, -90.0, 2400.0, -40.0);
+        let standalone_glass = mk_open_blk("GLAZ_INT", "VACH_KINH", "VK_INT", 4000.0, 2500.0, 5600.0, 2545.0);
+
+        let rep = recognize_plan(&[wall, host_win, trim_molding, standalone_glass], &[], &RecognitionOptions::default(), false, vec![]);
+        let handles: Vec<&str> = rep.openings.iter().map(|o| o.provenance.handle.as_str()).collect();
+        assert!(handles.contains(&"WIN_HOST"), "host window must be kept: {handles:?}");
+        assert!(!handles.contains(&"WIN_TRIM"), "parallel exterior facade trim must be filtered: {handles:?}");
+        assert!(handles.contains(&"GLAZ_INT"), "standalone thin interior glass partition must NEVER be discarded: {handles:?}");
+    }
+
+    #[test]
+    fn alpha11_1_r2_compact_wc_vanity_sink_not_kitchen_conflict_and_upper_floor_balcony() {
+        // Compact 3.6 m² bathroom containing a realistic 700x400 toilet + 800x450 vanity sink classified as KitchenSink
+        let wc_wall = make_poly("W_WC", "TUONG", &[(0.0, 0.0), (2000.0, 0.0), (2000.0, 1800.0), (0.0, 1800.0)], true);
+        let mk_blk = |h: &str, name: &str, x: f64, y: f64, bw: f64, bh: f64| CadEntity {
+            handle: h.into(),
+            persistent_id: None,
+            kts_object_id: None,
+            entity_type: EntityKind::BlockReference,
+            layer: "NOITHAT".into(),
+            color_index: None,
+            linetype: None,
+            lineweight: None,
+            space: DrawingSpace::ModelSpace,
+            is_from_xref: false,
+            is_on_locked_layer: false,
+            bounds: Some(project_schema::BoundingBox3D {
+                min: Point3D::xy(x - 0.5 * bw, y - 0.5 * bh),
+                max: Point3D::xy(x + 0.5 * bw, y + 0.5 * bh),
+            }),
+            geometry: EntityGeometry::BlockReference {
+                block_name: name.into(),
+                insertion: Point3D::xy(x, y),
+                scale: Point3D::new(1.0, 1.0, 1.0),
+                rotation_rad: 0.0,
+                attributes: BTreeMap::new(),
+            },
+            source_entity_handle: None,
+            parent_block_handle: None,
+            parent_block_name: None,
+            block_instance_path: vec![],
+            block_name_path: vec![],
+            block_depth: None,
+            metadata: BTreeMap::new(),
+        };
+        let toilet = mk_blk("F_WC", "WC_TOILET", 500.0, 900.0, 700.0, 400.0);
+        let vanity_sink = mk_blk("F_SINK", "SINK_VANITY", 1450.0, 900.0, 800.0, 450.0);
+        let opts = RecognitionOptions {
+            floor_label: "Lầu 1".into(),
+            ..RecognitionOptions::default()
+        };
+        let rep = recognize_plan(&[wc_wall, toilet, vanity_sink], &[], &opts, false, vec![]);
+        assert_eq!(rep.spaces.len(), 1);
+        assert_eq!(
+            rep.spaces[0].proposed_function_code, "wc",
+            "compact bathroom with toilet + vanity sink must stay wc, not vung_gop_can_kiem_tra: {:?}",
+            rep.spaces[0].conflict_evidences
         );
     }
 }
