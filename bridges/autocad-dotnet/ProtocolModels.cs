@@ -803,6 +803,24 @@ public sealed class DossierFrameCandidateDto
     public BoundingBox3DDto Bounds { get; set; } = new();
 }
 
+public sealed class DossierHatchItemDto
+{
+    [JsonPropertyName("handle")]
+    public string Handle { get; set; } = string.Empty;
+
+    [JsonPropertyName("layer")]
+    public string Layer { get; set; } = "0";
+
+    [JsonPropertyName("pattern_name")]
+    public string PatternName { get; set; } = string.Empty;
+
+    [JsonPropertyName("area")]
+    public double Area { get; set; }
+
+    [JsonPropertyName("bounds")]
+    public BoundingBox3DDto? Bounds { get; set; }
+}
+
 public sealed class DossierDrawingScanDto
 {
     [JsonPropertyName("drawing_name")]
@@ -831,6 +849,9 @@ public sealed class DossierDrawingScanDto
 
     [JsonPropertyName("blocks")]
     public List<DossierBlockItemDto> Blocks { get; set; } = new();
+
+    [JsonPropertyName("hatches")]
+    public List<DossierHatchItemDto> Hatches { get; set; } = new();
 
     [JsonPropertyName("frame_candidates")]
     public List<DossierFrameCandidateDto> FrameCandidates { get; set; } = new();

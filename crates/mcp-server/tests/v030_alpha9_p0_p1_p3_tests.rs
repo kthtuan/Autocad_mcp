@@ -893,11 +893,21 @@ fn alpha10_p02_door_metrics_decouples_swing_arc_and_measures_face_mounted_slider
     assert!((d780.door_metrics.leaf_width_mm.unwrap() - 780.0).abs() <= 2.0);
     assert!((d780.door_metrics.block_bbox_width_mm - 780.0).abs() <= 2.0);
     assert!((d780.door_metrics.block_bbox_depth_mm - 780.0).abs() <= 2.0);
-    // CRITICAL P0.2 ASSERTION: frame_depth MUST NOT be 780 mm! Must be 100 mm (host wall)!
-    let fd = d780.door_metrics.frame_depth_mm.expect("host wall depth resolved");
+    // CRITICAL P0.2 / P0.5 #4 ASSERTION:
+    // frame_depth MUST NOT be 780 mm (swing arc) AND MUST NOT default to 100 mm host wall thickness!
+    // Host wall thickness is recorded separately in `host_wall_thickness_mm`!
     assert!(
-        (fd - 100.0).abs() <= 5.0 && fd < 350.0,
-        "swing door frame_depth must come from 100mm host wall, NOT 780mm swing arc, got {fd}"
+        d780.door_metrics.frame_depth_mm.is_none(),
+        "P0.5 #4: swing door without explicit jamb rect must keep frame_depth_mm=None (never defaulted to host wall or 780mm swing arc!), got {:?}",
+        d780.door_metrics.frame_depth_mm
+    );
+    let hwt = d780
+        .door_metrics
+        .host_wall_thickness_mm
+        .expect("host wall thickness recorded separately");
+    assert!(
+        (hwt - 100.0).abs() <= 5.0,
+        "host_wall_thickness_mm should record 100mm host wall separately, got {hwt}"
     );
 
     let s1800 = rep
@@ -912,11 +922,11 @@ fn alpha10_p02_door_metrics_decouples_swing_arc_and_measures_face_mounted_slider
     );
     assert!((s1800.door_metrics.block_bbox_width_mm - 1800.0).abs() <= 5.0);
     assert!((s1800.door_metrics.leaf_width_mm.unwrap() - 1200.0).abs() <= 5.0);
-    // Verify CAD Table door payload matches JSON opening_width & frame_depth
+    // Verify CAD Table door payload matches JSON opening_width, frame_depth (separate from host_wall_thickness), and bbox
     let door_tbl = &rep.autocad_tables[1];
-    assert_eq!(door_tbl.headers.len(), 9);
-    assert!(door_tbl.rows.iter().any(|r| r[2] == "1200" && r[6] == "1800x245"));
-    assert!(door_tbl.rows.iter().any(|r| r[2] == "780" && r[5] == "100" && r[6] == "780x780"));
+    assert_eq!(door_tbl.headers.len(), 10);
+    assert!(door_tbl.rows.iter().any(|r| r[2] == "1200" && r[7] == "1800x245"));
+    assert!(door_tbl.rows.iter().any(|r| r[2] == "780" && r[5] == "–" && r[6] == "100" && r[7] == "780x780"));
 }
 
 #[test]

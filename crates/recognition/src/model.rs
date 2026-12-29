@@ -255,8 +255,8 @@ pub enum OpeningKind {
     UnclassifiedOpening,
 }
 
-/// P0.2: Separated door/window geometric measurements so swing-arc bounding depth or face-mounted rail width
-/// is NEVER conflated with structural frame depth or clear masonry opening width.
+/// P0.2: Separated door/window geometric measurements so swing-arc bounding depth, face-mounted rail width,
+/// or host wall thickness is NEVER conflated with structural frame depth or clear masonry opening width.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct DoorMetrics {
     /// Structural masonry/wall opening width between wall jambs (mm), when directly measurable from wall faces or outer jambs.
@@ -268,9 +268,13 @@ pub struct DoorMetrics {
     /// Door leaf width (mm) measured from swing arc radius / leaf line / sliding leaf panel.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub leaf_width_mm: Option<f64>,
-    /// Structural door/window frame depth across wall thickness (mm) — NEVER populated from swing-arc bounding box!
+    /// Structural door/window frame depth directly measured from jamb/frame geometry (mm) —
+    /// NEVER populated from swing-arc bounding box and NEVER defaulted to host wall thickness!
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frame_depth_mm: Option<f64>,
+    /// Touching host wall thickness (mm) recorded separately for architectural reference without overwriting `frame_depth_mm`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_wall_thickness_mm: Option<f64>,
     /// Raw block oriented bounding box long span (mm), kept explicitly separate from opening/clear width.
     pub block_bbox_width_mm: f64,
     /// Raw block oriented bounding box short span (mm), kept explicitly separate from `frame_depth_mm`.
@@ -654,6 +658,12 @@ pub struct CrossedVoidBay {
     pub diagonal_handles: Vec<String>,
     pub bounds: BoundingBox3D,
     pub area_m2: f64,
+    /// Exact X-cross intersection center (mm) for true polygon containment checks (prevents AABB false hits on adjacent curved slabs!).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub center: Option<Point3D>,
+    /// Exact diagonal line segments `[(a1, b1), (a2, b2)]` in mm.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub diagonal_segments: Vec<(Point3D, Point3D)>,
 }
 
 /// P0: Architect-approved completion target strictly bound to a `StableTargetId`
@@ -791,6 +801,16 @@ pub struct RecognitionReport {
     pub floor_levels: Vec<RecognizedFloorLevel>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub floor_level_audit: Option<FloorLevelAuditSummary>,
+    /// P0.1: Number of retained `HIDDEN`/`DASHED` projection entities preserved for 2.5D layered analysis after room-wall exclusion.
+    #[serde(default)]
+    pub hidden_projection_entities_count: usize,
+    /// P0.1 / P0.2: Layered 2.5D architectural elements (canopies, glass roofs, pergolas, balconies, slabs, voids, stairs, hidden steel frames)
+    /// that may coexist on the same XY footprint at distinct Z elevations.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub layered_elements: Vec<project_schema::LayeredArchitecturalElement>,
+    /// P2: Intermediate `MCP_SketchUp`-compatible payload (data preparation only; `auto_3d_generation_enabled = false`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sketchup_intermediate: Option<project_schema::SketchUpIntermediateExport>,
     pub needs_confirmation: Vec<NeedsConfirmationItem>,
     pub autocad_tables: Vec<TakeoffTablePayload>,
 }

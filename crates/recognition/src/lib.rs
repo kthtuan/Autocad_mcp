@@ -11,11 +11,12 @@ pub mod layout;
 pub mod model;
 pub mod rough_doors_levels;
 pub mod spaces;
+pub mod spatial_25d;
 
 pub use dossier::{
-    run_full_dossier_search, DossierBlockItem, DossierDimItem, DossierDrawingScan,
-    DossierFrameCandidate, DossierSearchQuery, DossierSearchReport, DossierTableItem,
-    DossierTextItem,
+    run_full_dossier_search, CrossDrawingAlignmentReport, CrossSheetElementGroup, DossierBlockItem,
+    DossierDimItem, DossierDrawingScan, DossierFrameCandidate, DossierHatchItem,
+    DossierSearchQuery, DossierSearchReport, DossierTableItem, DossierTextItem,
 };
 pub use rough_doors_levels::{
     build_idempotent_completion_proposals, candidate_interior_points_of_space,
@@ -547,6 +548,7 @@ pub fn recognize_plan(
         "Thông thủy (mm)".into(),
         "Rộng cánh (mm)".into(),
         "Dày khung (mm)".into(),
+        "Dày tường (mm)".into(),
         "BBox Block (mm)".into(),
         "Phòng liên quan".into(),
         "Định danh truy vết".into(),
@@ -599,6 +601,7 @@ pub fn recognize_plan(
                 fmt_opt_mm(dm.clear_width_mm),
                 fmt_opt_mm(dm.leaf_width_mm),
                 fmt_opt_mm(dm.frame_depth_mm),
+                fmt_opt_mm(dm.host_wall_thickness_mm),
                 bbox_txt,
                 o.adjacent_space_ids.join(", "),
                 trace_id,
@@ -608,7 +611,7 @@ pub fn recognize_plan(
     let door_col_widths = compute_col_widths(
         &door_headers,
         &door_rows,
-        &[1900.0, 2200.0, 1450.0, 1450.0, 1400.0, 1450.0, 1650.0, 2000.0, 2200.0],
+        &[1900.0, 2200.0, 1450.0, 1450.0, 1400.0, 1450.0, 1450.0, 1650.0, 2000.0, 2200.0],
     );
     let door_table = TakeoffTablePayload {
         title: door_title,
@@ -621,12 +624,19 @@ pub fn recognize_plan(
             "right".into(),
             "right".into(),
             "right".into(),
+            "right".into(),
             "center".into(),
             "left".into(),
             "center".into(),
         ],
         recommended_column_widths: door_col_widths,
     };
+
+    // P0.1 / P0.2 / P2: Extract layered 2.5D architectural elements (retaining HIDDEN/DASHED entities)
+    // and prepare MCP_SketchUp-compatible intermediate payload (`auto_3d_generation_enabled = false`).
+    let hidden_projection_entities_count = extracted.hidden_projection_entities.len();
+    let (layered_elements, sketchup_intermediate) =
+        spatial_25d::extract_layered_elements_and_sketchup(&proc_top, &extracted, &spaces, opts);
 
     RecognitionReport {
         source_drawing_name: opts.source_drawing_name.clone(),
@@ -658,6 +668,9 @@ pub fn recognize_plan(
         space_topology_audit: Some(space_topology_audit),
         floor_levels,
         floor_level_audit: Some(floor_level_audit),
+        hidden_projection_entities_count,
+        layered_elements,
+        sketchup_intermediate: Some(sketchup_intermediate),
         needs_confirmation,
         autocad_tables: vec![room_table, door_table],
     }
@@ -1925,6 +1938,333 @@ mod tests {
         assert_eq!(
             rep_b.spaces[0].proposed_function_code, "wc",
             "blind mode still infers WC from promoted Xref toilet fixture"
+        );
+    }
+
+    #[test]
+    fn alpha11_p01_p02_retains_hidden_steel_frame_under_balcony_and_keeps_missing_z_null() {
+        // Balcony room SP-01 (`x=[0..2500], y=[0..3500]`) + exposed glass roof hatch (`x=[2500..5500]`)
+        // + HIDDEN steel frame extending 1200 mm UNDER the balcony (`x=[1300..5500]`)!
+        let balc_wall = make_poly(
+            "BW1",
+            "NETCAT",
+            &[(0.0, 0.0), (2500.0, 0.0), (2500.0, 3500.0), (0.0, 3500.0)],
+            true,
+        );
+        let balc_txt = CadEntity {
+            handle: "BT1".into(),
+            persistent_id: None,
+            kts_object_id: None,
+            entity_type: EntityKind::Text,
+            layer: "GHI CHU".into(),
+            color_index: None,
+            linetype: None,
+            lineweight: None,
+            space: DrawingSpace::ModelSpace,
+            is_from_xref: false,
+            is_on_locked_layer: false,
+            bounds: Some(project_schema::BoundingBox3D {
+                min: Point3D::xy(800.0, 1500.0),
+                max: Point3D::xy(1400.0, 1700.0),
+            }),
+            geometry: EntityGeometry::Text {
+                content: "BAN CÔNG".into(),
+                plain_text: Some("BAN CÔNG".into()),
+                detected_encoding: None,
+                position: Point3D::xy(1000.0, 1600.0),
+                height: 150.0,
+                rotation_rad: 0.0,
+            },
+            source_entity_handle: None,
+            parent_block_handle: None,
+            parent_block_name: None,
+            block_instance_path: vec![],
+            block_name_path: vec![],
+            block_depth: None,
+            metadata: BTreeMap::new(),
+        };
+        let glass_hatch = CadEntity {
+            handle: "GH1".into(),
+            persistent_id: None,
+            kts_object_id: None,
+            entity_type: EntityKind::Hatch,
+            layer: "LAYER5".into(),
+            color_index: None,
+            linetype: Some("Continuous".into()),
+            lineweight: None,
+            space: DrawingSpace::ModelSpace,
+            is_from_xref: false,
+            is_on_locked_layer: false,
+            bounds: Some(project_schema::BoundingBox3D {
+                min: Point3D::xy(2500.0, 0.0),
+                max: Point3D::xy(5500.0, 3500.0),
+            }),
+            geometry: EntityGeometry::Hatch {
+                pattern_name: "AR-RROOF".into(),
+                loop_count: 1,
+                area: Some(10_500_000.0),
+            },
+            source_entity_handle: None,
+            parent_block_handle: None,
+            parent_block_name: None,
+            block_instance_path: vec![],
+            block_name_path: vec![],
+            block_depth: None,
+            metadata: BTreeMap::new(),
+        };
+        let mk_hidden = |h: &str, pts: &[(f64, f64)]| {
+            let mut p = make_poly(h, "KX-HATCH", pts, false);
+            p.linetype = Some("HIDDEN".into());
+            p
+        };
+        let h_perim = mk_hidden("HF1", &[(1300.0, 0.0), (5500.0, 0.0), (5500.0, 3500.0), (1300.0, 3500.0)]);
+        let h_bar1 = mk_hidden("HF2", &[(1300.0, 1000.0), (5500.0, 1000.0), (5500.0, 1050.0), (1300.0, 1050.0)]);
+        let h_bar2 = mk_hidden("HF3", &[(1300.0, 2200.0), (5500.0, 2200.0), (5500.0, 2250.0), (1300.0, 2250.0)]);
+        let h_pur1 = mk_hidden("HF4", &[(2200.0, 0.0), (2250.0, 0.0), (2250.0, 3500.0), (2200.0, 3500.0)]);
+        let h_pur2 = mk_hidden("HF5", &[(4000.0, 0.0), (4050.0, 0.0), (4050.0, 3500.0), (4000.0, 3500.0)]);
+
+        let rep = recognize_plan(
+            &[balc_wall, balc_txt, glass_hatch, h_perim, h_bar1, h_bar2, h_pur1, h_pur2],
+            &[],
+            &RecognitionOptions {
+                floor_label: "Lầu 1".into(),
+                ..RecognitionOptions::default()
+            },
+            false,
+            vec![],
+        );
+        assert_eq!(rep.hidden_projection_entities_count, 5, "all 5 HIDDEN polylines must be retained");
+        assert!(
+            rep.layered_elements.iter().any(|e| e.element_type == project_schema::LayeredElementType::GlassRoof),
+            "must recognize GlassRoof from AR-RROOF hatch"
+        );
+        let steel = rep
+            .layered_elements
+            .iter()
+            .find(|e| e.element_type == project_schema::LayeredElementType::SteelFrame)
+            .expect("must recognize hidden SteelFrame from retained HIDDEN grid");
+        assert_eq!(steel.projection_type, project_schema::ProjectionType::HiddenUnderSlab);
+        assert!(steel.z_min_mm.is_none() && steel.z_max_mm.is_none(), "missing Z evidence MUST stay null!");
+        assert!(
+            steel.spatial_relationships.iter().any(|r| r.relation == project_schema::SpatialRelationKind::Below),
+            "SteelFrame overlapping Balcony must emit inferred Below spatial relationship"
+        );
+        let su = rep.sketchup_intermediate.as_ref().expect("SketchUp intermediate export present");
+        assert!(!su.auto_3d_generation_enabled, "alpha.11 must NEVER auto-build 3D");
+        assert!(su.elements.iter().all(|e| !e.ready_for_3d_generation));
+    }
+
+    #[test]
+    fn alpha11_p03_anti_false_identity_separates_three_distinct_glass_roofs() {
+        let mk_t = |h: &str, x: f64, y: f64, ly: &str, txt: &str| DossierTextItem {
+            handle: h.into(),
+            layer: ly.into(),
+            text: txt.into(),
+            position: Point3D::xy(x, y),
+            bounds: None,
+            height: 150.0,
+            source_kind: "text".into(),
+            parent_block_handle: None,
+            parent_block_name: None,
+        };
+        let dwg = DossierDrawingScan {
+            drawing_name: "ARCH.dwg".into(),
+            drawing_id: "arch1".into(),
+            units: "millimeters".into(),
+            is_active_drawing: true,
+            entity_count: 50,
+            texts: vec![
+                // Sheet 1: Front canopy Axis 1-1a / A-B
+                mk_t("A1", 1000.0, 1000.0, "TEXT", "MẶT BẰNG MÁI KÍNH KHUNG SẮT TRỤC A-B TL 1/25"),
+                mk_t("A2", 1200.0, 900.0, "TRUC", "1a"),
+                mk_t("A3", 1300.0, 900.0, "TRUC", "A"),
+                mk_t("A4", 1400.0, 900.0, "TRUC", "B"),
+                // Sheet 2: Section of same front canopy
+                mk_t("B1", 20000.0, 1000.0, "TEXT", "MẶT CẮT MÁI KÍNH KHUNG SẮT 1-1 & 2-2 TL 1/25"),
+                mk_t("B2", 20200.0, 900.0, "TRUC", "1a"),
+                // Sheet 3: Distinct rear glass roof at Axis 5 / WC01
+                mk_t("C1", 40000.0, 1000.0, "TEXT", "CHI TIẾT MÁI KÍNH TRỤC 5 / WC01"),
+                mk_t("C2", 40200.0, 900.0, "TRUC", "5"),
+                // Sheet 4: Distinct roof skylight on Tầng Mái
+                mk_t("D1", 60000.0, 1000.0, "TEXT", "MẶT BẰNG MÁI KÍNH TẦNG MÁI GIẾNG TRỜI"),
+            ],
+            tables: vec![],
+            dimensions: vec![],
+            blocks: vec![],
+            hatches: vec![],
+            frame_candidates: vec![],
+            warnings: vec![],
+        };
+        let rep = run_full_dossier_search(&[dwg], None, &DossierSearchQuery::default());
+        let align = rep.cross_drawing_alignment.expect("alignment report present");
+        assert_eq!(align.element_groups.len(), 3, "must separate 3 distinct glass roofs despite identical material");
+        assert!(
+            !align.non_equivalent_same_material_separations.is_empty(),
+            "must explicitly log anti-false-identity separation"
+        );
+        let front = align
+            .element_groups
+            .iter()
+            .find(|g| g.location_signature.contains("1-1a"))
+            .expect("front canopy group");
+        assert_eq!(front.linked_sheet_ids.len(), 2, "plan + section of front canopy must link together");
+    }
+
+    #[test]
+    fn alpha11_p05_exploded_folding_door_window_frame_no_wall_depth_default_and_no_pergola_false_openings() {
+        // 1. Cut masonry wall (200 mm thick) + pergola slats on `NTHAY2` (MUST be rejected from openings!)
+        let wall_poly = make_poly(
+            "W1",
+            "TUONG",
+            &[(0.0, 0.0), (5000.0, 0.0), (5000.0, 200.0), (0.0, 200.0)],
+            true,
+        );
+        // Exploded 4-leaf folding door D2 (3600 mm sill LINE + 4 thin leaf polylines on `CUA DI`)
+        let sill_line = CadEntity {
+            handle: "D2S".into(),
+            persistent_id: None,
+            kts_object_id: None,
+            entity_type: EntityKind::Line,
+            layer: "MB-GOC|CUA DI".into(),
+            color_index: None,
+            linetype: None,
+            lineweight: None,
+            space: DrawingSpace::ModelSpace,
+            is_from_xref: true,
+            is_on_locked_layer: false,
+            bounds: Some(project_schema::BoundingBox3D {
+                min: Point3D::xy(500.0, 100.0),
+                max: Point3D::xy(4100.0, 100.0),
+            }),
+            geometry: EntityGeometry::Line {
+                start: Point3D::xy(500.0, 100.0),
+                end: Point3D::xy(4100.0, 100.0),
+            },
+            source_entity_handle: None,
+            parent_block_handle: None,
+            parent_block_name: None,
+            block_instance_path: vec![],
+            block_name_path: vec![],
+            block_depth: None,
+            metadata: BTreeMap::new(),
+        };
+        let lf1 = make_poly("LF1", "MB-GOC|CUA DI", &[(500.0, 100.0), (540.0, 100.0), (540.0, 1000.0), (500.0, 1000.0)], true);
+        let lf2 = make_poly("LF2", "MB-GOC|CUA DI", &[(540.0, 100.0), (810.0, 100.0), (810.0, 980.0), (540.0, 980.0)], true);
+        // Closed single-rectangle window frame on `MB-GOC|CUA SO` (1000x200)
+        let win_s5 = make_poly("WIN1", "MB-GOC|CUA SO", &[(6000.0, 0.0), (7000.0, 0.0), (7000.0, 200.0), (6000.0, 200.0)], true);
+        // Pergola paired gap on `MB-GOC|NTHAY2` (MUST be rejected into `rejected_false_gaps`!)
+        let pg1 = make_poly("PG1", "MB-GOC|NTHAY2", &[(0.0, 4000.0), (1000.0, 4000.0), (1000.0, 4200.0), (0.0, 4200.0)], true);
+        let pg2 = make_poly("PG2", "MB-GOC|NTHAY2", &[(2200.0, 4000.0), (3200.0, 4000.0), (3200.0, 4200.0), (2200.0, 4200.0)], true);
+
+        let rep = recognize_plan(
+            &[wall_poly, sill_line, lf1, lf2, win_s5, pg1, pg2],
+            &[],
+            &RecognitionOptions::default(),
+            false,
+            vec![],
+        );
+        let d2 = rep
+            .openings
+            .iter()
+            .find(|o| o.opening_kind == OpeningKind::SlidingOrFoldingDoor && (o.width_mm - 3600.0).abs() < 5.0)
+            .expect("must recover exploded 3600mm folding door D2");
+        assert!(
+            d2.door_metrics.frame_depth_mm.is_none(),
+            "P0.5 #4: frame_depth_mm MUST stay None (never defaulted to 200mm host wall thickness!)"
+        );
+        assert_eq!(d2.door_metrics.host_wall_thickness_mm, Some(200.0));
+        assert!(
+            rep.openings.iter().any(|o| o.opening_kind == OpeningKind::Window && (o.width_mm - 1000.0).abs() < 5.0),
+            "must recover single-frame CUA SO window (1000x200)"
+        );
+        assert!(
+            !rep.openings.iter().any(|o| o.provenance.layer.contains("NTHAY2")),
+            "P0.5 #2: NTHAY2 pergola MUST NOT emit rough openings"
+        );
+        assert!(
+            rep.rejected_false_gaps.iter().any(|g| g.reason.contains("pergola") || g.reason.contains("NTHAY2")),
+            "pergola break must be recorded transparently in rejected_false_gaps"
+        );
+    }
+
+    #[test]
+    fn alpha11_p05_curved_or_l_shaped_balcony_outside_crossed_void_is_not_misclassified_as_void() {
+        // Large square atrium void `[0..4000, 0..4000]` with X-cross diagonals `[0,0]->[4000,4000]` & `[0,4000]->[4000,0]`
+        // and an adjacent L-corner balcony pocket `[3200..4400, 0..1200]` whose center lies inside the void's AABB
+        // if an oblique/curved atrium cuts off the corner — prove polygon containment NEVER tags the outside pocket as void!
+        let atrium_wall = make_poly(
+            "AW1",
+            "TUONG",
+            &[
+                (0.0, 0.0),
+                (3000.0, 0.0),
+                (4000.0, 1200.0),
+                (4000.0, 4000.0),
+                (0.0, 4000.0),
+            ],
+            true,
+        );
+        // Adjacent corner balcony pocket sitting in the triangular cut-off `[3000..4000, 0..1200]` (inside atrium AABB `[0..4000, 0..4000]`!)
+        let pocket_wall = make_poly(
+            "PW1",
+            "TUONG",
+            &[
+                (3000.0, 0.0),
+                (4600.0, 0.0),
+                (4600.0, 1600.0),
+                (4000.0, 1600.0),
+                (4000.0, 1200.0),
+            ],
+            true,
+        );
+        let mk_diag = |h: &str, a: (f64, f64), b: (f64, f64)| CadEntity {
+            handle: h.into(),
+            persistent_id: None,
+            kts_object_id: None,
+            entity_type: EntityKind::Line,
+            layer: "NETMANH".into(),
+            color_index: None,
+            linetype: Some("HIDDEN".into()),
+            lineweight: None,
+            space: DrawingSpace::ModelSpace,
+            is_from_xref: false,
+            is_on_locked_layer: false,
+            bounds: Some(project_schema::BoundingBox3D {
+                min: Point3D::xy(a.0.min(b.0), a.1.min(b.1)),
+                max: Point3D::xy(a.0.max(b.0), a.1.max(b.1)),
+            }),
+            geometry: EntityGeometry::Line {
+                start: Point3D::xy(a.0, a.1),
+                end: Point3D::xy(b.0, b.1),
+            },
+            source_entity_handle: None,
+            parent_block_handle: None,
+            parent_block_name: None,
+            block_instance_path: vec![],
+            block_name_path: vec![],
+            block_depth: None,
+            metadata: BTreeMap::new(),
+        };
+        let d1 = mk_diag("VD1", (100.0, 100.0), (3900.0, 3900.0));
+        let d2 = mk_diag("VD2", (100.0, 3900.0), (3900.0, 100.0));
+
+        let rep = recognize_plan(
+            &[atrium_wall, pocket_wall, d1, d2],
+            &[],
+            &RecognitionOptions::default(),
+            false,
+            vec![],
+        );
+        assert!(rep.spaces.len() >= 2, "must detect both atrium and adjacent pocket");
+        let void_spaces: Vec<_> = rep
+            .spaces
+            .iter()
+            .filter(|s| s.space_category == SpaceCategory::Void)
+            .collect();
+        assert_eq!(
+            void_spaces.len(),
+            1,
+            "ONLY the true atrium containing the X-cross center/diagonals may be Void — adjacent pocket must NOT be misclassified!"
         );
     }
 }

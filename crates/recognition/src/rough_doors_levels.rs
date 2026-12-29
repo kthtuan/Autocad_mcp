@@ -935,9 +935,75 @@ pub fn analyze_rough_plan_features(
                 .collect();
 
             // Require jamb caps (or dedicated wall layer) so random exterior room gaps don't hallucinate openings!
-            let wall_layer_hint = ba.layer.to_uppercase().contains("TUONG")
-                || ba.layer.to_uppercase().contains("WALL")
-                || ba.layer.to_uppercase().contains("VACH");
+            let ba_lu = ba.layer.to_uppercase();
+            let bb_lu = bb.layer.to_uppercase();
+            let is_non_cut_visible_or_pergola = |lu: &str| {
+                lu.contains("NTHAY")
+                    || lu.contains("NETTHAY")
+                    || lu.contains("NET THAY")
+                    || lu.contains("CHITIET")
+                    || lu.contains("PERGOLA")
+                    || lu.contains("LAM")
+                    || lu.contains("LOUVER")
+                    || lu.contains("CAY")
+                    || lu.contains("TREE")
+                    || lu.contains("LAND")
+            };
+            if is_non_cut_visible_or_pergola(&ba_lu) || is_non_cut_visible_or_pergola(&bb_lu) {
+                used_break[i] = true;
+                used_break[j] = true;
+                rejected_false_gaps.push(RejectedFalseGap {
+                    gap_id: format!("FGAP-{:02}", rejected_false_gaps.len() + 1),
+                    handles: vec![ba.h1.clone(), ba.h2.clone(), bb.h1.clone(), bb.h2.clone()],
+                    center: ctr,
+                    width_mm: (0.5 * (ba.width_mm + bb.width_mm) * 10.0).round() / 10.0,
+                    reason: format!(
+                        "Loại bỏ khoảng mở giả tại pergola / nét thấy / chi tiết trên layer '{}' (không phải tường xây cắt)",
+                        ba.layer
+                    ),
+                });
+                break;
+            }
+
+            // P0.5 #2: Reject false openings inside/bordering planter/greenery hatches (`HATCH-TREE`)
+            // or greenery fixtures (`GreeneryOrCourt`) not adjoining any enclosed interior room!
+            let in_greenery_planter = extracted.greenery_bounds.iter().any(|gb| {
+                ctr.x >= gb.min.x - 550.0
+                    && ctr.x <= gb.max.x + 550.0
+                    && ctr.y >= gb.min.y - 550.0
+                    && ctr.y <= gb.max.y + 550.0
+            }) || extracted.fixtures.iter().any(|f| {
+                f.category == crate::model::FixtureCategory::GreeneryOrCourt
+                    && ctr.x >= f.bounds.min.x - 650.0
+                    && ctr.x <= f.bounds.max.x + 650.0
+                    && ctr.y >= f.bounds.min.y - 650.0
+                    && ctr.y <= f.bounds.max.y + 650.0
+            });
+            if in_greenery_planter {
+                let probe_n = Point3D::xy(ctr.x - ba.uy * (wall_th + 220.0), ctr.y + ba.ux * (wall_th + 220.0));
+                let probe_s = Point3D::xy(ctr.x + ba.uy * (wall_th + 220.0), ctr.y - ba.ux * (wall_th + 220.0));
+                let touches_interior_room = spaces.iter().any(|sp| {
+                    sp.space_category == SpaceCategory::Room
+                        && (point_in_polygon_2d(probe_n, &sp.boundary_polygon)
+                            || point_in_polygon_2d(probe_s, &sp.boundary_polygon))
+                });
+                if !touches_interior_room {
+                    used_break[i] = true;
+                    used_break[j] = true;
+                    rejected_false_gaps.push(RejectedFalseGap {
+                        gap_id: format!("FGAP-{:02}", rejected_false_gaps.len() + 1),
+                        handles: vec![ba.h1.clone(), ba.h2.clone(), bb.h1.clone(), bb.h2.clone()],
+                        center: ctr,
+                        width_mm: (0.5 * (ba.width_mm + bb.width_mm) * 10.0).round() / 10.0,
+                        reason: "Loại bỏ khoảng mở giả tại bồn cây / tiểu cảnh (HATCH-TREE) không tiếp giáp phòng kín".into(),
+                    });
+                    break;
+                }
+            }
+
+            let wall_layer_hint = ba_lu.contains("TUONG")
+                || ba_lu.contains("WALL")
+                || ba_lu.contains("VACH");
             if jamb_handles.len() < 2 && !wall_layer_hint {
                 continue;
             }
@@ -983,19 +1049,20 @@ pub fn analyze_rough_plan_features(
                 center: ctr,
                 bounds: obb,
                 width_mm,
-                depth_mm,
+                depth_mm: 0.0,
                 door_metrics: DoorMetrics {
                     opening_width_mm: Some((width_mm * 10.0).round() / 10.0),
                     clear_width_mm: None,
                     leaf_width_mm: None,
-                    frame_depth_mm: if (60.0..=360.0).contains(&depth_mm) {
+                    frame_depth_mm: None,
+                    host_wall_thickness_mm: if (60.0..=360.0).contains(&depth_mm) {
                         Some((depth_mm * 10.0).round() / 10.0)
                     } else {
                         None
                     },
                     block_bbox_width_mm: (width_mm * 10.0).round() / 10.0,
                     block_bbox_depth_mm: (depth_mm * 10.0).round() / 10.0,
-                    metric_basis: "rough_paired_wall_break: opening_width from masonry break, no leaf/frame drawn".into(),
+                    metric_basis: "rough_paired_wall_break: opening_width from masonry break, frame_depth=unknown (host_wall_thickness recorded separately)".into(),
                 },
                 measurement_kind: MeasurementKind::DirectMeasurement,
                 closure_line: Some((c1, c2)),

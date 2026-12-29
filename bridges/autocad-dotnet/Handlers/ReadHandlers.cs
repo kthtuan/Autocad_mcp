@@ -2880,6 +2880,30 @@ public static class ReadHandlers
                     catch { }
                     break;
                 }
+                case Hatch ht when bb is not null && dto.Hatches.Count < 1500:
+                {
+                    try
+                    {
+                        double area = 0.0;
+                        try { area = Math.Abs(ht.Area); } catch { }
+                        if (area < 1.0)
+                            area = Math.Abs((bb.Max.X - bb.Min.X) * (bb.Max.Y - bb.Min.Y));
+                        string pat = ht.PatternName ?? string.Empty;
+                        if (area >= 100000.0 && !string.IsNullOrWhiteSpace(pat))
+                        {
+                            dto.Hatches.Add(new DossierHatchItemDto
+                            {
+                                Handle = handle,
+                                Layer = ent.Layer,
+                                PatternName = pat.Trim(),
+                                Area = area,
+                                Bounds = bb
+                            });
+                        }
+                    }
+                    catch { }
+                    break;
+                }
                 case Polyline pl when bb is not null:
                 {
                     double w = bb.Max.X - bb.Min.X;

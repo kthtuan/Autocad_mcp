@@ -613,17 +613,18 @@ def build_takeoff_sheets(payload: dict, meta: dict):
         "Rộng ô mở (mm)",                      # G (opening_width_mm)
         "Rộng thông thủy (mm)",                # H (clear_width_mm — blank if unverified)
         "Rộng cánh (mm)",                      # I (leaf_width_mm — blank if unverified)
-        "Dày khung (mm)",                      # J (frame_depth_mm — NEVER swing-arc bbox!)
-        "Kích thước BBox Block (mm)",          # K (block_bbox_width x block_bbox_depth)
-        "Cao cửa (mm - trống 2D)",             # L (manual input)
-        "Block / Attributes nguồn",            # M
-        "Phòng liên quan",                     # N
-        "Tin cậy mô hình",                     # O
-        "Trạng thái duyệt",                    # P
-        "DT ô cửa đủ điều kiện (m²)",          # Q (formula using F * G * L / 1e6)
-        "Định danh ổn định (Handle/Path)",     # R
-        "Đường dẫn Block/Xref",                # S
-        "File DWG nguồn",                      # T
+        "Dày khung (mm)",                      # J (frame_depth_mm — NEVER swing-arc bbox or host wall!)
+        "Dày tường chứa (mm)",                 # K (host_wall_thickness_mm — separate reference!)
+        "Kích thước BBox Block (mm)",          # L (block_bbox_width x block_bbox_depth)
+        "Cao cửa (mm - trống 2D)",             # M (manual input)
+        "Block / Attributes nguồn",            # N
+        "Phòng liên quan",                     # O
+        "Tin cậy mô hình",                     # P
+        "Trạng thái duyệt",                    # Q
+        "DT ô cửa đủ điều kiện (m²)",          # R (formula using F * G * M / 1e6)
+        "Định danh ổn định (Handle/Path)",     # S
+        "Đường dẫn Block/Xref",                # T
+        "File DWG nguồn",                      # U
     ]
     cua_rows = [
         [Cell.text(f"BẢNG THỐNG KÊ CỬA ĐI & CỬA SỔ — {floor_label} ({option_label}) — P0.2 TÁCH Ô MỞ / THÔNG THỦY / CÁNH / KHUNG / BBOX", 2)]
@@ -651,6 +652,7 @@ def build_takeoff_sheets(payload: dict, meta: dict):
         clear_w = round(float(dm["clear_width_mm"]), 1) if dm.get("clear_width_mm") is not None else None
         leaf_w = round(float(dm["leaf_width_mm"]), 1) if dm.get("leaf_width_mm") is not None else None
         frame_d = round(float(dm["frame_depth_mm"]), 1) if dm.get("frame_depth_mm") is not None else None
+        host_wall_t = round(float(dm["host_wall_thickness_mm"]), 1) if dm.get("host_wall_thickness_mm") is not None else None
         bb_w = round(float(dm.get("block_bbox_width_mm") or op.get("width_mm", 0.0)), 1)
         bb_d = round(float(dm.get("block_bbox_depth_mm") or op.get("depth_mm", 0.0)), 1)
         bbox_str = f"{bb_w:.0f}x{bb_d:.0f}"
@@ -658,10 +660,10 @@ def build_takeoff_sheets(payload: dict, meta: dict):
         conf = round(float(op.get("confidence", 0.0)), 2)
         status = "Chờ duyệt (thiếu chiều cao 2D)" if h_mm is None else "Chờ duyệt"
         area_formula = (
-            f'IF(OR(AND(ISNUMBER(F{r}),F{r}<=0),AND(ISNUMBER(G{r}),G{r}<=0),AND(ISNUMBER(L{r}),L{r}<=0)),'
+            f'IF(OR(AND(ISNUMBER(F{r}),F{r}<=0),AND(ISNUMBER(G{r}),G{r}<=0),AND(ISNUMBER(M{r}),M{r}<=0)),'
             f'"LỖI: Kích thước/SL <= 0",'
-            f'IF(AND(OR(P{r}="Đã duyệt",P{r}="Đã xác nhận"),E{r}="Đo trực tiếp",ISNUMBER(F{r}),ISNUMBER(G{r}),ISNUMBER(L{r})),'
-            f'F{r}*G{r}*L{r}/1000000,""))'
+            f'IF(AND(OR(Q{r}="Đã duyệt",Q{r}="Đã xác nhận"),E{r}="Đo trực tiếp",ISNUMBER(F{r}),ISNUMBER(G{r}),ISNUMBER(M{r})),'
+            f'F{r}*G{r}*M{r}/1000000,""))'
         )
 
         mark_status = (op.get("mark_status") or "").strip().lower()
@@ -691,6 +693,7 @@ def build_takeoff_sheets(payload: dict, meta: dict):
             Cell.num(clear_w, 3) if clear_w is not None else Cell.blank(10),
             Cell.num(leaf_w, 3) if leaf_w is not None else Cell.blank(10),
             Cell.num(frame_d, 3) if frame_d is not None else Cell.blank(10),
+            Cell.num(host_wall_t, 3) if host_wall_t is not None else Cell.blank(11),
             Cell.text(bbox_str, 0),
             Cell.num(h_mm, 3) if h_mm is not None else Cell.blank(10),
             Cell.text(blk_src, 0),
@@ -708,6 +711,7 @@ def build_takeoff_sheets(payload: dict, meta: dict):
             "" if clear_w is None else f"{clear_w:.1f}",
             "" if leaf_w is None else f"{leaf_w:.1f}",
             "" if frame_d is None else f"{frame_d:.1f}",
+            "" if host_wall_t is None else f"{host_wall_t:.1f}",
             bbox_str,
             "" if h_mm is None else f"{h_mm:.1f}",
             blk_src, linked, f"{conf:.2f}", status, "", stable_str, format_path(prov), dwg_name
@@ -718,15 +722,15 @@ def build_takeoff_sheets(payload: dict, meta: dict):
             Cell.text("TỔNG SỐ LƯỢNG CỬA PHÁT HIỆN (bộ) & DT Ô CỬA ĐỦ ĐIỀU KIỆN (m²)", 5), Cell.blank(5), Cell.blank(5), Cell.blank(5),
             Cell.text("Tách riêng bộ / m²", 5),
             Cell.formula_num(f"SUM(F{cua_start}:F{cua_end})", len(openings), 7),
-            Cell.blank(5), Cell.blank(5), Cell.blank(5), Cell.blank(5), Cell.blank(5), Cell.blank(5), Cell.blank(5),
+            Cell.blank(5), Cell.blank(5), Cell.blank(5), Cell.blank(5), Cell.blank(5), Cell.blank(5), Cell.blank(5), Cell.blank(5),
             Cell.text("Số dòng đủ ĐK:", 5),
-            Cell.formula_num(f"COUNT(Q{cua_start}:Q{cua_end})", 0, 7),
+            Cell.formula_num(f"COUNT(R{cua_start}:R{cua_end})", 0, 7),
             Cell.formula_text(
-                f'IF(COUNT(Q{cua_start}:Q{cua_end})=0,"0 dòng đủ điều kiện",COUNT(Q{cua_start}:Q{cua_end})&" dòng đủ ĐK")',
+                f'IF(COUNT(R{cua_start}:R{cua_end})=0,"0 dòng đủ điều kiện",COUNT(R{cua_start}:R{cua_end})&" dòng đủ ĐK")',
                 "0 dòng đủ điều kiện", 5
             ),
             Cell.formula_num(
-                f'IF(COUNTIF(Q{cua_start}:Q{cua_end},"LỖI*")>0,"LỖI: Chặn tổng",SUM(Q{cua_start}:Q{cua_end}))',
+                f'IF(COUNTIF(R{cua_start}:R{cua_end},"LỖI*")>0,"LỖI: Chặn tổng",SUM(R{cua_start}:R{cua_end}))',
                 0.0, 6
             ),
             Cell.blank(5), Cell.blank(5), Cell.blank(5),
@@ -1178,11 +1182,73 @@ def build_takeoff_sheets(payload: dict, meta: dict):
         nq_rows.append([Cell.text(k, 5), Cell.text(v, 0), Cell.text(note, 0)])
         nq_csv.append([k, v, note])
 
+    # -------------------------------------------------------------------------
+    # Sheet 7: CauKien_25D (P0.1 / P0.2 Layered Elements & 2.5D Spatial Relationships)
+    # -------------------------------------------------------------------------
+    layered_els = report.get("layered_elements") or []
+    l25_headers = [
+        "Mã cấu kiện 2.5D", "Loại cấu kiện", "Nhãn / Mô tả", "Kiểu hình chiếu",
+        "DT hình chiếu (m²)", "DT kính lộ (m²)", "DT khung (m²)",
+        "z_min (mm)", "z_max (mm)", "Độ dốc (°)", "Hướng thoát nước",
+        "Quan hệ không gian 2.5D", "Trạng thái xác minh", "Bằng chứng (Sheet/Handle/Layer)", "Điểm chưa rõ"
+    ]
+    l25_rows = [
+        [Cell.text(f"CẤU KIỆN KIẾN TRÚC CHỒNG LỚP & QUAN HỆ KHÔNG GIAN 2.5D — {floor_label} ({option_label}) — GIỮ NULL KHI THIẾU CHỨNG CỨ Z", 2)]
+        + [Cell.blank(2) for _ in range(len(l25_headers) - 1)],
+        [Cell.text(h, 1) for h in l25_headers],
+    ]
+    l25_csv = [l25_headers]
+    for el in layered_els:
+        rels = "; ".join(
+            f"{r.get('relation')} -> {r.get('target_element_id')} (ov={r.get('xy_overlap_area_m2')}m2, {r.get('verification_status')})"
+            for r in (el.get("spatial_relationships") or [])
+        )
+        evs = "; ".join(
+            f"{e.get('handle')}({e.get('layer')}/{e.get('linetype') or 'ByLayer'})"
+            for e in (el.get("source_evidence") or [])[:6]
+        )
+        uncs = "; ".join(el.get("uncertainties") or [])
+        ver = el.get("verification_status", "unknown")
+        st = 9 if ver in ("dossier_verified", "architect_confirmed") else (12 if ver == "conflict" else 8)
+        zmin = el.get("z_min_mm")
+        zmax = el.get("z_max_mm")
+        ga = el.get("glass_area_m2")
+        fa = el.get("frame_area_m2")
+        slp = el.get("slope_deg")
+        l25_rows.append([
+            Cell.text(el.get("element_id", ""), 0),
+            Cell.text(el.get("element_type", ""), 0),
+            Cell.text(el.get("label", ""), 0),
+            Cell.text(el.get("projection_type", ""), 0),
+            Cell.num(round(float(el.get("area_m2", 0.0)), 3), 3),
+            Cell.num(round(float(ga), 3), 3) if ga is not None else Cell.blank(10),
+            Cell.num(round(float(fa), 3), 3) if fa is not None else Cell.blank(10),
+            Cell.num(round(float(zmin), 1), 3) if zmin is not None else Cell.blank(10),
+            Cell.num(round(float(zmax), 1), 3) if zmax is not None else Cell.blank(10),
+            Cell.num(round(float(slp), 2), 3) if slp is not None else Cell.blank(10),
+            Cell.text(el.get("drainage_direction") or "", 0),
+            Cell.text(rels, 0),
+            Cell.text(ver, st),
+            Cell.text(evs, 0),
+            Cell.text(uncs, 8 if uncs else 0),
+        ])
+        l25_csv.append([
+            el.get("element_id", ""), el.get("element_type", ""), el.get("label", ""), el.get("projection_type", ""),
+            f"{float(el.get('area_m2', 0.0)):.3f}",
+            "" if ga is None else f"{float(ga):.3f}",
+            "" if fa is None else f"{float(fa):.3f}",
+            "" if zmin is None else f"{float(zmin):.1f}",
+            "" if zmax is None else f"{float(zmax):.1f}",
+            "" if slp is None else f"{float(slp):.2f}",
+            el.get("drainage_direction") or "", rels, ver, evs, uncs
+        ])
+
     sheets = [
         ("Phong", phong_rows, [11, 13, 9, 16, 22, 20, 20, 14, 11, 22, 20, 16, 24, 11, 16, 16, 14, 20, 18, 12, 38, 28], 2),
-        ("Cua", cua_rows, [11, 13, 9, 22, 18, 12, 17, 17, 15, 24, 24, 13, 22, 18, 14, 24, 22], 2),
+        ("Cua", cua_rows, [11, 13, 18, 22, 18, 12, 14, 14, 14, 14, 14, 16, 16, 24, 24, 12, 22, 18, 24, 22, 22], 2),
         ("VatDung", vd_rows, [11, 13, 10, 20, 26, 10, 11, 11, 24, 20, 26, 13, 24, 14, 24, 22], 2),
         ("Tuong_HoanThien", th_rows, [11, 13, 13, 18, 20, 22, 13, 13, 16, 18, 16, 18, 20, 18, 42, 10, 18, 18, 24, 26, 20], 2),
+        ("CauKien_25D", l25_rows, [14, 16, 30, 18, 14, 14, 14, 12, 12, 11, 16, 42, 16, 34, 42], 2),
         ("Can_XacNhan", nc_rows, [10, 10, 22, 16, 56, 26, 20, 22], 2),
         ("Nguon_QuyTac", nq_rows, [32, 54, 54], 2),
     ]
@@ -1191,6 +1257,7 @@ def build_takeoff_sheets(payload: dict, meta: dict):
         "Cua": cua_csv,
         "VatDung": vd_csv,
         "Tuong_HoanThien": th_csv,
+        "CauKien_25D": l25_csv,
         "Can_XacNhan": nc_csv,
         "Nguon_QuyTac": nq_csv,
     }
@@ -1406,6 +1473,13 @@ def main():
     tbl_path = os.path.join(args.out_dir, f"{args.prefix}_autocad_table.json")
     with open(tbl_path, "w", encoding="utf-8") as tf:
         json.dump(cad_table, tf, ensure_ascii=False, indent=2)
+
+    su_payload = (payload.get("report", payload)).get("sketchup_intermediate")
+    if su_payload is not None:
+        su_path = os.path.join(args.out_dir, f"{args.prefix}_sketchup_intermediate.json")
+        with open(su_path, "w", encoding="utf-8") as sf:
+            json.dump(su_payload, sf, ensure_ascii=False, indent=2)
+        print(f"OK_SKETCHUP_JSON={su_path}")
 
     print(f"OK_XLSX={xlsx_path}")
     print(f"OK_JSON={json_path}")

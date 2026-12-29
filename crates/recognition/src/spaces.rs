@@ -3,6 +3,7 @@ use crate::model::{
     FixtureCategory, MeasurementKind, OpeningKind, ProvenanceRef, RecognitionOptions,
     RecognizedFixture, RecognizedSpace, SpaceBoundaryKind, SpaceCategory, SpaceTopologyAudit,
 };
+use crate::rough_doors_levels::point_in_polygon_2d;
 use project_schema::{BoundingBox3D, Point3D};
 use std::collections::{BTreeSet, VecDeque};
 
@@ -1104,12 +1105,27 @@ pub fn extract_and_infer_spaces(
             0.5 * (sp.bounds.min.x + sp.bounds.max.x),
             0.5 * (sp.bounds.min.y + sp.bounds.max.y),
         );
+        // P0.5 #3: Match X-crossed void bays ONLY via exact geometric containment inside `sp.boundary_polygon`
+        // (center inside polygon OR diagonal interior points inside polygon) — NEVER raw AABB overlap,
+        // which falsely tagged adjacent curved balconies/slabs (e.g. curved edge `SP-08`) as `void`!
         if let Some(vb) = elems.crossed_void_bays.iter().find(|vb| {
-            sp_ctr.x >= vb.bounds.min.x - 150.0
-                && sp_ctr.x <= vb.bounds.max.x + 150.0
-                && sp_ctr.y >= vb.bounds.min.y - 150.0
-                && sp_ctr.y <= vb.bounds.max.y + 150.0
-                && sp.contained_fixture_ids.is_empty()
+            if !sp.contained_fixture_ids.is_empty() || sp.boundary_polygon.len() < 3 {
+                return false;
+            }
+            let center_in = vb
+                .center
+                .is_some_and(|c| point_in_polygon_2d(c, &sp.boundary_polygon));
+            let diag_in = vb.diagonal_segments.iter().any(|&(a, b)| {
+                let hits = [0.25_f64, 0.40, 0.50, 0.60, 0.75]
+                    .iter()
+                    .filter(|&&t| {
+                        let p = Point3D::xy(a.x + t * (b.x - a.x), a.y + t * (b.y - a.y));
+                        point_in_polygon_2d(p, &sp.boundary_polygon)
+                    })
+                    .count();
+                hits >= 2
+            });
+            center_in || diag_in
         }) {
             let ex_u = sp.existing_name.as_deref().unwrap_or("").to_uppercase();
             let (cat, fcode, flbl) = if ex_u.contains("GIẾNG TRỜI") || ex_u.contains("GIENG TROI") {
