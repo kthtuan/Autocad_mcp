@@ -30,27 +30,25 @@ All overlays (`*_plan_overlay.png`, `*_25d_overlay.png`, `*_vertical_section.png
 
 ---
 
-## 4. Mandatory Synchronization Test Suite (`SYNC-01..SYNC-10` — 10/10 PASS)
+## 4. Mandatory Synchronization, P0.1/P0.2/P0.4 & `--verify-excel` Suite (`28/28 PASS` in `r2`)
 
-| Test | Verification Scenario | Result |
-|---|---|---|
-| `SYNC-01` | Exclude a false positive (`EL25D-03` pergola) → stays in `raw_model` + `change_log[]`, vanishes from resolved Excel, CAD Table, Overlay, and SketchUp | **PASS** |
-| `SYNC-02` | Update door mark (`D2`) → propagates identically across JSON, Excel `Cua`, CAD Table, Overlay, and SketchUp | **PASS** |
-| `SYNC-03` | Update room name/code (`PN1` / `PHÒNG NGỦ 1`) → propagates identically across JSON, Excel `Phong`, CAD Table, Overlay, and SketchUp | **PASS** |
-| `SYNC-04` | Verified Z (`3450.0 mm`) unlocks `ready_for_3d_extrusion=true`, while unverified item remains `null` in `z_blocked_elements` | **PASS** |
-| `SYNC-05` | Door `frame_depth_mm` fix (`190 → 100 mm`) propagates identically to Excel, CAD Table, and SketchUp | **PASS** |
-| `SYNC-06` | `persistent_id` remains bit-identical when `SP-09` re-indexes to `SP-08` under reversed scan order | **PASS** |
-| `SYNC-07` | `approved_model` strictly isolates architect-approved items (`1`) from pending items (`1`) | **PASS** |
-| `SYNC-08` | Duplicate Xref opening (`3 → 2`) deduplicated cleanly in `resolved_model` with `change_log[]` audit | **PASS** |
-| `SYNC-09` | Idempotent re-application yields identical `resolved_model` SHA-256 and `0` duplicate log entries | **PASS** |
-| `SYNC-10` | Lossless rollback restores exact bit-for-bit `raw_model` SHA-256 | **PASS** |
+| Suite Group | Tests | Verified Guarantees (`r2`) | Result |
+|---|---|---|---|
+| **Core 3-Layer Sync** | `SYNC-01..SYNC-10` (`10/10`) | FP exclusion, mark/room/frame propagation, verified-Z unlocking, scan-order-invariant `persistent_id`, Xref dedup, idempotency, lossless rollback | **PASS** |
+| **P0.1 Strict `approved_model` Isolation** | `P01-01..P01-04` (`4/4`) | `0` approved → `0` spaces/openings/layered/CAD rows/SketchUp/Excel/leaked IDs (`boq_release_allowed=false`); `dossier_verified` never auto-promoted; `1` door approved isolates strictly that door + prunes dangling room refs; `revoke_approve` returns cleanly to `0` | **PASS** |
+| **P0.2 WCS Z-Datum & 100% Accounting** | `P02-01..P02-06` (`6/6`) | Standard window `4500+500=5000..6700`, missing WC FFL blocked, void window blocked, split-level balcony blocked until confirmed, already-absolute WCS Z never double-added, `open_void` never solid-extruded, `ready + z_blocked == objects_count` | **PASS** |
+| **P0.4 Data-Driven Pipeline Perturbations** | `P04-01..P04-05` (`5/5`) | `apply_prediction_to_raw` preserves `relation_raw='cuts_through'`; perturbing Z (`4450→4320`), deleting datum (`→unknown/z_blocked`), changing polygon (`12.0 m²`), or flipping 2.5D relation (`above→below`) propagates automatically across JSON, Excel, CAD Tables, Overlays, and SketchUp | **PASS** |
+| **§3.4 `--verify-excel` CLI Contract** | `SYNC-VERIFY-01..03` (`3/3`) | Subprocess exits `0` (`sync_pass=True, governance_pass=True`) on valid workbook; exits non-zero (`rc=1`) on mark drift or missing/extra/reversed rows via ID-based matching | **PASS** |
 
 ---
 
-## 5. Live 3-Way Parity Check (`--verify-excel`) & Honest Finding
+## 5. Live 3-Way Parity Check (`--verify-excel`) — `r1` vs `r2`
 
-- **`Corpus-G` (Mode 4 Resolved):** `15` raw openings (`5` decorative facade moldings preserved in `raw_takeoff.xlsx`) → `10` resolved openings (`5` moldings excluded via `22` `change_log[]` entries; `0` rejected items in resolved Excel/CAD Table/SketchUp; `5` elements in `z_blocked_elements`). `--verify-excel` passed **`10/10` doors (`door_sync_issues = []`, `sync_pass = true`, `governance_pass = true`)**.
-- **Honest Parity Discrepancy Caught on `Corpus-B` / `Corpus-F` Unresolved Exports:** Running `--verify-excel` on zero-resolution `sync_resolved_model.py` outputs for `Corpus-B` (`8` doors) and `Corpus-F` (`7` doors) confirmed `0` tamper/stale rows and `0` numeric mismatches, but flagged a string-formatting divergence in `sync_resolved_model.py`'s CAD-table rebuilder (`"CHUA_XAC_MINH"` / `"Đ5"` vs Excel's `"Chưa có mã (chờ KTS)"` / `"Xung đột (Đ5)"`). Kept frozen code untouched per `P2.3.4` and logged for the next patch.
+- **`r1` (`e6ac145`):** `Corpus-G` passed (`10/10`), while `Corpus-B` (`4/8` mismatch) and `Corpus-F` (`7/7` mismatch) failed due to inconsistent unverified/conflict mark string formatting (`"CHUA_XAC_MINH"` vs `"Chưa có mã (chờ KTS)"`).
+- **`r2` (`ab378db` + unified `format_door_mark_display`):** **`3/3` real DWG corpora pass subprocess `--verify-excel` cleanly (`exit_code = 0`, `sync_pass = True`, `governance_pass = True`, `0` tamper/stale rows):**
+  - `Corpus-B`: `8/8` spaces, `8/8` doors (`0` sync issues).
+  - `Corpus-F`: `8/8` spaces, `7/7` doors (`0` sync issues).
+  - `Corpus-G r2`: `7/7` spaces, `10/10` doors (`0` sync issues; `approved_model` `0`-leak verified; SketchUp `7` ready + `16` `z_blocked` == `23` total).
 
 ---
 

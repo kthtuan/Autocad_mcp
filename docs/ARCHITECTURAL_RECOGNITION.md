@@ -43,12 +43,13 @@ Implemented as deterministic Rust integration tests (`crates/mcp-server/tests/`)
 
 ---
 
-## 3. Honest Real-World Generalization Limits (Discovered on Untouched `Corpus-G`)
+## 3. Generalization Progression: Frozen `r1` vs Post-Tuning `r2` (`Corpus-G` & `Corpus-F`)
 
-When evaluated **frozen (`e6ac145`)** on a completely new international BIM/Revit AIA-layer villa dossier (`Corpus-G`, `53` separate DWG sheets, never used for tuning):
+When evaluated **frozen (`r1`, `e6ac145`)** on a completely new international BIM/Revit AIA-layer villa dossier (`Corpus-G`, `53` separate DWG sheets, never used for tuning), three real architectural gaps were uncovered and subsequently remediated in **`r2` (`ab378db` — explicitly classified as post-tuning, no longer an unseen holdout)**:
 
-1. **Nested Shell-and-Core Partitions (`Raw MCP Spaces = 0/7`):** `Corpus-G` exports interior room partitions as `DASHED`/`HIDDEN` polylines on layer `I-WALL` inside a single giant nested Revit block (`BA`), while exterior shell walls (`A-WALL`) consist of disconnected wall segments split around window inserts. Because `alpha.11.1` excludes `DASHED` lines from cut-plane walls globally and did not bridge non-touching Revit exterior segments across window blocks, Raw MCP emitted `0` closed rooms across `T0–T7`. Live AI modes (`Modes 1–4`) recovered `7/7 (100%)` spaces by inspecting block `BA` via `inspect_block_definition` and `query_entities`.
-2. **Exterior Decorative Facade Moldings (`Raw MCP Openings = 10 TP + 5 FP`):** Thin `50 mm`-deep decorative window trim blocks placed `30 mm` outside exterior walls on layer `A-GLAZ` were detected by Raw MCP as `5` extra windows (`5E0, 5E1, 615, 64E, D9C`), giving Raw Opening F1 `80.00%`. All 4 AI modes rejected all `5` moldings (`10/10 TP, 0 FP, F1 = 100.00%`).
-3. **Block-Embedded Titleblocks (`Corpus-F`):** `SH-36` (`floor_plan`) and `SH-77/78/80` (`door_detail`) now classify correctly after TCVN3 decoding, while `SH-75/76/79` (whose title texts are non-standard vector strokes/attributes) remain `sheet_kind = other`.
-
-All three findings are logged for the next milestone without modifying frozen `alpha.11.1` code.
+| Area | `r1` Frozen Baseline (`e6ac145`) | `r2` Post-Tuning (`ab378db`) | Remaining Limit |
+|---|---|---|---|
+| **Revit Nested `DASHED` `I-WALL` Partitions (`Corpus-G` `T5_strict`)** | `0/7` Raw spaces (`N/A` F1) because global `DASHED` exclusion dropped interior cut partitions inside block `BA` | **`6/7` Raw spaces (`85.71%` F1, `net IoU = 0.757`)** via context-aware paired-dashed partition recovery (`detect_paired_dashed_partition_layers`) | Unwalled/railing-bounded spaces (`L2_BALCONY_BC01`, open `L2_STAIR_HALL`) and glass-screen WC split (`SP-06+SP-07`) still require AI reconciliation |
+| **Thin Exterior Facade Moldings (`Corpus-G` `T5_strict`)** | `10 TP / 5 FP` (`80.00%` Raw F1) — `50 mm` exterior trim blocks (`5E0/5E1/615/64E/D9C`) emitted as windows | **`0` facade molding FPs** (all `5/5` suppressed cleanly by depth/exterior-offset geometric guard; `10` ext + `6` interior = `16` real openings) | Raw opening F1 vs exterior-only GT (`76.92%`) reflects interior swing/shower doors outside exterior-wall GT scope |
+| **Blind Room Heuristics (`Corpus-F` Raw MCP)** | `WI = 6/23 (26.09%)`, `fn_acc = 2/9` | **`WI = 3/23 (13.04%)`, `fn_acc = 5/9`** (`spaces_f1 = 94.12%`, `op_f1 = 100.00%`, `false_pergola = 0`) | `3/23` heuristic room guesses remain on unlabeled rooms without AI+Skill |
+| **Vietnamese Phrase Pollution in `grid_axes` (`Corpus-B`)** | Non-axis tokens from Vietnamese title phrases polluted `grid_axes[]` | **`0` phrase tokens** (`['1','1A','2','2A','3','3A','4','5','6','A','B']`), verified by unit test `alpha11_1_r2_kien_truc_phrase_never_pollutes_grid_axes` | `SH-75/76/79` non-standard titleblocks on `Corpus-F` still classify as `sheet_kind = other` |

@@ -1,49 +1,44 @@
-# Known Limitations & Open Backlog (`v0.3.0-alpha.11.1`)
+# Known Limitations & Open Backlog (`v0.3.0-alpha.11.1 r2`)
 
-This registry documents every verified technical and architectural limitation remaining at the end of `v0.3.0-alpha.11.1`. Nothing below is hidden or discounted from acceptance reporting.
+This registry documents every verified technical and architectural limitation remaining after `v0.3.0-alpha.11.1 (r2)`, clearly marking items resolved in `r2` versus items still open or awaiting architect sign-off.
 
 ---
 
-## 1. Architectural Recognition & Generalization Gaps (Discovered on Untouched `Corpus-G`)
+## 1. Resolved in `r2` (Verified With Regression & Live Controls)
 
-1. **BIM/Revit Shell-and-Core Nested `DASHED` Partitions (`Raw MCP Spaces = 0/7` on `Corpus-G`):**
-   - When an exported Revit/BIM drawing places all interior partitions on `I-WALL` with `DASHED` linetype inside a giant nested block (`BA`) and splits exterior `A-WALL` segments around window blocks, Raw MCP's global `DASHED` non-boundary exclusion prevents closed room tracing (`0` raw spaces across `T0–T7`).
-   - *Current mitigation:* AI modes (`Modes 1–4`) recovered `7/7 (100%)` spaces by inspecting block `BA` via `inspect_block_definition` + `query_entities`.
-   - *Planned fix:* Context-aware partition-layer recovery (separating cut-wall `I-WALL` partitions from overhead `HIDDEN` projections) and exterior wall-gap bridging across door/window inserts.
-2. **Thin Exterior Decorative Facade Moldings (`Raw MCP Openings = 5 FP` on `Corpus-G`):**
-   - Decorative `50 mm`-deep trim blocks (`A-GLAZ`) offset `30 mm` outside exterior walls were classified as extra windows by Raw MCP (`80.00%` raw F1). AI modes filtered all `5` (`100.00%` F1).
-   - *Planned fix:* Depth/wall-containment & parallel-duplicate suppression in `elements.rs`.
+- **P0.1 `approved_model` Isolation (`FIXED`):** `0` approvals now emits `0` objects across JSON, Excel, CAD Tables, Overlays, and SketchUp (`P01-01..P01-04` PASS); `revoke_approve` verified.
+- **P0.2 WCS Z-Datum Separation & 100% SketchUp Accounting (`FIXED`):** Relative sill vs WCS Z separated; split-level thresholds (`DR-03`), void windows (`WD-08`), unverified openings (`5CD`), and `open_void` extrusions strictly blocked (`P02-01..P02-06` PASS).
+- **P0.3 `Corpus-B` Content-Based Canopy Audit (`FIXED`):** Filtered Vietnamese title-phrase `grid_axes` pollution, rejected `SH-25` (WC01) & `SH-26` (Rooftop Axis 4–5), honestly downgraded sheet-level `Q3`/`Q5` to `unknown` (`SH-24` lacks absolute Z tags), and passed `4/4` identical-title controls.
+- **P0.4 Data-Driven `Corpus-G` Pipeline (`FIXED`):** Replaced manual patch script with pure `apply_prediction_to_raw` (`P04-01..P04-05` PASS, `relation_raw` preserved).
+- **§3.1 Zero-Leakage `T5_strict` & Revit Raw Recovery (`FIXED`):** Visual LISP `(vla-Delete)` eliminated depth-2 `BA:3281` (`0` leaks across `11,151/11,151` entities); post-tuning Raw MCP improved on `Corpus-G` `T5_strict` from `0/7` → `6/7` spaces (`85.71%` F1) and `5` → `0` decorative facade molding FPs.
+- **§3.3 Evaluator Manifest Provenance & 2.5D Vocabulary (`FIXED`):** `EV-01..EV-21` (`21/21` PASS) verifies real handle/sheet/`(sheet, handle)` pairs, rejects prose-only evidence, separates lexical vs semantic 2.5D; canonical 2.5D enum in `Skill_autocad@c798929` lifted `Corpus-G` Mode 4 to `3/3 (100%)` lexical & semantic 2.5D and `WI = 0/31 (0.00%)`.
+- **§3.4 Real-DWG `--verify-excel` Parity (`FIXED`):** Unified `format_door_mark_display` + ID-based CLI verification now passes **`3/3` real DWGs (`Corpus-B`, `Corpus-F`, `Corpus-G r2`: `exit_code=0`, `sync_pass=True`, `governance_pass=True`)**.
+- **§3.5 Live Write-Safety & Unlocked Control (`FIXED`):** `6/6` live AutoCAD 2026 checks PASS (`N1..N5` negative rejections + `P1` positive unlocked-layer create/inspect/rollback + wrong-error anti-false-pass self-check).
+
+---
+
+## 2. Open Technical & Architectural Limitations (Remaining After `r2`)
+
+1. **Raw MCP Unwalled Open Zones & Interior Glass Shower Over-Segmentation (`Corpus-G` `T5_strict`):**
+   - Post-tuning Raw MCP recovers `6/7` (`85.71%` F1) spaces on `Corpus-G`, but still misses unclosed/railing-bounded spaces (`L2_BALCONY_BC01` bounded by `A-FLOR-HRAL`, and open `L2_STAIR_HALL` landing open to `L2_VOID`) and splits `L2_REAR_WC` across its internal glass shower screen (`SP-06 + SP-07`). AI Modes 1/3/4 recover `7/7 (100%)`.
+2. **Raw MCP `Corpus-G` `T8` Bare Rough Linework (`5/7` Spaces, `6` Openings vs `12` Enclosures / `17` Gaps):**
+   - Post-tuning Raw MCP improved `T8` from `0/7, 0/10` (`r1`) to `5` spaces (`4 TP`) and `6` openings (`r2`), but still misses unclosed rough perimeter bays where exterior Revit wall faces are split across removed window blocks.
 3. **Raw Blind Room Semantics (`Corpus-F` Raw MCP):**
-   - While `alpha.11.1` improved Raw MCP `Corpus-F` Room F1 (`80.00% → 94.12%`) and Opening F1 (`92.31% → 100.00%`), Raw MCP's heuristic room-function classifier still mis-assigned `5` matched spaces (`WI = 6/23`, `26.09%`) when labels were masked, compared to `0–4.35%` with AI+Skill.
-
----
-
-## 2. Evaluation, Ground-Truth & Vocabulary Gaps
-
-4. **`Corpus-G` Mean Room Polygon IoU (`0.7253` vs `≥ 0.90` Target — `PARTIAL`):**
-   - The locked `provisional_ground_truth` drew coarse rectangular axis bays along Axis B (`WC1 = 12.47 m²`, `WC2 = 11.55 m²`), whereas all 4 AI modes traced net interior finish faces including the L-shaped open dressing/wardrobe alcoves (`Master BR = 22.89 m²`, `WC1 = 7.01 m²`, `Rear BR = 22.47 m²`, `WC2 = 5.57 m²`). Per `P2.3.4`, the locked GT was **not** altered mid-run; architect sign-off is required to confirm whether dressing alcoves belong to bedrooms (net finish-face polygons) or gross structural bays.
-5. **`Corpus-G` Provisional Conflict GT vs Vector-Verified Findings (`1/3` vs Locked GT):**
-   - Zooming 6× into vector CAD texts proved `WD-08 = 1400×1700` and `Axis 3–4 = 3500 mm` are actually consistent (two provisional GT conflicts originated from low-resolution raster misreads), while Mode 4 discovered **3 genuine cross-sheet conflicts** (`WD-06` Qty `10` vs `11`, `DW-03` vs `WD-03`, and `Attic FFL 11.250` vs `11.300`). Locked GT was kept untouched per `P2.3.4` and awaits architect adjudication.
-6. **`Corpus-G` Spatial 2.5D Vocabulary Mismatch (`66.67%` vs `≥ 85%` Target — `PARTIAL`):**
-   - Mode 4 achieved `2/3` exact 2.5D relations (`0` direction errors) but emitted `cuts_through` where GT expected canonical `penetrates` for `L2_VOID -> L2_FLOOR_SLAB`. Standardizing the exact 2.5D relation enum in `Skill_autocad`'s `vertical_cross_drawing` guide will resolve this cleanly.
-7. **Depth-2 Nested Block Masking Residual (`Corpus-G` `T5`):**
-   - Top-level leakage audit passed `0` leaks across 7 surfaces (`87` blocks anonymized), while a single depth-2 nested spot-elevation (`FFL 4.500` inside Revit block `BA`) remained readable inside `BA` in `corpus_g_T5_clean.dwg` and is disclosed transparently in the masking report (allowing Modes 1 & 2 to read `1/4` elevations legitimately from the active drawing).
-
----
-
-## 3. Synchronization, Classification & Drafting Limits
-
-8. **P0.6 CAD-Table Unverified Mark String Formatting (`Corpus-B` / `Corpus-F`):**
-   - While `SYNC-01..SYNC-10` (`10/10`) and `Corpus-G` resolved `--verify-excel` (`10/10`, `sync_pass = true`) pass, `scripts/sync_resolved_model.py` (`_rebuild_autocad_tables`) currently formats unverified/conflict marks as `"CHUA_XAC_MINH"` / `"Đ5"` whereas `export_takeoff_excel.py` formats them as `"Chưa có mã (chờ KTS)"` / `"Xung đột (Đ5)"`. Frozen `e6ac145` code was not altered post-freeze; fix scheduled for the next patch.
-9. **Remaining `other` Sheet Classifications (`Corpus-F`):**
-   - `SH-36` (`floor_plan`) and `SH-77/78/80` (`door_detail`) now classify correctly, while `SH-75/76/79` (non-standard title attributes/strokes) remain `sheet_kind = other`.
-10. **Locked-Layer Tool Rejection Envelope (`P3.2`):**
-    - Attempting `create_lines` on locked layer `KTS_LOCKED_TEST` cleanly rejected the plan (`plan.status = "rejected"`, `valid = false`, diagnostic `LAYER_LOCKED`), preventing execution; however, the dry-run JSON-RPC envelope returned `isError: false` (tool-level rejection inside `structuredContent`) rather than a JSON-RPC `-32602` error envelope. Callers must inspect both JSON-RPC `error` and `plan.status`.
-11. **Intrinsic Drawing Data Absences (Not Software Bugs):**
-    - `Corpus-B` glass canopy slope, drainage direction, actual sloped glass area, and steel-to-RC anchor details are absent from the source dossier (`unknown`).
-    - `Corpus-G` WC finished floor elevations are omitted numerically on Sheet 232 / Section A-A (only `-20 mm` step-down symbols exist) and remain strictly `null`.
-12. **Deferred Capabilities & Governance Locks:**
-    - `MCP_AutoCAD` remains **`v0.3.0-alpha.11.1`** (PR #11 open — not merged).
-    - `Skill_autocad` remains **Draft PR #1** (exact `6` read-only MCP tools; **no Cloudflare deployment**).
-    - `MCP_SketchUp` integration remains strictly **data-contract only** (`auto_3d_generation_enabled = false`, `sync_implemented = false`).
-    - Automatic `AcDbTable` placement supports `ModelSpace` only (`PaperSpace` fails closed with `UNSUPPORTED_SPACE`).
+   - `r2` cut `Corpus-F` Raw `WI` in half (`26.09% → 13.04%`, `fn_acc 2/9 → 5/9`), but `3/23` raw heuristic room-function errors remain on unlabeled rooms without AI+Skill.
+4. **Rust `dossier.rs` Hub Transitivity on `Corpus-B` Active DWG (`XEL-01`):**
+   - While `r2`'s content-based canopy matcher (`run_corpus_b_p03_r2_audit.py`) cleanly separates `SH-22..24` from `SH-25` (WC01) and `SH-26` (Rooftop Axis 4–5), Rust `search_project_dossier`'s union-find transitive linking still merges sheets linked through full-plan hub `SH-03` into `1` group (`XEL-01`) when no per-element zone filter is applied. Logged for next Rust dossier refactor.
+5. **Remaining `other` Sheet Classifications (`Corpus-F`):**
+   - `SH-36` (`floor_plan`) and `SH-77/78/80` (`door_detail`) classify correctly; `SH-75/76/79` (non-standard stroke/attribute titleblocks) remain `sheet_kind = other`.
+6. **Locked-Layer Tool Rejection Envelope (`P3.2`):**
+   - `create_lines` on locked layer `KTS_LOCKED_TEST` cleanly rejects (`PLAN_REJECTED` / `LAYER_LOCKED`, zero mutation) via structured plan output rather than JSON-RPC `-32602`; callers must inspect both JSON-RPC `error` and `plan.status`.
+7. **Architect Confirmation Still Required (`NOT APPROVED` / `BOQ BLOCKED`):**
+   - **`Corpus-G` Independent Net Finish-Face GT** (`r2` Mode 4 IoU `0.9803` vs `r1` coarse rect GT `0.7403`) remains `provisional_ground_truth_net_finish_awaiting_architect_confirmation` — requires licensed architect sign-off on net finish faces, dressing alcove inclusion, `WD-06` `11 vs 10` discrepancy (`27B` missing block, `5CD` missing tag), `DR-03` split-level threshold datum (`+4500` vs `+4450`), and `Attic FFL` `11.300` vs `11.250` (`-50 mm` wet roof-deck step hypothesis).
+   - **New Unseen Holdout Needed for Next Milestone:** Because `Corpus-G` received post-tuning fixes in `r2`, it has graduated to regression/remediation status; a fresh unseen project (`Corpus-H`) is required for zero-shot holdout testing in the next milestone.
+8. **Intrinsic Source Drawing Absences (Not Software Bugs):**
+   - `Corpus-B` glass canopy slope, drainage direction, actual sloped glass area, anchor bolt details, and absolute Z tags on `SH-24` are absent from the source dossier (`unknown`).
+   - `Corpus-G` structural slab levels (`SSL`), slab/beam soffits, and interior swing door marks (`BA:CEA/CE9/CE4/CE8`) are absent from the supplied sheets (`unknown`).
+9. **Governance Locks Maintained:**
+   - `MCP_AutoCAD` remains **`v0.3.0-alpha.11.1`** (PR #11 `OPEN` — not merged).
+   - `Skill_autocad` remains **Draft PR #1** (exact `6` read-only MCP tools; **no Cloudflare deployment**).
+   - `MCP_SketchUp` integration remains strictly **data-contract only** (`auto_3d_generation_enabled = false`, `sync_implemented = false`).
+   - Automatic `AcDbTable` placement supports `ModelSpace` only (`PaperSpace` fails closed with `UNSUPPORTED_SPACE`).

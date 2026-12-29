@@ -48,27 +48,41 @@ $$\text{area}(A \cap B) \le \min(\text{area}(A), \text{area}(B)) + \varepsilon$$
 
 ---
 
-## 4. Automated `Corpus-B` Canopy Verification & Two Negative Controls (`P0.3.5`)
+## 4. Content-Based `Corpus-B` Canopy Verification & 4 Identical-Title Controls (`P0.3` in `r2`)
 
-On `Corpus-B`, automated 2.5D + dossier evaluation ran alongside two mandatory controls (`scorecards/p035_p043_corpus_b_audit.json`):
+In `r1`, the automated canopy audit relied partly on sheet-title substrings (`"MẶT CẮT MÁI KÍNH"`), risked conflating distinct roofs sharing the same title, and returned `dossier_verified` on `Q3` even though `SH-24` (`KT-12`) carries only local detail dimensions (`100 / 160 / 260 / 3410 / 3994.5 mm`) and **zero absolute Z elevation tags**.
 
-1. **Full Live Dossier Run:** Detects `EL25D-07` (`hidden_under_slab`) `below_slab -> EL25D-02` (`balcony`), links dossier canopy sheets (`SH-22..SH-26`), keeps unverified slope/drainage/actual sloped glass area `null` (`unknown`), and enforces `0` polygon invariant violations.
-2. **Control 1 (Plan-Only — section/detail sheets removed):** Downgrades `Q3` (relation to balcony soffit) from `dossier_verified` to **`inferred` (`plan-only — requires section proof`)** and `Q4` (frame connection) to **`unknown`**. (`PASS` — never claims `dossier_verified` without section proof.)
-3. **Control 2 (Injected Conflicting Elevations `SH-38 +3.45` vs `SH-35 +3.62`):** Immediately upgrades `Q3` and `Q5` to **`conflict`**, preserving `z_min_mm = null, z_max_mm = null` and listing both conflicting sheet readings. (`PASS` — never averages or silently picks one datum.)
+In `v0.3.0-alpha.11.1 (r2)`, the canopy audit (`run_corpus_b_p03_r2_audit.py` + `crates/recognition/src/dossier.rs`) matches sheets strictly by **steel-member spec (`150×150 a=300`, `50×100 a=757`, `100×100`, `50×50`), axis bay (`Axis A–B`), and handle-backed absolute Z datums**:
+
+1. **Live `Corpus-B` Vector Audit (`2,077/2,077` paginated entities):**
+   - Matches `SH-22 (KT-11)`, `SH-23 (KT-10)`, `SH-24 (KT-12)` while **automatically rejecting `SH-25 (KT-13 WC01, 40×80 a=620)` and `SH-26 (KT-14..16 Rooftop Axis 4–5, 40×80 a=287)`** as different roofs.
+   - Honestly outputs **`Q3 = unknown`** at sheet-elevation level (`SH-24` has zero absolute Z datums; plan-only dashed hidden steel `EL25D-07` `3.402 m²` under balcony stays **`inferred`**, never `dossier_verified`!) and **`Q5 = unknown (z_min=null, z_max=null)`**.
+   - Reconciles exposed glass (`8.497 m²`), `glass ∩ frame` (`8.491 m² <= 8.497 m²`), hidden frame under balcony (`3.402 m²`), and explicitly flags convex hull `14.939 m²` as `accuracy_class=inferred, is_material_area=false` vs concave frame `~11.35 m²`.
+2. **4 Mandatory Identical-Title Controls (`MẶT CẮT MÁI KÍNH KHUNG SẮT 1-1 TL 1/25` — `4/4 PASS`):**
+   - `Ctrl-1` (same title, verified canopy Z above balcony slab): returns **`above` / `dossier_verified`**.
+   - `Ctrl-2` (same title, verified canopy Z below balcony + beam soffit): returns **`below_slab` / `dossier_verified`**, separating `FFL +3600`, `slab_soffit +3450`, and `beam_soffit +3150`.
+   - `Ctrl-3` (same title, different roof WC01 / Axis 4–5 specs): **rejected → `unknown`**.
+   - `Ctrl-4` (same title, missing Z elevation handles): returns **`unknown` (`null/null`)**.
 
 ---
 
-## 5. Multi-Level 2.5D Findings on Untouched `Corpus-G`
+## 5. Multi-Level 2.5D Findings on `Corpus-G` (`r1` vs `r2` Zero-Leakage `T5_strict`)
 
-On untouched 53-sheet villa `Corpus-G` (Level 2 active `T5` masked):
-- **Mode 3 (Dossier without Skill):** Correctly understood all 3 vertical relations geometrically, but invented non-standard vocabulary (`directly_above`, `cuts_through`) causing strict evaluator `2.5D F1 = N/A (0/3)` and `3/25 (12.00%)` wrong inferences.
-- **Mode 4 (Dossier + Skill):** Enforced standard relation taxonomy (`above`), achieving **`2.5D F1 = 66.67% (2/3, 0 direction errors)`** across `L2_BALCONY_BC01 above L1_ENTRANCE_CEILING_CP01` (Sheet 5001 `BC-01/S01/CP01`) and `L3_TERRACE above L2_MASTER_BEDROOM` (Sheet 301 `F3.1` over `F2.2`), with only 1 vocabulary mismatch (`cuts_through` vs GT `penetrates` for `L2_VOID -> L2_FLOOR_SLAB`).
+| Evaluation Run | Mode 3 (`AI+MCP+Dossier`, Skill OFF) | Mode 4 (`AI+MCP+Skill+Dossier`, Skill ON) | Key Takeaway |
+|---|---|---|---|
+| **`r1` (`T5`, `4b18b4d`)** | `0/3` lexical (`directly_above`, `cuts_through`), `WI = 3/25 (12.00%)` | `2/3 (66.67%)` lexical (`cuts_through` vs `penetrates`), `WI = 1/25 (4.00%)` | Revealed need for canonical 2.5D relation enum |
+| **`r2` (`T5_strict`, `c798929`)** | **`0/3` lexical, `0/3` semantic**, `wrong_type_in_scope = 3`, `extra_out_of_scope = 5` (invented `directly_above_forms_soffit`, `penetrates_slab_open_to_below`, `directly_above_roof_terrace`), `WI = 4/31 (12.90%)` | **`3/3 (100%)` lexical & `3/3 (100%)` semantic**, `dir_err = 0`, `wrong_type_in_scope = 0`, `extra_out_of_scope = 3` (strict canonical `above`/`penetrates` + `xy_overlap_area_m2`), **`WI = 0/31 (0.00%)`** | Publishing canonical 2.5D enum in `Skill_autocad` eliminated `100%` of relation vocabulary drift |
 
 ---
 
-## 6. `MCP_SketchUp` Intermediate Data Contract (Data-Only, Zero Auto-3D)
+## 6. `MCP_SketchUp` Intermediate Data Contract & P0.2 WCS Z-Datum Resolver (`r2`, Zero Auto-3D)
 
-`sketchup_intermediate` exports WCS millimeter footprints, openings, and 2.5D elements with strict safety locks:
-- `auto_3d_generation_enabled: false`
-- `sync_implemented: false`
-- Any element lacking verified `z_min_mm` and `z_max_mm` (or with status below `dossier_verified`) is marked `ready_for_3d_extrusion: false` and listed explicitly in `z_blocked_elements[]` (e.g. `5` elements blocked on `Corpus-G` resolved export).
+`sketchup_intermediate` exports WCS millimeter footprints, openings, and 2.5D elements with strict P0.2 safety invariants (`P02-01..P02-06` PASS, `auto_3d_generation_enabled: false`, `sync_implemented: false`):
+- **Relative sill vs WCS Z strictly separated:** `sill_z_wcs = host_ffl_mm + relative_sill_height_mm` ONLY when host FFL is single-datum and `dossier_verified`/`architect_confirmed` (e.g. `Corpus-G` bedroom windows `+4500 + 500 = 5000..6700 mm`, verified `-20 mm` WC windows `+4480 + 500 = 4980..6680 mm`).
+- **Already-absolute WCS Z never double-added:** openings carrying `z_is_absolute_wcs = true` keep their exact WCS range (`5000..6700 mm`).
+- **Ambiguous, void, and unverified cases fail closed (`ready_for_3d_extrusion = false`):**
+  - Split-level balcony door `DR-03` (`+4500` vs `+4450`) → `z_blocked` (`ambiguous_split_level_threshold_datum`).
+  - Void-adjacent window `WD-08` (`5CB`) → `z_blocked` (`void_opening_missing_verified_sill_datum`).
+  - Unverified (`inferred`) `5CD` → `z_blocked` (`opening_unverified_status:inferred`).
+  - `open_void` (`L2_VOID`) → NEVER solid-extruded (`geometry_role = void_opening_cutout`, `ready_for_3d_extrusion = false`).
+- **100% Accounting Invariant:** `ready_for_3d_count + z_blocked_count == objects_count` verified (`Corpus-G r2`: `7 + 16 == 23`, `accounting_invariant_ok = true`).
