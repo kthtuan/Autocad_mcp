@@ -3,6 +3,30 @@
 All notable changes to `MCP_AutoCAD` will be documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [0.3.0-alpha.11] - 2026-12-29
+
+### Added & Fixed (P0.1/P0.2 Layered 2.5D Spatial Reasoning, P0.3 Cross-Drawing Alignment & Anti-False-Identity, P0.4 Corpus-B Glass Canopy Verification, P0.5 Alpha.10 Bug Fixes, P1 Skill Vertical Upgrade & P2 Untouched `Corpus-F` 4-Mode Evaluation)
+- **P0.1 & P0.2 — Layered Architectural Elements & 2.5D Spatial Relationships (`crates/project-schema/src/kts.rs`, `crates/recognition/src/spatial_25d.rs`, `elements.rs`, `model.rs`, `scripts/export_takeoff_excel.py`):**
+  - Added independent layered element extraction (`GlassRoof`, `Canopy`, `RoofOverhang`, `Pergola`, `Balcony`, `Loggia`, `Terrace`, `Slab`, `Beam`, `SunLouver`, `SkylightVoid`, `AtriumVoid`, `OpenVoid`, `StairFlight`, `StairLanding`, `StairUpperRun`, `StairLowerRun`, `SteelFrame`) allowing multiple elements to coexist on overlapping XY footprints at different vertical datums.
+  - Retained `HIDDEN`/`DASHED` entities after excluding them from cut-plane room boundaries (`hidden_projection_entities_count`) to infer concealed/projected components (`projection_type = hidden_under_slab | overhead_above_cut | visible_below_cut | cut_in_plane | projected_outline`).
+  - Added full 2.5D schema (`element_id`, `element_type`, `footprint_polygon`, `z_min_mm`, `z_max_mm`, `reference_level`, `elevation_references[]` separating FFL/SSL/slab soffit/beam soffit/roof top/steel-frame bottom/connection elevation, `projection_type`, `spatial_relationships[]`, `source_evidence[]`, `verification_status` 6-state: `observed`, `inferred`, `dossier_verified`, `architect_confirmed`, `unknown`, `conflict`), keeping missing Z/slope/drainage strictly `null`.
+  - Prepared `MCP_SketchUp`-compatible intermediate export (`SketchUpIntermediateExport`, `*_sketchup_intermediate.json`) with **`auto_3d_generation_enabled = false`** (data contract only — no automated 3D generation), and added a 7th Excel sheet `CauKien_25D` plus separated `Dày tường chứa (mm)` column on `Cua` (`--verify-excel` 3-way sync PASS).
+- **P0.3 — Cross-Drawing Alignment & Anti-False-Identity Guard (`crates/recognition/src/dossier.rs`, `bridges/autocad-dotnet/ProtocolModels.cs`, `Handlers/ReadHandlers.cs`):**
+  - Extended `search_project_dossier` extraction with architectural `Hatches` (`DossierHatchItemDto`), per-sheet `grid_axes`, `key_dimensions_mm`, `section_callouts`, `detail_callouts`, `material_notes`, and `hatch_summaries`.
+  - Fixed `detect_floor_hint` so `"MAT BANG MAI KINH"` (glass canopy plan) is no longer misclassified as `"Tầng Mái"` (roof level).
+  - Added `CrossDrawingAlignmentReport` grouping plans, elevations, sections, and detail sheets by grid axes, bay spans, section/detail refs, dimensions, levels, and materials — with strict Anti-False-Identity separation (`non_equivalent_same_material_separations[]`) preventing distinct elements sharing the same name/material from being conflated.
+- **P0.4 — Mandatory `Corpus-B` Glass Canopy Verification (`Trục 1–1a / A–B`, Balcony `SP-09`):**
+  - Cross-checked `SH-36 (KT-11)`, `SH-37 (KT-10)`, `SH-38 (KT-12)`, `SH-39 (KT-13)`, `SH-40 (KT-14/15/16)`, `SH-32 (MC A-A)`, `SH-34 (MĐ 6-1a)`, and Floor 1 live on AutoCAD 2026 (`b27b5b9` clean).
+  - Verified live: `EL25D-07` (`steel_frame`, `hidden_under_slab`) `below -> EL25D-02` (`balcony`, `ov=3.385 m²`, `inferred`), `EL25D-05` (`glass_roof`, `8.497 m²` exposed) `supported_by -> EL25D-07`, and Anti-False-Identity separated `XEL-01` (Front Canopy) ≠ `XEL-02` (Axis 5 / WC01) ≠ `XEL-03` (Roof Skylight). Answered all 8 mandatory questions with sheet/handle/geometry provenance, flagging real conflicts (`SH-32 +3.260` vs `SH-34 +3.210` vs `SH-38 +3.410`) and `unknown`s (slope/drainage/anchor bolts/actual sloped glass area).
+- **P0.5 — Fixed All 6 Remaining `alpha.10` Issues (`elements.rs`, `spaces.rs`, `rough_doors_levels.rs`, `lib.rs`):**
+  - Recovered exploded multi-leaf folding doors (`Corpus-E` `D2` `3600 mm`: `404F22:1B28`, `404F22:1B29`) and `19` closed `CUA SO` single-frame windows.
+  - Filtered pergola (`NTHAY`/`NTHAY2`/`NETTHAY`) and greenery/planter (`HATCH-TREE`) false breaks into `rejected_false_gaps[]` (`Corpus-E`: `0` pergola rough candidates, `58` rejected false gaps, pergola promoted to `EL25D-02` `18.684 m²`).
+  - Fixed curved slab `SP-08` (`1.45 m²`) on `Corpus-E` by requiring exact polygon/diagonal containment for `CrossedVoidBay` instead of loose AABB overlap (`SP-08` no longer misclassified as `void`).
+  - Decoupled `frame_depth_mm` from `host_wall_thickness_mm` across recognized & rough openings (never defaulting missing frame depth to host wall thickness; CAD door table expanded to 10 columns).
+  - Verified live Unicode `MLeader` `151542A7` on `Corpus-B` after fresh DWG reopen (`geometry_text == geometry_plain_text == expected`, `no_unicode_duplication = true`, `idempotent_no_new_items = true`, `rollback_verified = true`) with clean before/after full & close-up PNG captures.
+- **P1 & P2 — Co-Developed `Skill_autocad` Vertical Upgrade (`6eadabd`, `40/40` tests, Draft PR #1, `6` read-only tools) & Independent 4-Mode Evaluation on Untouched Sealed `Corpus-F`:**
+  - Verified `Corpus-B, C, D, E` regressions (`92/92` Rust tests, unified clean binaries `b27b5b9`) and ran a strict 4-mode evaluation on a brand-new untouched 3-DWG architectural holdout **`Corpus-F`** (`194` sheets, `3/3` original DWG SHA-256 unchanged, never tuned), scoring both missed (`bỏ sót`) and extra false-positive (`nhận diện thừa`, e.g. `EL25D-03` pergola on stair treads) objects.
+
 ## [0.3.0-alpha.10] - 2026-12-29
 
 ### Fixed & Added (P0.1 Semantic & MLeader Path Write Guards, P0.2 Separated Door Metrics & 3-Way Sync, P0.3 Void/Non-Boundary/WC Disambiguation, Xref Base-Plan Hardening, P1 Skill Upgrade & P2 4-Mode + Sealed `Corpus-E` Evaluation)
