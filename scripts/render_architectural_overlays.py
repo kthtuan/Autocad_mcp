@@ -271,13 +271,13 @@ def render_vertical_section_schematic(model_json: Dict[str, Any], out_png: str, 
     if missing_any:
         lines = [
             f"- {el.get('element_id')} [{el.get('element_type')}]:\n"
-            f"    A={float(el.get('area_m2', 0.0)):.3f} m², z_min={el.get('z_min_mm')}, z_max={el.get('z_max_mm')}\n"
+            f"    A={float(el.get('area_m2') or 0.0):.3f} m², z_min={el.get('z_min_mm')}, z_max={el.get('z_max_mm')}\n"
             f"    status={el.get('verification_status')}"
             for el in missing_any[:14]
         ]
         ax_u.text(
             0.02, 0.97, "\n".join(lines),
-            va="top", ha="left", fontsize=7.6, family="monospace",
+            va="top", ha="left", fontsize=7.6, family="sans-serif",
             bbox=dict(boxstyle="round,pad=0.45", facecolor="#F8F9FA", edgecolor="#CBD5E1"),
         )
     else:

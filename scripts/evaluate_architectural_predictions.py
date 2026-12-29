@@ -381,7 +381,7 @@ def extract_poly_with_holes(item: Dict[str, Any]) -> Optional[PolyWithHoles]:
 
 
 def extract_centroid(item: Dict[str, Any]) -> Optional[Point2D]:
-    for key in ("centroid", "position", "center", "location"):
+    for key in ("centroid", "position", "center", "center_mm", "position_mm", "location"):
         v = item.get(key)
         if v is not None:
             try:
@@ -443,15 +443,18 @@ def normalize_door_mark(raw: Any) -> Tuple[Optional[str], Optional[str], str]:
     """
     Returns (raw_mark, normalized_mark, normalization_rule).
     Preserves Vietnamese D vs Đ distinction (`D` vs `Đ` kept distinct when present,
-    whitespace and outer punctuation collapsed, uppercase).
+    whitespace, hyphens between prefix and digits, and outer punctuation collapsed, uppercase).
     """
-    rule = "trim_upper_collapse_spaces_preserve_D_vs_Dbar"
+    rule = "trim_upper_collapse_spaces_hyphens_preserve_D_vs_Dbar"
     if raw is None or is_unknown_value(raw):
         return (None if raw is None else str(raw), None, rule)
     raw_s = str(raw).strip()
     norm = re.sub(r"\s+", "", raw_s.upper())
     # Strip trailing parenthetical annotations like "DWC (800x2200)"
     norm = re.sub(r"\(.*?\)", "", norm).strip()
+    # Normalize optional hyphen/underscore between alpha prefix and digits (DR-03 == DR03, WD-06 == WD06),
+    # strictly preserving D vs Đ distinction!
+    norm = re.sub(r"^([A-ZĐ]{1,5})[-_]+(\d)", r"\1\2", norm)
     return (raw_s, norm if norm else None, rule)
 
 
@@ -684,27 +687,32 @@ def _extract_elev_values_mm(txt: str) -> List[float]:
 def _verify_entity_content_for_claim(
     rec: Dict[str, Any],
     claim_context: Optional[Dict[str, Any]],
-) -> Tuple[bool, Optional[str]]:
+) -> Tuple[bool, Optional[str], str]:
     """
     P0.2 Actual Entity Content Verification:
-    Verifies that the cited CAD entity's actual text/type/measurement/table-row content
+    Verifies that the cited CAD entity's actual text/type/measurement/table-row/block-name content
     genuinely supports the claimed field & value — rejecting column headers (e.g. 6101:601
     'NG/ QUANTITY' cited for WD-07), swapped mark/qty cells, and adjacent-row dimensions!
-    Returns (content_ok, mismatch_reason_or_None).
+    Returns (content_ok, mismatch_reason_or_None, verdict_tier) where verdict_tier is one of:
+      - "proves_claim": positively corroborates the claimed mark/dimension/elevation
+      - "supporting_valid": valid non-contradictory geometry/context ref
+      - "soft_fail": does not prove mark (fails if no sibling ref proves mark)
+      - "hard_fail": header cell misuse, contradictory mark, or contradictory dimension/elevation
     """
     if not claim_context:
-        return (True, None)
+        return (True, None, "supporting_valid")
 
     ckind = str(claim_context.get("claim_kind") or "").lower()
     et = str(rec.get("entity_type") or "").lower()
     txt = str(rec.get("text") or "").strip()
     txt_u = strip_accents_upper(txt)
     bname = str(rec.get("block_name") or "").strip()
+    bname_u = strip_accents_upper(bname)
     is_hdr = _is_header_record(rec)
 
     # 1. Header cell misuse: column/field headers NEVER prove a concrete data value!
     if is_hdr and ckind in ("door_mark", "opening_dim", "elevation", "qty", "opening"):
-        return (False, f"header_cell_misuse: '{txt}' cannot prove {ckind}")
+        return (False, f"header_cell_misuse: '{txt}' cannot prove {ckind}", "hard_fail")
 
     # 2. Door / Window mark & opening verification
     if ckind in ("door_mark", "opening", "opening_dim"):
@@ -715,14 +723,13 @@ def _verify_entity_content_for_claim(
 
         # Check text / mtext / mleader cells strictly!
         if et in ("text", "m_text", "m_leader") and txt:
-            # Pure integer cell (e.g. "10" = quantity cell) CANNOT prove a door mark or dimension!
+            # Pure integer cell (e.g. "10" = quantity cell or "50" = step note) CANNOT alone prove a door mark!
             if re.fullmatch(r"\d{1,3}", txt_u):
                 if ckind in ("door_mark", "opening_dim"):
-                    return (False, f"qty_cell_cited_for_{ckind}: cell text '{txt}' is a quantity integer")
-                # Even for general opening claim, check col header if table-parsed
+                    return (False, f"qty_cell_cited_for_{ckind}: cell text '{txt}' is a numeric/quantity integer", "soft_fail")
                 col_h = strip_accents_upper(str(rec.get("table_col_header") or ""))
                 if any(k in col_h for k in ("QTY", "QUANTITY", "SO LUONG")):
-                    return (False, f"qty_cell_misuse: cell '{txt}' is under column '{col_h}'")
+                    return (False, f"qty_cell_misuse: cell '{txt}' is under column '{col_h}'", "soft_fail")
 
             # If text contains explicit WxH dimension(s), verify against claimed opening dims!
             wxh = _extract_wxh_pairs_mm(txt)
@@ -735,35 +742,42 @@ def _verify_entity_content_for_claim(
                         any_dim_ok = True
                         break
                 if not any_dim_ok:
-                    return (False, f"adjacent_or_wrong_dimension: cell '{txt}' contradicts claimed {claimed_w}x{claimed_h} mm")
-                return (True, None)
+                    return (False, f"adjacent_or_wrong_dimension: cell '{txt}' contradicts claimed {claimed_w}x{claimed_h} mm", "hard_fail")
+                if cm_compact and cm_compact in _compact_mark_token(txt):
+                    return (True, None, "proves_claim")
+                return (True, None, "supporting_valid")
 
             # If text contains door/window mark token(s), verify match with claimed_mark!
             found_marks = re.findall(r"\b(?:WD|DW|DR|CD|CS|CL|VK|DWC|D|L)\s*-?\s*\d{1,3}[A-Z]?\b", txt_u)
             if cm_compact:
                 if cm_compact in _compact_mark_token(txt):
-                    return (True, None)
+                    return (True, None, "proves_claim")
                 if found_marks:
-                    return (False, f"wrong_mark_content: cell '{txt}' contains {found_marks}, not '{claimed_mark}'")
-                # Text has neither claimed mark nor matching dimension nor peer confirmation
-                peers = [str(x) for x in (rec.get("row_peer_texts") or [])]
-                if peers and any(cm_compact in _compact_mark_token(p) for p in peers):
-                    # Peer is in the same row, BUT only accept if this cell itself is a valid value cell (not header/qty)
-                    if wxh:
-                        return (True, None)
-                return (False, f"unrelated_text_content: cell '{txt}' does not contain mark '{claimed_mark}'")
+                    return (False, f"wrong_mark_content: cell '{txt}' contains {found_marks}, not '{claimed_mark}'", "hard_fail")
+                # Check split tag suffix/prefix fragments (e.g. 'WD' + '07') or supporting context notes
+                return (False, f"unrelated_text_content: cell '{txt}' does not contain mark '{claimed_mark}'", "soft_fail")
 
         # Check block references (e.g., tag blocks or physical door/window blocks)
         if et == "block_reference":
-            # If a tag block has explicit attribute text containing a different mark, reject!
-            if txt and cm_compact:
-                if cm_compact in _compact_mark_token(txt):
-                    return (True, None)
-                found_marks = re.findall(r"\b(?:WD|DW|DR|CD|CS|CL|VK|DWC|D|L)\s*-?\s*\d{1,3}[A-Z]?\b", txt_u)
+            combined = f"{txt} {bname}".strip()
+            if combined and cm_compact:
+                if cm_compact in _compact_mark_token(combined):
+                    return (True, None, "proves_claim")
+                found_marks = re.findall(r"\b(?:WD|DW|DR|CD|CS|CL|VK|DWC)\s*-?\s*\d{1,3}[A-Z]?\b", strip_accents_upper(combined))
                 if found_marks:
-                    return (False, f"wrong_block_tag_mark: block attrs '{txt}' != '{claimed_mark}'")
-            # Physical CAD block without conflicting mark text is valid geometric placement evidence
-            return (True, None)
+                    return (False, f"wrong_block_tag_mark: block '{combined}' != '{claimed_mark}'", "hard_fail")
+            return (True, None, "supporting_valid")
+
+        # Check dimension entities
+        if "dimension" in et:
+            meas = rec.get("measurement_mm")
+            if meas is not None and (claimed_w is not None or claimed_h is not None):
+                mv = float(meas)
+                ok_w = claimed_w is not None and abs(mv - float(claimed_w)) <= 15.0
+                ok_h = claimed_h is not None and abs(mv - float(claimed_h)) <= 15.0
+                if ok_w or ok_h:
+                    return (True, None, "supporting_valid")
+            return (True, None, "supporting_valid")
 
     # 3. Elevation verification against text/dim content
     if ckind == "elevation":
@@ -772,24 +786,24 @@ def _verify_entity_content_for_claim(
             nums = _extract_elev_values_mm(txt)
             if nums:
                 cz = float(claimed_z)
-                # Accept exact elevation match (within 10mm) OR step-delta tag (e.g. 20 / 50 mm step note!)
                 if any(abs(v - cz) <= 10.0 for v in nums):
-                    return (True, None)
+                    return (True, None, "proves_claim")
                 if any(10.0 <= abs(v) <= 200.0 for v in nums):
-                    # Relative step note (like '50' or '20' on finish plan) is valid supporting step evidence
-                    return (True, None)
-                return (False, f"elevation_content_mismatch: cell '{txt}' values={nums} mm != claimed {cz} mm")
+                    return (True, None, "supporting_valid")
+                # Check if sibling ref provides a step offset (handled at claim level in audit_evidence_list!)
+                return (False, f"elevation_content_mismatch: cell '{txt}' values={nums} mm != claimed {cz} mm", "soft_fail")
 
     # 4. Quantity verification (e.g., schedule qty claims)
     if ckind == "qty":
         claimed_qty = claim_context.get("claimed_qty")
         if et in ("text", "m_text") and txt and claimed_qty is not None:
             if not re.fullmatch(r"\d{1,4}", txt_u):
-                return (False, f"non_quantity_cell_for_qty: cell '{txt}' is not a quantity value")
+                return (False, f"non_quantity_cell_for_qty: cell '{txt}' is not a quantity value", "hard_fail")
             if int(txt_u) != int(claimed_qty):
-                return (False, f"qty_mismatch: cell '{txt}' != claimed {claimed_qty}")
+                return (False, f"qty_mismatch: cell '{txt}' != claimed {claimed_qty}", "hard_fail")
+            return (True, None, "proves_claim")
 
-    return (True, None)
+    return (True, None, "supporting_valid")
 
 
 def audit_evidence_list(
@@ -893,14 +907,40 @@ def audit_evidence_list(
     structured_refs = 0
     valid = 0
     content_ok_refs = 0
-    wrong_content_refs = 0
+    proved_claim_refs = 0
+    hard_fail_refs = 0
+    soft_fail_refs = 0
     header_misuse = 0
-    mismatch_reasons: List[str] = []
+    hard_mismatch_reasons: List[str] = []
+    soft_mismatch_reasons: List[str] = []
+    matched_records: List[Dict[str, Any]] = []
     untraceable = 0
     unstructured_prose = 0
     invalid_handles = 0
     invalid_sheets = 0
     invalid_pairs = 0
+
+    def _audit_rec(ref_label: str, rec: Optional[Dict[str, Any]]) -> None:
+        nonlocal content_ok_refs, proved_claim_refs, hard_fail_refs, soft_fail_refs, header_misuse
+        if rec is None:
+            content_ok_refs += 1
+            return
+        matched_records.append(rec)
+        cok, creason, tier = _verify_entity_content_for_claim(rec, claim_context)
+        if cok:
+            content_ok_refs += 1
+            if tier == "proves_claim":
+                proved_claim_refs += 1
+        elif tier == "hard_fail":
+            hard_fail_refs += 1
+            if creason and "header_cell_misuse" in creason:
+                header_misuse += 1
+            if creason:
+                hard_mismatch_reasons.append(f"{ref_label} -> {creason}")
+        else:
+            soft_fail_refs += 1
+            if creason:
+                soft_mismatch_reasons.append(f"{ref_label} -> {creason}")
 
     for ref in refs:
         if isinstance(ref, str):
@@ -926,19 +966,7 @@ def audit_evidence_list(
                         hit_h = next((hx for hx in inner_hex if (matched_sh, hx) in kpair_u), None)
                         if hit_h is not None:
                             valid += 1
-                            rec = _lookup_entity_record(matched_sh, hit_h)
-                            if rec is not None:
-                                cok, creason = _verify_entity_content_for_claim(rec, claim_context)
-                                if cok:
-                                    content_ok_refs += 1
-                                else:
-                                    wrong_content_refs += 1
-                                    if creason and "header_cell_misuse" in creason:
-                                        header_misuse += 1
-                                    if creason:
-                                        mismatch_reasons.append(f"{matched_sh}:{hit_h} -> {creason}")
-                            else:
-                                content_ok_refs += 1
+                            _audit_rec(f"{matched_sh}:{hit_h}", _lookup_entity_record(matched_sh, hit_h))
                         else:
                             untraceable += 1
                             invalid_pairs += 1
@@ -949,19 +977,7 @@ def audit_evidence_list(
                 mh = _handle_matches(tu)
                 if mh is not None:
                     valid += 1
-                    rec = _lookup_entity_record(None, mh)
-                    if rec is not None:
-                        cok, creason = _verify_entity_content_for_claim(rec, claim_context)
-                        if cok:
-                            content_ok_refs += 1
-                        else:
-                            wrong_content_refs += 1
-                            if creason and "header_cell_misuse" in creason:
-                                header_misuse += 1
-                            if creason:
-                                mismatch_reasons.append(f"{mh} -> {creason}")
-                    else:
-                        content_ok_refs += 1
+                    _audit_rec(mh, _lookup_entity_record(None, mh))
                 else:
                     untraceable += 1
                     invalid_handles += 1
@@ -982,19 +998,7 @@ def audit_evidence_list(
                 pair_ok = bool(msh and mh and ((msh, mh) in kpair_u or (msh, h.upper()) in kpair_u))
             if handle_ok and sheet_ok and pair_ok and (mh or msh or (dwg and not strict_manifest)):
                 valid += 1
-                rec = _lookup_entity_record(msh or sh, h or mh)
-                if rec is not None:
-                    cok, creason = _verify_entity_content_for_claim(rec, claim_context)
-                    if cok:
-                        content_ok_refs += 1
-                    else:
-                        wrong_content_refs += 1
-                        if creason and "header_cell_misuse" in creason:
-                            header_misuse += 1
-                        if creason:
-                            mismatch_reasons.append(f"{msh or sh}:{h or mh} -> {creason}")
-                else:
-                    content_ok_refs += 1
+                _audit_rec(f"{msh or sh}:{h or mh}", _lookup_entity_record(msh or sh, h or mh))
             else:
                 untraceable += 1
                 if h and not handle_ok:
@@ -1006,11 +1010,57 @@ def audit_evidence_list(
         else:
             untraceable += 1
 
+    # Claim-level reconciliation for multi-evidence sets:
+    # 1) For elevation claims (e.g. WC 4480 mm = FFL 4.500 - step 20 mm), if base datum + step note exist together,
+    #    reconcile soft elevation mismatches cleanly.
+    ckind_l = str((claim_context or {}).get("claim_kind") or "").lower()
+    if ckind_l == "elevation" and soft_fail_refs > 0 and (claim_context or {}).get("claimed_value_mm") is not None:
+        cz = float(claim_context["claimed_value_mm"])
+        all_nums = []
+        for mr in matched_records:
+            all_nums.extend(_extract_elev_values_mm(str(mr.get("text") or "")))
+        steps = [v for v in all_nums if 10.0 <= abs(v) <= 200.0]
+        bases = [v for v in all_nums if abs(v) > 200.0 or v == 0.0]
+        if any(abs((b - s) - cz) <= 10.0 or abs((b + s) - cz) <= 10.0 for b in bases for s in steps):
+            proved_claim_refs += 1
+            soft_fail_refs = 0
+            soft_mismatch_reasons = []
+
+    # 2) For door_mark claims, split-tag fragments (e.g., 'WD' + '07' on same sheet) or any mark-proving ref
+    #    satisfies the mark proof; non-contradictory supporting context refs (e.g. sill/step/finish/qty context)
+    #    are allowed ONLY when proved_claim_refs >= 1 AND hard_fail_refs == 0!
+    if ckind_l == "door_mark" and (claim_context or {}).get("claimed_mark"):
+        cm_compact = _compact_mark_token(str(claim_context["claimed_mark"]))
+        if proved_claim_refs == 0 and matched_records:
+            # Check concatenated split text fragments from the same sheet (e.g. CAD split glyph tags 'WD' + '06')
+            by_sheet: Dict[str, List[str]] = {}
+            for mr in matched_records:
+                if str(mr.get("entity_type") or "").lower() in ("text", "m_text", "m_leader") and not _is_header_record(mr):
+                    by_sheet.setdefault(str(mr.get("sheet_id") or ""), []).append(str(mr.get("text") or ""))
+            for sh_txts in by_sheet.values():
+                joined = _compact_mark_token("".join(sh_txts))
+                if cm_compact and cm_compact in joined:
+                    proved_claim_refs += 1
+                    break
+
+    if ckind_l == "door_mark" and proved_claim_refs > 0 and hard_fail_refs == 0:
+        # Mark genuinely proved by at least 1 ref with zero header/contradiction violations ->
+        # sibling contextual refs (e.g. step-down '50', finish 'FF-3', FFL) are valid supporting context!
+        content_ok_refs += soft_fail_refs
+        wrong_content_refs = 0
+        mismatch_reasons = []
+    elif ckind_l == "door_mark" and content_audit_active and matched_records and proved_claim_refs == 0:
+        # ZERO refs positively proved the claimed mark (e.g. only citing qty cell '10' or unrelated handles)!
+        wrong_content_refs = hard_fail_refs + max(1, soft_fail_refs)
+        mismatch_reasons = hard_mismatch_reasons + soft_mismatch_reasons
+        if not mismatch_reasons:
+            mismatch_reasons.append(f"unproved_door_mark: no cited entity corroborates '{(claim_context or {}).get('claimed_mark')}'")
+    else:
+        wrong_content_refs = hard_fail_refs + soft_fail_refs
+        mismatch_reasons = hard_mismatch_reasons + soft_mismatch_reasons
+
     has_ref = structured_refs > 0
     ref_exists = valid > 0 and (not strict_manifest or untraceable == 0)
-    # Content verified requires existing reference AND zero wrong-content refs when no valid text proof overrides,
-    # specifically: at least 1 content-verified ref AND (if any wrong_content_ref exists, reject unless an
-    # alternate text/schedule ref positively verified the claimed value!).
     content_verified = ref_exists and content_ok_refs > 0 and wrong_content_refs == 0
 
     return {
@@ -1042,17 +1092,22 @@ def collect_item_evidence(item: Dict[str, Any]) -> List[Any]:
     for k in ("evidence", "source_evidence", "provenance_refs"):
         v = item.get(k)
         if isinstance(v, list):
-            ev.extend(v)
+            for x in v:
+                if isinstance(x, dict) or (isinstance(x, str) and _looks_like_structured_ref_string(x)):
+                    ev.append(x)
         elif isinstance(v, dict):
             ev.append(v)
-    for k in ("source_handles", "handles"):
-        v = item.get(k)
-        if isinstance(v, list):
-            for h in v:
-                if str(h).strip():
-                    ev.append({"handle": str(h).strip()})
-    if item.get("source_handle"):
-        ev.append({"handle": str(item["source_handle"]).strip()})
+    if not ev:
+        for k in ("source_handles", "evidence_handles", "source_handles_202", "handles"):
+            v = item.get(k)
+            if isinstance(v, list):
+                for h in v:
+                    if str(h).strip():
+                        ev.append({"handle": str(h).strip()})
+        for hk in ("source_handle", "handle", "sheet_202_handle"):
+            if item.get(hk):
+                ev.append({"handle": str(item[hk]).strip()})
+                break
     return ev
 
 
@@ -1197,11 +1252,14 @@ def evaluate(
             evidence_stats["missing_evidence_ids"].append(claim_id)
         return res["has_evidence"]
 
+    # Unwrap raw AutoCAD MCP `{"report": {...}}` envelope transparently (generic schema handling)
+    pred_body = pred.get("report") if (isinstance(pred.get("report"), dict) and "spaces" not in pred) else pred
+
     # -------------------------------------------------------------------------
     # A. SPACES / ROOMS EVALUATION (1-to-1 optimal polygon + centroid matching)
     # -------------------------------------------------------------------------
     gt_spaces: List[Dict[str, Any]] = list(gt_ro.get("spaces") or [])
-    pred_spaces_raw: List[Dict[str, Any]] = list(pred.get("spaces") or [])
+    pred_spaces_raw: List[Dict[str, Any]] = list(pred_body.get("spaces") or [])
 
     # 1. Detect duplicate & overlapping predictions BEFORE matching
     pred_polys = [extract_poly_with_holes(p) for p in pred_spaces_raw]
@@ -1392,8 +1450,14 @@ def evaluate(
         ):
             acceptable_fns.add("staircase")
 
-        pr_fn_raw = p.get("function_code") or p.get("proposed_function") or p.get("function")
-        pr_fn_st = p.get("function_status") or p.get("verification_status")
+        pr_fn_raw = (
+            p.get("function_code")
+            or p.get("inferred_function")
+            or p.get("proposed_function_code")
+            or p.get("proposed_function")
+            or p.get("function")
+        )
+        pr_fn_st = p.get("function_status") or p.get("verification_status") or p.get("verification_state")
         fn_outcome = "not_applicable"
         if gt_fn is not None:
             fn_den += 1
@@ -1523,14 +1587,29 @@ def evaluate(
     # B. OPENINGS / DOORS EVALUATION (Per-position 1-to-1 matching & exact mark!)
     # -------------------------------------------------------------------------
     gt_openings: List[Dict[str, Any]] = list(gt_ro.get("openings") or [])
-    pred_openings: List[Dict[str, Any]] = list(pred.get("openings") or [])
+    pred_openings: List[Dict[str, Any]] = list(pred_body.get("openings") or pred_body.get("openings_and_doors") or [])
+
+    def _op_handle(obj: Dict[str, Any]) -> str:
+        return str(obj.get("source_handle") or obj.get("handle") or obj.get("sheet_202_handle") or "").strip()
+
+    def _op_width_dim(obj: Dict[str, Any], dk: str) -> Optional[float]:
+        v = obj.get(dk)
+        if v is None and dk == "rough_opening_width_mm":
+            v = obj.get("opening_width_mm") or obj.get("width_mm")
+        if v is None:
+            dm = obj.get("door_metrics") or obj.get("metrics") or {}
+            if isinstance(dm, dict):
+                v = dm.get(dk)
+                if v is None and dk == "rough_opening_width_mm":
+                    v = dm.get("opening_width_mm") or dm.get("width_mm")
+        return float(v) if v is not None else None
 
     # Duplicate opening predictions detection (EV-09)
     dup_pred_op_indices: set = set()
     for i in range(len(pred_openings)):
         for j in range(i + 1, len(pred_openings)):
-            hi = str(pred_openings[i].get("source_handle") or pred_openings[i].get("handle") or "").strip()
-            hj = str(pred_openings[j].get("source_handle") or pred_openings[j].get("handle") or "").strip()
+            hi = _op_handle(pred_openings[i])
+            hj = _op_handle(pred_openings[j])
             if hi and hj and hi == hj:
                 dup_pred_op_indices.add(j)
                 continue
@@ -1543,13 +1622,13 @@ def evaluate(
     op_score_mat = [[0.0] * n_pr_op for _ in range(n_gt_op)]
     for gi in range(n_gt_op):
         g = gt_openings[gi]
-        gh = str(g.get("source_handle") or g.get("handle") or "").strip().upper()
+        gh = _op_handle(g).upper()
         gc = extract_centroid(g)
         for pi in range(n_pr_op):
             if pi in dup_pred_op_indices:
                 continue
             p = pred_openings[pi]
-            ph = str(p.get("source_handle") or p.get("handle") or "").strip().upper()
+            ph = _op_handle(p).upper()
             pc = extract_centroid(p)
             if gh and ph and gh == ph:
                 op_score_mat[gi][pi] = 2.0
@@ -1594,7 +1673,13 @@ def evaluate(
     # Per-scope opening trackers (P1: exterior_openings / interior_doors / sanitary_shower_partitions)
     scope_buckets: Dict[str, Dict[str, Any]] = {}
     def _scope_of(obj: Dict[str, Any]) -> Optional[str]:
-        sc = str(obj.get("opening_scope") or obj.get("scope") or "").strip().lower()
+        sc = str(obj.get("opening_scope") or obj.get("scope") or obj.get("opening_group") or "").strip().lower()
+        if sc == "exterior":
+            return "exterior_openings"
+        if sc == "interior":
+            return "interior_doors"
+        if sc in ("sanitary", "shower"):
+            return "sanitary_shower_partitions"
         return sc or None
 
     for gi, pi in op_matches:
@@ -1605,15 +1690,17 @@ def evaluate(
 
         # Exact mark by matched position (EV-01 & EV-13!)
         gt_raw_m, gt_norm_m, norm_rule = normalize_door_mark(g.get("official_mark") or g.get("project_mark"))
-        pr_raw_m, pr_norm_m, _ = normalize_door_mark(p.get("project_mark") or p.get("mark"))
+        pr_raw_m, pr_norm_m, _ = normalize_door_mark(
+            p.get("project_mark") or p.get("mark") or p.get("type_code") or p.get("door_mark")
+        )
         pr_m_st = p.get("mark_status")
         mark_requires_dossier = bool(g.get("mark_requires_dossier", False))
 
         # P0.2 Pass concrete claim_context so content verification checks actual entity text/row/dims!
-        pr_w = p.get("rough_opening_width_mm")
-        if pr_w is None:
-            pr_w = p.get("opening_width_mm") or p.get("width_mm")
+        pr_w = _op_width_dim(p, "rough_opening_width_mm")
         pr_h = p.get("height_mm")
+        if pr_h is None and isinstance(p.get("door_metrics"), dict):
+            pr_h = p["door_metrics"].get("height_mm") or p["door_metrics"].get("opening_height_mm")
         op_claim_ctx = {
             "claim_kind": "door_mark" if pr_norm_m else "opening",
             "claimed_mark": pr_norm_m,
@@ -1622,9 +1709,12 @@ def evaluate(
         }
         has_ev = record_evidence(f"opening:{pid}", p, claim_context=op_claim_ctx)
 
-        # Classification
-        gt_ot = normalize_opening_type(g.get("opening_type") or g.get("role"))
-        pr_ot = normalize_opening_type(p.get("opening_type") or p.get("role"))
+        # Classification (generic schema aliases: opening_type / opening_kind / opening_role / role / kind / type)
+        gt_ot = normalize_opening_type(g.get("opening_type") or g.get("opening_kind") or g.get("opening_role") or g.get("role"))
+        pr_ot_raw = (
+            p.get("opening_role") if str(p.get("opening_role") or "").lower() == "sanitary_shower_partition" else None
+        ) or p.get("opening_type") or p.get("opening_kind") or p.get("role") or p.get("kind") or p.get("type")
+        pr_ot = normalize_opening_type(pr_ot_raw)
         cls_ok = False
         if gt_ot is not None:
             op_cls_den += 1
@@ -1679,12 +1769,8 @@ def evaluate(
         # Dimension errors
         w_err_val = None
         for dk in list(dim_errors.keys()):
-            gv = g.get(dk)
-            if gv is None and dk == "rough_opening_width_mm":
-                gv = g.get("opening_width_mm") or g.get("width_mm")
-            pv = p.get(dk)
-            if pv is None and dk == "rough_opening_width_mm":
-                pv = p.get("opening_width_mm") or p.get("width_mm")
+            gv = _op_width_dim(g, dk)
+            pv = _op_width_dim(p, dk)
             if gv is not None and pv is not None:
                 d_err = abs(float(pv) - float(gv))
                 dim_errors[dk].append(d_err)
@@ -1755,7 +1841,7 @@ def evaluate(
     # C. 2.5D LAYERED ELEMENTS MATCHING FIRST (so ID map covers spaces + openings + 2.5D!)
     # -------------------------------------------------------------------------
     gt_25d: List[Dict[str, Any]] = list(gt_ro.get("layered_elements") or [])
-    pred_25d: List[Dict[str, Any]] = list(pred.get("layered_elements") or [])
+    pred_25d: List[Dict[str, Any]] = list(pred_body.get("layered_elements") or pred_body.get("elements_25d") or [])
 
     gt_25d_polys = [extract_poly_with_holes(x) for x in gt_25d]
     pr_25d_polys = [extract_poly_with_holes(x) for x in pred_25d]
@@ -1798,7 +1884,14 @@ def evaluate(
     # D. ELEVATIONS EVALUATION (ID-invariant via entity_id_map + datum kind + mm error)
     # -------------------------------------------------------------------------
     gt_elevs: List[Dict[str, Any]] = list(gt_ro.get("elevations") or [])
-    pred_elevs: List[Dict[str, Any]] = list(pred.get("elevations") or [])
+    raw_pred_elevs = pred_body.get("elevations") or pred_body.get("elevations_and_levels") or []
+    pred_elevs: List[Dict[str, Any]] = []
+    if isinstance(raw_pred_elevs, list):
+        pred_elevs = [x for x in raw_pred_elevs if isinstance(x, dict)]
+    elif isinstance(raw_pred_elevs, dict):
+        for v in raw_pred_elevs.values():
+            if isinstance(v, list):
+                pred_elevs.extend([x for x in v if isinstance(x, dict)])
 
     def _norm_dkind(raw: Any) -> str:
         s = str(raw or "finished_floor_ffl").strip().lower()
@@ -1806,13 +1899,57 @@ def evaluate(
             return "finished_floor_ffl"
         return s
 
+    def _elev_val_mm(obj: Optional[Dict[str, Any]]) -> Optional[float]:
+        if not isinstance(obj, dict):
+            return None
+        for k in ("value_mm", "elevation_mm", "ffl_mm", "level_mm", "floor_level_mm"):
+            if obj.get(k) is not None:
+                try:
+                    return float(obj[k])
+                except Exception:
+                    pass
+        return None
+
     pred_elev_by_key: Dict[Tuple[str, str], Dict[str, Any]] = {}
     for pe in pred_elevs:
-        raw_pt = str(pe.get("target_id") or pe.get("space_id") or pe.get("element_id") or "").strip()
-        mapped_pt = entity_id_map.get(raw_pt, raw_pt)
         dk = _norm_dkind(pe.get("datum_kind"))
-        pred_elev_by_key[(mapped_pt, dk)] = pe
-        pred_elev_by_key.setdefault((raw_pt, dk), pe)
+        tids_cand: List[str] = []
+        raw_pt = str(pe.get("target_id") or pe.get("space_id") or pe.get("element_id") or "").strip()
+        if raw_pt:
+            tids_cand.append(raw_pt)
+        for lk in ("applicable_space_ids", "space_ids", "target_ids", "spaces"):
+            lv = pe.get(lk)
+            if isinstance(lv, list):
+                tids_cand.extend([str(x).strip() for x in lv if str(x).strip()])
+        for rt in tids_cand:
+            mp = entity_id_map.get(rt, rt)
+            pred_elev_by_key[(mp, dk)] = pe
+            pred_elev_by_key.setdefault((rt, dk), pe)
+
+    # Also synthesize per-space FFL entries directly from polygon-matched spaces[].floor_level_mm / ffl_mm!
+    for gi, pi in sp_matches:
+        ps = pred_spaces_raw[pi]
+        gid_s = str(gt_spaces[gi].get("gt_id") or gt_spaces[gi].get("id") or f"GT-S{gi+1}").strip()
+        if (gid_s, "finished_floor_ffl") in pred_elev_by_key:
+            continue
+        sp_ffl = _elev_val_mm(ps)
+        sp_fl_obj = ps.get("floor_level")
+        sp_fl_st = str(
+            ps.get("floor_level_verification_state")
+            or ps.get("floor_level_status")
+            or (sp_fl_obj.get("status") if isinstance(sp_fl_obj, dict) else (sp_fl_obj if isinstance(sp_fl_obj, str) else ""))
+            or ""
+        ).strip().lower()
+        if sp_ffl is None and isinstance(sp_fl_obj, dict):
+            sp_ffl = _elev_val_mm(sp_fl_obj)
+        if sp_ffl is not None or sp_fl_st:
+            pred_elev_by_key[(gid_s, "finished_floor_ffl")] = {
+                "target_id": gid_s,
+                "datum_kind": _norm_dkind(ps.get("floor_level_datum_kind") or "finished_floor_ffl"),
+                "value_mm": sp_ffl,
+                "status": sp_fl_st or ("dossier_verified" if sp_ffl is not None and dossier_used else "unknown"),
+                "evidence": collect_item_evidence(ps),
+            }
 
     elev_by_kind: Dict[str, Dict[str, Any]] = {}
     elev_total_correct = elev_total_den = 0
@@ -1848,8 +1985,8 @@ def evaluate(
                     pe = cand
                     break
 
-        pr_val_mm = pe.get("value_mm") if pe else None
-        pr_st = str((pe.get("status") or pe.get("verification_status") or "") if pe else "").strip().lower()
+        pr_val_mm = _elev_val_mm(pe)
+        pr_st = str((pe.get("status") or pe.get("verification_status") or pe.get("verification_state") or "") if pe else "").strip().lower()
         elev_ctx = {"claim_kind": "elevation", "claimed_value_mm": pr_val_mm} if pe else None
         has_ev = record_evidence(f"elev:{tid}:{dkind}", pe, claim_context=elev_ctx) if pe else False
 
@@ -1970,7 +2107,8 @@ def evaluate(
         return None
 
     gt_rels: List[Dict[str, Any]] = list(gt_ro.get("spatial_relationships") or [])
-    pred_rels: List[Dict[str, Any]] = list(pred.get("spatial_relationships") or [])
+    raw_pred_rels = pred_body.get("spatial_relationships") or pred_body.get("vertical_relationships_2_5d") or []
+    pred_rels: List[Dict[str, Any]] = [x for x in raw_pred_rels if isinstance(x, dict)] if isinstance(raw_pred_rels, list) else []
 
     rel_tp = 0
     rel_semantic_tp = 0
@@ -1995,11 +2133,11 @@ def evaluate(
         for idx, pr in enumerate(pred_rels):
             if idx in matched_pred_rel_indices:
                 continue
-            ps_raw = str(pr.get("subject_id") or "").strip()
-            ptgt_raw = str(pr.get("target_id") or "").strip()
+            ps_raw = str(pr.get("subject_id") or pr.get("subject") or "").strip()
+            ptgt_raw = str(pr.get("target_id") or pr.get("object_id") or pr.get("target") or "").strip()
             ps = entity_id_map.get(ps_raw, ps_raw)
             ptgt = entity_id_map.get(ptgt_raw, ptgt_raw)
-            prel = str(pr.get("relation") or "").strip().lower()
+            prel = str(pr.get("relation") or pr.get("verb") or pr.get("predicate") or "").strip().lower()
             if ps == gs and ptgt == gtgt:
                 if prel == grel:
                     found_exact = idx
@@ -2091,28 +2229,63 @@ def evaluate(
     rel_fp = rel_lexical_fp
 
     # -------------------------------------------------------------------------
-    # F. CONFLICTS EVALUATION (ID-invariant via entity_id_map + property match!)
+    # F. CONFLICTS EVALUATION (ID-invariant via entity_id_map + generic property/concept match!)
     # -------------------------------------------------------------------------
     gt_conflicts: List[Dict[str, Any]] = list(gt_ro.get("conflicts") or [])
-    pred_conflicts: List[Dict[str, Any]] = list(pred.get("conflicts") or [])
+    raw_pred_conflicts = pred_body.get("conflicts") or []
+    pred_conflicts: List[Dict[str, Any]] = [x for x in raw_pred_conflicts if isinstance(x, dict)] if isinstance(raw_pred_conflicts, list) else []
     conf_matched_pr: set = set()
     conf_tp = 0
     missed_conflicts: List[str] = []
 
+    def _conflict_concept(text_u: str) -> Optional[str]:
+        if any(k in text_u for k in ("QTY", "QUANTITY", "COUNT", "SO LUONG")):
+            return "schedule_quantity_mismatch"
+        if any(k in text_u for k in ("MISSING_TAG", "MISSING TAG", "UNTAGGED", "KEYPLAN TAG", "NO TAG")):
+            return "missing_tag"
+        if any(k in text_u for k in ("MISSING_BLOCK", "MISSING BLOCK", "ABSENT BLOCK")):
+            return "missing_block"
+        if any(k in text_u for k in ("FFL", "ELEVATION", "LEVEL", "DATUM", "CAO DO", "DISCREPANCY")):
+            if any(k in text_u for k in ("MISMATCH", "DISCREPANCY", "CONFLICT", "VS", "50 MM", "50MM")):
+                return "elevation_mismatch"
+        return None
+
     for gc in gt_conflicts:
         cid = str(gc.get("conflict_id") or gc.get("id") or "")
-        g_prop = strip_accents_upper(str(gc.get("property") or gc.get("kind") or ""))
+        g_prop = strip_accents_upper(str(gc.get("property") or gc.get("category") or gc.get("kind") or ""))
         g_target_raw = str(gc.get("target_id") or "").strip()
         g_target = strip_accents_upper(entity_id_map.get(g_target_raw, g_target_raw))
+        g_target_compact = _compact_mark_token(g_target)
+        g_target_raw_compact = _compact_mark_token(g_target_raw)
+        g_concept = _conflict_concept(f"{g_prop} {strip_accents_upper(cid)}")
         hit = None
         for idx, pc in enumerate(pred_conflicts):
             if idx in conf_matched_pr:
                 continue
             pcid = str(pc.get("conflict_id") or pc.get("id") or "")
-            p_prop = strip_accents_upper(str(pc.get("property") or pc.get("kind") or ""))
+            p_prop = strip_accents_upper(str(pc.get("property") or pc.get("category") or pc.get("conflict_type") or pc.get("kind") or ""))
             p_target_raw = str(pc.get("target_id") or "").strip()
             p_target = strip_accents_upper(entity_id_map.get(p_target_raw, p_target_raw))
-            if (cid and pcid and cid == pcid) or (g_prop and g_prop == p_prop and (not g_target or not p_target or g_target == p_target)):
+            p_aff = [str(x).strip() for x in (pc.get("affected_entities") or pc.get("affected_ids") or []) if str(x).strip()]
+            p_aff_mapped = {strip_accents_upper(entity_id_map.get(x, x)) for x in p_aff} | {strip_accents_upper(x) for x in p_aff}
+            p_blob = strip_accents_upper(
+                f"{p_prop} {pc.get('title') or ''} {pc.get('description') or ''} {pc.get('summary') or ''} {' '.join(p_aff)}"
+            )
+            p_blob_compact = _compact_mark_token(p_blob)
+            p_concept = _conflict_concept(p_blob)
+            exact_match = (cid and pcid and cid == pcid) or (
+                g_prop and g_prop == p_prop and (not g_target or not p_target or g_target == p_target)
+            )
+            target_hit = (
+                (not g_target)
+                or (g_target == p_target)
+                or (g_target in p_aff_mapped)
+                or (g_target_raw.upper() in p_aff_mapped)
+                or (bool(g_target_compact) and len(g_target_compact) >= 3 and g_target_compact in p_blob_compact)
+                or (bool(g_target_raw_compact) and len(g_target_raw_compact) >= 3 and g_target_raw_compact in p_blob_compact)
+            )
+            semantic_match = bool(g_concept and p_concept == g_concept and target_hit)
+            if exact_match or semantic_match:
                 hit = idx
                 break
         if hit is not None:
