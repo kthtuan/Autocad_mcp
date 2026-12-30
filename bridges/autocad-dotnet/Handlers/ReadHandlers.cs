@@ -27,6 +27,7 @@ public static class ReadHandlers
             ["open_drawing_count"] = docs.Count,
             ["active_drawing_name"] = active is not null ? Path.GetFileName(active.Name) : null,
             ["supported_methods"] = DocumentRouter.SupportedMethods,
+            ["capabilities"] = DocumentRouter.Capabilities,
             ["simulated"] = false,
             ["bridge_git_commit"] = BuildProvenance.GitCommit,
             ["bridge_git_tree_state"] = BuildProvenance.GitTreeState
@@ -977,8 +978,38 @@ public static class ReadHandlers
             IsFromXref = isXref,
             IsOnLockedLayer = lockedLayers.Contains(ent.Layer),
             Bounds = bounds,
-            Geometry = geometry
+            Geometry = geometry,
+            Metadata = BuildEntityMetadata(ent, tr)
         };
+    }
+
+    private static Dictionary<string, object?> BuildEntityMetadata(Entity ent, Transaction tr)
+    {
+        var meta = new Dictionary<string, object?>();
+        ObjectId styleId = ent switch
+        {
+            DBText dbt => dbt.TextStyleId,
+            MText mtxt => mtxt.TextStyleId,
+            _ => ObjectId.Null
+        };
+        if (!styleId.IsNull && !styleId.IsErased)
+        {
+            try
+            {
+                if (tr.GetObject(styleId, OpenMode.ForRead, false) is TextStyleTableRecord tstr)
+                {
+                    if (!string.IsNullOrWhiteSpace(tstr.Name))
+                        meta["text_style"] = tstr.Name;
+                    var fontFace = !string.IsNullOrWhiteSpace(tstr.Font.TypeFace)
+                        ? tstr.Font.TypeFace
+                        : tstr.FileName;
+                    if (!string.IsNullOrWhiteSpace(fontFace))
+                        meta["font_name"] = fontFace;
+                }
+            }
+            catch { }
+        }
+        return meta;
     }
 
     private static void ExpandBlockRecursive(
@@ -1252,7 +1283,8 @@ public static class ReadHandlers
                 ParentBlockName = immediateParentName,
                 BlockInstancePath = new List<string>(instancePath),
                 BlockNamePath = new List<string>(blockNamePath),
-                BlockDepth = depth
+                BlockDepth = depth,
+                Metadata = BuildEntityMetadata(child, tr)
             });
         }
     }

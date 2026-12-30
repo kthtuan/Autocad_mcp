@@ -224,7 +224,7 @@ public static class WriteHandlers
                     continue;
                 }
 
-                var actualFp = ent.IsErased ? "ERASED" : ComputeEntityFingerprint(ent);
+                var actualFp = ent.IsErased ? "ERASED" : ComputeEntityFingerprint(ent, tr);
                 if (!string.Equals(actualFp, expectedFp, StringComparison.Ordinal))
                 {
                     conflicts.Add($"{h}: state changed externally after execution (expected={expectedFp}, actual={actualFp})");
@@ -262,7 +262,7 @@ public static class WriteHandlers
                     if (tr.GetObject(id, OpenMode.ForWrite, openErased: true) is Entity ent)
                     {
                         if (ent.IsErased) ent.Erase(false);
-                        RestoreEntitySnapshot(ent, snap);
+                        RestoreEntitySnapshot(ent, snap, tr);
                         restoredModified.Add(snap.Handle);
                     }
                 }
@@ -288,15 +288,30 @@ public static class WriteHandlers
                 for (int i = journal.ModifiedLayerSnapshots.Count - 1; i >= 0; i--)
                 {
                     var ls = journal.ModifiedLayerSnapshots[i];
-                    if (lt.Has(ls.Name))
+                    LayerTableRecord? ltr = null;
+                    if (!ls.LayerId.IsNull && !ls.LayerId.IsErased)
                     {
-                        var ltr = (LayerTableRecord)tr.GetObject(lt[ls.Name], OpenMode.ForWrite);
+                        ltr = tr.GetObject(ls.LayerId, OpenMode.ForWrite) as LayerTableRecord;
+                    }
+                    else
+                    {
+                        var lookupName = ls.RenamedTo ?? ls.Name;
+                        if (lt.Has(lookupName))
+                            ltr = (LayerTableRecord)tr.GetObject(lt[lookupName], OpenMode.ForWrite);
+                    }
+                    if (ltr is not null)
+                    {
+                        if (!string.IsNullOrWhiteSpace(ls.RenamedTo) &&
+                            !string.Equals(ltr.Name, ls.Name, StringComparison.Ordinal))
+                        {
+                            ltr.Name = ls.Name;
+                        }
                         ltr.Color = AcadColor.FromColorIndex(ColorMethod.ByAci, ls.ColorIndex);
                         if (!ls.LinetypeObjectId.IsNull && !ls.LinetypeObjectId.IsErased)
                             ltr.LinetypeObjectId = ls.LinetypeObjectId;
                         ltr.LineWeight = ls.LineWeight;
                         ltr.IsOff = ls.IsOff;
-                        if (lt[ls.Name] != db.Clayer) ltr.IsFrozen = ls.IsFrozen;
+                        if (ltr.ObjectId != db.Clayer) ltr.IsFrozen = ls.IsFrozen;
                         ltr.IsLocked = ls.IsLocked;
                         ltr.IsPlottable = ls.IsPlottable;
                         restoredLayers.Add(ls.Name);
@@ -343,7 +358,7 @@ public static class WriteHandlers
         };
     }
 
-    internal static string ComputeEntityFingerprint(Entity ent)
+    internal static string ComputeEntityFingerprint(Entity ent, Transaction? tr = null)
     {
         var ci = CultureInfo.InvariantCulture;
         var sb = new StringBuilder(128);
@@ -429,6 +444,17 @@ public static class WriteHandlers
                 sb.Append("|blk=").Append(br.Name)
                   .Append("|p=").Append(br.Position.X.ToString("R", ci)).Append(',').Append(br.Position.Y.ToString("R", ci))
                   .Append("|r=").Append(br.Rotation.ToString("R", ci));
+                if (tr is not null && br.AttributeCollection.Count > 0)
+                {
+                    foreach (ObjectId attId in br.AttributeCollection)
+                    {
+                        if (!attId.IsNull && !attId.IsErased &&
+                            tr.GetObject(attId, OpenMode.ForRead, false) is AttributeReference attRef)
+                        {
+                            sb.Append("|a:").Append(attRef.Tag).Append('=').Append(attRef.TextString ?? string.Empty);
+                        }
+                    }
+                }
                 break;
         }
         return sb.ToString();
@@ -1226,7 +1252,7 @@ public static class WriteHandlers
 
             var h = br.Handle.ToString();
             createdHandles.Add(h);
-            postFingerprints[h] = ComputeEntityFingerprint(br);
+            postFingerprints[h] = ComputeEntityFingerprint(br, tr);
         }
     }
 
@@ -1905,14 +1931,33 @@ public static class WriteHandlers
 
             LayerTableRecord ltr;
             bool isNew = false;
+            string? renamedTo = null;
             if (lt.Has(name))
             {
                 ltr = (LayerTableRecord)tr.GetObject(lt[name], OpenMode.ForRead);
                 if (ltr.IsDependent)
                     throw new BridgeException("XREF_READ_ONLY", $"Layer '{ltr.Name}' is Xref-dependent.", layer: ltr.Name);
+
+                if (action == "rename")
+                {
+                    if (string.Equals(ltr.Name, "0", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(ltr.Name, "Defpoints", StringComparison.OrdinalIgnoreCase))
+                    {
+                        throw new BridgeException("INVALID_PARAMETERS", $"Reserved AutoCAD layer '{ltr.Name}' cannot be renamed.", layer: ltr.Name);
+                    }
+                    var newName = (ReadOptionalString(item, "new_name") ?? string.Empty).Trim();
+                    if (string.IsNullOrWhiteSpace(newName) || newName.Contains('|') || string.Equals(newName, "0", StringComparison.OrdinalIgnoreCase))
+                        throw new BridgeException("INVALID_PARAMETERS", $"Invalid target layer new_name '{newName}'.", layer: newName);
+                    if (!string.Equals(ltr.Name, newName, StringComparison.OrdinalIgnoreCase) && lt.Has(newName))
+                        throw new BridgeException("INVALID_PARAMETERS", $"Target layer '{newName}' already exists.", layer: newName);
+                    renamedTo = newName;
+                }
+
                 modifiedSnapshots.Add(new LayerSnapshot
                 {
+                    LayerId = ltr.ObjectId,
                     Name = ltr.Name,
+                    RenamedTo = renamedTo,
                     ColorIndex = ltr.Color.ColorIndex,
                     LinetypeObjectId = ltr.LinetypeObjectId,
                     LineWeight = ltr.LineWeight,
@@ -1922,6 +1967,10 @@ public static class WriteHandlers
                     IsPlottable = ltr.IsPlottable
                 });
                 ltr.UpgradeOpen();
+                if (renamedTo is not null)
+                {
+                    ltr.Name = renamedTo;
+                }
             }
             else
             {
@@ -2225,7 +2274,7 @@ public static class WriteHandlers
                     handle: rawHandle);
             }
 
-            snapshots.Add(CaptureEntitySnapshot(ent));
+            snapshots.Add(CaptureEntitySnapshot(ent, tr));
 
             var targetLayer = EnsureWritableLayer(db, tr, ReadOptionalString(item, "layer"));
             if (targetLayer is not null) ent.Layer = targetLayer;
@@ -2331,6 +2380,66 @@ public static class WriteHandlers
                 else if (ent is MText mtxt) mtxt.Contents = newText;
             }
 
+            if (item.TryGetProperty("attributes", out var attrsProp) && attrsProp.ValueKind == JsonValueKind.Object)
+            {
+                if (ent is not BlockReference attrBr)
+                    throw new BridgeException("INVALID_PARAMETERS", $"Handle '{rawHandle}' is not a BlockReference (attributes requires BlockReference).", handle: rawHandle);
+
+                var requested = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var prop in attrsProp.EnumerateObject())
+                {
+                    if (prop.Value.ValueKind == JsonValueKind.String)
+                    {
+                        requested[prop.Name.Trim()] = prop.Value.GetString() ?? string.Empty;
+                    }
+                    else
+                    {
+                        throw new BridgeException("INVALID_PARAMETERS", $"Attribute '{prop.Name}' on BlockReference '{rawHandle}' must be a string.", handle: rawHandle);
+                    }
+                }
+                if (requested.Count == 0)
+                    throw new BridgeException("INVALID_PARAMETERS", $"BlockReference '{rawHandle}' received empty 'attributes' map.", handle: rawHandle);
+
+                var matchedTags = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var availableTags = new List<string>();
+                var ltCheck = (LayerTable)tr.GetObject(db.LayerTableId, OpenMode.ForRead);
+                foreach (ObjectId attId in attrBr.AttributeCollection)
+                {
+                    if (attId.IsNull || attId.IsErased) continue;
+                    if (tr.GetObject(attId, OpenMode.ForRead, false) is not AttributeReference attRef) continue;
+                    var tag = attRef.Tag ?? string.Empty;
+                    availableTags.Add(tag);
+                    if (requested.TryGetValue(tag, out var newAttrVal))
+                    {
+                        if (ltCheck.Has(attRef.Layer))
+                        {
+                            var attLtr = (LayerTableRecord)tr.GetObject(ltCheck[attRef.Layer], OpenMode.ForRead);
+                            if (attLtr.IsLocked)
+                                throw new BridgeException("LAYER_LOCKED", $"Attribute '{tag}' on '{rawHandle}' is on locked layer '{attRef.Layer}'.", handle: rawHandle, layer: attRef.Layer);
+                        }
+                        attRef.UpgradeOpen();
+                        attRef.TextString = newAttrVal;
+                        if (attRef.IsMTextAttribute)
+                        {
+                            try { attRef.UpdateMTextAttribute(); } catch { }
+                        }
+                        if (attRef.HorizontalMode != TextHorizontalMode.TextLeft || attRef.VerticalMode != TextVerticalMode.TextBase)
+                        {
+                            try { attRef.AdjustAlignment(db); } catch { }
+                        }
+                        matchedTags.Add(tag);
+                    }
+                }
+                var missingTags = requested.Keys.Where(k => !matchedTags.Contains(k)).ToList();
+                if (missingTags.Count > 0)
+                {
+                    throw new BridgeException(
+                        "INVALID_PARAMETERS",
+                        $"BlockReference '{rawHandle}' missing attribute tag(s): {string.Join(", ", missingTags)} (available: {string.Join(", ", availableTags)}).",
+                        handle: rawHandle);
+                }
+            }
+
             if (item.TryGetProperty("table_update", out var tblUpdProp) && tblUpdProp.ValueKind == JsonValueKind.Object)
             {
                 if (ent is not Table modTable)
@@ -2351,7 +2460,7 @@ public static class WriteHandlers
 
             var h = ent.Handle.ToString();
             modifiedHandles.Add(h);
-            postFingerprints[h] = ComputeEntityFingerprint(ent);
+            postFingerprints[h] = ComputeEntityFingerprint(ent, tr);
         }
     }
 
@@ -2466,7 +2575,7 @@ public static class WriteHandlers
         return clean;
     }
 
-    private static EntitySnapshot CaptureEntitySnapshot(Entity ent)
+    private static EntitySnapshot CaptureEntitySnapshot(Entity ent, Transaction tr)
     {
         return ent switch
         {
@@ -2525,7 +2634,8 @@ public static class WriteHandlers
                 Layer = ent.Layer,
                 ColorIndex = ent.ColorIndex,
                 Kind = "block_reference",
-                EntityPosition = br.Position
+                EntityPosition = br.Position,
+                BlockAttributes = CaptureBlockAttributes(br, tr)
             },
             _ => new EntitySnapshot
             {
@@ -2597,7 +2707,22 @@ public static class WriteHandlers
         };
     }
 
-    private static void RestoreEntitySnapshot(Entity ent, EntitySnapshot snap)
+    private static List<(ObjectId AttrId, string Tag, string TextString)>? CaptureBlockAttributes(BlockReference br, Transaction tr)
+    {
+        if (br.AttributeCollection.Count == 0) return null;
+        var list = new List<(ObjectId, string, string)>(br.AttributeCollection.Count);
+        foreach (ObjectId attId in br.AttributeCollection)
+        {
+            if (attId.IsNull || attId.IsErased) continue;
+            if (tr.GetObject(attId, OpenMode.ForRead, false) is AttributeReference attRef)
+            {
+                list.Add((attId, attRef.Tag ?? string.Empty, attRef.TextString ?? string.Empty));
+            }
+        }
+        return list.Count > 0 ? list : null;
+    }
+
+    private static void RestoreEntitySnapshot(Entity ent, EntitySnapshot snap, Transaction tr)
     {
         ent.Layer = snap.Layer;
         ent.ColorIndex = snap.ColorIndex;
@@ -2719,8 +2844,27 @@ public static class WriteHandlers
                 }
                 RebuildTableGraphics(tb);
                 break;
-            case BlockReference br when snap.EntityPosition.HasValue:
-                br.Position = snap.EntityPosition.Value;
+            case BlockReference br:
+                if (snap.EntityPosition.HasValue) br.Position = snap.EntityPosition.Value;
+                if (snap.BlockAttributes is not null)
+                {
+                    foreach (var (attId, _, oldText) in snap.BlockAttributes)
+                    {
+                        if (attId.IsNull || attId.IsErased) continue;
+                        if (tr.GetObject(attId, OpenMode.ForWrite, false) is AttributeReference attRef)
+                        {
+                            attRef.TextString = oldText;
+                            if (attRef.IsMTextAttribute)
+                            {
+                                try { attRef.UpdateMTextAttribute(); } catch { }
+                            }
+                            if (attRef.HorizontalMode != TextHorizontalMode.TextLeft || attRef.VerticalMode != TextVerticalMode.TextBase)
+                            {
+                                try { attRef.AdjustAlignment(br.Database); } catch { }
+                            }
+                        }
+                    }
+                }
                 break;
         }
     }

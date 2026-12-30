@@ -357,9 +357,45 @@ impl AutoCadMcpService {
                 if self.policy.permission_mode == PermissionMode::ReadOnly {
                     status.permission_mode = PermissionMode::ReadOnly;
                 }
-                status.server_version = server_version;
-                status.server_git_commit = server_git_commit;
-                status.server_git_tree_state = server_git_tree_state;
+                status.server_version = server_version.clone();
+                status.server_git_commit = server_git_commit.clone();
+                status.server_git_tree_state = server_git_tree_state.clone();
+                let mut mismatch_reasons = Vec::new();
+                if !status.simulated {
+                    if let (Some(sc), Some(bc)) = (&server_git_commit, &status.bridge_git_commit) {
+                        if !sc.is_empty() && !bc.is_empty() && sc != "unknown" && bc != "unknown" && sc != bc {
+                            mismatch_reasons.push(format!(
+                                "commit skew (server={} vs bridge={})",
+                                &sc[..sc.len().min(7)],
+                                &bc[..bc.len().min(7)]
+                            ));
+                        }
+                    }
+                    if let Some(sv) = &server_version {
+                        if status.bridge_version != *sv {
+                            mismatch_reasons.push(format!(
+                                "version skew (server={} vs bridge={})",
+                                sv, status.bridge_version
+                            ));
+                        }
+                    }
+                    if let (Some(st), Some(bt)) = (&server_git_tree_state, &status.bridge_git_tree_state) {
+                        let s_clean = st == "clean";
+                        let b_clean = bt == "clean";
+                        if s_clean != b_clean {
+                            mismatch_reasons.push(format!("tree state skew (server={st} vs bridge={bt})"));
+                        }
+                    }
+                }
+                status.version_mismatch = !mismatch_reasons.is_empty();
+                status.version_warning = if mismatch_reasons.is_empty() {
+                    None
+                } else {
+                    Some(format!(
+                        "Server and AutoCAD Bridge are out of sync: {}. Close AutoCAD and AI MCP clients, then re-run scripts/install-autocad-mcp.ps1.",
+                        mismatch_reasons.join("; ")
+                    ))
+                };
                 Ok(status)
             }
             Err(err) if err.code == ErrorCode::BridgeOffline => Ok(RemoteStatusResult {
@@ -373,12 +409,15 @@ impl AutoCadMcpService {
                 open_drawing_count: 0,
                 active_drawing_name: None,
                 supported_methods: vec![],
+                capabilities: vec![],
                 simulated: self.transport.is_simulated(),
                 server_version,
                 server_git_commit,
                 server_git_tree_state,
                 bridge_git_commit: None,
                 bridge_git_tree_state: None,
+                version_mismatch: false,
+                version_warning: None,
             }),
             Err(e) => Err(e),
         }

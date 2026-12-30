@@ -136,6 +136,7 @@ async fn p0_p1_p2_drafting_tools_vertex_edit_preservation_and_rollback() {
             vec![LayerMutationSpec {
                 action: LayerMutationAction::Create,
                 name: "XREF|BAD".into(),
+                new_name: None,
                 color_index: Some(1),
                 linetype: None,
                 lineweight: None,
@@ -160,6 +161,7 @@ async fn p0_p1_p2_drafting_tools_vertex_edit_preservation_and_rollback() {
             vec![LayerMutationSpec {
                 action: LayerMutationAction::Create,
                 name: "A-ANNO-TEST".into(),
+                new_name: None,
                 color_index: Some(3),
                 linetype: Some("Continuous".into()),
                 lineweight: Some(25),
@@ -225,6 +227,7 @@ async fn p0_p1_p2_drafting_tools_vertex_edit_preservation_and_rollback() {
                 radius: None,
                 closed: None,
                 text_content: None,
+                attributes: None,
                 move_vertices: Some(vec![
                     VertexMoveSpec { index: 1, x: 5000.0, y: 0.0, bulge: None },
                     VertexMoveSpec { index: 2, x: 5000.0, y: 3000.0, bulge: None },
@@ -481,4 +484,186 @@ async fn p0_p1_p2_drafting_tools_vertex_edit_preservation_and_rollback() {
         .layers
         .iter()
         .any(|l| l.name.eq_ignore_ascii_case("A-ANNO-TEST")));
+}
+
+#[tokio::test]
+async fn manage_layers_rename_and_block_attribute_edit_with_rollback() {
+    let bridge = Arc::new(MockAutoCadBridge::new());
+    let svc = AutoCadMcpService::new(bridge, ValidationPolicy::default());
+
+    // 1. Create a source layer + a block with attributes on that layer
+    let _ = svc
+        .manage_layers(
+            None,
+            vec![LayerMutationSpec {
+                action: LayerMutationAction::Create,
+                name: "NLM- GHICHU".into(),
+                new_name: None,
+                color_index: Some(40),
+                linetype: None,
+                lineweight: None,
+                is_off: None,
+                is_frozen: None,
+                is_locked: None,
+                is_plottable: None,
+            }],
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+
+    let mut init_attrs = std::collections::BTreeMap::new();
+    init_attrs.insert("%%P0.000".into(), "%%P0.000".into());
+    init_attrs.insert("WATER".into(), "NGỦ 3".into());
+    let blk_handle = match svc
+        .insert_blocks(
+            None,
+            vec![BlockInsertSpec {
+                block_name: "DOOR-900".into(),
+                insertion: Point3D::xy(1000.0, 2000.0),
+                scale: None,
+                rotation_rad: 0.0,
+                attributes: init_attrs,
+                layer: Some("NLM- GHICHU".into()),
+                color_index: None,
+                placement_guard: None,
+            }],
+            false,
+            false,
+        )
+        .await
+        .unwrap()
+    {
+        DirectMutationOutcome::Executed { report } => report.created_handles[0].clone(),
+        _ => panic!("expected executed block insert"),
+    };
+
+    // 2. Reject renaming reserved layer '0'
+    match svc
+        .manage_layers(
+            None,
+            vec![LayerMutationSpec {
+                action: LayerMutationAction::Rename,
+                name: "0".into(),
+                new_name: Some("A-ZERO".into()),
+                color_index: None,
+                linetype: None,
+                lineweight: None,
+                is_off: None,
+                is_frozen: None,
+                is_locked: None,
+                is_plottable: None,
+            }],
+            false,
+            false,
+        )
+        .await
+        .unwrap()
+    {
+        DirectMutationOutcome::DryRun { plan } => assert!(!plan.validation.valid),
+        _ => panic!("expected rejected rename of layer 0"),
+    }
+
+    // 3. Rename layer 'NLM- GHICHU' -> 'A-ANNO-NOTE' and verify entity layer updated + rollback
+    let rename_exec = match svc
+        .manage_layers(
+            None,
+            vec![LayerMutationSpec {
+                action: LayerMutationAction::Rename,
+                name: "NLM- GHICHU".into(),
+                new_name: Some("A-ANNO-NOTE".into()),
+                color_index: Some(7),
+                linetype: None,
+                lineweight: None,
+                is_off: None,
+                is_frozen: None,
+                is_locked: None,
+                is_plottable: None,
+            }],
+            false,
+            false,
+        )
+        .await
+        .unwrap()
+    {
+        DirectMutationOutcome::Executed { report } => report,
+        _ => panic!("expected executed layer rename"),
+    };
+    let layers_mid = svc.list_layers().await.unwrap();
+    assert!(layers_mid.layers.iter().any(|l| l.name == "A-ANNO-NOTE" && l.color_index == 7));
+    assert!(!layers_mid.layers.iter().any(|l| l.name == "NLM- GHICHU"));
+    let blk_mid = svc.inspect_entities(vec![blk_handle.clone()]).await.unwrap();
+    assert_eq!(blk_mid.entities[0].layer, "A-ANNO-NOTE");
+
+    // 4. Edit block attributes in-place preserving handle, then rollback both attribute edit and layer rename
+    let mut new_attrs = std::collections::BTreeMap::new();
+    new_attrs.insert("%%P0.000".into(), "+3.900".into());
+    new_attrs.insert("WATER".into(), "NGỦ 1".into());
+    let attr_exec = match svc
+        .modify_entities(
+            None,
+            vec![EntityModification {
+                handle: blk_handle.clone(),
+                layer: None,
+                color_index: None,
+                translate: None,
+                rotate_z_deg: None,
+                pivot: None,
+                scale_factor: None,
+                radius: None,
+                closed: None,
+                text_content: None,
+                attributes: Some(new_attrs),
+                move_vertices: None,
+                set_vertices: None,
+                table_update: None,
+                placement_guard: None,
+            }],
+            false,
+            false,
+        )
+        .await
+        .unwrap()
+    {
+        DirectMutationOutcome::Executed { report } => report,
+        _ => panic!("expected executed attribute edit"),
+    };
+    let blk_edited = svc.inspect_entities(vec![blk_handle.clone()]).await.unwrap();
+    match &blk_edited.entities[0].geometry {
+        EntityGeometry::BlockReference { attributes, .. } => {
+            assert_eq!(attributes.get("%%P0.000").map(String::as_str), Some("+3.900"));
+            assert_eq!(attributes.get("WATER").map(String::as_str), Some("NGỦ 1"));
+        }
+        _ => panic!("expected block_reference"),
+    }
+
+    // Rollback attribute edit -> restored to original values
+    let rb_attr = svc.rollback_operations(attr_exec.execution_id, None, false).await.unwrap();
+    assert!(rb_attr.rolled_back && rb_attr.verified);
+    let blk_restored = svc.inspect_entities(vec![blk_handle.clone()]).await.unwrap();
+    match &blk_restored.entities[0].geometry {
+        EntityGeometry::BlockReference { attributes, .. } => {
+            assert_eq!(attributes.get("%%P0.000").map(String::as_str), Some("%%P0.000"));
+            assert_eq!(attributes.get("WATER").map(String::as_str), Some("NGỦ 3"));
+        }
+        _ => panic!("expected block_reference"),
+    }
+
+    // Rollback layer rename -> restored to 'NLM- GHICHU' and entity layer restored
+    let rb_rename = svc.rollback_operations(rename_exec.execution_id, None, false).await.unwrap();
+    assert!(rb_rename.rolled_back && rb_rename.verified);
+    let layers_end = svc.list_layers().await.unwrap();
+    assert!(layers_end.layers.iter().any(|l| l.name == "NLM- GHICHU" && l.color_index == 40));
+    assert!(!layers_end.layers.iter().any(|l| l.name == "A-ANNO-NOTE"));
+    let blk_end = svc.inspect_entities(vec![blk_handle]).await.unwrap();
+    assert_eq!(blk_end.entities[0].layer, "NLM- GHICHU");
+
+    // 5. Verify remote_status reports new fine-grained capabilities and clean version parity on matching mock
+    let st = svc.remote_status().await.unwrap();
+    assert!(st.connected);
+    assert!(!st.version_mismatch);
+    assert!(st.capabilities.iter().any(|c| c == "manage_layers.rename"));
+    assert!(st.capabilities.iter().any(|c| c == "modify_entities.attributes"));
+    assert!(st.capabilities.iter().any(|c| c == "text_style_font_metadata"));
 }

@@ -656,13 +656,18 @@ pub struct BlockInsertSpec {
 pub enum LayerMutationAction {
     Create,
     Modify,
+    Rename,
 }
 
-/// Specification for creating or modifying a single non-Xref AutoCAD layer.
+/// Specification for creating, modifying, or renaming a single non-Xref AutoCAD layer.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct LayerMutationSpec {
     pub action: LayerMutationAction,
     pub name: String,
+    /// Required target layer name when `action == "rename"`. Renaming a `LayerTableRecord` updates
+    /// both top-level entities and entities nested inside block definitions atomically.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color_index: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -714,6 +719,10 @@ pub struct EntityModification {
     /// Optional text string override for DBText / MText entities.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text_content: Option<String>,
+    /// Optional attribute tag -> text string updates for existing `BlockReference` entities
+    /// (preserves Handle, XDATA, KTS_DATA_ID, and supports full rollback).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attributes: Option<BTreeMap<String, String>>,
     /// In-place Polyline vertex coordinate edits by 0-based index (preserves Handle, XDATA, KTS_DATA_ID, and rollback).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub move_vertices: Option<Vec<VertexMoveSpec>>,

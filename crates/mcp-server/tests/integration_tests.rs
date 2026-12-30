@@ -132,6 +132,7 @@ async fn end_to_end_read_plan_execute_verify_and_rollback() {
                 radius: Some(600.0),
                 closed: None,
                 text_content: None,
+                attributes: None,
                 move_vertices: None,
                 set_vertices: None,
                 table_update: None,

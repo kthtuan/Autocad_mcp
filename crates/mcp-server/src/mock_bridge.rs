@@ -28,6 +28,8 @@ struct RollbackRecord {
     deleted_snapshots: Vec<CadEntity>,
     created_layers: Vec<String>,
     modified_layer_snapshots: Vec<LayerInfo>,
+    /// Pairs of `(old_name, new_name)` for layer renames so rollback restores both layer names and entity references.
+    renamed_layers: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone)]
@@ -487,6 +489,13 @@ impl MockAutoCadBridge {
         ent: &mut CadEntity,
         m: &project_schema::EntityModification,
     ) -> Result<(), StructuredError> {
+        if m.attributes.is_some() && !matches!(ent.geometry, EntityGeometry::BlockReference { .. }) {
+            return Err(StructuredError::new(
+                ErrorCode::InvalidParameters,
+                format!("Handle '{}' is not a BlockReference (attributes requires BlockReference).", m.handle),
+            ));
+        }
+
         if let Some(color) = m.color_index {
             ent.color_index = Some(color);
         }
@@ -564,8 +573,25 @@ impl MockAutoCadBridge {
                     *radius *= scale;
                 }
             }
-            EntityGeometry::BlockReference { insertion, .. } => {
+            EntityGeometry::BlockReference {
+                insertion,
+                attributes,
+                ..
+            } => {
                 *insertion = transform_pt(*insertion);
+                if let Some(new_attrs) = &m.attributes {
+                    for (tag, val) in new_attrs {
+                        let existing_key = attributes
+                            .keys()
+                            .find(|k| k.eq_ignore_ascii_case(tag))
+                            .cloned();
+                        if let Some(k) = existing_key {
+                            attributes.insert(k, val.clone());
+                        } else {
+                            attributes.insert(tag.clone(), val.clone());
+                        }
+                    }
+                }
             }
             EntityGeometry::Spline {
                 control_points,
@@ -651,7 +677,7 @@ impl BridgeTransport for MockAutoCadBridge {
                     .map(|d| d.info.name.clone());
                 let out = RemoteStatusResult {
                     connected: true,
-                    bridge_version: "0.3.0-alpha.1-mock".into(),
+                    bridge_version: "0.3.0-alpha.12-mock".into(),
                     protocol_version: BRIDGE_PROTOCOL_VERSION,
                     autocad_version: "25.1-simulated".into(),
                     autocad_product: "AutoCAD Mock Simulator".into(),
@@ -677,12 +703,22 @@ impl BridgeTransport for MockAutoCadBridge {
                         "capture_view".into(),
                         "scan_dossier_sheets".into(),
                     ],
+                    capabilities: vec![
+                        "manage_layers.rename".into(),
+                        "modify_entities.attributes".into(),
+                        "placement_guard".into(),
+                        "mleader_waypoints".into(),
+                        "dossier_multi_floor_stack".into(),
+                        "text_style_font_metadata".into(),
+                    ],
                     simulated: true,
                     server_version: None,
                     server_git_commit: None,
                     server_git_tree_state: None,
                     bridge_git_commit: Some(env!("MCP_BUILD_GIT_COMMIT").into()),
                     bridge_git_tree_state: Some(env!("MCP_BUILD_GIT_TREE_STATE").into()),
+                    version_mismatch: false,
+                    version_warning: None,
                 };
                 Ok(serde_json::to_value(out).unwrap())
             }
@@ -855,6 +891,7 @@ impl BridgeTransport for MockAutoCadBridge {
                 let mut created_layers = Vec::new();
                 let mut modified_layers = Vec::new();
                 let mut modified_layer_snapshots = Vec::new();
+                let mut renamed_layers = Vec::new();
                 let mut modified_snapshots = Vec::new();
                 let mut deleted_snapshots = Vec::new();
 
@@ -1458,6 +1495,58 @@ impl BridgeTransport for MockAutoCadBridge {
                                         if let Some(v) = ls.is_plottable { entry.is_plottable = v; }
                                         modified_layers.push(entry.name.clone());
                                     }
+                                    LayerMutationAction::Rename => {
+                                        let new_name = ls
+                                            .new_name
+                                            .as_deref()
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                            .ok_or_else(|| {
+                                                StructuredError::new(
+                                                    ErrorCode::InvalidParameters,
+                                                    format!("Layer rename for '{}' requires non-empty new_name.", ls.name),
+                                                )
+                                            })?
+                                            .to_string();
+                                        let ex = tx_drawing.layers.get(&key).cloned().ok_or_else(|| {
+                                            StructuredError::new(
+                                                ErrorCode::InvalidParameters,
+                                                format!("Layer '{}' not found.", ls.name),
+                                            )
+                                        })?;
+                                        if ex.is_xref_dependent {
+                                            return Err(StructuredError::new(
+                                                ErrorCode::XrefReadOnly,
+                                                format!("Layer '{}' is Xref-dependent.", ex.name),
+                                            ));
+                                        }
+                                        let new_key = new_name.to_lowercase();
+                                        if new_key != key && tx_drawing.layers.contains_key(&new_key) {
+                                            return Err(StructuredError::new(
+                                                ErrorCode::InvalidParameters,
+                                                format!("Target layer '{}' already exists.", new_name),
+                                            ));
+                                        }
+                                        modified_layer_snapshots.push(ex.clone());
+                                        renamed_layers.push((ex.name.clone(), new_name.clone()));
+                                        tx_drawing.layers.remove(&key);
+                                        let mut updated = ex.clone();
+                                        updated.name = new_name.clone();
+                                        if let Some(c) = ls.color_index { updated.color_index = c; }
+                                        if let Some(lt) = &ls.linetype { updated.linetype = lt.clone(); }
+                                        if let Some(lw) = ls.lineweight { updated.lineweight = lw; }
+                                        if let Some(v) = ls.is_off { updated.is_off = v; }
+                                        if let Some(v) = ls.is_frozen { updated.is_frozen = v; }
+                                        if let Some(v) = ls.is_locked { updated.is_locked = v; }
+                                        if let Some(v) = ls.is_plottable { updated.is_plottable = v; }
+                                        tx_drawing.layers.insert(new_key, updated);
+                                        for ent in tx_drawing.entities.values_mut() {
+                                            if ent.layer.eq_ignore_ascii_case(&ex.name) {
+                                                ent.layer = new_name.clone();
+                                            }
+                                        }
+                                        modified_layers.push(new_name);
+                                    }
                                 }
                             }
                         }
@@ -1607,6 +1696,7 @@ impl BridgeTransport for MockAutoCadBridge {
                         deleted_snapshots,
                         created_layers: created_layers.clone(),
                         modified_layer_snapshots,
+                        renamed_layers,
                     },
                 );
 
@@ -1711,6 +1801,14 @@ impl BridgeTransport for MockAutoCadBridge {
                     d.entities.insert(snap.handle.to_uppercase(), snap);
                 }
                 let mut restored_layers = Vec::new();
+                for (old_name, new_name) in record.renamed_layers.into_iter().rev() {
+                    d.layers.remove(&new_name.to_lowercase());
+                    for ent in d.entities.values_mut() {
+                        if ent.layer.eq_ignore_ascii_case(&new_name) {
+                            ent.layer = old_name.clone();
+                        }
+                    }
+                }
                 for lsnap in record.modified_layer_snapshots.into_iter().rev() {
                     restored_layers.push(lsnap.name.clone());
                     d.layers.insert(lsnap.name.to_lowercase(), lsnap);

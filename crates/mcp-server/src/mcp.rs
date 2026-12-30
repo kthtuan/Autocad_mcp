@@ -774,7 +774,7 @@ impl AutoCadMcpServer {
 
     #[tool(
         name = "modify_entities",
-        description = "Modify existing entities by DWG handle (layer, color, translate, rotate_z, scale, circle radius, closed flag, text_content, and in-place Polyline move_vertices/set_vertices preserving Handle, XDATA, and KTS_DATA_ID). Refuses locked layers and Xrefs."
+        description = "Modify existing entities by DWG handle (layer, color, translate, rotate_z, scale, circle radius, closed flag, text_content, BlockReference attributes, and in-place Polyline move_vertices/set_vertices preserving Handle, XDATA, and KTS_DATA_ID). Refuses locked layers and Xrefs."
     )]
     async fn modify_entities(
         &self,
@@ -1181,7 +1181,7 @@ impl AutoCadMcpServer {
 
     #[tool(
         name = "manage_layers",
-        description = "Create or modify specific non-Xref AutoCAD layers (color, linetype, lineweight, on/off, frozen, locked, plottable) inside a rollback-capable transaction."
+        description = "Create, modify, or rename specific non-Xref AutoCAD layers (rename updates LayerTableRecord across top-level and nested block entities, plus color, linetype, lineweight, on/off, frozen, locked, plottable) inside a rollback-capable transaction."
     )]
     async fn manage_layers(
         &self,

@@ -108,6 +108,17 @@ fn vni_windows_score(s: &str) -> i32 {
     if s.contains('Ö') {
         score += 2;
     }
+    // Common short VNI 1-char accented-I syllables (e.g., `VÒ TRÍ` = `VỊ TRÍ`, `ÑÔN VÒ` = `ĐƠN VỊ`, `CHÒ`, `BÒ`, `TÆ`, `TRÍ`)
+    // that otherwise lose to TCVN3 secondary-byte tie-breaks when no 2-char VNI vowel pair is present.
+    let vni_i_syllables = [
+        "VÒ", "vò", "CHÒ", "chò", "BÒ", "bò", "THÒ", "thò", "TÒ", "tò",
+        "VÆ", "væ", "TÆ", "tæ", "CHÆ", "chæ", "MÓ", "mó", "VÓ", "vó", "KÓ", "kó",
+    ];
+    for syl in vni_i_syllables {
+        if s.contains(syl) {
+            score += 3;
+        }
+    }
     // Ambiguous `'ñ'` (`đ` in VNI vs `ủ` in TCVN3): only counts +1 when NO exclusive TCVN3 marker exists!
     if s.contains('ñ') {
         score += 1;
@@ -249,9 +260,57 @@ pub fn tcvn3_to_unicode(input: &str) -> String {
     out
 }
 
-/// Normalize raw AutoCAD text into clean UTF-8 Unicode `plain_text` + detected encoding + confidence.
-pub fn normalize_cad_text(raw: &str) -> NormalizedCadText {
+/// Normalize raw AutoCAD text into clean UTF-8 Unicode `plain_text` + detected encoding + confidence,
+/// optionally guided by CAD `text_style` and `font_name` metadata (`VNI-*`, `.Vn*`, etc.).
+pub fn normalize_cad_text_with_font(
+    raw: &str,
+    text_style: Option<&str>,
+    font_name: Option<&str>,
+) -> NormalizedCadText {
     let stripped = strip_autocad_format_codes(raw);
+    let has_unicode_vn = stripped.chars().any(|c| ('\u{0102}'..='\u{1EFF}').contains(&c));
+    if has_unicode_vn {
+        return NormalizedCadText {
+            raw_text: raw.to_string(),
+            plain_text: stripped,
+            detected_encoding: "unicode".into(),
+            confidence: 0.99,
+        };
+    }
+    if stripped.is_ascii() {
+        return NormalizedCadText {
+            raw_text: raw.to_string(),
+            plain_text: stripped,
+            detected_encoding: "ascii".into(),
+            confidence: 0.99,
+        };
+    }
+
+    // Font/style-guided disambiguation first when CAD TextStyle metadata is available
+    let hint = format!(
+        "{} {}",
+        font_name.unwrap_or_default().to_lowercase(),
+        text_style.unwrap_or_default().to_lowercase()
+    );
+    let is_vni_font = hint.contains("vni-") || hint.contains("vni_") || hint.contains("vni ");
+    let is_tcvn_font = hint.contains(".vn") || hint.contains("vntime") || hint.contains("vnarial") || hint.contains("tcvn");
+    if is_vni_font && !is_tcvn_font {
+        return NormalizedCadText {
+            raw_text: raw.to_string(),
+            plain_text: vni_to_unicode(&stripped),
+            detected_encoding: "vni_windows".into(),
+            confidence: 0.98,
+        };
+    }
+    if is_tcvn_font && !is_vni_font {
+        return NormalizedCadText {
+            raw_text: raw.to_string(),
+            plain_text: tcvn3_to_unicode(&stripped),
+            detected_encoding: "tcvn3".into(),
+            confidence: 0.98,
+        };
+    }
+
     let t_score = tcvn3_score(&stripped);
     let v_score = vni_windows_score(&stripped);
 
@@ -272,18 +331,32 @@ pub fn normalize_cad_text(raw: &str) -> NormalizedCadText {
             confidence: conf,
         }
     } else {
-        let is_ascii = stripped.is_ascii();
         NormalizedCadText {
             raw_text: raw.to_string(),
             plain_text: stripped,
-            detected_encoding: if is_ascii { "ascii".into() } else { "unicode".into() },
+            detected_encoding: "unicode".into(),
             confidence: 0.99,
         }
     }
 }
 
+/// Normalize raw AutoCAD text into clean UTF-8 Unicode `plain_text` + detected encoding + confidence.
+pub fn normalize_cad_text(raw: &str) -> NormalizedCadText {
+    normalize_cad_text_with_font(raw, None, None)
+}
+
 /// Populate `plain_text` & `detected_encoding` in-place on any text-bearing `CadEntity`.
 pub fn normalize_entity_texts(entity: &mut CadEntity) {
+    let text_style = entity
+        .metadata
+        .get("text_style")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let font_name = entity
+        .metadata
+        .get("font_name")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
     match &mut entity.geometry {
         EntityGeometry::Text {
             content,
@@ -291,7 +364,11 @@ pub fn normalize_entity_texts(entity: &mut CadEntity) {
             detected_encoding,
             ..
         } => {
-            let norm = normalize_cad_text(content);
+            let norm = normalize_cad_text_with_font(
+                content,
+                text_style.as_deref(),
+                font_name.as_deref(),
+            );
             *plain_text = Some(norm.plain_text);
             *detected_encoding = Some(norm.detected_encoding);
         }
@@ -332,6 +409,8 @@ mod tests {
             ("HAÀM", "HẦM", "vni_windows"),
             ("Ram doác", "Ram dốc", "vni_windows"),
             ("P. KYÕ THUAÄT", "P. KỸ THUẬT", "vni_windows"),
+            ("P.KYÛ THUAÄT", "P.KỶ THUẬT", "vni_windows"),
+            ("VÒ TRÍ - LOCATION:", "VỊ TRÍ - LOCATION:", "vni_windows"),
             (
                 "%%UMAËT BAÈNG MOÙNG, ÑAØ KIEÀNG - TL:1/100",
                 "MẶT BẰNG MÓNG, ĐÀ KIỀNG - TL:1/100",
@@ -346,6 +425,13 @@ mod tests {
             assert_eq!(res.plain_text, expected, "raw={raw}");
             assert_eq!(res.detected_encoding, enc, "raw={raw}");
         }
+        // Font-guided decoding resolves short ambiguous strings deterministically
+        let guided_vni = normalize_cad_text_with_font("VÒ TRÍ", Some("VNI_STYLE"), Some("VNI-Helve"));
+        assert_eq!(guided_vni.detected_encoding, "vni_windows");
+        assert_eq!(guided_vni.plain_text, "VỊ TRÍ");
+        let guided_tcvn = normalize_cad_text_with_font("ngñ", Some("ABC_STYLE"), Some(".VnArial"));
+        assert_eq!(guided_tcvn.detected_encoding, "tcvn3");
+        assert_eq!(guided_tcvn.plain_text, "ngủ");
     }
 
     #[test]
