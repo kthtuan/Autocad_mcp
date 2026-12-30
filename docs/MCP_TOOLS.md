@@ -1,10 +1,10 @@
-# MCP_AutoCAD v0.3.0-alpha.11.1 — Tool API Reference
+# MCP_AutoCAD v0.3.0-alpha.13 — Tool API Reference
 
-All 41 tools are exposed by `autocad-mcp-server` over MCP `stdio` with strongly typed `schemars` JSON Schemas and structured error payloads (`ErrorCode`, `message`, optional `handle` and `layer`). Companion offline verification and synchronization CLIs live in `scripts/` (`evaluate_architectural_predictions.py`, `sync_resolved_model.py`, `export_takeoff_excel.py`).
+All **45** tools are exposed by `autocad-mcp-server` over MCP `stdio` with strongly typed `schemars` JSON Schemas, crash-safe idempotent write receipts (`idempotency_key` + in-DWG `NOD["KTS_OP_RECEIPTS"]`), and structured error payloads (`ErrorCode`, `message`, optional `handle` and `layer`). Companion offline verification and synchronization CLIs live in `scripts/` (`evaluate_architectural_predictions.py`, `sync_resolved_model.py`, `export_takeoff_excel.py`, `stair_section_verifier.py`, `verify_plot_pdf.py`).
 
 ---
 
-## A. Read, Inspection, Block & Layout Tools (10)
+## A. Read, Inspection, Block, Style & Layout Tools (11)
 
 ### 1. `remote_status`
 Check bridge connectivity, AutoCAD version, bridge version, effective permission mode (`read_only` / `read_write`), open drawing count, active drawing name, embedded build provenance (`server_version`, `server_git_commit`, `server_git_tree_state`, `bridge_git_commit`, `bridge_git_tree_state`), and whether the bridge is live or simulated (`simulated: bool`).
@@ -59,7 +59,11 @@ Inspect internal entities of a block definition (in local block coordinates via 
   - `max_entities?`: `number` (`1..=25000`, default `5000`)
 
 ### 10. `list_layouts`
-Enumerate all Model Space and Paper Space layouts in tab order, including entity counts and every user `Viewport` (`handle`, `number`, `center`, `width`, `height`, `view_center`, `view_height`, `custom_scale`, `locked`).
+Enumerate all Model Space and Paper Space layouts in tab order, including entity counts, **plot/paper/margin metadata** (`canonical_media_name`, `paper_width_mm`, `paper_height_mm`, `printable_margin_mm`, `plot_style_table`, `plot_rotation`, `paper_space_write_enabled: false`), and every user `Viewport` (`handle`, `number`, `center`, `width`, `height`, `view_center`, `view_height`, `custom_scale`, `locked`).
+- **Parameters:** none.
+
+### 11. `list_styles` (`v0.3.0-alpha.13` P1.2)
+Read-only inventory of existing drawing styles (`text_styles[]` with font/SHX/TTF metadata & height, `dim_styles[]` with text/arrow/scale settings, `table_styles[]`, `linetypes[]`) so AI drafting reuses project standards rather than creating rogue styles.
 - **Parameters:** none.
 
 ---
@@ -188,10 +192,19 @@ Every direct mutation tool internally runs the full `Inspect -> Validate -> Plan
 - Insert 1..=500 `BlockReference` instances from existing block definitions (`block_name`, `insertion`, `scale?`, `rotation_rad`, `attributes?`, `layer?`, `color_index?`, `placement_guard?`), automatically instantiating `AttributeReference`s from `AttributeDefinition`s in the block with full rollback.
 
 ### 34. `manage_layers`
-- Create or modify 1..=50 named non-Xref layers (`action: "create" | "modify"`, `name`, `color_index?`, `linetype?`, `lineweight?`, `is_off?`, `is_frozen?`, `is_locked?`, `is_plottable?`) inside a rollback-capable transaction. Rejects Xref-dependent layers.
+- Create, modify, rename, merge, or purge 1..=50 named non-Xref layers (`action: "create" | "modify" | "rename" | "merge" | "purge"`, `name`, `new_name?`, `target_layer?`, `color_index?`, `linetype?`, `lineweight?`, `is_off?`, `is_frozen?`, `is_locked?`, `is_plottable?`) inside a rollback-capable transaction. Rejects Xref-dependent, locked, or protected layers (`0`, `Defpoints`, current layer, non-empty purge targets).
 
 ### 35. `capture_view`
 - Export a direct PNG visual verification image (`output_path` ending in `.png`, optional WCS `window`, optional `layout_name`, `width_px`, `height_px`) via native AutoCAD `.NET` `PlotEngine` (`PublishToWeb PNG.pc3`), read-only with zero command-line or LISP execution.
+
+### 36a. `copy_entities` (`v0.3.0-alpha.13` P1.2)
+- Transactional copy of 1..=500 entities with translation vector (`delta`), optional `count`, optional `target_layer`, automatic unique reminting of `KTS_DATA_ID` (recording lineage in `KTS_PARENT_ID`), `dry_run`, `idempotency_key`, and full rollback.
+
+### 36b. `mirror_entities` (`v0.3.0-alpha.13` P1.2)
+- Transactional 2D mirror across axis `(axis_p1, axis_p2)` with optional `erase_source` (default `false`), automatic upright text readability preservation (`MIRRTEXT=0` semantics), unique `KTS_DATA_ID` reminting, `dry_run`, `idempotency_key`, and full rollback.
+
+### 36c. `apply_geometry_operation` (`v0.3.0-alpha.13` P1.2)
+- Transactional CAD geometry write-back for `offset` (LINE/ARC/CIRCLE/non-bulged Polyline; explicitly refuses bulged-polyline offset with `INVALID_GEOMETRY`), `trim`, `extend`, and `fillet` (`radius >= 0`). In-place LINE endpoint adjustments (`set_start_point`/`set_end_point`) preserve exact DWG Handle, XDATA, and `KTS_DATA_ID`, with `dry_run`, `idempotency_key`, and full rollback.
 
 ---
 
@@ -277,4 +290,7 @@ Every direct mutation tool internally runs the full `Inspect -> Validate -> Plan
 | `UNSUPPORTED_SPACE` | Automated placement requested in an unsupported space (e.g. `PaperSpace`); refuses to silently fall back to `ModelSpace`. |
 | `PERMISSION_DENIED` | Server or AutoCAD Bridge is in `read_only` mode, or DWG is read-only. |
 | `VERIFICATION_FAILED` | Post-commit re-inspection disagreed with expected transaction outcome. |
+| `IDEMPOTENCY_CONFLICT` | Same `idempotency_key` reused with a different operation payload hash (`v0.3.0-alpha.13` P0.4). |
+| `OUTCOME_UNCERTAIN_SCOPE_LOCKED` | Previous write timed out or lost connection before response; scope is locked until `get_execution_receipt` / in-DWG `NOD["KTS_OP_RECEIPTS"]` reconciles actual commit status (`v0.3.0-alpha.13` P0.4). |
+| `PROTOCOL_MISMATCH` | Server and Bridge protocol/version handshake incompatible (`v0.3.0-alpha.13` P0.4). |
 | `TIMEOUT` | AutoCAD did not respond within timeout (e.g., modal dialog open). |

@@ -58,3 +58,12 @@ Every live evaluation run logs:
 - `server_git_commit`, `server_git_tree_state`, `bridge_git_commit`, `bridge_git_tree_state` (asserted `server == bridge` and `clean` before holdout intake)
 - SHA-256 of `autocad-mcp-server.exe`, `AutoCadMcpBridge.dll`, `Skill_autocad/dist/worker.mjs`, evaluator, sync engine, ground truth, and every source DWG before and after execution
 - Every Excel row carries `File DWG nguồn`, `Định danh ổn định (Handle/Path)`, and `Đường dẫn Block/Xref`
+
+---
+
+## 7. `v0.3.0-alpha.13` Write Idempotency Receipts & `Corpus-K` 5-Stage Lossless Sync
+
+1. **In-DWG Write Receipts (`P0.4`):** Every mutating MCP execution persists an atomic chunked Xrecord receipt inside `NOD["KTS_OP_RECEIPTS"]` plus entity-level `KTS_OP_KEY` tags, distinguishing `committed_in_cad_session` from `persisted_to_disk`. On lost response or MCP server restart, `get_execution_receipt` reconciles the exact committed state and blocks unsafe blind retries (`OUTCOME_UNCERTAIN_SCOPE_LOCKED`, `IDEMPOTENCY_CONFLICT`; live AutoCAD 2026 20-block recovery `4/4` PASS, `0` duplicates).
+2. **`Corpus-K` Unseen Holdout 5-Stage Sync (`Mode 4`, Strictly Separated from Recognition Accuracy):**
+   - `sync_verdict = PASS`, `total_objects_synced = 31`, **`184/184` provenance handles preserved (`0` loss across Resolved JSON, CAD Table, SketchUp, Overlay, and Excel)**, `CLI --verify-excel rc=0`, `topology_integrity_ok = True` (`0` orphan openings, `0` out-of-space fixtures), `approved_model = 0`, `boq_release_allowed = false`, `auto_3d_generation_enabled = false`.
+   - `plausibility_audit` independently caught raw MCP's misclassified `FIX-17` (`bed` inside `SP-10` kitchen) and routed it for architect inspection.

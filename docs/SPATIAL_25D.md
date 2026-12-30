@@ -86,3 +86,13 @@ In `v0.3.0-alpha.11.1 (r2)`, the canopy audit (`run_corpus_b_p03_r2_audit.py` + 
   - Unverified (`inferred`) `5CD` → `z_blocked` (`opening_unverified_status:inferred`).
   - `open_void` (`L2_VOID`) → NEVER solid-extruded (`geometry_role = void_opening_cutout`, `ready_for_3d_extrusion = false`).
 - **100% Accounting Invariant:** `ready_for_3d_count + z_blocked_count == objects_count` verified (`Corpus-G r2`: `7 + 16 == 23`, `accounting_invariant_ok = true`).
+
+---
+
+## 7. `v0.3.0-alpha.13` Upgrades: Z-Aware Matching, Stair Section Verification & Unseen Holdout `Corpus-K`
+
+1. **Z-Aware Matching & XY-Only Vertical Guard (`P0.2`):** Stacked slabs sharing identical XY envelopes are matched by combined XY IoU + Z-interval distance + floor label (`test_alpha13_p01_p02_evaluator.py`, `10/10` PASS including `axis_swap`, `mirror_x`, `rotate_90`, `origin_shift`). Verified `above`/`below`/`supports` claims backed only by XY overlap without Z bounds or section/detail evidence are explicitly flagged (`xy_only_unsupported_vertical_claims`).
+2. **Independent U/L Stair Section Verifier (`P0.3`):** `scripts/stair_section_verifier.py` (`8/8` PASS + live anonymized townhouse field diagnostic) verifies 3D stair run direction, cut-plane vs background line projection, landing heights, and riser/tread math. Automated drafting of full building elevations/sections remains **explicitly disabled** (`Skill_autocad`).
+3. **Unseen Multi-Discipline Holdout `Corpus-K` (`052b4ab` / `1278a28` Frozen):**
+   - Multi-story vertical stack (`Tầng 1 ±0.000`, conflicting `Tầng 2 +3.950 vs +4.100`, `Tầng 3 +7.250 vs +7.400`, `Tầng Thượng +10.550 vs +10.700`, `Tầng Mái +13.750`), front `Mái sáng` skylight canopy, 25-step U-stair, and rear `Ô thông tầng` shaft.
+   - `Skill_autocad` drove clear 2.5D & elevation lift on `Corpus-K`: Blind `Mode 2` vs `Mode 1` gained `+10.53 pp` 2.5D F1 (`0` XY-only unsupported vertical claims); Full Dossier **`Mode 4` vs `Mode 3`** lifted Elevations **`80% → 100% (+20.0 pp)`** (flagging every conflicting `Tầng 2` slab datum as `status="conflict", value_mm=null`), 2.5D Elements **`4/6 → 6/6 (+19.61 pp F1)`**, and Directed 2.5D Relationships **`0/4 → 3/4 (+75.0 pp)`**.

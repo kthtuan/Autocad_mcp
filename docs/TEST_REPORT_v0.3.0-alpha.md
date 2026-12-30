@@ -675,14 +675,64 @@ Verified on **clean release binaries** (`autocad-mcp-server.exe` SHA-256 `2E8D6C
 
 ---
 
+### 6.13. `v0.3.0-alpha.13` — Evaluator Hardening, 3D Stair Verification, Crash-Safe Write Idempotency, Practical Authoring (`45` Tools), PDF/Raster Sheet Guards & Frozen Unseen Holdout **`Corpus-K`**
+
+> **Baseline, Freeze & Governance Policy:** Built on `main` after PR #11 (`v0.3.0-alpha.12`, commit `90c226f`) was merged. All prior baselines (`r1`..`r4`, `Corpus-J`) remain **100% unmodified**. After implementing `P0.1–P0.4`, `P1.1–P1.3`, and `Corpus-B..J` regressions on clean commits (`MCP_AutoCAD` **`052b4ab`** `clean`, `Skill_autocad` **`1278a28`** `clean`), **`freeze_manifest_alpha13.json`** (`0o444`, `corpus_k_unopened_at_freeze_verified = true`, Prompt `SHA-256 = 0A37FB7E...`) was locked **BEFORE opening any file of unseen holdout `Corpus-K`** (a 40-file multi-discipline 2016 townhouse dossier spanning Architecture, Structure, and MEP). All `9/9` frozen binaries/scripts/skill files, `40/40` original `Corpus-K` files, and the locked provisional GT (`71B7AAEB...`, `0o444`) remained **100% bit-identical** after evaluation. Branch `feat/v0.3-alpha13` is **not** merged; `Skill_autocad` PR #1 remains **Draft** with **no** Cloudflare deploy.
+
+#### 6.13.1. Frozen Pre-`Corpus-K` Build & Automated Verification Provenance (`052b4ab` / `1278a28`, `tree=clean`)
+| Component | Clean Commit | Binary / Artifact SHA-256 | Automated & Live Verification |
+|---|---|---|---|
+| **Rust MCP Server (`autocad-mcp-server.exe`)** | `Autocad_mcp` `052b4ab` | `A136E3F7A0A993614466533740DDD30D82D375765FF943C5F51E710BFC054500` | `cargo test --workspace` **`132/132` PASS (`0` warnings)**; **`45` MCP tools** live |
+| **C# AutoCAD Bridge (`AutoCadMcpBridge.dll` / Test DLL)** | `Autocad_mcp` `052b4ab` | Release `5AB1389D...` / Isolated Test `25AE11ED...` | `dotnet build -c Release` **`0 Warning(s), 0 Error(s)`**; live AutoCAD 2026 `25.1.0.0` verified (daily installed binaries untouched) |
+| **Python Verifiers, Sync & Evaluator** | `Autocad_mcp` `052b4ab` | `evaluate_architectural_predictions.py` (`47EC9AA1...`), `stair_section_verifier.py` (`8D1881D9...`), `verify_plot_pdf.py` (`73A34486...`), `sync_resolved_model.py` (`3A885DF6...`), `export_takeoff_excel.py` (`841942DA...`) | **`53/53` PASS** (`14` r3 + `8` r4 + `8` alpha12 + `10` P0.1/P0.2 + `8` P0.3 stair + `5` P1.3 PDF/raster) |
+| **Co-Developed `Skill_autocad` (Draft PR #1)** | `Skill_autocad` `1278a28` | `worker.mjs` (`30B0669E...`), `index.mjs` (`F2D606C3...`), `guide.mjs` (`5A39A14B...`), `SKILL.md` (`A36453BA...`) | **`50/50` Node/MCP tests PASS**; exact **`6` read-only tools**; `45` `LOCAL_TOOLS`; NO Cloudflare deploy |
+
+#### 6.13.2. Đợt 1 — Three-Column Comparison (`Corpus-J` SH-41) & `P0.1–P0.4` Verification
+| Evaluation Column (`Corpus-J` SH-41, GT `463AF8FA...` Immutable) | Spaces F1 (`IoU@90`) | Area MAE | Function Acc | Openings F1 (`Marks`) | Elev | 2.5D / Rels | Conflicts | Provenance | WI / Abst |
+|---|---:|---:|---:|---|---:|---|---:|---:|---|
+| **Col 1 — Old Eval (`alpha.12`) + Old Pred (`Mode 4`)** | `100.0%` (`70.0%`) | `0.00 m²` | `8/10` (`80%`) | `100.0%` (`7/7`) | `8/8` | `5/5` / `1/4` | `2/4` (`50%`) | `11/29` (`37.9%`) | `3/28` / `0%` |
+| **Col 2 — New Eval (`alpha.13`) + Old Pred (`Mode 4` + geom/Xref idx)** | `100.0%` (`70.0%`) | `0.00 m²` | `8/10` (`80%`) | `100.0%` (`7/7`) | `8/8` | `5/5` / `1/4` | **`4/4` (`100%`)** | **`31/31` (`100%`)** | `3/28` / `0%` |
+| **Col 3a — New Eval + New `alpha.13` Live Raw MCP (Level 1 Full Labels)** | `100.0%` (`60.0%`) | `2.48 m²` | `7/10` (`70%`) | **`100.0%`** (`0/7` raw) | `0/8` | `2/5` / `0/4` | `0/4` | `100%` | `1/33 (3.0%)` / `72.7%` |
+| **Col 3b — New Eval + New `alpha.13` Live Raw MCP (Level 2 Blind, Furniture)** | `100.0%` (`60.0%`) | `2.48 m²` | `5/10` (`50%`) | **`100.0%`** (`0/7` raw) | `0/8` | `2/5` / `0/4` | `0/4` | `100%` | `1/33 (3.0%)` / `81.8%` |
+| **Col 3c — New Eval + New `alpha.13` Live Raw MCP (Level 3 `T5_strict`, `0/4` Leaks)** | `100.0%` (`60.0%`) | `2.48 m²` | `4/10` (`40%`) | `92.3%` (`6/7`) | `0/8` | `2/5` / `0/4` | `0/4` | `100%` | `2/33 (6.1%)` / `81.8%` |
+
+- **P0.3 U/L Stair Section Verifier:** `8/8` automated tests PASS + live field diagnostic on anonymized townhouse DWG copy (`Technical: PASS`, `Architectural: PARTIAL — verification-only; auto section drafting remains disabled`).
+- **P0.4 Write Idempotency (Live AutoCAD 2026):** `4/4` checks PASS on 20-block batch (`0` duplicates, atomic `NOD["KTS_OP_RECEIPTS"]` chunked Xrecord recovery across server restart, `OUTCOME_UNCERTAIN_SCOPE_LOCKED`, `committed_in_cad_session` vs `persisted_to_disk`, `ROLLBACK_CONFLICT`).
+
+#### 6.13.3. Đợt 2 — `P1.2` Authoring Tools Support Matrix (`45` Tools) & `P1.3` E2E Live Room Split
+- **P1.2 Live AutoCAD 2026 (`5/5` Checks PASS):** `list_styles` (`11` text / `2` dim styles), enhanced `list_layouts` (`ISO A4 297×210 mm`, `paper_space_write_enabled=false`), `copy_entities` (`2×` copy + unique reminted `KTS_DATA_ID` + rollback), `mirror_entities` (upright text + reminted `KTS_DATA_ID` + rollback), `manage_layers` (`merge`/`purge` + protected-layer refusal + rollback), `apply_geometry_operation` (`Offset`, explicit bulged-polyline refusal, in-place `Trim`/`Extend`/`Fillet r=200` preserving Handle/XDATA/`KTS_DATA_ID` + rollback), save copy + source SHA-256 unchanged.
+- **P1.3 PDF/Raster Fault Injection (`5/5` PASS) & Live AutoCAD 2026 E2E (`3/3` PASS):**
+  - Fault-injection suite caught blank page / missing linework, clipped table + logo collision, corrupted Vietnamese text, and wrong page count / paper size / CTB / scale.
+  - Live AutoCAD 2026 E2E: blocked table placement over nested logo/titleblock (`NO_SAFE_TABLE_LOCATION`), split `6000×4000 mm` room via hatched `200 mm` partition into `13.60 m² + 9.60 m² + 0.80 m² = 24.00 m²` with geometry-verified `D1_Plan` (`r=720 mm`), linear DIMs (`3400/2400/4000 mm`), Vietnamese MTexts, collision-free native `AcDbTable` watermarked `DỰ THẢO – CHƯA DUYỆT`, idempotent re-run (`0` duplicates), rollback, fresh AutoCAD reopen (`11/11` handles & exact areas verified), Excel `approved_model=0`, and source SHA-256 unchanged.
+
+#### 6.13.4. Đợt 3 — `Corpus-B..J` Regressions & Frozen Unseen Multi-Discipline Holdout **`Corpus-K`**
+- **`Corpus-B..J` Regression Summary (`052b4ab`):** `Corpus-G` (`OpF1=100%, Marks=10/10, SpF1=87.5%, Prov=29/29, Sync PASS`), `Corpus-H` (`OpF1=94.74%, Marks=27/27, SpF1=96.77%, Elev=7/7, 2.5D=5/5, Rels=3/3, Conf=3/3, Prov=55/58, Sync PASS`), `Corpus-I` (`OpF1=100%, Marks=11/11, SpF1=88.89%, Conf=4/4, Prov=38/40, Sync PASS`), `Corpus-J` (`OpF1=100%, Marks=7/7, SpF1=100%, Elev=8/8, 2.5D=5/5, Conf=4/4, Prov=31/31, Sync PASS`), `Corpus-C/E/F` (`0` plausibility anomalies). All `CLI --verify-excel rc=0`.
+- **Frozen Unseen Holdout `Corpus-K` (`40/40` Original Files SHA-256 Unchanged; `T5_strict` `0/4` Leaked Channels Across `1,728` Expanded Entities; Provisional GT `71B7AAEB...` Immutable — `9` Spaces, `7` Openings, `10` Elevations incl. `+3.950 vs +4.100` Conflict, `6` 2.5D Elements, `4` Directed Rels, `4` Cross-Sheet Conflicts):**
+
+| System / Mode (`Corpus-K`, Frozen `052b4ab` + `1278a28`) | Spaces F1 (`TP/FP/FN`) | IoU `@50/@75/@85/@90` | Area MAE | Fn / BK | Openings F1 (`TP/FP/FN`, W MAE) | Marks (`Raw` / `Diag Alias*`) | Elevations | 2.5D (`TP/GT`, `FP`) | Directed Rels | Conflicts (`TP/GT`) | Provenance (`Ref/Content`, `invH`) | WI / Abst |
+|---|---:|---|---:|---|---|---|---:|---|---:|---:|---|---|
+| **`Raw MCP (T5_strict)`** | `94.1%` (`8/0/1`) | `82/59/59/35%` | `2.64 m²` | `4/9` / `5/8` | `19.1%` (`4/31/3`, `0.03 mm`) | `0/7` / `0/7` | `0/5` (`0%`) | `3/6` (`2`) | `0/4` (`0%`) | `0/4` (`0%`) | `16/20` (`80%`, `0`) | `11.1%` / `74.1%` |
+| **`1. AI + MCP`** | `90.0%` (`9/2/0`) | `90/80/80/60%` | `0.64 m²` | `8/9` / `8/9` | `93.3%` (`7/1/0`, `0.01 mm`) | `0/7` / `0/7` | `0/5` (`0%`) | `3/6` (`10`) | `0/4` (`0%`) | `0/4` (`0%`) | `25/25` (`100%`, `0`) | `3.7%` / `66.7%` |
+| **`2. AI + MCP + Skill`** | `90.0%` (`9/2/0`) | `90/80/80/`**`70%`** | `0.68 m²` | `8/9` / `8/9` | `93.3%` (`7/1/0`, `0.01 mm`) | `0/7` / `0/7` | `0/5` (`0%`) | **`4/6`** (`9`) | `0/4` (`0` xyOnly) | `0/4` (`0%`) | `25/25` (`100%`, `0`) | `3.7%` / `66.7%` |
+| **`3. AI + MCP + Dossier`** | **`100.0%`** (`9/0/0`) | **`100/89/89/89%`** | **`0.40 m²`** | **`9/9`** / `8/9` | `93.3%` (`7/1/0`, `0.01 mm`) | `0/7` / **`7/7`** | `4/5` (`80%`) | `4/6` (`7`) | `0/4` (`0%`) | `3/4` (`75%`) | `28/28` (`100%`, `0`) | `3.7%` / `44.4%` |
+| **`4. AI + MCP + Skill + Dossier`** | `90.0%` (`9/2/0`) | `90/80/80/60%` | `0.64 m²` | **`9/9`** / `8/9` | `93.3%` (`7/1/0`, `0.01 mm`) | `0/7` / **`7/7`** | **`5/5` (`100%`)** | **`6/6`** (`6`) | **`3/4` (`75%`)** | `3/4` (`75%`) | `30/32` (`93.8%`, `0`) | `3.7%` / `29.6%` |
+
+- **Separated Data Sync Accuracy (`Corpus-K` Mode 4 — strictly separate from Recognition Accuracy above):** `sync_verdict = PASS`, **`184/184` provenance handles preserved (`0` loss across Resolved JSON, CAD Table, SketchUp, Overlay, Excel)**, `31/31` synced, `CLI --verify-excel rc=0`, `topology_integrity_ok = True` (`0` orphan openings, `0` out-of-space fixtures), `plausibility_audit` caught raw MCP `FIX-17` bed-in-kitchen anomaly, **`approved_model = 0`**, **`boq_release_allowed = false`**, **`auto_3d_generation_enabled = false`**.
+- **Measured Skill Delta (`Corpus-K`):**
+  - **Blind (`Mode 2` vs `Mode 1`):** `IoU@90` **`+10.0 pp`** (`60% → 70%`), 2.5D F1 **`+10.53 pp`**, `0` XY-only unsupported vertical claims.
+  - **Dossier (`Mode 4` vs `Mode 3`):** Elevations **`+20.0 pp`** (`80% → 100%`), 2.5D F1 **`+19.61 pp`** (`4/6 → 6/6`), Directed 2.5D Rels **`+75.0 pp`** (`0/4 → 3/4`), Abstention `-14.8 pp` (`44.4% → 29.6%`); **honest negative delta on space granularity**: `Spaces F1 -10.0 pp` (`100% → 90%`) and `IoU@90 -28.9 pp` (`88.9% → 60.0%`) because Mode 4 split a `1.00 m²` interior stair-eye void and `1.16 m²` stair-side potted-plant strip into two extra space polygons.
+- **\*Transparent Evaluator Schema Note:** Frozen `evaluate_architectural_predictions.py` line 1886 reads `project_mark`/`mark`/`type_code`/`door_mark` (not `official_mark`) on Predictions while GT uses `official_mark`, yielding `0/7` raw frozen mark score on Mode 3 & Mode 4 whereas read-only in-memory alias verification confirms both Mode 3 & Mode 4 recovered **`7/7 (100.0%)`** exact official marks (`W1, W2, DW1, D2, W3, W4, W5`). Both numbers are reported verbatim without altering frozen artifacts.
+
+---
+
 ## 7. Remaining Known Limitations & Next Priorities
 
-See the complete categorized backlog in [docs/KNOWN_LIMITATIONS.md](KNOWN_LIMITATIONS.md). Top priorities remaining after `v0.3.0-alpha.12`:
-1. **Licensed Architect Review & Sign-Off (`BLOCKED / PENDING`):** Confirm `Corpus-G`, `Corpus-H` (`r4` audited), `Corpus-I`, and `Corpus-J` provisional ground truths, discrepancies, and net/finish conventions before releasing any official BOQ or merging PR #11 (`approved_model = 0`, `boq_release_allowed = false`).
-2. **Next Milestone (`v0.3.0-alpha.13`) Backlog (Directly Proven by Frozen `Corpus-J` Holdout):**
-   - Support multi-conflict matching per shared `target_id` (e.g. `L2` width/qty conflict + `L2` sliding-vs-swing elevation conflict) using semantic concept + conflicting-handle intersection.
-   - Align `corridor ↔ stair_hall` and `skylight ↔ void` taxonomy normalization, distinguish stair arrival datum from flat floor FFL, and index geometry handles (`SH-41`) alongside text handles in `known_entity_records` so valid geometry-only citations are content-verified.
-   - Add drywall pocket-door cavity detection (`L3` in `TƯỜNG THẠCH CAO`) and double-bed vs dining-set / lavabo vs kitchen-sink block-geometry disambiguation in Rust `crates/recognition` (`elements.rs`).
-3. **Release Governance (Strictly Preserved):** `Autocad_mcp` remains **`v0.3.0-alpha.12`** (PR #11 `OPEN` — not merged), `Skill_autocad` PR #1 remains **DRAFT** (exact `6` read-only tools, NO Cloudflare deployment), `MCP_SketchUp` remains strictly data-contract only (`auto_3d_generation_enabled = false`), official BOQ remains disabled (`boq_release_allowed = false`, `approved_model = 0`), and all prior baselines (`r1`, `r2`, `r3/corpus_h`, `r4/corpus_i`) remain 100% unmodified.
+See the complete categorized backlog in [docs/KNOWN_LIMITATIONS.md](KNOWN_LIMITATIONS.md). Top priorities remaining after `v0.3.0-alpha.13`:
+1. **Licensed Architect Review & Sign-Off (`BLOCKED / PENDING`):** Confirm `Corpus-G`, `Corpus-H` (`r4`), `Corpus-I`, `Corpus-J`, and **`Corpus-K`** provisional ground truths, conflicts (including `Corpus-K` `+3.950 vs +4.100`, `DW1 750 vs 910`, `W3 1200 vs 600`, `W5 1400 vs 1200`), and room-split review deliverables before merging `feat/v0.3-alpha13` or releasing any official BOQ (`approved_model = 0`, `boq_release_allowed = false`).
+2. **Next Milestone (`v0.3.0-alpha.14`) Backlog (Directly Proven by Frozen `Corpus-K` Holdout):**
+   - Filter mis-layered louver slats (`V-Column`) and stair treads from rough-gap opening detection in `crates/recognition` (`Corpus-K` Raw MCP `31` opening FPs) and fix uppercase VNI `'Ò'` decoding in `vn_text.rs`.
+   - Refine `Skill_autocad` micro-void / potted-plant strip granularity guidance to eliminate the `FP=2` space over-segmentation observed on `Corpus-K` Mode 4 while preserving its `+20 pp / +75 pp` elevation & 2.5D gains.
+   - Add `official_mark` prediction fallback + floor-to-slab target aliasing in `evaluate_architectural_predictions.py`, and add exact bulged-polyline `Offset` support in `apply_geometry_operation`.
+3. **Release Governance (Strictly Preserved):** `MCP_AutoCAD` PR #11 (`alpha.12`) is merged on `main` (`90c226f`), while `feat/v0.3-alpha13` is **not** merged; `Skill_autocad` PR #1 remains **DRAFT** (exact `6` read-only tools, NO Cloudflare deployment); `MCP_SketchUp` remains strictly data-contract only (`auto_3d_generation_enabled = false`); official BOQ remains disabled (`boq_release_allowed = false`, `approved_model = 0`); auto building elevation/section drafting remains disabled; and daily installed binaries were never overwritten.
 
 See anonymized live log: [docs/logs/v0.3.0-alpha-live-autocad-2026.log](logs/v0.3.0-alpha-live-autocad-2026.log).

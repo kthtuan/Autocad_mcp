@@ -1,12 +1,19 @@
-# Evaluation Protocol (`v0.3.0-alpha.11.1`)
+# Evaluation Protocol (`v0.3.0-alpha.13`)
 
-This document specifies the independent, reproducible, zero-hardcode evaluation protocol used to measure `MCP_AutoCAD` and `Skill_autocad` across synthetic suites (`L01–L12`, `GEN-01..GEN-15`) and real anonymized architectural corpora (`Corpus-A` through `Corpus-G`).
+This document specifies the independent, reproducible, zero-hardcode evaluation protocol used to measure `MCP_AutoCAD` and `Skill_autocad` across synthetic suites (`L01–L12`, `GEN-01..GEN-15`, `P0.1–P0.3`, `P1.3`) and real anonymized architectural corpora (`Corpus-A` through frozen holdout **`Corpus-K`**).
 
 ---
 
 ## 1. Zero-Hardcode Independent Evaluator (`scripts/evaluate_architectural_predictions.py`)
 
-All accuracy scores in `v0.3.0-alpha.11.1` are computed strictly by an external deterministic Python evaluator (`SHA-256: 1BBBBB20B08001E24B73F2998F8543F05567BCA7C31A137CB2F964FE395EB829`) taking **three inputs only**:
+All accuracy scores in `v0.3.0-alpha.13` are computed strictly by an external deterministic Python evaluator (frozen pre-`Corpus-K` `SHA-256: 47EC9AA19F21163A32A487B7ADB355DCF9F22846E72BD7B09823E0F2A264B5B7`) taking **three inputs only** (plus optional read-only geometry/Xref manifest overlay that never mutates frozen GT):
+
+### `v0.3.0-alpha.13` Evaluator Upgrades (`10/10` P0.1/P0.2 Automated Tests PASS)
+- **Order-invariant multi-conflict matching per `target_id`:** Supports multiple distinct conflict events sharing a single door/floor target, preserving `D != Đ` and requiring two-sided evidence (`Corpus-J` Col 2: `2/4 → 4/4`).
+- **Geometry/Xref Provenance Indexing:** Optional non-destructive `extra_manifest` (`known_source_handles`, `known_sheet_ids`, `known_sheet_handle_pairs` `[sheet, handle]` tuples, `known_entity_records`) verifies pure geometry handles alongside text/dim records (`Corpus-J` `11/29 → 31/31`; `Corpus-K` `0` invalid handles across all 5 runs).
+- **2.5D Z-Aware Matching, XY-Only Guard & Transform Invariance:** Matches stacked slabs by Z interval + XY IoU, catches direction inversions (`above` vs `below`), rejects XY-only vertical claims lacking Z/section evidence, and verifies `axis_swap`, `mirror_x`, `rotate_90`, and `origin_shift` invariance.
+- **3-Column Comparison Protocol:** Whenever evaluator rules change, reports present `Col 1 (Old Eval + Old Pred)` vs `Col 2 (New Eval + Old Pred)` vs `Col 3 (New Eval + New Rec)` separately so rule changes are never conflated with model improvements.
+- **Known `alpha.13` Schema Alignment Note (Queued for `alpha.14`):** Frozen line 1886 reads `project_mark`/`mark`/`type_code`/`door_mark` on Prediction while GT accepts `official_mark`; both raw frozen score and read-only `official_mark` alias diagnostics are disclosed transparently on `Corpus-K`.
 
 1. `ground_truth.json` (locked prior to running predictions; tagged `provisional_ground_truth` until signed off by a licensed architect, or `confirmed_ground_truth` once signed off).
 2. `prediction.json` (output of Raw MCP or one of the 4 AI evaluation modes).

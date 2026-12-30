@@ -208,3 +208,27 @@ T5_strict 4-Mode : True zero-leak DWG via Visual LISP vla-Delete (11151/11151 en
 T8 Rough 4-Axis  : t8_raw_r1(0sp,0op,100% abst) | t8_raw_r2(5sp/4TP,6op,87.1% abst,WI=1/31) | t8_skill_off(12sp/6TP,17op,guessed 12/12 bare room fns,6 unisolated proposals) | t8_skill_on(12sp/6TP,17op,5 false gaps rej,abstained 11/12 room fns=91.7%,overall abst=96.77%,3 strictly isolated design_proposals)
 Corpus-G r2 Exp. : P0.1 approved_model 0-leak=True | P0.2 SketchUp accounting ok=True (total=23, ready=7, z_blocked=16: DR-03 split-level, WD-08 void, 5CD inferred, L2_VOID non-extruded; BR wins 5000..6700, WC wins 4980..6680) | --verify-excel rc=0 sync_pass=True governance_pass=True | 3/3 JSON-driven overlays visually verified
 ========================================================================
+
+
+--- [v0.3.0-alpha.13 — P0.1..P0.4, P1.1..P1.3, CORPUS-B..J REGRESSIONS & FROZEN UNSEEN HOLDOUT CORPUS-K (2026-12-30T18:35+07:00)] ---
+Baseline Policy  : Built on main after PR #11 (alpha.12, 90c226f) merged; r1..r4 & Corpus-J baselines preserved 100% UNMODIFIED; daily installed binaries untouched
+Pre-Holdout Lock : freeze_manifest_alpha13.json (0o444, corpus_k_unopened_at_freeze_verified=true, prompt_sha256=0A37FB7E...); 9/9 frozen files verified 0 mismatches after run
+Autocad_mcp Code : 052b4ab8fe17dbe26d3301096dd86143b973a7a03b952b1414877c39497a5c9f (feat/v0.3-alpha13, tree=clean, Rust 132/132 PASS 0 warnings, C# 0 warnings/errors, Python 53/53 PASS, 45 MCP tools)
+Skill_autocad    : 1278a289fc325f3b229e17d77e79772464c7ebd3a0e343b6932690210d4cc6a0 (feat/v0.3-alpha13-skill, tree=clean, PR #1 DRAFT, exact 6 read-only tools, 50/50 Node tests PASS, NO Cloudflare deploy)
+Server Binary    : autocad-mcp-server.exe (SHA-256: A136E3F7A0A993614466533740DDD30D82D375765FF943C5F51E710BFC054500)
+Bridge Binary    : AutoCadMcpBridge.dll   (SHA-256: 5AB1389DB32CEE3ECFE934029ABEC463610EFD7223C6E5B08F66AD4AD061D999; Isolated Test DLL: 25AE11ED...)
+AutoCAD Runtime  : AutoCAD 2026 (25.1.0.0, simulated=false, isolated pipe kts-autocad-mcp-alpha13-test, version_mismatch=false)
+Dot 1 (P0.1-P0.4): Corpus-J 3-Col: Col1(Conf 2/4, Prov 11/29) -> Col2(Conf 4/4, Prov 31/31, 196/196 sync rc=0) -> Col3 Live Raw MCP 3-Level(L1 Sp100/Op100/Fn70; L2 Sp100/Op100/Fn50; L3 T5_strict Sp100/Op92.3/Fn40/Healed25)
+                   P0.2 Z-aware + XY-only guard + transform invariance: 10/10 PASS | P0.3 U/L stair section verifier: 8/8 PASS + live townhouse diagnostic (auto section drafting remains DISABLED)
+                   P0.4 Live AutoCAD 2026 20-block write idempotency: 4/4 PASS (0 duplicates, NOD[KTS_OP_RECEIPTS] crash fallback, OUTCOME_UNCERTAIN_SCOPE_LOCKED, ROLLBACK_CONFLICT)
+Dot 2 (P1.1-P1.3): P1.1 recognition 40/40 PASS | P1.2 Live AutoCAD 2026 authoring (45 tools): 5/5 PASS (list_styles, list_layouts plot metadata, copy_entities+remint, mirror_entities upright+remint, manage_layers merge/purge/protected, apply_geometry_operation Offset/Trim/Extend/Fillet r=200 + bulge refusal + rollback + save copy)
+                   P1.3 PDF/raster fault-injection: 5/5 PASS | Live AutoCAD 2026 E2E room-split: 3/3 PASS (logo collision blocked NO_SAFE_TABLE_LOCATION, 13.60+9.60+0.80=24.00m2, geometry-verified D1_Plan r=720mm, DIMs, MText, AcDbTable DRAFT watermark, idempotent 0 dup, rollback, fresh reopen 11/11 handles, approved_model=0)
+Dot 3 (P2 B..J)  : Regressions G/H/I/J ALL Sync PASS (0 loss, CLI rc=0): G(Op100/Sp87.5/Prov29/29) H(Op94.7/Sp96.8/Elev7/7/2.5D5/5/Rels3/3/Conf3/3/Prov55/58) I(Op100/Sp88.9/Conf4/4/Prov38/40) J(Op100/Sp100/Elev8/8/2.5D5/5/Conf4/4/Prov31/31) C/E/F(0 plausibility anomalies)
+P2 Corpus-K (NEW): Unseen 40-file multi-discipline 2016 townhouse holdout (40/40 original SHA-256 UNCHANGED; T5_strict 0/4 leaked channels across 1728 expanded entities; GT 71B7AAEB... immutable 0o444)
+                   raw_mcp_t5_strict : Sp=94.1%(8/9,FP=0,IoU90=35.3%,Fn=4/9)  | Op=19.1%(4/7,FP=31 louver/tread FPs) | Elev=0/5 | 2.5D=3/6(FP=2)  | Rels=0/4 | Conf=0/4 | Prov=16/20(80%,invH=0)  | WI=3/27(11.1%)
+                   mode_1_ai_mcp     : Sp=90.0%(9/9,FP=2,IoU90=60.0%,Fn=8/9)  | Op=93.3%(7/7,FP=1,W_MAE=0.013mm)     | Elev=0/5 | 2.5D=3/6(FP=10) | Rels=0/4 | Conf=0/4 | Prov=25/25(100%,invH=0) | WI=1/27(3.7%)
+                   mode_2_skill      : Sp=90.0%(9/9,FP=2,IoU90=70.0%[+10pp])  | Op=93.3%(7/7,FP=1,W_MAE=0.014mm)     | Elev=0/5 | 2.5D=4/6(+10.5) | Rels=0/4 | Conf=0/4 | Prov=25/25(100%,invH=0) | WI=1/27(3.7%) | leaks=0
+                   mode_3_dossier    : Sp=100%(9/9,FP=0,IoU90=88.9%,Fn=9/9)   | Op=93.3%(7/7,FP=1) Mk=0/7[7/7 diag]  | Elev=4/5 | 2.5D=4/6(FP=7)  | Rels=0/4 | Conf=3/4 | Prov=28/28(100%,invH=0) | WI=1/27(3.7%)
+                   mode_4_full_skill : Sp=90.0%(9/9,FP=2,IoU90=60.0%,Fn=9/9)  | Op=93.3%(7/7,FP=1) Mk=0/7[7/7 diag]  | Elev=5/5 | 2.5D=6/6(+19.6) | Rels=3/4 | Conf=3/4 | Prov=30/32(93.8%,invH=0)| WI=1/27(3.7%) | leaks=0
+                   Corpus-K Mode 4 5-Stage Data Sync: sync_verdict=PASS, 31/31 objects, 184/184 provenance handles (0 loss), CLI --verify-excel rc=0, topology_integrity_ok=True, plausibility caught FIX-17 bed-in-kitchen, approved_model=0, boq_release_allowed=false, auto_3d_generation_enabled=false
+========================================================================
