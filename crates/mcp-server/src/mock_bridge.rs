@@ -28,6 +28,8 @@ struct RollbackRecord {
     deleted_snapshots: Vec<CadEntity>,
     created_layers: Vec<String>,
     modified_layer_snapshots: Vec<LayerInfo>,
+    /// Pairs of `(old_name, new_name)` for layer renames so rollback restores both layer names and entity references.
+    renamed_layers: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone)]
@@ -433,6 +435,28 @@ impl MockAutoCadBridge {
                 continue;
             }
             if let Some(b) = o.bounds {
+                if let EntityGeometry::Polyline { vertices, closed, elevation } = &o.geometry {
+                    if (3..=64).contains(&vertices.len())
+                        && (b.max.x - b.min.x) >= 500.0
+                        && (b.max.y - b.min.y) >= 500.0
+                    {
+                        let n = vertices.len();
+                        let segs = if *closed { n } else { n.saturating_sub(1) };
+                        for i in 0..segs {
+                            let va = &vertices[i];
+                            let vb = &vertices[(i + 1) % n];
+                            let ebb = project_schema::BoundingBox3D {
+                                min: Point3D::new(va.x.min(vb.x), va.y.min(vb.y), *elevation),
+                                max: Point3D::new(va.x.max(vb.x), va.y.max(vb.y), *elevation),
+                            };
+                            occupied.push(geometry_core::world_rect_to_sheet_rect(
+                                geometry_core::Rect::from_bbox_2d(&ebb),
+                                guard.sheet_rotation_deg,
+                            ));
+                        }
+                        continue;
+                    }
+                }
                 occupied.push(geometry_core::world_rect_to_sheet_rect(
                     geometry_core::Rect::from_bbox_2d(&b),
                     guard.sheet_rotation_deg,
@@ -465,6 +489,13 @@ impl MockAutoCadBridge {
         ent: &mut CadEntity,
         m: &project_schema::EntityModification,
     ) -> Result<(), StructuredError> {
+        if m.attributes.is_some() && !matches!(ent.geometry, EntityGeometry::BlockReference { .. }) {
+            return Err(StructuredError::new(
+                ErrorCode::InvalidParameters,
+                format!("Handle '{}' is not a BlockReference (attributes requires BlockReference).", m.handle),
+            ));
+        }
+
         if let Some(color) = m.color_index {
             ent.color_index = Some(color);
         }
@@ -542,8 +573,25 @@ impl MockAutoCadBridge {
                     *radius *= scale;
                 }
             }
-            EntityGeometry::BlockReference { insertion, .. } => {
+            EntityGeometry::BlockReference {
+                insertion,
+                attributes,
+                ..
+            } => {
                 *insertion = transform_pt(*insertion);
+                if let Some(new_attrs) = &m.attributes {
+                    for (tag, val) in new_attrs {
+                        let existing_key = attributes
+                            .keys()
+                            .find(|k| k.eq_ignore_ascii_case(tag))
+                            .cloned();
+                        if let Some(k) = existing_key {
+                            attributes.insert(k, val.clone());
+                        } else {
+                            attributes.insert(tag.clone(), val.clone());
+                        }
+                    }
+                }
             }
             EntityGeometry::Spline {
                 control_points,
@@ -629,7 +677,7 @@ impl BridgeTransport for MockAutoCadBridge {
                     .map(|d| d.info.name.clone());
                 let out = RemoteStatusResult {
                     connected: true,
-                    bridge_version: "0.3.0-alpha.1-mock".into(),
+                    bridge_version: "0.3.0-alpha.12-mock".into(),
                     protocol_version: BRIDGE_PROTOCOL_VERSION,
                     autocad_version: "25.1-simulated".into(),
                     autocad_product: "AutoCAD Mock Simulator".into(),
@@ -653,6 +701,15 @@ impl BridgeTransport for MockAutoCadBridge {
                         "assign_persistent_ids".into(),
                         "save_drawing".into(),
                         "capture_view".into(),
+                        "scan_dossier_sheets".into(),
+                    ],
+                    capabilities: vec![
+                        "manage_layers.rename".into(),
+                        "modify_entities.attributes".into(),
+                        "placement_guard".into(),
+                        "mleader_waypoints".into(),
+                        "dossier_multi_floor_stack".into(),
+                        "text_style_font_metadata".into(),
                     ],
                     simulated: true,
                     server_version: None,
@@ -660,6 +717,8 @@ impl BridgeTransport for MockAutoCadBridge {
                     server_git_tree_state: None,
                     bridge_git_commit: Some(env!("MCP_BUILD_GIT_COMMIT").into()),
                     bridge_git_tree_state: Some(env!("MCP_BUILD_GIT_TREE_STATE").into()),
+                    version_mismatch: false,
+                    version_warning: None,
                 };
                 Ok(serde_json::to_value(out).unwrap())
             }
@@ -832,6 +891,7 @@ impl BridgeTransport for MockAutoCadBridge {
                 let mut created_layers = Vec::new();
                 let mut modified_layers = Vec::new();
                 let mut modified_layer_snapshots = Vec::new();
+                let mut renamed_layers = Vec::new();
                 let mut modified_snapshots = Vec::new();
                 let mut deleted_snapshots = Vec::new();
 
@@ -1086,6 +1146,42 @@ impl BridgeTransport for MockAutoCadBridge {
                                     entity_type: EntityKind::MText,
                                     layer,
                                     color_index: t.color_index,
+                                    linetype: Some("ByLayer".into()),
+                                    lineweight: Some(-1),
+                                    space: DrawingSpace::ModelSpace,
+                                    is_from_xref: false,
+                                    is_on_locked_layer: false,
+                                    bounds: compute_bounds(&geom),
+                                    geometry: geom,
+                                    source_entity_handle: None,
+                                    parent_block_handle: None,
+                                    parent_block_name: None,
+                                    block_instance_path: vec![],
+                                    block_name_path: vec![],
+                                    block_depth: None,
+                                    metadata: BTreeMap::new(),
+                                };
+                                tx_drawing.entities.insert(handle.clone(), ent);
+                                created_handles.push(handle);
+                            }
+                        }
+                        CadOperation::CreateMLeaders { mleaders } => {
+                            for ml in mleaders {
+                                let layer = tx_drawing.ensure_layer(ml.layer.as_deref().unwrap_or("0"))?;
+                                let handle = tx_drawing.alloc_handle();
+                                let geom = EntityGeometry::MLeader {
+                                    text: ml.content.clone(),
+                                    plain_text: Some(ml.content.clone()),
+                                    text_position: Some(ml.text_position),
+                                    leader_lines: vec![vec![ml.arrow_point, ml.text_position]],
+                                };
+                                let ent = CadEntity {
+                                    handle: handle.clone(),
+                                    persistent_id: Some(format!("dwg:{}:{}", tx_drawing.info.drawing_id, handle)),
+                                    kts_object_id: None,
+                                    entity_type: EntityKind::MLeader,
+                                    layer,
+                                    color_index: ml.color_index,
                                     linetype: Some("ByLayer".into()),
                                     lineweight: Some(-1),
                                     space: DrawingSpace::ModelSpace,
@@ -1399,6 +1495,58 @@ impl BridgeTransport for MockAutoCadBridge {
                                         if let Some(v) = ls.is_plottable { entry.is_plottable = v; }
                                         modified_layers.push(entry.name.clone());
                                     }
+                                    LayerMutationAction::Rename => {
+                                        let new_name = ls
+                                            .new_name
+                                            .as_deref()
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                            .ok_or_else(|| {
+                                                StructuredError::new(
+                                                    ErrorCode::InvalidParameters,
+                                                    format!("Layer rename for '{}' requires non-empty new_name.", ls.name),
+                                                )
+                                            })?
+                                            .to_string();
+                                        let ex = tx_drawing.layers.get(&key).cloned().ok_or_else(|| {
+                                            StructuredError::new(
+                                                ErrorCode::InvalidParameters,
+                                                format!("Layer '{}' not found.", ls.name),
+                                            )
+                                        })?;
+                                        if ex.is_xref_dependent {
+                                            return Err(StructuredError::new(
+                                                ErrorCode::XrefReadOnly,
+                                                format!("Layer '{}' is Xref-dependent.", ex.name),
+                                            ));
+                                        }
+                                        let new_key = new_name.to_lowercase();
+                                        if new_key != key && tx_drawing.layers.contains_key(&new_key) {
+                                            return Err(StructuredError::new(
+                                                ErrorCode::InvalidParameters,
+                                                format!("Target layer '{}' already exists.", new_name),
+                                            ));
+                                        }
+                                        modified_layer_snapshots.push(ex.clone());
+                                        renamed_layers.push((ex.name.clone(), new_name.clone()));
+                                        tx_drawing.layers.remove(&key);
+                                        let mut updated = ex.clone();
+                                        updated.name = new_name.clone();
+                                        if let Some(c) = ls.color_index { updated.color_index = c; }
+                                        if let Some(lt) = &ls.linetype { updated.linetype = lt.clone(); }
+                                        if let Some(lw) = ls.lineweight { updated.lineweight = lw; }
+                                        if let Some(v) = ls.is_off { updated.is_off = v; }
+                                        if let Some(v) = ls.is_frozen { updated.is_frozen = v; }
+                                        if let Some(v) = ls.is_locked { updated.is_locked = v; }
+                                        if let Some(v) = ls.is_plottable { updated.is_plottable = v; }
+                                        tx_drawing.layers.insert(new_key, updated);
+                                        for ent in tx_drawing.entities.values_mut() {
+                                            if ent.layer.eq_ignore_ascii_case(&ex.name) {
+                                                ent.layer = new_name.clone();
+                                            }
+                                        }
+                                        modified_layers.push(new_name);
+                                    }
                                 }
                             }
                         }
@@ -1548,6 +1696,7 @@ impl BridgeTransport for MockAutoCadBridge {
                         deleted_snapshots,
                         created_layers: created_layers.clone(),
                         modified_layer_snapshots,
+                        renamed_layers,
                     },
                 );
 
@@ -1652,6 +1801,14 @@ impl BridgeTransport for MockAutoCadBridge {
                     d.entities.insert(snap.handle.to_uppercase(), snap);
                 }
                 let mut restored_layers = Vec::new();
+                for (old_name, new_name) in record.renamed_layers.into_iter().rev() {
+                    d.layers.remove(&new_name.to_lowercase());
+                    for ent in d.entities.values_mut() {
+                        if ent.layer.eq_ignore_ascii_case(&new_name) {
+                            ent.layer = old_name.clone();
+                        }
+                    }
+                }
                 for lsnap in record.modified_layer_snapshots.into_iter().rev() {
                     restored_layers.push(lsnap.name.clone());
                     d.layers.insert(lsnap.name.to_lowercase(), lsnap);
@@ -2013,6 +2170,32 @@ impl BridgeTransport for MockAutoCadBridge {
                         continue;
                     }
                     if let Some(bb) = ent.bounds {
+                        if let EntityGeometry::Polyline { vertices, closed, elevation } = &ent.geometry {
+                            if (3..=64).contains(&vertices.len())
+                                && (bb.max.x - bb.min.x) >= 500.0
+                                && (bb.max.y - bb.min.y) >= 500.0
+                            {
+                                let n = vertices.len();
+                                let segs = if *closed { n } else { n.saturating_sub(1) };
+                                for i in 0..segs {
+                                    let va = &vertices[i];
+                                    let vb = &vertices[(i + 1) % n];
+                                    let ebb = project_schema::BoundingBox3D {
+                                        min: Point3D::new(va.x.min(vb.x), va.y.min(vb.y), *elevation),
+                                        max: Point3D::new(va.x.max(vb.x), va.y.max(vb.y), *elevation),
+                                    };
+                                    obs.push(serde_json::json!({
+                                        "handle": format!("{}:EDGE:{}", ent.handle, i),
+                                        "entity_type": "polyline_edge",
+                                        "layer": ent.layer,
+                                        "block_name": ent.parent_block_name,
+                                        "from_expanded_enclosing_block": false,
+                                        "bounds": ebb
+                                    }));
+                                }
+                                continue;
+                            }
+                        }
                         obs.push(serde_json::json!({
                             "handle": ent.handle,
                             "entity_type": format!("{:?}", ent.entity_type).to_lowercase(),
@@ -2050,6 +2233,86 @@ impl BridgeTransport for MockAutoCadBridge {
                     "expanded_enclosing_blocks": [],
                     "obstacles": obs,
                     "warnings": warnings
+                }))
+            }
+            "scan_dossier_sheets" => {
+                let d = Self::active_drawing(&st)?;
+                let mut texts = Vec::new();
+                let mut tables = Vec::new();
+                let mut dimensions = Vec::new();
+                let mut blocks = Vec::new();
+                let frame_candidates: Vec<serde_json::Value> = Vec::new();
+                for ent in d.entities.values() {
+                    match &ent.geometry {
+                        EntityGeometry::Text { content, plain_text, position, height, .. } => {
+                            texts.push(serde_json::json!({
+                                "handle": ent.handle,
+                                "layer": ent.layer,
+                                "text": plain_text.as_deref().unwrap_or(content.as_str()),
+                                "position": position,
+                                "bounds": ent.bounds,
+                                "height": height,
+                                "source_kind": "text"
+                            }));
+                        }
+                        EntityGeometry::MLeader { text, plain_text, text_position, .. } => {
+                            if let Some(pos) = text_position {
+                                texts.push(serde_json::json!({
+                                    "handle": ent.handle,
+                                    "layer": ent.layer,
+                                    "text": plain_text.as_deref().unwrap_or(text.as_str()),
+                                    "position": pos,
+                                    "bounds": ent.bounds,
+                                    "height": 150.0,
+                                    "source_kind": "mleader"
+                                }));
+                            }
+                        }
+                        EntityGeometry::Table { cells, .. } => {
+                            tables.push(serde_json::json!({
+                                "handle": ent.handle,
+                                "layer": ent.layer,
+                                "bounds": ent.bounds,
+                                "cells": cells
+                            }));
+                        }
+                        EntityGeometry::Dimension { measurement, text_override, .. } => {
+                            dimensions.push(serde_json::json!({
+                                "handle": ent.handle,
+                                "layer": ent.layer,
+                                "bounds": ent.bounds,
+                                "measurement": measurement.unwrap_or(0.0),
+                                "text_override": text_override
+                            }));
+                        }
+                        EntityGeometry::BlockReference { block_name, attributes, .. } => {
+                            blocks.push(serde_json::json!({
+                                "handle": ent.handle,
+                                "block_name": block_name,
+                                "layer": ent.layer,
+                                "bounds": ent.bounds,
+                                "child_layers": [],
+                                "attributes": attributes
+                            }));
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(serde_json::json!({
+                    "drawing_token": d.info.drawing_token,
+                    "drawings": [{
+                        "drawing_name": d.info.name,
+                        "drawing_id": d.info.drawing_id,
+                        "units": format!("{:?}", d.info.units).to_lowercase(),
+                        "is_active_drawing": true,
+                        "entity_count": d.entities.len(),
+                        "texts": texts,
+                        "tables": tables,
+                        "dimensions": dimensions,
+                        "blocks": blocks,
+                        "frame_candidates": frame_candidates,
+                        "warnings": []
+                    }]
                 }))
             }
             other => Err(StructuredError::new(

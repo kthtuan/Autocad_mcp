@@ -1,4 +1,4 @@
-use project_schema::{BoundingBox3D, CadUnit, Point3D};
+use project_schema::{BoundingBox3D, CadUnit, Point3D, StableTargetId};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -8,6 +8,10 @@ use std::collections::BTreeMap;
 pub struct RecognitionOptions {
     #[serde(default)]
     pub source_drawing_name: String,
+    #[serde(default)]
+    pub drawing_id: String,
+    #[serde(default)]
+    pub drawing_revision: String,
     #[serde(default)]
     pub floor_label: String,
     #[serde(default)]
@@ -40,6 +44,8 @@ impl Default for RecognitionOptions {
     fn default() -> Self {
         Self {
             source_drawing_name: String::new(),
+            drawing_id: String::new(),
+            drawing_revision: String::new(),
             floor_label: String::new(),
             option_label: String::new(),
             units: CadUnit::Millimeters,
@@ -100,6 +106,10 @@ fn default_unknown_measurement() -> MeasurementKind {
     MeasurementKind::Unknown
 }
 
+fn default_raw_layer() -> project_schema::DataLayerKind {
+    project_schema::DataLayerKind::RawModel
+}
+
 fn default_grid_estimate() -> MeasurementKind {
     MeasurementKind::GridEstimate
 }
@@ -154,7 +164,9 @@ fn default_wall_overlap_unique() -> WallOverlapStatus {
 }
 
 /// Architectural taxonomy separating enclosed rooms from functional zones, balconies, stair voids,
-/// built-in fixtures (wardrobes/cabinets — NEVER counted as rooms), and merged conflict regions.
+/// double-height voids (`thong_tang`), skylights (`gieng_troi`), open voids (`khoang_trong`),
+/// glass roofs (`mai_kinh`), built-in fixtures (wardrobes/cabinets — NEVER counted as rooms),
+/// and merged conflict regions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum SpaceCategory {
@@ -162,6 +174,10 @@ pub enum SpaceCategory {
     FunctionalZone,
     BalconyTerrace,
     StairVoid,
+    Void,
+    SkylightVoid,
+    OpenVoid,
+    GlassRoof,
     BuiltInFixture,
     MergedNeedsReview,
 }
@@ -174,6 +190,8 @@ fn default_space_category() -> SpaceCategory {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct RecognizedColumn {
     pub column_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stable_target_id: Option<StableTargetId>,
     pub center: Point3D,
     pub bounds: BoundingBox3D,
     pub width_mm: f64,
@@ -191,6 +209,8 @@ pub struct RecognizedColumn {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct RecognizedWall {
     pub wall_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stable_target_id: Option<StableTargetId>,
     pub bounds: BoundingBox3D,
     /// Elevation (Z coordinate in mm) used to distinguish stacked floors/levels cleanly.
     #[serde(default)]
@@ -227,7 +247,7 @@ pub struct RecognizedWall {
     pub uncertainties: Vec<String>,
 }
 
-/// Opening classification for doors and windows.
+/// Opening classification distinguishing doors, windows, fixed glazing partitions, and rough opening candidates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum OpeningKind {
@@ -235,18 +255,143 @@ pub enum OpeningKind {
     DoubleSwingDoor,
     SlidingOrFoldingDoor,
     Window,
+    GlazingPartition,
     UnclassifiedOpening,
 }
 
-/// Recognized door or window opening with width, source block/attributes, and adjacent rooms.
+/// P0.2 / P0.5.3: Separated door/window geometric measurements so swing-arc bounding depth,
+/// face-mounted rail width, floating sliding arrows, or host wall thickness are NEVER conflated
+/// with structural frame depth or clear masonry opening width.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct DoorMetrics {
+    /// Structural masonry/wall opening width between wall jambs (mm), when directly measurable from wall faces or outer jambs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opening_width_mm: Option<f64>,
+    /// Explicit rough masonry opening width alias (mm) separated from clear/leaf/block bbox.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rough_opening_width_mm: Option<f64>,
+    /// Net clear passage width (mm) between inner jambs / clear leaf opening (None when frame/jamb detail is absent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clear_width_mm: Option<f64>,
+    /// Door leaf width (mm) measured from swing arc radius / leaf line / sliding leaf panel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leaf_width_mm: Option<f64>,
+    /// Structural outer frame width (mm) when directly measurable from jamb profiles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_width_mm: Option<f64>,
+    /// Structural door/window frame depth directly measured from jamb/frame geometry (mm) —
+    /// NEVER populated from swing-arc bounding box, floating arrows, or host wall thickness!
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_depth_mm: Option<f64>,
+    /// Touching host wall thickness (mm) recorded separately for architectural reference without overwriting `frame_depth_mm`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_wall_thickness_mm: Option<f64>,
+    /// Raw block oriented bounding box long span (mm), kept explicitly separate from opening/clear width.
+    pub block_bbox_width_mm: f64,
+    /// Raw block oriented bounding box short span (mm), kept explicitly separate from `frame_depth_mm`.
+    pub block_bbox_depth_mm: f64,
+    /// Swing arc sweep depth / envelope (mm) recorded separately for swing doors (None for sliders/windows).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swing_envelope_mm: Option<f64>,
+    /// Short audit note documenting how each metric was obtained or why an attribute was left `None`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub metric_basis: String,
+}
+
+/// Alpha.12 P0.2: Canonical door/window assembly specification separating leaf count,
+/// operation mode, fixed glazing / sidelights, overall vs operable dimensions, sill height,
+/// fire rating, and internal contradiction checks.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct DoorAssemblySpec {
+    /// `"single_swing_door"` | `"double_swing_door"` | `"four_leaf_door"` | `"sliding_door"` |
+    /// `"folding_door"` | `"door_with_fixed_sidelight"` | `"window"` | `"curtain_wall_or_glazing"` |
+    /// `"roller_shutter"` | `"rough_opening"`
+    #[serde(default)]
+    pub assembly_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leaf_count: Option<u8>,
+    /// `"swing"` | `"sliding"` | `"folding"` | `"fixed"` | `"swing_plus_fixed"` | `"sliding_plus_fixed"` | `"roller"` | `"unknown"`
+    #[serde(default)]
+    pub operation_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_fixed_glazing: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fixed_glazing_width_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overall_width_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overall_height_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operable_leaf_width_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sill_height_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fire_rated: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contradictions: Vec<String>,
+}
+
+/// Alpha.12 P0.4: Single building-typology & room-function plausibility finding for a fixture.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct FixturePlausibilityFinding {
+    pub fixture_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space_id: Option<String>,
+    pub fixture_category: String,
+    pub space_function: String,
+    pub severity: String,
+    pub code: String,
+    pub reason: String,
+}
+
+/// Alpha.12 P0.4: Typology-aware plausibility audit (flags anomalies without mutating room functions).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct FixturePlausibilityAudit {
+    /// `"commercial_office"` | `"residential_villa_or_house"` | `"apartment"` | `"mixed_or_unknown"`
+    pub building_typology: String,
+    pub checked_fixture_count: usize,
+    pub anomaly_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub findings: Vec<FixturePlausibilityFinding>,
+}
+
+/// Alpha.12 P3: Unified collision audit across room labels, MLeaders, door marks, floor levels, and tables.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct BatchCollisionAudit {
+    pub total_planned_items: usize,
+    pub room_labels_inside_polygon: usize,
+    pub mleader_callouts: usize,
+    pub schedule_tables_placed: usize,
+    pub unplaceable_count: usize,
+    pub obstacle_collisions: usize,
+    pub inter_annotation_collisions: usize,
+    pub leader_dim_text_crossings: usize,
+    pub min_clearance_mm: f64,
+    pub all_clear: bool,
+}
+
+/// Recognized door, window, glazing partition, or rough opening candidate with stable target ID & provenance.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct RecognizedOpening {
     pub opening_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stable_target_id: Option<StableTargetId>,
     pub opening_kind: OpeningKind,
+    /// Explicit architectural role separating `"door"`, `"window"`, `"glazing_partition"`, and `"rough_opening_candidate"`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub opening_role: String,
     pub center: Point3D,
     pub bounds: BoundingBox3D,
+    /// Canonical primary width (mm): equals `opening_width_mm` when resolved from wall/jamb geometry, else `leaf_width_mm` or `block_bbox_width_mm`.
     pub width_mm: f64,
+    /// Canonical frame/jamb depth (mm): equals `frame_depth_mm` when verified (0.0 when unknown — check `door_metrics.frame_depth_mm`!).
     pub depth_mm: f64,
+    /// P0.2: Strictly separated opening, clear, leaf, frame depth, and raw block bounding-box measurements.
+    #[serde(default)]
+    pub door_metrics: DoorMetrics,
+    /// Alpha.12 P0.2: Standardized door/window assembly spec (leaf count, operation, fixed glazing, contradictions).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub door_assembly: Option<DoorAssemblySpec>,
     #[serde(default = "default_unknown_measurement")]
     pub measurement_kind: MeasurementKind,
     /// Exact oriented closure centerline `(p1, p2)` in WCS (mm) derived from true geometry/OBB,
@@ -309,6 +454,8 @@ pub enum FixtureCategory {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct RecognizedFixture {
     pub fixture_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stable_target_id: Option<StableTargetId>,
     pub category: FixtureCategory,
     pub label: String,
     pub center: Point3D,
@@ -340,6 +487,8 @@ pub enum SpaceBoundaryKind {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct RecognizedSpace {
     pub space_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stable_target_id: Option<StableTargetId>,
     pub floor_label: String,
     pub option_label: String,
     #[serde(default = "default_space_category")]
@@ -354,6 +503,10 @@ pub struct RecognizedSpace {
     pub boundary_hash: String,
     pub bounds: BoundingBox3D,
     pub boundary_kind: SpaceBoundaryKind,
+    /// Alpha.12 P0.6: Explicit architectural boundary taxonomy (`physical_room`, `functional_zone`,
+    /// `continuous_circulation`, `exterior_space`, `vertical_void_shaft`, `technical_shaft`, `planter_box`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub space_boundary_kind: String,
     #[serde(default = "default_grid_estimate")]
     pub measurement_kind: MeasurementKind,
     /// Reported zone area (m²), mathematically consistent with `polygon_area_m2` (within 0.01 m² rounding).
@@ -366,6 +519,14 @@ pub struct RecognizedSpace {
     /// Existing room label read from drawing text/attributes (always `None` in Pass B blind mode!).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub existing_name: Option<String>,
+    /// P0.3: Specific numbered/unique room code when explicitly present on plan or verified geometrically (e.g. `"WC 03"`, `"WC 04"`, `"WC 05"`).
+    /// Distinct from `proposed_function_code` (`"wc"`), so multiple WCs on one floor are never conflated!
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room_code: Option<String>,
+    /// P0.3: Geometric & spatial disambiguation signature (`"3.20m2|1600x2000mm|fx=toilet+lavabo+shower|pos=L-mid"`)
+    /// enabling deterministic differentiation between rooms sharing the same function (e.g. `WC03`, `WC04`, `WC05`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub disambiguation_signature: String,
     /// Human-readable proposed architectural function (or `"Chưa xác định"` / `"Vùng gộp / cần kiểm tra"`).
     pub proposed_function: String,
     /// Canonical machine-readable function code (`phong_khach`, `bep_an`, `wc`, `phong_ngu`, `vung_gop_can_kiem_tra`, `chua_xac_dinh`, ...).
@@ -553,6 +714,113 @@ pub struct FloorLevelAuditSummary {
     pub spaces_missing_level: Vec<String>,
 }
 
+/// P0: Paired wall-face break rejected as a false gap (e.g. overlapping an existing physical door/window
+/// block or spanned by a solid wall stub), kept transparently out of `openings[]`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct RejectedFalseGap {
+    pub gap_id: String,
+    pub handles: Vec<String>,
+    pub center: Point3D,
+    pub width_mm: f64,
+    pub reason: String,
+}
+
+/// P3 (L05): Single-line schematic wall drawn without double-line thickness (`thickness_mm = None`,
+/// `measurement_kind = HeuristicEstimate`, never eligible for formal masonry BOQ).
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SingleLineWallCandidate {
+    pub wall_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stable_target_id: Option<StableTargetId>,
+    pub handle: String,
+    pub layer: String,
+    pub start: Point3D,
+    pub end: Point3D,
+    pub length_mm: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thickness_mm: Option<f64>,
+    #[serde(default = "default_unknown_measurement")]
+    pub measurement_kind: MeasurementKind,
+}
+
+/// P0: Detected X-crossed architectural void / double-height opening (`"THÔNG TẦNG"` / shaft)
+/// formed by intersecting diagonal lines across a bay.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct CrossedVoidBay {
+    pub void_id: String,
+    pub diagonal_handles: Vec<String>,
+    pub bounds: BoundingBox3D,
+    pub area_m2: f64,
+    /// Exact X-cross intersection center (mm) for true polygon containment checks (prevents AABB false hits on adjacent curved slabs!).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub center: Option<Point3D>,
+    /// Exact diagonal line segments `[(a1, b1), (a2, b2)]` in mm.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub diagonal_segments: Vec<(Point3D, Point3D)>,
+}
+
+/// P0: Architect-approved completion target strictly bound to a `StableTargetId`
+/// (drawing + revision + handle + block_instance_path / boundary_hash — NEVER bare `OP-xx`/`SP-xx`).
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ApprovedCompletionTarget {
+    pub target_id: StableTargetId,
+    /// `"room_label"` | `"door_mark"` | `"floor_level_note"`
+    pub kind: String,
+    /// Verified approved annotation string (e.g. `"Phòng vệ sinh (WC)"`, `"D5"`, `"NT +3.000"`).
+    pub value: String,
+}
+
+/// P0.1: Semantic compatibility audit between an approved annotation text and the live target space/opening.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SemanticCompatibilityReport {
+    pub target_id: String,
+    pub target_kind: String,
+    pub approved_text: String,
+    pub detected_category: String,
+    pub detected_function_code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub existing_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contained_fixtures: Vec<String>,
+    pub compatible: bool,
+    pub severity: String,
+    pub reason: String,
+}
+
+/// P0.1: Audit of an MLeader path (`arrow_point -> dogleg_point -> text_position`) against DIM, TEXT, symbols & geometry.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct LeaderPathAudit {
+    pub arrow_point: Point3D,
+    pub dogleg_point: Point3D,
+    pub text_position: Point3D,
+    pub leader_length_mm: f64,
+    pub dim_text_symbol_crossings: usize,
+    pub architectural_crossings: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub crossed_handles: Vec<String>,
+    pub path_clear: bool,
+}
+
+/// P0.3: Topology anomaly audit detecting false-split rooms, merged rooms, and overlapping space polygons.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct SpaceTopologyAudit {
+    /// Pairs of adjacent spaces suspected of being artificially split by a non-structural line (e.g. section cut, hidden line, projection).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub suspected_false_split_pairs: Vec<String>,
+    /// Space IDs flagged as merged multi-function regions needing split/confirmation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub merged_space_ids: Vec<String>,
+    /// Pairs of spaces whose 2D boundary polygons overlap (`overlap_area_m2 > 0.02 m²`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub overlapping_polygon_pairs: Vec<String>,
+    /// Non-structural line handles excluded from room boundaries (section cuts, axes, HIDDEN/DASHED linetypes, symbols).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub excluded_non_boundary_handles: Vec<String>,
+    /// Alpha.12 P1: Number of disconnected wall endpoints (gap <= 120 mm) healed locally during flood-fill closure.
+    #[serde(default)]
+    pub healed_wall_gaps_count: usize,
+}
+
 /// Proposed idempotent, preview-first drawing completion action (never executed without explicit approval & `placement_guard`).
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ProposedCompletionAction {
@@ -560,10 +828,27 @@ pub struct ProposedCompletionAction {
     /// `"virtual_closure_overlay"` | `"review_marker"` | `"room_label"` | `"door_mark"` | `"floor_level_note"` | `"schedule_table"`
     pub kind: String,
     pub target_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stable_target_id: Option<StableTargetId>,
     pub target_layer: String,
     pub text_or_summary: String,
     pub position: Point3D,
     pub estimated_bounds: BoundingBox3D,
+    /// `"inside_room_polygon"` | `"mleader_callout"` | `"local_proximity"` | `"overlay_line"`
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub placement_mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inside_target_room: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arrow_point: Option<Point3D>,
+    /// P0.5.6: Optional multi-segment leader detour waypoints in WCS.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waypoints: Vec<Point3D>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leader_path_audit: Option<LeaderPathAudit>,
+    /// P0.5.6: Explicit placement outcome (`"already_exists"` | `"created"` | `"no_safe_placement"` | `"rejected"` | `"needs_confirmation"` | `"planned"`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub placement_status: String,
     pub is_review_only_overlay: bool,
     pub requires_architect_approval: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -573,7 +858,17 @@ pub struct ProposedCompletionAction {
 /// Complete structured output of `recognize_architectural_plan`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct RecognitionReport {
+    /// P0.6.1: Data layer provenance — raw MCP extraction always emits `raw_model`.
+    #[serde(default = "default_raw_layer")]
+    pub data_layer: project_schema::DataLayerKind,
+    /// P0.2.2: Dynamic per-project coordinate, grid, level, layer, block, symbol, material & encoding context.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_context: Option<crate::project_context::ProjectContext>,
     pub source_drawing_name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub drawing_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub drawing_revision: String,
     pub floor_label: String,
     pub option_label: String,
     pub units: CadUnit,
@@ -587,7 +882,13 @@ pub struct RecognitionReport {
     pub warnings: Vec<String>,
     pub columns: Vec<RecognizedColumn>,
     pub walls: Vec<RecognizedWall>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub single_line_schematic_walls: Vec<SingleLineWallCandidate>,
     pub openings: Vec<RecognizedOpening>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rejected_false_gaps: Vec<RejectedFalseGap>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub crossed_void_bays: Vec<CrossedVoidBay>,
     pub fixtures: Vec<RecognizedFixture>,
     pub spaces: Vec<RecognizedSpace>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -602,10 +903,25 @@ pub struct RecognitionReport {
     pub door_reconciliation: Option<DoorScheduleReconciliation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub room_label_audit: Option<RoomLabelAuditSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space_topology_audit: Option<SpaceTopologyAudit>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub floor_levels: Vec<RecognizedFloorLevel>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub floor_level_audit: Option<FloorLevelAuditSummary>,
+    /// P0.1: Number of retained `HIDDEN`/`DASHED` projection entities preserved for 2.5D layered analysis after room-wall exclusion.
+    #[serde(default)]
+    pub hidden_projection_entities_count: usize,
+    /// P0.1 / P0.2: Layered 2.5D architectural elements (canopies, glass roofs, pergolas, balconies, slabs, voids, stairs, hidden steel frames)
+    /// that may coexist on the same XY footprint at distinct Z elevations.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub layered_elements: Vec<project_schema::LayeredArchitecturalElement>,
+    /// P2: Intermediate `MCP_SketchUp`-compatible payload (data preparation only; `auto_3d_generation_enabled = false`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sketchup_intermediate: Option<project_schema::SketchUpIntermediateExport>,
+    /// Alpha.12 P0.4: Building typology & space-function plausibility audit for recognized fixtures.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plausibility_audit: Option<FixturePlausibilityAudit>,
     pub needs_confirmation: Vec<NeedsConfirmationItem>,
     pub autocad_tables: Vec<TakeoffTablePayload>,
 }

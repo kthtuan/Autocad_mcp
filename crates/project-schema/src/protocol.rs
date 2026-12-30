@@ -90,6 +90,9 @@ pub struct RemoteStatusResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_drawing_name: Option<String>,
     pub supported_methods: Vec<String>,
+    /// Fine-grained bridge feature capabilities (e.g. `manage_layers.rename`, `modify_entities.attributes`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
     pub simulated: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_version: Option<String>,
@@ -101,6 +104,12 @@ pub struct RemoteStatusResult {
     pub bridge_git_commit: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bridge_git_tree_state: Option<String>,
+    /// True when the connected AutoCAD Bridge commit/version differs from this MCP Server binary.
+    #[serde(default)]
+    pub version_mismatch: bool,
+    /// Actionable remediation notice emitted whenever `version_mismatch == true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_warning: Option<String>,
 }
 
 /// Result of `list_open_drawings`.

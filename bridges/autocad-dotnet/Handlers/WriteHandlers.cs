@@ -100,6 +100,10 @@ public static class WriteHandlers
                     case "create_m_texts":
                         HandleCreateMTexts(db, tr, ms, opElem, createdHandles, postFingerprints, ctx);
                         break;
+                    case "create_mleaders":
+                    case "create_m_leaders":
+                        HandleCreateMLeaders(db, tr, ms, opElem, createdHandles, postFingerprints, ctx);
+                        break;
                     case "create_hatches":
                         HandleCreateHatches(db, tr, ms, opElem, createdHandles, postFingerprints, ctx);
                         break;
@@ -220,7 +224,7 @@ public static class WriteHandlers
                     continue;
                 }
 
-                var actualFp = ent.IsErased ? "ERASED" : ComputeEntityFingerprint(ent);
+                var actualFp = ent.IsErased ? "ERASED" : ComputeEntityFingerprint(ent, tr);
                 if (!string.Equals(actualFp, expectedFp, StringComparison.Ordinal))
                 {
                     conflicts.Add($"{h}: state changed externally after execution (expected={expectedFp}, actual={actualFp})");
@@ -258,7 +262,7 @@ public static class WriteHandlers
                     if (tr.GetObject(id, OpenMode.ForWrite, openErased: true) is Entity ent)
                     {
                         if (ent.IsErased) ent.Erase(false);
-                        RestoreEntitySnapshot(ent, snap);
+                        RestoreEntitySnapshot(ent, snap, tr);
                         restoredModified.Add(snap.Handle);
                     }
                 }
@@ -284,15 +288,30 @@ public static class WriteHandlers
                 for (int i = journal.ModifiedLayerSnapshots.Count - 1; i >= 0; i--)
                 {
                     var ls = journal.ModifiedLayerSnapshots[i];
-                    if (lt.Has(ls.Name))
+                    LayerTableRecord? ltr = null;
+                    if (!ls.LayerId.IsNull && !ls.LayerId.IsErased)
                     {
-                        var ltr = (LayerTableRecord)tr.GetObject(lt[ls.Name], OpenMode.ForWrite);
+                        ltr = tr.GetObject(ls.LayerId, OpenMode.ForWrite) as LayerTableRecord;
+                    }
+                    else
+                    {
+                        var lookupName = ls.RenamedTo ?? ls.Name;
+                        if (lt.Has(lookupName))
+                            ltr = (LayerTableRecord)tr.GetObject(lt[lookupName], OpenMode.ForWrite);
+                    }
+                    if (ltr is not null)
+                    {
+                        if (!string.IsNullOrWhiteSpace(ls.RenamedTo) &&
+                            !string.Equals(ltr.Name, ls.Name, StringComparison.Ordinal))
+                        {
+                            ltr.Name = ls.Name;
+                        }
                         ltr.Color = AcadColor.FromColorIndex(ColorMethod.ByAci, ls.ColorIndex);
                         if (!ls.LinetypeObjectId.IsNull && !ls.LinetypeObjectId.IsErased)
                             ltr.LinetypeObjectId = ls.LinetypeObjectId;
                         ltr.LineWeight = ls.LineWeight;
                         ltr.IsOff = ls.IsOff;
-                        if (lt[ls.Name] != db.Clayer) ltr.IsFrozen = ls.IsFrozen;
+                        if (ltr.ObjectId != db.Clayer) ltr.IsFrozen = ls.IsFrozen;
                         ltr.IsLocked = ls.IsLocked;
                         ltr.IsPlottable = ls.IsPlottable;
                         restoredLayers.Add(ls.Name);
@@ -339,7 +358,7 @@ public static class WriteHandlers
         };
     }
 
-    internal static string ComputeEntityFingerprint(Entity ent)
+    internal static string ComputeEntityFingerprint(Entity ent, Transaction? tr = null)
     {
         var ci = CultureInfo.InvariantCulture;
         var sb = new StringBuilder(128);
@@ -403,6 +422,10 @@ public static class WriteHandlers
                   .Append("|h=").Append(mt.TextHeight.ToString("R", ci))
                   .Append("|p=").Append(mt.Location.X.ToString("R", ci)).Append(',').Append(mt.Location.Y.ToString("R", ci));
                 break;
+            case MLeader mld:
+                sb.Append("|mld=").Append(mld.ContentType == ContentType.MTextContent ? (mld.MText?.Text ?? "") : "")
+                  .Append("|lc=").Append(mld.LeaderCount.ToString(ci));
+                break;
             case Hatch h:
                 sb.Append("|pat=").Append(h.PatternName)
                   .Append("|sc=").Append(h.PatternScale.ToString("R", ci))
@@ -421,6 +444,17 @@ public static class WriteHandlers
                 sb.Append("|blk=").Append(br.Name)
                   .Append("|p=").Append(br.Position.X.ToString("R", ci)).Append(',').Append(br.Position.Y.ToString("R", ci))
                   .Append("|r=").Append(br.Rotation.ToString("R", ci));
+                if (tr is not null && br.AttributeCollection.Count > 0)
+                {
+                    foreach (ObjectId attId in br.AttributeCollection)
+                    {
+                        if (!attId.IsNull && !attId.IsErased &&
+                            tr.GetObject(attId, OpenMode.ForRead, false) is AttributeReference attRef)
+                        {
+                            sb.Append("|a:").Append(attRef.Tag).Append('=').Append(attRef.TextString ?? string.Empty);
+                        }
+                    }
+                }
                 break;
         }
         return sb.ToString();
@@ -720,6 +754,223 @@ public static class WriteHandlers
         }
     }
 
+    private static bool IsLegacyVnNonUnicodeFont(string typeFace, string fileName)
+    {
+        var tf = (typeFace ?? string.Empty).Trim().ToLowerInvariant();
+        var fn = (fileName ?? string.Empty).Trim().ToLowerInvariant();
+        return tf.StartsWith("vni") || tf.StartsWith(".vn") || tf.StartsWith("vn-") || tf.StartsWith("uvn")
+            || tf.Contains("vni-") || tf.Contains(".vn")
+            || fn.StartsWith("vni") || fn.StartsWith(".vn") || fn.StartsWith("vns") || fn.StartsWith("vn_")
+            || fn.EndsWith("txt.shx") || fn.EndsWith("simplex.shx") || fn.EndsWith("romans.shx");
+    }
+
+    private static ObjectId ResolveUnicodeFriendlyTextStyle(Database db, Transaction tr, string? requestedStyle, string content)
+    {
+        if (!string.IsNullOrWhiteSpace(requestedStyle))
+            return ResolveExistingTextStyle(db, tr, requestedStyle);
+
+        var activeId = db.Textstyle;
+        bool hasNonAscii = false;
+        foreach (char c in content) { if (c > 127) { hasNonAscii = true; break; } }
+        if (!hasNonAscii) return activeId;
+
+        try
+        {
+            var tst = (TextStyleTable)tr.GetObject(db.TextStyleTableId, OpenMode.ForRead);
+            if (activeId.IsValid && tr.GetObject(activeId, OpenMode.ForRead) is TextStyleTableRecord curRec)
+            {
+                var curTf = curRec.Font.TypeFace ?? string.Empty;
+                var curFn = curRec.FileName ?? string.Empty;
+                if (!string.IsNullOrWhiteSpace(curTf) && !IsLegacyVnNonUnicodeFont(curTf, curFn))
+                    return activeId;
+            }
+            // Prefer an existing true Unicode TTF TextStyle in the drawing (NEVER VNI-Times / .VnArial legacy fonts!)
+            foreach (ObjectId sid in tst)
+            {
+                if (sid.IsErased) continue;
+                if (tr.GetObject(sid, OpenMode.ForRead) is TextStyleTableRecord rec && !string.IsNullOrWhiteSpace(rec.Font.TypeFace))
+                {
+                    var tf = rec.Font.TypeFace.ToLowerInvariant();
+                    var fn = rec.FileName ?? string.Empty;
+                    if (IsLegacyVnNonUnicodeFont(tf, fn)) continue;
+                    if (tf.Contains("arial") || tf.Contains("tahoma") || tf.Contains("segoe") || tf.Contains("times") || tf.Contains("calibri"))
+                        return sid;
+                }
+            }
+        }
+        catch { }
+        return activeId;
+    }
+
+    private static void HandleCreateMLeaders(
+        Database db,
+        Transaction tr,
+        BlockTableRecord ms,
+        JsonElement opElem,
+        List<string> createdHandles,
+        Dictionary<string, string> postFingerprints,
+        RequestExecutionContext ctx)
+    {
+        if (!opElem.TryGetProperty("mleaders", out var arr) || arr.ValueKind != JsonValueKind.Array)
+            throw new BridgeException("INVALID_PARAMETERS", "create_mleaders missing 'mleaders' array.");
+
+        foreach (var item in arr.EnumerateArray())
+        {
+            ctx.ThrowIfCancelledOrExpired();
+            var content = item.GetProperty("content").GetString() ?? string.Empty;
+            var arrowPt = ReadPoint(item, "arrow_point");
+            var textPos = ReadPoint(item, "text_position");
+            double height = item.GetProperty("text_height").GetDouble();
+            double gap = item.TryGetProperty("landing_gap", out var gp) && gp.ValueKind == JsonValueKind.Number
+                ? gp.GetDouble() : Math.Max(height * 0.8, 80.0);
+            var styleId = ResolveUnicodeFriendlyTextStyle(db, tr, ReadOptionalString(item, "text_style"), content);
+            var layer = EnsureWritableLayer(db, tr, ReadOptionalString(item, "layer"));
+
+            var ml = new MLeader();
+            ml.SetDatabaseDefaults(db);
+            ml.ContentType = ContentType.MTextContent;
+            ml.ArrowSize = Math.Max(height * 0.70, 50.0);
+            ml.EnableDogleg = true;
+            ml.DoglegLength = gap;
+            ml.LandingGap = Math.Max(height * 0.25, 20.0);
+
+            var anchorSide = ReadOptionalString(item, "text_anchor_side")?.Trim().ToLowerInvariant();
+            bool anchorRight = anchorSide switch
+            {
+                "right" => true,
+                "left" => false,
+                _ => arrowPt.X > textPos.X
+            };
+
+            var mt = new MText();
+            mt.SetDatabaseDefaults(db);
+            mt.Contents = content;
+            mt.TextHeight = height;
+            mt.TextStyleId = styleId;
+            mt.Width = 0.0;
+            mt.Location = textPos;
+            mt.Attachment = anchorRight ? AttachmentPoint.MiddleRight : AttachmentPoint.MiddleLeft;
+            ml.MText = mt;
+            ml.TextAlignmentType = anchorRight ? TextAlignmentType.RightAlignment : TextAlignmentType.LeftAlignment;
+
+            var waypoints = new List<Point3d>();
+            if (item.TryGetProperty("waypoints", out var wpArr) && wpArr.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var wpEl in wpArr.EnumerateArray())
+                {
+                    if (wpEl.ValueKind == JsonValueKind.Object)
+                    {
+                        waypoints.Add(new Point3d(
+                            wpEl.GetProperty("x").GetDouble(),
+                            wpEl.GetProperty("y").GetDouble(),
+                            wpEl.TryGetProperty("z", out var zp) && zp.ValueKind == JsonValueKind.Number ? zp.GetDouble() : arrowPt.Z));
+                    }
+                }
+            }
+
+            int ldrIdx = ml.AddLeader();
+            int lineIdx = ml.AddLeaderLine(ldrIdx);
+            ml.AddFirstVertex(lineIdx, arrowPt);
+            foreach (var wp in waypoints)
+            {
+                ml.AddLastVertex(lineIdx, wp);
+            }
+            double dogX = anchorRight ? (textPos.X + gap) : (textPos.X - gap);
+            ml.AddLastVertex(lineIdx, new Point3d(dogX, textPos.Y, textPos.Z));
+            ml.SetDogleg(ldrIdx, anchorRight ? -Vector3d.XAxis : Vector3d.XAxis);
+            ml.SetLastVertex(lineIdx, new Point3d(dogX, textPos.Y, textPos.Z));
+            ml.TextLocation = textPos;
+
+            if (layer is not null) ml.Layer = layer;
+            if (ReadOptionalInt(item, "color_index") is { } aci) ml.ColorIndex = aci;
+
+            ms.AppendEntity(ml);
+            tr.AddNewlyCreatedDBObject(ml, true);
+
+            // Auto-align actual AutoCAD MText vertical extents onto `textPos.Y` regardless of active MLeaderStyle
+            // (`AttachmentTopOfTopLine` vs `AttachmentMiddle`) so landing text stays strictly inside the planned pocket!
+            try
+            {
+                var initMt = ml.MText;
+                if (initMt is not null)
+                {
+                    var ext0 = initMt.GeometricExtents;
+                    double dy = textPos.Y - 0.5 * (ext0.MinPoint.Y + ext0.MaxPoint.Y);
+                    if (double.IsFinite(dy) && Math.Abs(dy) > 1.0 && Math.Abs(dy) < height * 4.0)
+                    {
+                        ml.SetLastVertex(lineIdx, new Point3d(dogX, textPos.Y + dy, textPos.Z));
+                        ml.TextLocation = new Point3d(textPos.X, textPos.Y + dy, textPos.Z);
+                    }
+                }
+            }
+            catch { }
+
+            if (item.TryGetProperty("placement_guard", out var mlGuard) && mlGuard.ValueKind == JsonValueKind.Object)
+            {
+                // Verify BOTH the MLeader landing MText box AND (when check_leader_path != false) EVERY leader segment
+                // (including multi-segment waypoints) against DIM, TEXT, MTEXT, MLeader, symbols, and non-target geometry!
+                BoundingBox3DDto? textBoxBounds = null;
+                Point3d actualDoglegPt = new Point3d(dogX, textPos.Y, textPos.Z);
+                Point3d actualTextPt = textPos;
+                try
+                {
+                    var curMt = ml.MText;
+                    if (curMt is not null)
+                    {
+                        var ext = curMt.GeometricExtents;
+                        textBoxBounds = new BoundingBox3DDto
+                        {
+                            Min = ReadHandlers.ToDto(ext.MinPoint),
+                            Max = ReadHandlers.ToDto(ext.MaxPoint)
+                        };
+                    }
+                    actualTextPt = ml.TextLocation;
+                    actualDoglegPt = new Point3d(dogX, actualTextPt.Y, actualTextPt.Z);
+                }
+                catch { }
+                if (textBoxBounds is null)
+                {
+                    double estW = Math.Max(content.Length, 2) * height * 0.95 + height;
+                    double minX = anchorRight ? (textPos.X - estW) : textPos.X;
+                    double maxX = anchorRight ? textPos.X : (textPos.X + estW);
+                    textBoxBounds = new BoundingBox3DDto
+                    {
+                        Min = new Point3DDto { X = minX, Y = textPos.Y - height * 0.8, Z = textPos.Z },
+                        Max = new Point3DDto { X = maxX, Y = textPos.Y + height * 0.8, Z = textPos.Z }
+                    };
+                }
+
+                bool checkLeaderPath = !(item.TryGetProperty("check_leader_path", out var clp) && clp.ValueKind == JsonValueKind.False);
+                List<(Point3d A, Point3d B)>? leaderSegs = null;
+                HashSet<string>? targetBoundaryHandles = null;
+                if (checkLeaderPath)
+                {
+                    var chain = new List<Point3d>(waypoints.Count + 3) { arrowPt };
+                    chain.AddRange(waypoints);
+                    chain.Add(actualDoglegPt);
+                    chain.Add(actualTextPt);
+                    leaderSegs = new List<(Point3d, Point3d)>(chain.Count - 1);
+                    for (int sIdx = 0; sIdx < chain.Count - 1; sIdx++)
+                        leaderSegs.Add((chain[sIdx], chain[sIdx + 1]));
+                    if (item.TryGetProperty("target_room_boundary_handles", out var tbh) && tbh.ValueKind == JsonValueKind.Array)
+                    {
+                        targetBoundaryHandles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                        foreach (var hh in tbh.EnumerateArray())
+                        {
+                            if (hh.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(hh.GetString()))
+                                targetBoundaryHandles.Add(hh.GetString()!.Trim());
+                        }
+                    }
+                }
+                EnforcePlacementGuardInTransaction(db, tr, ml, mlGuard, ctx, null, textBoxBounds, leaderSegs, targetBoundaryHandles);
+            }
+
+            var h = ml.Handle.ToString();
+            createdHandles.Add(h);
+            postFingerprints[h] = ComputeEntityFingerprint(ml);
+        }
+    }
+
     private static void HandleCreateMTexts(
         Database db,
         Transaction tr,
@@ -1001,7 +1252,7 @@ public static class WriteHandlers
 
             var h = br.Handle.ToString();
             createdHandles.Add(h);
-            postFingerprints[h] = ComputeEntityFingerprint(br);
+            postFingerprints[h] = ComputeEntityFingerprint(br, tr);
         }
     }
 
@@ -1368,13 +1619,69 @@ public static class WriteHandlers
     /// inside the same transaction, and throws PLACEMENT_COLLISION (aborting the entire transaction!) if
     /// out-of-zone, incomplete scan, or colliding with any obstacle + clearance.
     /// </summary>
+    private static bool SegmentIntersectsBox2D(Point3d a, Point3d b, BoundingBox3DDto box, double pad)
+    {
+        double minX = box.Min.X - pad;
+        double maxX = box.Max.X + pad;
+        double minY = box.Min.Y - pad;
+        double maxY = box.Max.Y + pad;
+        double dx = b.X - a.X;
+        double dy = b.Y - a.Y;
+        double t0 = 0.0, t1 = 1.0;
+        double[] p = { -dx, dx, -dy, dy };
+        double[] q = { a.X - minX, maxX - a.X, a.Y - minY, maxY - a.Y };
+        for (int i = 0; i < 4; i++)
+        {
+            if (Math.Abs(p[i]) < 1e-12)
+            {
+                if (q[i] < -1e-6) return false;
+            }
+            else
+            {
+                double t = q[i] / p[i];
+                if (p[i] < 0.0)
+                {
+                    if (t > t1 + 1e-9) return false;
+                    if (t > t0) t0 = t;
+                }
+                else
+                {
+                    if (t < t0 - 1e-9) return false;
+                    if (t < t1) t1 = t;
+                }
+            }
+        }
+        return t0 <= t1 + 1e-9;
+    }
+
+    private static bool IsStrictLeaderForbiddenObstacle(PlacementObstacleDto obs)
+    {
+        var et = (obs.EntityType ?? string.Empty).ToLowerInvariant();
+        if (et is "dimension" or "text" or "m_text" or "m_leader" or "leader" or "table")
+            return true;
+        var lyr = (obs.Layer ?? string.Empty).ToUpperInvariant();
+        if (lyr.Contains("DIM") || lyr.Contains("KICH") || lyr.Contains("TEXT") || lyr.Contains("GHICHU")
+            || lyr.Contains("GHI CHU") || lyr.Contains("KIHIEU") || lyr.Contains("KI HIEU") || lyr.Contains("ANNO"))
+            return true;
+        if (et == "block_reference")
+        {
+            double w = obs.Bounds.Max.X - obs.Bounds.Min.X;
+            double h = obs.Bounds.Max.Y - obs.Bounds.Min.Y;
+            if (Math.Max(w, h) <= 950.0) return true; // door tags, grid bubbles, level symbols
+        }
+        return false;
+    }
+
     private static void EnforcePlacementGuardInTransaction(
         Database db,
         Transaction tr,
         Entity placedEnt,
         JsonElement guardElem,
         RequestExecutionContext ctx,
-        HashSet<string>? verifiedRelocatingHandles = null)
+        HashSet<string>? verifiedRelocatingHandles = null,
+        BoundingBox3DDto? overrideBounds = null,
+        List<(Point3d A, Point3d B)>? leaderPathSegments = null,
+        HashSet<string>? targetRoomBoundaryHandles = null)
     {
         string ownerSpace = (ReadOptionalString(guardElem, "owner_space") ?? "model_space").Trim().ToLowerInvariant();
         if (!string.Equals(ownerSpace, "model_space", StringComparison.OrdinalIgnoreCase))
@@ -1437,7 +1744,7 @@ public static class WriteHandlers
             }
         }
 
-        var entBounds = ReadHandlers.TryGetBounds(placedEnt)
+        var entBounds = overrideBounds ?? ReadHandlers.TryGetBounds(placedEnt)
             ?? throw new BridgeException("INVALID_GEOMETRY", $"Placed entity '{placedEnt.Handle}' has unmeasurable GeometricExtents; transaction aborted.");
 
         var entSheet = WorldBoundsToSheetRect(entBounds, rotDeg);
@@ -1492,10 +1799,63 @@ public static class WriteHandlers
             {
                 throw new BridgeException(
                     "PLACEMENT_COLLISION",
-                    $"Post-layout entity '{placedEnt.Handle}' collides with obstacle handle='{obs.Handle}' " +
+                    $"Post-layout entity '{placedEnt.Handle}' [{entSheet.MinX:F1}..{entSheet.MaxX:F1}, {entSheet.MinY:F1}..{entSheet.MaxY:F1}] " +
+                    $"collides with obstacle handle='{obs.Handle}' [{obS.MinX:F1}..{obS.MaxX:F1}, {obS.MinY:F1}..{obS.MaxY:F1}] " +
                     $"(type={obs.EntityType}, layer='{obs.Layer}', block='{obs.BlockName ?? "-"}') within clearance {clearance:F1}. Transaction aborted.",
                     handle: obs.Handle,
                     layer: obs.Layer);
+            }
+        }
+
+        // P0.1 MLeader path obstacle verification: NEVER allow leader line to slash through DIM, TEXT, symbols, or unrelated architecture!
+        if (leaderPathSegments is { Count: > 0 })
+        {
+            double pathPad = Math.Min(clearance * 0.25, 40.0);
+            int unrelatedArchCrossings = 0;
+            var unrelatedHandles = new List<string>();
+            Point3d arrowOrigin = leaderPathSegments[0].A;
+
+            foreach (var obs in scan.Obstacles)
+            {
+                bool hit = false;
+                foreach (var seg in leaderPathSegments)
+                {
+                    if (SegmentIntersectsBox2D(seg.A, seg.B, obs.Bounds, pathPad))
+                    {
+                        hit = true;
+                        break;
+                    }
+                }
+                if (!hit) continue;
+
+                if (IsStrictLeaderForbiddenObstacle(obs))
+                {
+                    throw new BridgeException(
+                        "PLACEMENT_COLLISION",
+                        $"P0.1 MLEADER_PATH_COLLISION: MLeader '{placedEnt.Handle}' path intersects forbidden DIM/TEXT/symbol obstacle handle='{obs.Handle}' (type={obs.EntityType}, layer='{obs.Layer}', block='{obs.BlockName ?? "-"}'). Transaction aborted.",
+                        handle: obs.Handle,
+                        layer: obs.Layer);
+                }
+
+                // Permit crossing ONLY the target room's immediate boundary wall handles (or entities directly bordering arrow origin)
+                bool isTargetBoundary = targetRoomBoundaryHandles is not null && targetRoomBoundaryHandles.Contains(obs.Handle);
+                double obsCx = 0.5 * (obs.Bounds.Min.X + obs.Bounds.Max.X);
+                double obsCy = 0.5 * (obs.Bounds.Min.Y + obs.Bounds.Max.Y);
+                double distFromArrow = Math.Sqrt((obsCx - arrowOrigin.X) * (obsCx - arrowOrigin.X) + (obsCy - arrowOrigin.Y) * (obsCy - arrowOrigin.Y));
+                bool nearArrowWall = distFromArrow <= 1200.0;
+                if (!isTargetBoundary && !nearArrowWall)
+                {
+                    unrelatedArchCrossings++;
+                    if (unrelatedHandles.Count < 5) unrelatedHandles.Add($"{obs.Handle}({obs.EntityType}/{obs.Layer})");
+                }
+            }
+
+            if (unrelatedArchCrossings > 2)
+            {
+                throw new BridgeException(
+                    "PLACEMENT_COLLISION",
+                    $"P0.1 MLEADER_PATH_COLLISION: MLeader '{placedEnt.Handle}' path slashes across {unrelatedArchCrossings} unrelated architectural elements ({string.Join(", ", unrelatedHandles)}). Choose a closer unobstructed landing pocket.",
+                    handle: placedEnt.Handle.ToString());
             }
         }
     }
@@ -1571,14 +1931,33 @@ public static class WriteHandlers
 
             LayerTableRecord ltr;
             bool isNew = false;
+            string? renamedTo = null;
             if (lt.Has(name))
             {
                 ltr = (LayerTableRecord)tr.GetObject(lt[name], OpenMode.ForRead);
                 if (ltr.IsDependent)
                     throw new BridgeException("XREF_READ_ONLY", $"Layer '{ltr.Name}' is Xref-dependent.", layer: ltr.Name);
+
+                if (action == "rename")
+                {
+                    if (string.Equals(ltr.Name, "0", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(ltr.Name, "Defpoints", StringComparison.OrdinalIgnoreCase))
+                    {
+                        throw new BridgeException("INVALID_PARAMETERS", $"Reserved AutoCAD layer '{ltr.Name}' cannot be renamed.", layer: ltr.Name);
+                    }
+                    var newName = (ReadOptionalString(item, "new_name") ?? string.Empty).Trim();
+                    if (string.IsNullOrWhiteSpace(newName) || newName.Contains('|') || string.Equals(newName, "0", StringComparison.OrdinalIgnoreCase))
+                        throw new BridgeException("INVALID_PARAMETERS", $"Invalid target layer new_name '{newName}'.", layer: newName);
+                    if (!string.Equals(ltr.Name, newName, StringComparison.OrdinalIgnoreCase) && lt.Has(newName))
+                        throw new BridgeException("INVALID_PARAMETERS", $"Target layer '{newName}' already exists.", layer: newName);
+                    renamedTo = newName;
+                }
+
                 modifiedSnapshots.Add(new LayerSnapshot
                 {
+                    LayerId = ltr.ObjectId,
                     Name = ltr.Name,
+                    RenamedTo = renamedTo,
                     ColorIndex = ltr.Color.ColorIndex,
                     LinetypeObjectId = ltr.LinetypeObjectId,
                     LineWeight = ltr.LineWeight,
@@ -1588,6 +1967,10 @@ public static class WriteHandlers
                     IsPlottable = ltr.IsPlottable
                 });
                 ltr.UpgradeOpen();
+                if (renamedTo is not null)
+                {
+                    ltr.Name = renamedTo;
+                }
             }
             else
             {
@@ -1891,7 +2274,7 @@ public static class WriteHandlers
                     handle: rawHandle);
             }
 
-            snapshots.Add(CaptureEntitySnapshot(ent));
+            snapshots.Add(CaptureEntitySnapshot(ent, tr));
 
             var targetLayer = EnsureWritableLayer(db, tr, ReadOptionalString(item, "layer"));
             if (targetLayer is not null) ent.Layer = targetLayer;
@@ -1997,6 +2380,66 @@ public static class WriteHandlers
                 else if (ent is MText mtxt) mtxt.Contents = newText;
             }
 
+            if (item.TryGetProperty("attributes", out var attrsProp) && attrsProp.ValueKind == JsonValueKind.Object)
+            {
+                if (ent is not BlockReference attrBr)
+                    throw new BridgeException("INVALID_PARAMETERS", $"Handle '{rawHandle}' is not a BlockReference (attributes requires BlockReference).", handle: rawHandle);
+
+                var requested = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var prop in attrsProp.EnumerateObject())
+                {
+                    if (prop.Value.ValueKind == JsonValueKind.String)
+                    {
+                        requested[prop.Name.Trim()] = prop.Value.GetString() ?? string.Empty;
+                    }
+                    else
+                    {
+                        throw new BridgeException("INVALID_PARAMETERS", $"Attribute '{prop.Name}' on BlockReference '{rawHandle}' must be a string.", handle: rawHandle);
+                    }
+                }
+                if (requested.Count == 0)
+                    throw new BridgeException("INVALID_PARAMETERS", $"BlockReference '{rawHandle}' received empty 'attributes' map.", handle: rawHandle);
+
+                var matchedTags = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var availableTags = new List<string>();
+                var ltCheck = (LayerTable)tr.GetObject(db.LayerTableId, OpenMode.ForRead);
+                foreach (ObjectId attId in attrBr.AttributeCollection)
+                {
+                    if (attId.IsNull || attId.IsErased) continue;
+                    if (tr.GetObject(attId, OpenMode.ForRead, false) is not AttributeReference attRef) continue;
+                    var tag = attRef.Tag ?? string.Empty;
+                    availableTags.Add(tag);
+                    if (requested.TryGetValue(tag, out var newAttrVal))
+                    {
+                        if (ltCheck.Has(attRef.Layer))
+                        {
+                            var attLtr = (LayerTableRecord)tr.GetObject(ltCheck[attRef.Layer], OpenMode.ForRead);
+                            if (attLtr.IsLocked)
+                                throw new BridgeException("LAYER_LOCKED", $"Attribute '{tag}' on '{rawHandle}' is on locked layer '{attRef.Layer}'.", handle: rawHandle, layer: attRef.Layer);
+                        }
+                        attRef.UpgradeOpen();
+                        attRef.TextString = newAttrVal;
+                        if (attRef.IsMTextAttribute)
+                        {
+                            try { attRef.UpdateMTextAttribute(); } catch { }
+                        }
+                        if (attRef.HorizontalMode != TextHorizontalMode.TextLeft || attRef.VerticalMode != TextVerticalMode.TextBase)
+                        {
+                            try { attRef.AdjustAlignment(db); } catch { }
+                        }
+                        matchedTags.Add(tag);
+                    }
+                }
+                var missingTags = requested.Keys.Where(k => !matchedTags.Contains(k)).ToList();
+                if (missingTags.Count > 0)
+                {
+                    throw new BridgeException(
+                        "INVALID_PARAMETERS",
+                        $"BlockReference '{rawHandle}' missing attribute tag(s): {string.Join(", ", missingTags)} (available: {string.Join(", ", availableTags)}).",
+                        handle: rawHandle);
+                }
+            }
+
             if (item.TryGetProperty("table_update", out var tblUpdProp) && tblUpdProp.ValueKind == JsonValueKind.Object)
             {
                 if (ent is not Table modTable)
@@ -2017,7 +2460,7 @@ public static class WriteHandlers
 
             var h = ent.Handle.ToString();
             modifiedHandles.Add(h);
-            postFingerprints[h] = ComputeEntityFingerprint(ent);
+            postFingerprints[h] = ComputeEntityFingerprint(ent, tr);
         }
     }
 
@@ -2132,7 +2575,7 @@ public static class WriteHandlers
         return clean;
     }
 
-    private static EntitySnapshot CaptureEntitySnapshot(Entity ent)
+    private static EntitySnapshot CaptureEntitySnapshot(Entity ent, Transaction tr)
     {
         return ent switch
         {
@@ -2191,7 +2634,8 @@ public static class WriteHandlers
                 Layer = ent.Layer,
                 ColorIndex = ent.ColorIndex,
                 Kind = "block_reference",
-                EntityPosition = br.Position
+                EntityPosition = br.Position,
+                BlockAttributes = CaptureBlockAttributes(br, tr)
             },
             _ => new EntitySnapshot
             {
@@ -2263,7 +2707,22 @@ public static class WriteHandlers
         };
     }
 
-    private static void RestoreEntitySnapshot(Entity ent, EntitySnapshot snap)
+    private static List<(ObjectId AttrId, string Tag, string TextString)>? CaptureBlockAttributes(BlockReference br, Transaction tr)
+    {
+        if (br.AttributeCollection.Count == 0) return null;
+        var list = new List<(ObjectId, string, string)>(br.AttributeCollection.Count);
+        foreach (ObjectId attId in br.AttributeCollection)
+        {
+            if (attId.IsNull || attId.IsErased) continue;
+            if (tr.GetObject(attId, OpenMode.ForRead, false) is AttributeReference attRef)
+            {
+                list.Add((attId, attRef.Tag ?? string.Empty, attRef.TextString ?? string.Empty));
+            }
+        }
+        return list.Count > 0 ? list : null;
+    }
+
+    private static void RestoreEntitySnapshot(Entity ent, EntitySnapshot snap, Transaction tr)
     {
         ent.Layer = snap.Layer;
         ent.ColorIndex = snap.ColorIndex;
@@ -2385,8 +2844,27 @@ public static class WriteHandlers
                 }
                 RebuildTableGraphics(tb);
                 break;
-            case BlockReference br when snap.EntityPosition.HasValue:
-                br.Position = snap.EntityPosition.Value;
+            case BlockReference br:
+                if (snap.EntityPosition.HasValue) br.Position = snap.EntityPosition.Value;
+                if (snap.BlockAttributes is not null)
+                {
+                    foreach (var (attId, _, oldText) in snap.BlockAttributes)
+                    {
+                        if (attId.IsNull || attId.IsErased) continue;
+                        if (tr.GetObject(attId, OpenMode.ForWrite, false) is AttributeReference attRef)
+                        {
+                            attRef.TextString = oldText;
+                            if (attRef.IsMTextAttribute)
+                            {
+                                try { attRef.UpdateMTextAttribute(); } catch { }
+                            }
+                            if (attRef.HorizontalMode != TextHorizontalMode.TextLeft || attRef.VerticalMode != TextVerticalMode.TextBase)
+                            {
+                                try { attRef.AdjustAlignment(br.Database); } catch { }
+                            }
+                        }
+                    }
+                }
                 break;
         }
     }

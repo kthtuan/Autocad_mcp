@@ -656,13 +656,18 @@ pub struct BlockInsertSpec {
 pub enum LayerMutationAction {
     Create,
     Modify,
+    Rename,
 }
 
-/// Specification for creating or modifying a single non-Xref AutoCAD layer.
+/// Specification for creating, modifying, or renaming a single non-Xref AutoCAD layer.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct LayerMutationSpec {
     pub action: LayerMutationAction,
     pub name: String,
+    /// Required target layer name when `action == "rename"`. Renaming a `LayerTableRecord` updates
+    /// both top-level entities and entities nested inside block definitions atomically.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color_index: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -714,6 +719,10 @@ pub struct EntityModification {
     /// Optional text string override for DBText / MText entities.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text_content: Option<String>,
+    /// Optional attribute tag -> text string updates for existing `BlockReference` entities
+    /// (preserves Handle, XDATA, KTS_DATA_ID, and supports full rollback).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attributes: Option<BTreeMap<String, String>>,
     /// In-place Polyline vertex coordinate edits by 0-based index (preserves Handle, XDATA, KTS_DATA_ID, and rollback).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub move_vertices: Option<Vec<VertexMoveSpec>>,
@@ -832,6 +841,111 @@ pub struct TableSpec {
     pub placement_guard: Option<PlacementGuardSpec>,
 }
 
+/// Persistent, revision-bound target identity for architectural entities and spaces.
+/// Replaces ephemeral `OP-xx` / `SP-xx` list indices when approving or applying CAD edits.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct StableTargetId {
+    /// Active drawing identifier (or fingerprint GUID / drawing token prefix).
+    pub drawing_id: String,
+    /// Exact drawing revision or `drawing_token` observed when this target was recognized.
+    pub revision: String,
+    /// Native hexadecimal DWG handle of the target entity (or primary anchor handle for spaces).
+    pub handle: String,
+    /// Full nested chain of BlockReference handles when the target originates inside a block.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub block_instance_path: Vec<String>,
+    /// Optional deterministic boundary polygon hash (required when approving space-level edits).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boundary_hash: Option<String>,
+    /// Human-readable display label (e.g. `"OP-04"` or `"SP-05"`) — informational ONLY, never sole approval key!
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_ref: Option<String>,
+}
+
+impl StableTargetId {
+    /// Canonical deterministic string key combining drawing, revision, handle, block path, and optional boundary hash.
+    pub fn canonical_key(&self) -> String {
+        let path_part = if self.block_instance_path.is_empty() {
+            "-".to_string()
+        } else {
+            self.block_instance_path.join("/")
+        };
+        if let Some(bh) = &self.boundary_hash {
+            format!(
+                "dwg:{}|rev:{}|h:{}|path:{}|bhash:{}",
+                self.drawing_id.trim(),
+                self.revision.trim(),
+                self.handle.trim().to_uppercase(),
+                path_part,
+                bh.trim()
+            )
+        } else {
+            format!(
+                "dwg:{}|rev:{}|h:{}|path:{}",
+                self.drawing_id.trim(),
+                self.revision.trim(),
+                self.handle.trim().to_uppercase(),
+                path_part
+            )
+        }
+    }
+
+    /// True ONLY when drawing_id, revision, and a non-ephemeral handle (or boundary_hash) are supplied.
+    pub fn is_valid_stable(&self) -> bool {
+        let has_dwg = !self.drawing_id.trim().is_empty();
+        let has_rev = !self.revision.trim().is_empty();
+        let h = self.handle.trim();
+        let valid_hex_handle = !h.is_empty()
+            && !h.to_uppercase().starts_with("OP-")
+            && !h.to_uppercase().starts_with("SP-")
+            && h.chars().all(|c| c.is_ascii_hexdigit() || c == ':' || c == '/');
+        let has_bhash = self
+            .boundary_hash
+            .as_deref()
+            .is_some_and(|b| b.trim().len() >= 6);
+        has_dwg && has_rev && (valid_hex_handle || has_bhash)
+    }
+}
+
+/// Specification for creating a native AutoCAD `MLeader` callout (arrow inside crowded room/object,
+/// landing text box placed cleanly inside an approved collision-free pocket).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct MLeaderSpec {
+    /// Arrowhead target point in WCS (typically inside a small room polygon or pointing at a door/gap).
+    pub arrow_point: Point3D,
+    /// Optional intermediate leader bend waypoints in WCS (P0.5.6 multi-segment detour routing around DIM/TEXT/obstacles).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waypoints: Vec<Point3D>,
+    /// Landing text position in WCS (verified collision-free via `placement_guard`).
+    pub text_position: Point3D,
+    /// Callout MText content string.
+    pub content: String,
+    /// Text height in drawing units (> 0).
+    pub text_height: f64,
+    /// Optional dogleg / landing gap length in drawing units.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub landing_gap: Option<f64>,
+    /// Optional explicit landing text anchor side (`"left"` -> text flows right from `text_position`; `"right"` -> text flows left from `text_position`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_anchor_side: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_style: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_index: Option<i32>,
+    /// Optional verified placement zone & clearance guard checked transactionally on the MLeader text box and leader path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement_guard: Option<PlacementGuardSpec>,
+    /// When true (default), also checks the leader path segments (`arrow -> dogleg -> text`) against
+    /// DIM, TEXT, MTEXT, MLeader, symbols, and non-target architectural geometry inside `EnforcePlacementGuardInTransaction`.
+    #[serde(default = "default_true_bool")]
+    pub check_leader_path: bool,
+    /// Optional target room boundary handles that the leader is permitted to exit across once near `arrow_point`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub target_room_boundary_handles: Vec<String>,
+}
+
 /// Typed, whitelisted CAD mutation operation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -844,6 +958,8 @@ pub enum CadOperation {
     CreateTexts { texts: Vec<TextSpec> },
     #[serde(rename = "create_mtexts")]
     CreateMTexts { mtexts: Vec<MTextSpec> },
+    #[serde(rename = "create_mleaders")]
+    CreateMLeaders { mleaders: Vec<MLeaderSpec> },
     CreateHatches { hatches: Vec<HatchSpec> },
     CreateDimensions { dimensions: Vec<DimensionSpec> },
     CreateTables { tables: Vec<TableSpec> },

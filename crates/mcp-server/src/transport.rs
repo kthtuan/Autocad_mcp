@@ -9,20 +9,41 @@ use project_schema::{
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-/// Compute the default per-user Windows Named Pipe path without hardcoding machine/user data.
-pub fn default_pipe_name() -> String {
-    if let Ok(custom) = std::env::var("AUTOCAD_MCP_PIPE") {
-        let trimmed = custom.trim();
-        if !trimmed.is_empty() {
-            if trimmed.starts_with(r"\\.\pipe\") {
-                return trimmed.to_string();
-            }
-            return format!(r"\\.\pipe\{trimmed}");
-        }
+#[cfg(windows)]
+fn current_windows_token_username() -> Option<String> {
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn GetUserNameW(buffer: *mut u16, pcb_buffer: *mut u32) -> i32;
     }
-    let raw_user = std::env::var("USERNAME")
-        .or_else(|_| std::env::var("USER"))
-        .unwrap_or_else(|_| "local".to_string());
+
+    let mut len: u32 = 256;
+    let mut buf: Vec<u16> = vec![0u16; len as usize];
+    // SAFETY: `buf` is valid for `len` u16 elements and `len` receives the required/written size.
+    let ok = unsafe { GetUserNameW(buf.as_mut_ptr(), &mut len) };
+    if ok == 0 && len > buf.len() as u32 && len <= 4096 {
+        buf.resize(len as usize, 0u16);
+        let ok2 = unsafe { GetUserNameW(buf.as_mut_ptr(), &mut len) };
+        if ok2 == 0 {
+            return None;
+        }
+    } else if ok == 0 {
+        return None;
+    }
+    let nul_pos = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    let name = String::from_utf16_lossy(&buf[..nul_pos]).trim().to_string();
+    if name.is_empty() {
+        None
+    } else {
+        Some(name)
+    }
+}
+
+#[cfg(not(windows))]
+fn current_windows_token_username() -> Option<String> {
+    None
+}
+
+fn format_pipe_from_username(raw_user: &str) -> String {
     let safe_user: String = raw_user
         .chars()
         .map(|c| {
@@ -33,7 +54,65 @@ pub fn default_pipe_name() -> String {
             }
         })
         .collect();
-    format!(r"\\.\pipe\kts-autocad-mcp-{safe_user}")
+    let final_user = if safe_user.is_empty() {
+        "local".to_string()
+    } else {
+        safe_user
+    };
+    format!(r"\\.\pipe\kts-autocad-mcp-{final_user}")
+}
+
+/// Resolve the default per-user Windows Named Pipe path without hardcoding machine/user data.
+///
+/// Order:
+/// 1. `AUTOCAD_MCP_PIPE` explicit override
+/// 2. `USERNAME` / `USER` environment variable
+/// 3. On Windows, Win32 `GetUserNameW` from the process token (matches C# `Environment.UserName`
+///    even when an MCP host such as Codex/ChatGPT strips `USERNAME` from the child environment)
+/// 4. `"local"` fallback
+pub fn default_pipe_name_with_sources(
+    custom_pipe: Option<&str>,
+    env_username: Option<&str>,
+    env_user: Option<&str>,
+    os_token_user: Option<&str>,
+) -> String {
+    if let Some(custom) = custom_pipe {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            if trimmed.starts_with(r"\\.\pipe\") {
+                return trimmed.to_string();
+            }
+            return format!(r"\\.\pipe\{trimmed}");
+        }
+    }
+    let raw_user = env_username
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| env_user.map(str::trim).filter(|s| !s.is_empty()))
+        .or_else(|| os_token_user.map(str::trim).filter(|s| !s.is_empty()))
+        .unwrap_or("local");
+    format_pipe_from_username(raw_user)
+}
+
+/// Compute the default per-user Windows Named Pipe path without hardcoding machine/user data.
+pub fn default_pipe_name() -> String {
+    let custom = std::env::var("AUTOCAD_MCP_PIPE").ok();
+    let env_username = std::env::var("USERNAME").ok();
+    let env_user = std::env::var("USER").ok();
+    let os_user = if custom.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_none()
+        && env_username.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_none()
+        && env_user.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_none()
+    {
+        current_windows_token_username()
+    } else {
+        None
+    };
+    default_pipe_name_with_sources(
+        custom.as_deref(),
+        env_username.as_deref(),
+        env_user.as_deref(),
+        os_user.as_deref(),
+    )
 }
 
 /// Abstract bidirectional IPC client to AutoCAD.
@@ -233,5 +312,37 @@ impl BridgeTransport for NamedPipeTransport {
 
     fn endpoint_name(&self) -> String {
         self.pipe_name.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_pipe_name_uses_os_token_username_when_env_is_stripped() {
+        let pipe = default_pipe_name_with_sources(None, None, None, Some("Alice.User"));
+        assert_eq!(pipe, r"\\.\pipe\kts-autocad-mcp-alice_user");
+    }
+
+    #[test]
+    fn default_pipe_name_prefers_explicit_pipe_override() {
+        let pipe = default_pipe_name_with_sources(
+            Some("custom-pipe"),
+            Some("ignored"),
+            None,
+            Some("also_ignored"),
+        );
+        assert_eq!(pipe, r"\\.\pipe\custom-pipe");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_token_username_matches_non_empty_user() {
+        let os_user = current_windows_token_username();
+        assert!(
+            os_user.as_deref().map(|s| !s.is_empty()).unwrap_or(false),
+            "GetUserNameW must return the current Windows process token username"
+        );
     }
 }

@@ -5,20 +5,34 @@
 //! registers, and structured AutoCAD `AcDbTable` / Excel takeoff datasets.
 
 pub mod blind;
+pub mod dossier;
 pub mod elements;
 pub mod layout;
 pub mod model;
+pub mod project_context;
 pub mod rough_doors_levels;
 pub mod spaces;
+pub mod spatial_25d;
 
+pub use project_context::{build_project_context, ProjectContext};
+
+pub use dossier::{
+    run_full_dossier_search, CrossDrawingAlignmentReport, CrossSheetElementGroup, DossierBlockItem,
+    DossierDimItem, DossierDrawingScan, DossierFrameCandidate, DossierHatchItem,
+    DossierSearchQuery, DossierSearchReport, DossierTableItem, DossierTextItem,
+    ElevationFormatAnomaly, MultiFloorLinkReport, OpeningElevationLink, StoryStackEntry,
+};
 pub use rough_doors_levels::{
-    build_idempotent_completion_proposals, clean_room_label_excluding_tags_and_levels,
-    normalize_vn_door_or_cad_token, parse_door_or_glazing_mark, parse_floor_level_line,
+    build_idempotent_completion_proposals, candidate_interior_points_of_space,
+    check_door_mark_semantic_compatibility, check_floor_level_semantic_compatibility,
+    check_space_label_semantic_compatibility, clean_room_label_excluding_tags_and_levels,
+    interior_point_of_space, normalize_vn_door_or_cad_token, parse_door_or_glazing_mark,
+    parse_floor_level_line, point_in_polygon_2d, rect_inside_space_polygon,
 };
 
 pub use layout::{
-    analyze_sheet_context, analyze_sheet_context_with_drawing, evaluate_placement_layout,
-    preferred_anchors_for_source_plan, ArchitecturalPlacementEvaluation,
+    analyze_sheet_context, analyze_sheet_context_with_drawing, audit_unified_annotation_batch,
+    evaluate_placement_layout, preferred_anchors_for_source_plan, ArchitecturalPlacementEvaluation,
     DedicatedScheduleSheetProposal, DedicatedSheetRecommendation, DrawingLayoutConventions,
     NamedPlacementZone, PlanAssociationAssessment, SheetContextReport, SheetFrameInfo,
     SheetLayoutScorecard, SheetPlanView,
@@ -40,7 +54,7 @@ pub fn recognize_plan(
 ) -> RecognitionReport {
     // Exclude non-architectural diagnostic overlays (`KTS_REVIEW*`) so review lines/markers
     // never alter physical walls, rough openings, micro-gaps, space polygons, or BOQ quantities.
-    let non_review_top: Vec<CadEntity> = top_entities
+    let mut non_review_top: Vec<CadEntity> = top_entities
         .iter()
         .filter(|e| !e.layer.to_ascii_uppercase().starts_with("KTS_REVIEW"))
         .cloned()
@@ -50,6 +64,25 @@ pub fn recognize_plan(
         .filter(|e| !e.layer.to_ascii_uppercase().starts_with("KTS_REVIEW"))
         .cloned()
         .collect();
+
+    // Promote direct ModelSpace entities of attached Xref base plans (`is_from_xref=true`, depth 1)
+    // AND large multi-layer architectural floor-plan container blocks (e.g. BIM/Revit exported base-plan
+    // blocks spanning >= 5000x4000 mm with >= 40 children across >= 3 distinct layers including walls)
+    // into `non_review_top` so architectural walls, interior partitions, room labels, columns, and nested
+    // door/fixture blocks are analyzed identically to native ModelSpace entities while preserving full
+    // `block_instance_path` provenance and passing cleanly through `apply_blind_filter`!
+    let to_mm = opts.units.to_mm_factor();
+    let container_root_handles =
+        elements::detect_base_plan_container_handles(&non_review_top, &non_review_exp, to_mm);
+    if !container_root_handles.is_empty() {
+        for ch in &non_review_exp {
+            if ch.block_instance_path.len() == 1
+                && container_root_handles.contains(&ch.block_instance_path[0].to_uppercase())
+            {
+                non_review_top.push(ch.clone());
+            }
+        }
+    }
 
     let (proc_top, proc_exp, blind_stats) = apply_blind_filter(
         &non_review_top,
@@ -64,7 +97,7 @@ pub fn recognize_plan(
         &mut spaces,
         &extracted.wall_segments,
     );
-    let (micro_gaps, unclassified_strokes, virtual_closure_scenarios) =
+    let (micro_gaps, unclassified_strokes, virtual_closure_scenarios, rejected_false_gaps) =
         rough_doors_levels::analyze_rough_plan_features(&proc_top, &mut extracted, &mut spaces, opts);
     let (door_tags, door_reconciliation) = rough_doors_levels::extract_and_reconcile_door_tags(
         &proc_top,
@@ -73,12 +106,93 @@ pub fn recognize_plan(
         opts,
     );
     let room_label_audit = rough_doors_levels::build_room_label_audit(&spaces);
+    let space_topology_audit = spaces::audit_space_topology(&spaces, &extracted);
     let (floor_levels, floor_level_audit) = rough_doors_levels::extract_and_audit_floor_levels(
         &proc_top,
         &proc_exp,
         &mut spaces,
         opts,
     );
+
+    // Alpha.12 P0.2: Populate canonical DoorAssemblySpec on every recognized opening
+    for op in &mut extracted.openings {
+        op.door_assembly = Some(derive_door_assembly_spec(op));
+    }
+
+    // Alpha.12 P0.4: Audit fixture plausibility against building typology & room function
+    // (never silently mutates room functions; routes anomalies to `needs_confirmation[]`!).
+    let plausibility_audit = audit_fixture_plausibility(&spaces, &extracted.fixtures);
+
+    // P0.1: Stamp deterministic StableTargetId (drawing + revision + handle + block_instance_path + boundary_hash)
+    // onto every recognized element so edits never rely solely on ephemeral `OP-xx` / `SP-xx` indices!
+    let dwg_id = if opts.drawing_id.trim().is_empty() {
+        opts.source_drawing_name.clone()
+    } else {
+        opts.drawing_id.clone()
+    };
+    let rev_str = if opts.drawing_revision.trim().is_empty() {
+        "rev:unpinned".to_string()
+    } else {
+        opts.drawing_revision.clone()
+    };
+    let make_sid = |handle: &str, path: &[String], bhash: Option<String>, disp: &str| {
+        project_schema::StableTargetId {
+            drawing_id: dwg_id.clone(),
+            revision: rev_str.clone(),
+            handle: handle.to_string(),
+            block_instance_path: path.to_vec(),
+            boundary_hash: bhash,
+            display_ref: Some(disp.to_string()),
+        }
+    };
+    for c in &mut extracted.columns {
+        c.stable_target_id = Some(make_sid(
+            &c.provenance.handle,
+            &c.provenance.block_instance_path,
+            None,
+            &c.column_id,
+        ));
+    }
+    for w in &mut extracted.walls {
+        w.stable_target_id = Some(make_sid(
+            &w.provenance.handle,
+            &w.provenance.block_instance_path,
+            None,
+            &w.wall_id,
+        ));
+    }
+    for sl in &mut extracted.single_line_schematic_walls {
+        sl.stable_target_id = Some(make_sid(&sl.handle, &[], None, &sl.wall_id));
+    }
+    for o in &mut extracted.openings {
+        o.stable_target_id = Some(make_sid(
+            &o.provenance.handle,
+            &o.provenance.block_instance_path,
+            None,
+            &o.opening_id,
+        ));
+    }
+    for f in &mut extracted.fixtures {
+        f.stable_target_id = Some(make_sid(
+            &f.provenance.handle,
+            &f.provenance.block_instance_path,
+            None,
+            &f.fixture_id,
+        ));
+    }
+    for s in &mut spaces {
+        let anchor_h = s
+            .source_handles
+            .first()
+            .cloned()
+            .unwrap_or_else(|| format!("SPACE_{}", s.boundary_hash));
+        s.stable_target_id = Some(make_sid(
+            &anchor_h,
+            &[],
+            Some(s.boundary_hash.clone()),
+            &s.space_id,
+        ));
+    }
 
     let mut needs_confirmation: Vec<NeedsConfirmationItem> = Vec::new();
     let mut nc_idx = 0usize;
@@ -251,6 +365,25 @@ pub fn recognize_plan(
         }
     }
 
+    for pair in &space_topology_audit.suspected_false_split_pairs {
+        push_nc(
+            "suspected_false_split",
+            "high",
+            None,
+            format!("Nghi chia phòng giả: {pair} — cần KTS kiểm tra đường phân tách mảnh/không phải tường đôi."),
+            vec![],
+        );
+    }
+    for pair in &space_topology_audit.overlapping_polygon_pairs {
+        push_nc(
+            "overlapping_space_polygons",
+            "high",
+            None,
+            format!("Phát hiện polygon phòng chồng lấn: {pair} — không đưa vào khối lượng đã xác nhận."),
+            vec![],
+        );
+    }
+
     for f in &extracted.fixtures {
         if f.needs_confirmation {
             push_nc(
@@ -332,6 +465,19 @@ pub fn recognize_plan(
             "high",
             Some(sid.clone()),
             format!("{sid}: phát hiện nhiều giá trị cốt sàn khác nhau trong cùng một không gian — cần kiểm tra vạch chênh cốt cục bộ."),
+            vec![],
+        );
+    }
+
+    for pf in &plausibility_audit.findings {
+        push_nc(
+            "fixture_plausibility",
+            &pf.severity,
+            pf.space_id.clone().or_else(|| Some(pf.fixture_id.clone())),
+            format!(
+                "[P0.4 {}] {}: {} ({})",
+                pf.code, pf.fixture_id, pf.reason, plausibility_audit.building_typology
+            ),
             vec![],
         );
     }
@@ -418,31 +564,76 @@ pub fn recognize_plan(
         (fl, opt) => format!("BẢNG THỐNG KÊ CỬA – {fl} – {opt}"),
     };
     let door_headers = vec![
-        "Mã cửa".into(),
-        "Loại cửa".into(),
-        "Rộng (mm)".into(),
-        "Block nguồn".into(),
+        "Mã cửa gốc".into(),
+        "Phân loại".into(),
+        "Rộng ô mở (mm)".into(),
+        "Thông thủy (mm)".into(),
+        "Rộng cánh (mm)".into(),
+        "Dày khung (mm)".into(),
+        "Dày tường (mm)".into(),
+        "BBox Block (mm)".into(),
         "Phòng liên quan".into(),
-        "Handle".into(),
+        "Định danh truy vết".into(),
     ];
+    let display_opening_kind_vi = |k: OpeningKind| -> &'static str {
+        match k {
+            OpeningKind::SingleSwingDoor => "Cửa đi 1 cánh",
+            OpeningKind::DoubleSwingDoor => "Cửa đi 2 cánh",
+            OpeningKind::SlidingOrFoldingDoor => "Cửa lùa / xếp",
+            OpeningKind::Window => "Cửa sổ",
+            OpeningKind::GlazingPartition => "Vách kính",
+            OpeningKind::UnclassifiedOpening => "Ô mở sơ phác (chưa xác nhận)",
+        }
+    };
+    let fmt_opt_mm = |v: Option<f64>| -> String {
+        v.map(|x| format!("{x:.0}")).unwrap_or_else(|| "–".into())
+    };
     let door_rows: Vec<Vec<String>> = extracted
         .openings
         .iter()
         .map(|o| {
+            // P0.2: NEVER emit ephemeral `OP-xx` as a verified project door mark,
+            // and emit separated opening / clear / leaf / frame_depth / block_bbox metrics identical to JSON & Excel!
+            let verified_mark_cell = match (o.mark_status.as_str(), o.project_mark.as_deref()) {
+                ("matched", Some(m)) => m.to_string(),
+                ("conflict", Some(m)) => format!("Xung đột ({m})"),
+                _ if o.is_rough_candidate => "Chưa xác nhận (ô mở)".to_string(),
+                _ => "Chưa có mã (chờ KTS)".to_string(),
+            };
+            let dm = &o.door_metrics;
+            let bbox_txt = if dm.block_bbox_width_mm > 0.0 {
+                format!("{:.0}x{:.0}", dm.block_bbox_width_mm, dm.block_bbox_depth_mm)
+            } else {
+                format!("{:.0}x{:.0}", o.width_mm, o.depth_mm)
+            };
+            let trace_id = if o.provenance.block_instance_path.is_empty() {
+                format!("{} [{}]", o.provenance.handle, o.opening_id)
+            } else {
+                format!(
+                    "{}:{} [{}]",
+                    o.provenance.block_instance_path.join("/"),
+                    o.provenance.handle,
+                    o.opening_id
+                )
+            };
             vec![
-                o.opening_id.clone(),
-                format!("{:?}", o.opening_kind),
-                format!("{:.0}", o.width_mm),
-                o.block_name.clone().unwrap_or_else(|| "–".into()),
+                verified_mark_cell,
+                display_opening_kind_vi(o.opening_kind).into(),
+                fmt_opt_mm(dm.opening_width_mm.or(Some(o.width_mm))),
+                fmt_opt_mm(dm.clear_width_mm),
+                fmt_opt_mm(dm.leaf_width_mm),
+                fmt_opt_mm(dm.frame_depth_mm),
+                fmt_opt_mm(dm.host_wall_thickness_mm),
+                bbox_txt,
                 o.adjacent_space_ids.join(", "),
-                o.provenance.handle.clone(),
+                trace_id,
             ]
         })
         .collect();
     let door_col_widths = compute_col_widths(
         &door_headers,
         &door_rows,
-        &[1200.0, 2200.0, 1400.0, 2000.0, 2000.0, 1400.0],
+        &[1900.0, 2200.0, 1450.0, 1450.0, 1400.0, 1450.0, 1450.0, 1650.0, 2000.0, 2200.0],
     );
     let door_table = TakeoffTablePayload {
         title: door_title,
@@ -452,15 +643,32 @@ pub fn recognize_plan(
             "center".into(),
             "left".into(),
             "right".into(),
-            "left".into(),
+            "right".into(),
+            "right".into(),
+            "right".into(),
+            "right".into(),
+            "center".into(),
             "left".into(),
             "center".into(),
         ],
         recommended_column_widths: door_col_widths,
     };
 
+    // P0.2.2: Build dynamic per-project coordinate, grid, level, layer, block, symbol, material & encoding context
+    let project_context = project_context::build_project_context(&proc_top, &extracted, opts);
+
+    // P0.1 / P0.2 / P0.4: Extract layered 2.5D architectural elements with exact analytic polygon math
+    // and prepare MCP_SketchUp-compatible intermediate payload (`data_layer = RawModel`, `auto_3d_generation_enabled = false`).
+    let hidden_projection_entities_count = extracted.hidden_projection_entities.len();
+    let (layered_elements, sketchup_intermediate) =
+        spatial_25d::extract_layered_elements_and_sketchup(&proc_top, &extracted, &spaces, opts);
+
     RecognitionReport {
+        data_layer: project_schema::DataLayerKind::RawModel,
+        project_context: Some(project_context),
         source_drawing_name: opts.source_drawing_name.clone(),
+        drawing_id: dwg_id,
+        drawing_revision: rev_str,
         floor_label: opts.floor_label.clone(),
         option_label: opts.option_label.clone(),
         units: opts.units,
@@ -472,7 +680,10 @@ pub fn recognize_plan(
         warnings: input_warnings,
         columns: extracted.columns,
         walls: extracted.walls,
+        single_line_schematic_walls: extracted.single_line_schematic_walls,
         openings: extracted.openings,
+        rejected_false_gaps,
+        crossed_void_bays: extracted.crossed_void_bays,
         fixtures: extracted.fixtures,
         spaces,
         micro_gaps,
@@ -481,10 +692,274 @@ pub fn recognize_plan(
         door_tags,
         door_reconciliation: Some(door_reconciliation),
         room_label_audit: Some(room_label_audit),
+        space_topology_audit: Some(space_topology_audit),
         floor_levels,
         floor_level_audit: Some(floor_level_audit),
+        hidden_projection_entities_count,
+        layered_elements,
+        sketchup_intermediate: Some(sketchup_intermediate),
+        plausibility_audit: Some(plausibility_audit),
         needs_confirmation,
         autocad_tables: vec![room_table, door_table],
+    }
+}
+
+/// Alpha.12 P0.2: Standardize door/window assembly spec from opening geometry, block name, and evidence.
+pub fn derive_door_assembly_spec(op: &RecognizedOpening) -> DoorAssemblySpec {
+    let overall_w = op.door_metrics.opening_width_mm.or(Some(op.width_mm));
+    let operable_w = op.door_metrics.leaf_width_mm;
+    let joined_hint = format!(
+        "{} {} {}",
+        op.block_name.as_deref().unwrap_or(""),
+        op.project_mark.as_deref().unwrap_or(""),
+        op.evidence.join(" ")
+    )
+    .to_uppercase();
+
+    let (mut assembly_kind, leaf_count, mut operation_type, mut has_fixed) = if op.is_rough_candidate {
+        ("rough_opening".to_string(), None, "unknown".to_string(), None)
+    } else {
+        match op.opening_kind {
+            OpeningKind::SingleSwingDoor => ("single_swing_door".into(), Some(1), "swing".into(), Some(false)),
+            OpeningKind::DoubleSwingDoor => ("double_swing_door".into(), Some(2), "swing".into(), Some(false)),
+            OpeningKind::SlidingOrFoldingDoor => {
+                let is_fold = joined_hint.contains("XẾP") || joined_hint.contains("XEP") || joined_hint.contains("FOLD");
+                let lc = if joined_hint.contains("4 CÁNH") || joined_hint.contains("4 CANH") || joined_hint.contains("4 LEAF") {
+                    Some(4)
+                } else if let (Some(ow), Some(lw)) = (overall_w, operable_w) {
+                    if lw >= 350.0 {
+                        let est = (ow / lw).round() as u8;
+                        Some(est.clamp(2, 6))
+                    } else {
+                        Some(2)
+                    }
+                } else {
+                    Some(2)
+                };
+                let ak = if lc == Some(4) {
+                    "four_leaf_door".into()
+                } else if is_fold {
+                    "folding_door".into()
+                } else {
+                    "sliding_door".into()
+                };
+                (ak, lc, if is_fold { "folding".into() } else { "sliding".into() }, None)
+            }
+            OpeningKind::Window => ("window".into(), None, "unknown".into(), None),
+            OpeningKind::GlazingPartition => (
+                "curtain_wall_or_glazing".into(),
+                Some(0),
+                "fixed".into(),
+                Some(true),
+            ),
+            OpeningKind::UnclassifiedOpening => ("rough_opening".into(), None, "unknown".into(), None),
+        }
+    };
+
+    // Detect fixed sidelight / fixed glass panel when overall width meaningfully exceeds operable leaf span
+    let mut fixed_w: Option<f64> = None;
+    let mentions_fixed = joined_hint.contains("VÁCH KÍNH")
+        || joined_hint.contains("VACH KINH")
+        || joined_hint.contains("CỐ ĐỊNH")
+        || joined_hint.contains("CO DINH")
+        || joined_hint.contains("FIXED")
+        || joined_hint.contains("SIDELIGHT");
+    if mentions_fixed && operation_type != "fixed" {
+        has_fixed = Some(true);
+        if operation_type == "swing" {
+            operation_type = "swing_plus_fixed".into();
+            assembly_kind = "door_with_fixed_sidelight".into();
+        } else if operation_type == "sliding" {
+            operation_type = "sliding_plus_fixed".into();
+        }
+    }
+    if let (Some(ow), Some(lw)) = (overall_w, operable_w) {
+        if matches!(op.opening_kind, OpeningKind::SingleSwingDoor | OpeningKind::DoubleSwingDoor)
+            && ow > lw + 250.0
+        {
+            has_fixed = Some(true);
+            fixed_w = Some(((ow - lw) * 10.0).round() / 10.0);
+            if operation_type == "swing" {
+                operation_type = "swing_plus_fixed".into();
+                assembly_kind = "door_with_fixed_sidelight".into();
+            }
+        }
+    }
+    if operation_type == "fixed" && fixed_w.is_none() {
+        fixed_w = overall_w;
+    }
+
+    let fire_rated = if joined_hint.contains("CHỐNG CHÁY")
+        || joined_hint.contains("CHONG CHAY")
+        || joined_hint.contains("FIRE")
+        || op.project_mark.as_deref().is_some_and(|m| m.to_uppercase().starts_with("DCC"))
+    {
+        Some(true)
+    } else {
+        None
+    };
+
+    let mut contradictions: Vec<String> = Vec::new();
+    if operation_type == "fixed" && leaf_count.is_some_and(|c| c > 0) {
+        contradictions.push("FIXED_OPERATION_WITH_NONZERO_LEAVES".into());
+    }
+    if let (Some(ow), Some(lw), Some(fw)) = (overall_w, operable_w, fixed_w) {
+        if (lw + fw - ow).abs() > 120.0 {
+            contradictions.push("WIDTH_SUM_MISMATCH".into());
+        }
+    }
+
+    DoorAssemblySpec {
+        assembly_kind,
+        leaf_count,
+        operation_type,
+        has_fixed_glazing: has_fixed,
+        fixed_glazing_width_mm: fixed_w,
+        overall_width_mm: overall_w,
+        overall_height_mm: None,
+        operable_leaf_width_mm: operable_w,
+        sill_height_mm: None,
+        fire_rated,
+        contradictions,
+    }
+}
+
+/// Alpha.12 P0.4: Infer building typology and flag fixture-vs-typology / fixture-vs-function anomalies
+/// without silently modifying any space function.
+pub fn audit_fixture_plausibility(
+    spaces: &[RecognizedSpace],
+    fixtures: &[RecognizedFixture],
+) -> FixturePlausibilityAudit {
+    let mut office_signals = 0usize;
+    let mut res_signals = 0usize;
+    let mut space_map: std::collections::HashMap<&str, &RecognizedSpace> = std::collections::HashMap::new();
+    for sp in spaces {
+        space_map.insert(sp.space_id.as_str(), sp);
+        let txt = format!(
+            "{} {}",
+            sp.existing_name.as_deref().unwrap_or(""),
+            sp.proposed_function
+        )
+        .to_uppercase();
+        if txt.contains("VĂN PHÒNG")
+            || txt.contains("VAN PHONG")
+            || txt.contains("OFFICE")
+            || txt.contains("HỌP")
+            || txt.contains("MEETING")
+            || txt.contains("LÀM VIỆC")
+            || txt.contains("LAM VIEC")
+            || txt.contains("LỄ TÂN")
+            || txt.contains("THƯƠNG MẠI")
+        {
+            office_signals += 1;
+        }
+        if txt.contains("NGỦ")
+            || txt.contains("KHÁCH")
+            || txt.contains("BẾP")
+            || txt.contains("BEDROOM")
+            || txt.contains("LIVING")
+            || txt.contains("KITCHEN")
+        {
+            res_signals += 1;
+        }
+    }
+    let desk_cnt = fixtures.iter().filter(|f| f.category == FixtureCategory::DeskOrStudy).count();
+    let bed_cnt = fixtures.iter().filter(|f| f.category == FixtureCategory::Bed).count();
+    if desk_cnt >= 3 && bed_cnt == 0 {
+        office_signals += 1;
+    }
+    if bed_cnt >= 2 && office_signals == 0 {
+        res_signals += 1;
+    }
+
+    let building_typology = if office_signals >= 1 && office_signals >= res_signals {
+        "commercial_office".to_string()
+    } else if res_signals >= 1 {
+        "residential_villa_or_house".to_string()
+    } else {
+        "mixed_or_unknown".to_string()
+    };
+
+    let mut findings: Vec<FixturePlausibilityFinding> = Vec::new();
+    for fx in fixtures {
+        let sp = fx.space_id.as_deref().and_then(|sid| space_map.get(sid).copied());
+        let sp_fn = sp.map(|s| s.proposed_function_code.as_str()).unwrap_or("unassigned");
+        let sp_name_u = sp
+            .and_then(|s| s.existing_name.as_deref())
+            .unwrap_or("")
+            .to_uppercase();
+        let cat_str = format!("{:?}", fx.category).to_lowercase();
+
+        let mut push_finding = |sev: &str, code: &str, reason: String| {
+            findings.push(FixturePlausibilityFinding {
+                fixture_id: fx.fixture_id.clone(),
+                space_id: fx.space_id.clone(),
+                fixture_category: cat_str.clone(),
+                space_function: sp_fn.to_string(),
+                severity: sev.into(),
+                code: code.into(),
+                reason,
+            });
+        };
+
+        // 1. Typology anomaly: Bed inside a commercial office building (often misclassified meeting table!)
+        if fx.category == FixtureCategory::Bed
+            && (building_typology == "commercial_office"
+                || sp_name_u.contains("VĂN PHÒNG")
+                || sp_name_u.contains("OFFICE")
+                || sp_name_u.contains("HỌP"))
+        {
+            push_finding(
+                "high",
+                "TYPOLOGY_MISMATCH_BED_IN_OFFICE",
+                format!(
+                    "Giường ngủ ({:.0}x{:.0} mm) xuất hiện trong công trình/không gian văn phòng ('{}') — nghi nhận nhầm bàn họp/cụm bàn làm việc.",
+                    fx.width_mm, fx.depth_mm, sp_fn
+                ),
+            );
+            continue;
+        }
+        // 2. Space-function anomalies (Bed in WC/Stair/Lobby, Cooktop in WC/Bedroom, Toilet in Kitchen/Office/Bedroom)
+        if fx.category == FixtureCategory::Bed
+            && matches!(sp_fn, "wc" | "phong_tam" | "o_thang" | "sanh_thang" | "ban_cong" | "thong_tang")
+        {
+            push_finding(
+                "high",
+                "FUNCTION_MISMATCH_BED",
+                format!("Vật dụng nhận diện là Giường ngủ nằm trong không gian '{sp_fn}' — cần KTS kiểm tra."),
+            );
+        } else if fx.category == FixtureCategory::Cooktop
+            && matches!(sp_fn, "wc" | "phong_tam" | "phong_ngu" | "o_thang" | "thong_tang")
+        {
+            push_finding(
+                "high",
+                "FUNCTION_MISMATCH_COOKTOP",
+                format!("Bếp nấu xuất hiện trong không gian '{sp_fn}' — bất hợp lý về công năng."),
+            );
+        } else if matches!(fx.category, FixtureCategory::Toilet | FixtureCategory::SanitarySet)
+            && matches!(sp_fn, "bep" | "bep_an" | "phong_khach" | "phong_an" | "o_thang" | "thong_tang")
+        {
+            push_finding(
+                "high",
+                "FUNCTION_MISMATCH_SANITARY",
+                format!("Thiết bị vệ sinh (bàn cầu) xuất hiện trong không gian '{sp_fn}' — nghi gộp ranh hoặc nhận nhầm block."),
+            );
+        } else if fx.category == FixtureCategory::SofaSet
+            && matches!(sp_fn, "wc" | "phong_tam" | "o_thang" | "thong_tang")
+        {
+            push_finding(
+                "medium",
+                "FUNCTION_MISMATCH_SOFA",
+                format!("Bộ sofa nằm trong không gian '{sp_fn}' — cần kiểm tra ranh hoặc phân loại vật dụng."),
+            );
+        }
+    }
+
+    FixturePlausibilityAudit {
+        building_typology,
+        checked_fixture_count: fixtures.len(),
+        anomaly_count: findings.len(),
+        findings,
     }
 }
 
@@ -1602,5 +2077,898 @@ mod tests {
         assert_eq!(rep.spaces.len(), 1);
         assert_eq!(rep.spaces[0].proposed_function_code, "phong_da_nang");
         assert_ne!(rep.spaces[0].proposed_function_code, "phong_an");
+    }
+
+    #[test]
+    fn xref_plan_promotion_recognizes_spaces_and_respects_blind_mode() {
+        let xref_ref = CadEntity {
+            handle: "XREF1".into(),
+            persistent_id: None,
+            kts_object_id: None,
+            entity_type: EntityKind::BlockReference,
+            layer: "0".into(),
+            color_index: None,
+            linetype: None,
+            lineweight: None,
+            space: DrawingSpace::ModelSpace,
+            is_from_xref: true,
+            is_on_locked_layer: false,
+            bounds: Some(project_schema::BoundingBox3D {
+                min: Point3D::xy(-10000.0, -10000.0),
+                max: Point3D::xy(20000.0, 20000.0),
+            }),
+            geometry: EntityGeometry::BlockReference {
+                block_name: "BASE_PLAN_XREF".into(),
+                insertion: Point3D::xy(0.0, 0.0),
+                scale: Point3D::new(1.0, 1.0, 1.0),
+                rotation_rad: 0.0,
+                attributes: BTreeMap::new(),
+            },
+            source_entity_handle: None,
+            parent_block_handle: None,
+            parent_block_name: None,
+            block_instance_path: vec![],
+            block_name_path: vec![],
+            block_depth: None,
+            metadata: BTreeMap::new(),
+        };
+        let mut wall_in_xref = make_poly(
+            "XREF1:W1",
+            "BASE_PLAN_XREF|A-WALL",
+            &[(0.0, 0.0), (3000.0, 0.0), (3000.0, 2000.0), (0.0, 2000.0)],
+            true,
+        );
+        wall_in_xref.is_from_xref = true;
+        wall_in_xref.block_instance_path = vec!["XREF1".into()];
+        wall_in_xref.block_name_path = vec!["BASE_PLAN_XREF".into()];
+        wall_in_xref.block_depth = Some(1);
+
+        let room_txt_in_xref = CadEntity {
+            handle: "XREF1:T1".into(),
+            persistent_id: None,
+            kts_object_id: None,
+            entity_type: EntityKind::Text,
+            layer: "BASE_PLAN_XREF|GHICHU".into(),
+            color_index: None,
+            linetype: None,
+            lineweight: None,
+            space: DrawingSpace::ModelSpace,
+            is_from_xref: true,
+            is_on_locked_layer: false,
+            bounds: Some(project_schema::BoundingBox3D {
+                min: Point3D::xy(1200.0, 900.0),
+                max: Point3D::xy(1800.0, 1100.0),
+            }),
+            geometry: EntityGeometry::Text {
+                content: "WC 02".into(),
+                plain_text: Some("WC 02".into()),
+                detected_encoding: None,
+                position: Point3D::xy(1500.0, 1000.0),
+                height: 150.0,
+                rotation_rad: 0.0,
+            },
+            source_entity_handle: Some("T1".into()),
+            parent_block_handle: Some("XREF1".into()),
+            parent_block_name: Some("BASE_PLAN_XREF".into()),
+            block_instance_path: vec!["XREF1".into()],
+            block_name_path: vec!["BASE_PLAN_XREF".into()],
+            block_depth: Some(1),
+            metadata: BTreeMap::new(),
+        };
+
+        let wc_block_in_xref = CadEntity {
+            handle: "XREF1:BWC".into(),
+            persistent_id: None,
+            kts_object_id: None,
+            entity_type: EntityKind::BlockReference,
+            layer: "BASE_PLAN_XREF|NOITHAT".into(),
+            color_index: None,
+            linetype: None,
+            lineweight: None,
+            space: DrawingSpace::ModelSpace,
+            is_from_xref: true,
+            is_on_locked_layer: false,
+            bounds: Some(project_schema::BoundingBox3D {
+                min: Point3D::xy(200.0, 200.0),
+                max: Point3D::xy(650.0, 900.0),
+            }),
+            geometry: EntityGeometry::BlockReference {
+                block_name: "WC_TOILET".into(),
+                insertion: Point3D::xy(400.0, 550.0),
+                scale: Point3D::new(1.0, 1.0, 1.0),
+                rotation_rad: 0.0,
+                attributes: BTreeMap::new(),
+            },
+            source_entity_handle: Some("BWC".into()),
+            parent_block_handle: Some("XREF1".into()),
+            parent_block_name: Some("BASE_PLAN_XREF".into()),
+            block_instance_path: vec!["XREF1".into()],
+            block_name_path: vec!["BASE_PLAN_XREF".into()],
+            block_depth: Some(1),
+            metadata: BTreeMap::new(),
+        };
+
+        let opts_a = RecognitionOptions {
+            scope_window: Some(project_schema::BoundingBox3D {
+                min: Point3D::xy(-500.0, -500.0),
+                max: Point3D::xy(3500.0, 2500.0),
+            }),
+            ..RecognitionOptions::default()
+        };
+        let rep_a = recognize_plan(
+            &[xref_ref.clone()],
+            &[wall_in_xref.clone(), room_txt_in_xref.clone(), wc_block_in_xref.clone()],
+            &opts_a,
+            false,
+            vec![],
+        );
+        assert_eq!(rep_a.spaces.len(), 1, "Xref room polygon must be recognized");
+        assert_eq!(rep_a.spaces[0].proposed_function_code, "wc");
+        assert_eq!(rep_a.spaces[0].room_code.as_deref(), Some("WC 02"));
+
+        let opts_b = RecognitionOptions {
+            blind_mode: true,
+            ..opts_a
+        };
+        let rep_b = recognize_plan(
+            &[xref_ref],
+            &[wall_in_xref, room_txt_in_xref, wc_block_in_xref],
+            &opts_b,
+            false,
+            vec![],
+        );
+        assert_eq!(rep_b.spaces.len(), 1);
+        assert!(
+            rep_b.spaces[0].existing_name.is_none(),
+            "blind mode must scrub Xref room text label"
+        );
+        assert_eq!(
+            rep_b.spaces[0].proposed_function_code, "wc",
+            "blind mode still infers WC from promoted Xref toilet fixture"
+        );
+    }
+
+    #[test]
+    fn alpha11_p01_p02_retains_hidden_steel_frame_under_balcony_and_keeps_missing_z_null() {
+        // Balcony room SP-01 (`x=[0..2500], y=[0..3500]`) + exposed glass roof hatch (`x=[2500..5500]`)
+        // + HIDDEN steel frame extending 1200 mm UNDER the balcony (`x=[1300..5500]`)!
+        let balc_wall = make_poly(
+            "BW1",
+            "NETCAT",
+            &[(0.0, 0.0), (2500.0, 0.0), (2500.0, 3500.0), (0.0, 3500.0)],
+            true,
+        );
+        let balc_txt = CadEntity {
+            handle: "BT1".into(),
+            persistent_id: None,
+            kts_object_id: None,
+            entity_type: EntityKind::Text,
+            layer: "GHI CHU".into(),
+            color_index: None,
+            linetype: None,
+            lineweight: None,
+            space: DrawingSpace::ModelSpace,
+            is_from_xref: false,
+            is_on_locked_layer: false,
+            bounds: Some(project_schema::BoundingBox3D {
+                min: Point3D::xy(800.0, 1500.0),
+                max: Point3D::xy(1400.0, 1700.0),
+            }),
+            geometry: EntityGeometry::Text {
+                content: "BAN CÔNG".into(),
+                plain_text: Some("BAN CÔNG".into()),
+                detected_encoding: None,
+                position: Point3D::xy(1000.0, 1600.0),
+                height: 150.0,
+                rotation_rad: 0.0,
+            },
+            source_entity_handle: None,
+            parent_block_handle: None,
+            parent_block_name: None,
+            block_instance_path: vec![],
+            block_name_path: vec![],
+            block_depth: None,
+            metadata: BTreeMap::new(),
+        };
+        let glass_hatch = CadEntity {
+            handle: "GH1".into(),
+            persistent_id: None,
+            kts_object_id: None,
+            entity_type: EntityKind::Hatch,
+            layer: "LAYER5".into(),
+            color_index: None,
+            linetype: Some("Continuous".into()),
+            lineweight: None,
+            space: DrawingSpace::ModelSpace,
+            is_from_xref: false,
+            is_on_locked_layer: false,
+            bounds: Some(project_schema::BoundingBox3D {
+                min: Point3D::xy(2500.0, 0.0),
+                max: Point3D::xy(5500.0, 3500.0),
+            }),
+            geometry: EntityGeometry::Hatch {
+                pattern_name: "AR-RROOF".into(),
+                loop_count: 1,
+                area: Some(10_500_000.0),
+            },
+            source_entity_handle: None,
+            parent_block_handle: None,
+            parent_block_name: None,
+            block_instance_path: vec![],
+            block_name_path: vec![],
+            block_depth: None,
+            metadata: BTreeMap::new(),
+        };
+        let mk_hidden = |h: &str, pts: &[(f64, f64)]| {
+            let mut p = make_poly(h, "KX-HATCH", pts, false);
+            p.linetype = Some("HIDDEN".into());
+            p
+        };
+        let h_perim = mk_hidden("HF1", &[(1300.0, 0.0), (5500.0, 0.0), (5500.0, 3500.0), (1300.0, 3500.0)]);
+        let h_bar1 = mk_hidden("HF2", &[(1300.0, 1000.0), (5500.0, 1000.0), (5500.0, 1050.0), (1300.0, 1050.0)]);
+        let h_bar2 = mk_hidden("HF3", &[(1300.0, 2200.0), (5500.0, 2200.0), (5500.0, 2250.0), (1300.0, 2250.0)]);
+        let h_pur1 = mk_hidden("HF4", &[(2200.0, 0.0), (2250.0, 0.0), (2250.0, 3500.0), (2200.0, 3500.0)]);
+        let h_pur2 = mk_hidden("HF5", &[(4000.0, 0.0), (4050.0, 0.0), (4050.0, 3500.0), (4000.0, 3500.0)]);
+
+        let rep = recognize_plan(
+            &[balc_wall, balc_txt, glass_hatch, h_perim, h_bar1, h_bar2, h_pur1, h_pur2],
+            &[],
+            &RecognitionOptions {
+                floor_label: "Lầu 1".into(),
+                ..RecognitionOptions::default()
+            },
+            false,
+            vec![],
+        );
+        assert_eq!(rep.hidden_projection_entities_count, 5, "all 5 HIDDEN polylines must be retained");
+        assert!(
+            rep.layered_elements.iter().any(|e| e.element_type == project_schema::LayeredElementType::GlassRoof),
+            "must recognize GlassRoof from AR-RROOF hatch"
+        );
+        let steel = rep
+            .layered_elements
+            .iter()
+            .find(|e| e.element_type == project_schema::LayeredElementType::SteelFrame)
+            .expect("must recognize hidden SteelFrame from retained HIDDEN grid");
+        assert_eq!(steel.projection_type, project_schema::ProjectionType::HiddenUnderSlab);
+        assert!(steel.z_min_mm.is_none() && steel.z_max_mm.is_none(), "missing Z evidence MUST stay null!");
+        assert!(
+            steel.spatial_relationships.iter().any(|r| {
+                matches!(
+                    r.relation,
+                    project_schema::SpatialRelationKind::BelowSlab
+                        | project_schema::SpatialRelationKind::Below
+                ) && r.verification_status == project_schema::VerificationStatus25D::Inferred
+            }),
+            "SteelFrame overlapping Balcony must emit Inferred BelowSlab/Below spatial relationship (never Observed without section proof)"
+        );
+        assert!(
+            steel.spatial_relationships.iter().any(|r| {
+                r.relation == project_schema::SpatialRelationKind::OverlapsXy
+                    && r.verification_status == project_schema::VerificationStatus25D::Observed
+            }),
+            "SteelFrame overlapping Balcony must emit Observed OverlapsXy"
+        );
+        let su = rep.sketchup_intermediate.as_ref().expect("SketchUp intermediate export present");
+        assert!(!su.auto_3d_generation_enabled, "alpha.11 must NEVER auto-build 3D");
+        assert!(su.elements.iter().all(|e| !e.ready_for_3d_generation));
+    }
+
+    #[test]
+    fn alpha11_p03_anti_false_identity_separates_three_distinct_glass_roofs() {
+        let mk_t = |h: &str, x: f64, y: f64, ly: &str, txt: &str| DossierTextItem {
+            handle: h.into(),
+            layer: ly.into(),
+            text: txt.into(),
+            position: Point3D::xy(x, y),
+            bounds: None,
+            height: 150.0,
+            source_kind: "text".into(),
+            parent_block_handle: None,
+            parent_block_name: None,
+        };
+        let dwg = DossierDrawingScan {
+            drawing_name: "ARCH.dwg".into(),
+            drawing_id: "arch1".into(),
+            units: "millimeters".into(),
+            is_active_drawing: true,
+            entity_count: 50,
+            texts: vec![
+                // Sheet 1: Front canopy Axis 1-1a / A-B
+                mk_t("A1", 1000.0, 1000.0, "TEXT", "MẶT BẰNG MÁI KÍNH KHUNG SẮT TRỤC A-B TL 1/25"),
+                mk_t("A2", 1200.0, 900.0, "TRUC", "1a"),
+                mk_t("A3", 1300.0, 900.0, "TRUC", "A"),
+                mk_t("A4", 1400.0, 900.0, "TRUC", "B"),
+                // Sheet 2: Section of same front canopy
+                mk_t("B1", 20000.0, 1000.0, "TEXT", "MẶT CẮT MÁI KÍNH KHUNG SẮT 1-1 & 2-2 TL 1/25"),
+                mk_t("B2", 20200.0, 900.0, "TRUC", "1a"),
+                // Sheet 3: Distinct rear glass roof at Axis 5 / WC01
+                mk_t("C1", 40000.0, 1000.0, "TEXT", "CHI TIẾT MÁI KÍNH TRỤC 5 / WC01"),
+                mk_t("C2", 40200.0, 900.0, "TRUC", "5"),
+                // Sheet 4: Distinct roof skylight on Tầng Mái
+                mk_t("D1", 60000.0, 1000.0, "TEXT", "MẶT BẰNG MÁI KÍNH TẦNG MÁI GIẾNG TRỜI"),
+            ],
+            tables: vec![],
+            dimensions: vec![],
+            blocks: vec![],
+            hatches: vec![],
+            frame_candidates: vec![],
+            warnings: vec![],
+        };
+        let rep = run_full_dossier_search(&[dwg], None, &DossierSearchQuery::default());
+        let align = rep.cross_drawing_alignment.expect("alignment report present");
+        assert_eq!(align.element_groups.len(), 3, "must separate 3 distinct glass roofs despite identical material");
+        assert!(
+            !align.non_equivalent_same_material_separations.is_empty(),
+            "must explicitly log anti-false-identity separation"
+        );
+        let front = align
+            .element_groups
+            .iter()
+            .find(|g| g.shared_grid_axes.iter().any(|a| a.eq_ignore_ascii_case("1A")))
+            .expect("front canopy group by dynamic axis 1A");
+        assert_eq!(front.linked_sheet_ids.len(), 2, "plan + section of front canopy must link together");
+    }
+
+    #[test]
+    fn alpha11_p05_exploded_folding_door_window_frame_no_wall_depth_default_and_no_pergola_false_openings() {
+        // 1. Cut masonry wall (200 mm thick) + pergola slats on `NTHAY2` (MUST be rejected from openings!)
+        let wall_poly = make_poly(
+            "W1",
+            "TUONG",
+            &[(0.0, 0.0), (5000.0, 0.0), (5000.0, 200.0), (0.0, 200.0)],
+            true,
+        );
+        // Exploded 4-leaf folding door D2 (3600 mm sill LINE + 4 thin leaf polylines on `CUA DI`)
+        let sill_line = CadEntity {
+            handle: "D2S".into(),
+            persistent_id: None,
+            kts_object_id: None,
+            entity_type: EntityKind::Line,
+            layer: "MB-GOC|CUA DI".into(),
+            color_index: None,
+            linetype: None,
+            lineweight: None,
+            space: DrawingSpace::ModelSpace,
+            is_from_xref: true,
+            is_on_locked_layer: false,
+            bounds: Some(project_schema::BoundingBox3D {
+                min: Point3D::xy(500.0, 100.0),
+                max: Point3D::xy(4100.0, 100.0),
+            }),
+            geometry: EntityGeometry::Line {
+                start: Point3D::xy(500.0, 100.0),
+                end: Point3D::xy(4100.0, 100.0),
+            },
+            source_entity_handle: None,
+            parent_block_handle: None,
+            parent_block_name: None,
+            block_instance_path: vec![],
+            block_name_path: vec![],
+            block_depth: None,
+            metadata: BTreeMap::new(),
+        };
+        let lf1 = make_poly("LF1", "MB-GOC|CUA DI", &[(500.0, 100.0), (540.0, 100.0), (540.0, 1000.0), (500.0, 1000.0)], true);
+        let lf2 = make_poly("LF2", "MB-GOC|CUA DI", &[(540.0, 100.0), (810.0, 100.0), (810.0, 980.0), (540.0, 980.0)], true);
+        // Closed single-rectangle window frame on `MB-GOC|CUA SO` (1000x200)
+        let win_s5 = make_poly("WIN1", "MB-GOC|CUA SO", &[(6000.0, 0.0), (7000.0, 0.0), (7000.0, 200.0), (6000.0, 200.0)], true);
+        // Pergola paired gap on `MB-GOC|NTHAY2` (MUST be rejected into `rejected_false_gaps`!)
+        let pg1 = make_poly("PG1", "MB-GOC|NTHAY2", &[(0.0, 4000.0), (1000.0, 4000.0), (1000.0, 4200.0), (0.0, 4200.0)], true);
+        let pg2 = make_poly("PG2", "MB-GOC|NTHAY2", &[(2200.0, 4000.0), (3200.0, 4000.0), (3200.0, 4200.0), (2200.0, 4200.0)], true);
+
+        let rep = recognize_plan(
+            &[wall_poly, sill_line, lf1, lf2, win_s5, pg1, pg2],
+            &[],
+            &RecognitionOptions::default(),
+            false,
+            vec![],
+        );
+        let d2 = rep
+            .openings
+            .iter()
+            .find(|o| o.opening_kind == OpeningKind::SlidingOrFoldingDoor && (o.width_mm - 3600.0).abs() < 5.0)
+            .expect("must recover exploded 3600mm folding door D2");
+        assert!(
+            d2.door_metrics.frame_depth_mm.is_none(),
+            "P0.5 #4: frame_depth_mm MUST stay None (never defaulted to 200mm host wall thickness!)"
+        );
+        assert_eq!(d2.door_metrics.host_wall_thickness_mm, Some(200.0));
+        assert!(
+            rep.openings.iter().any(|o| o.opening_kind == OpeningKind::Window && (o.width_mm - 1000.0).abs() < 5.0),
+            "must recover single-frame CUA SO window (1000x200)"
+        );
+        assert!(
+            !rep.openings.iter().any(|o| o.provenance.layer.contains("NTHAY2")),
+            "P0.5 #2: NTHAY2 pergola MUST NOT emit rough openings"
+        );
+        assert!(
+            rep.rejected_false_gaps.iter().any(|g| g.reason.contains("pergola") || g.reason.contains("NTHAY2")),
+            "pergola break must be recorded transparently in rejected_false_gaps"
+        );
+    }
+
+    #[test]
+    fn alpha11_p05_curved_or_l_shaped_balcony_outside_crossed_void_is_not_misclassified_as_void() {
+        // Large square atrium void `[0..4000, 0..4000]` with X-cross diagonals `[0,0]->[4000,4000]` & `[0,4000]->[4000,0]`
+        // and an adjacent L-corner balcony pocket `[3200..4400, 0..1200]` whose center lies inside the void's AABB
+        // if an oblique/curved atrium cuts off the corner — prove polygon containment NEVER tags the outside pocket as void!
+        let atrium_wall = make_poly(
+            "AW1",
+            "TUONG",
+            &[
+                (0.0, 0.0),
+                (3000.0, 0.0),
+                (4000.0, 1200.0),
+                (4000.0, 4000.0),
+                (0.0, 4000.0),
+            ],
+            true,
+        );
+        // Adjacent corner balcony pocket sitting in the triangular cut-off `[3000..4000, 0..1200]` (inside atrium AABB `[0..4000, 0..4000]`!)
+        let pocket_wall = make_poly(
+            "PW1",
+            "TUONG",
+            &[
+                (3000.0, 0.0),
+                (4600.0, 0.0),
+                (4600.0, 1600.0),
+                (4000.0, 1600.0),
+                (4000.0, 1200.0),
+            ],
+            true,
+        );
+        let mk_diag = |h: &str, a: (f64, f64), b: (f64, f64)| CadEntity {
+            handle: h.into(),
+            persistent_id: None,
+            kts_object_id: None,
+            entity_type: EntityKind::Line,
+            layer: "NETMANH".into(),
+            color_index: None,
+            linetype: Some("HIDDEN".into()),
+            lineweight: None,
+            space: DrawingSpace::ModelSpace,
+            is_from_xref: false,
+            is_on_locked_layer: false,
+            bounds: Some(project_schema::BoundingBox3D {
+                min: Point3D::xy(a.0.min(b.0), a.1.min(b.1)),
+                max: Point3D::xy(a.0.max(b.0), a.1.max(b.1)),
+            }),
+            geometry: EntityGeometry::Line {
+                start: Point3D::xy(a.0, a.1),
+                end: Point3D::xy(b.0, b.1),
+            },
+            source_entity_handle: None,
+            parent_block_handle: None,
+            parent_block_name: None,
+            block_instance_path: vec![],
+            block_name_path: vec![],
+            block_depth: None,
+            metadata: BTreeMap::new(),
+        };
+        let d1 = mk_diag("VD1", (100.0, 100.0), (3900.0, 3900.0));
+        let d2 = mk_diag("VD2", (100.0, 3900.0), (3900.0, 100.0));
+
+        let rep = recognize_plan(
+            &[atrium_wall, pocket_wall, d1, d2],
+            &[],
+            &RecognitionOptions::default(),
+            false,
+            vec![],
+        );
+        assert!(rep.spaces.len() >= 2, "must detect both atrium and adjacent pocket");
+        let void_spaces: Vec<_> = rep
+            .spaces
+            .iter()
+            .filter(|s| s.space_category == SpaceCategory::Void)
+            .collect();
+        assert_eq!(
+            void_spaces.len(),
+            1,
+            "ONLY the true atrium containing the X-cross center/diagonals may be Void — adjacent pocket must NOT be misclassified!"
+        );
+    }
+
+    #[test]
+    fn alpha11_1_r2_bim_container_block_promoted_with_paired_iwall_and_standalone_hidden_excluded() {
+        // Non-xref BIM container block `PLAN_BLOCK` (12m x 8m, >=40 children, >=3 layers incl. wall)
+        // containing an outer wall enclosure, a paired dashed `I-WALL` interior divider, and an isolated
+        // `HIDDEN` ceiling soffit line. Container must be promoted, `I-WALL` divides into 2 rooms,
+        // isolated `HIDDEN` line stays excluded!
+        let container_ref = CadEntity {
+            handle: "BA".into(),
+            persistent_id: None,
+            kts_object_id: None,
+            entity_type: EntityKind::BlockReference,
+            layer: "0".into(),
+            color_index: None,
+            linetype: None,
+            lineweight: None,
+            space: DrawingSpace::ModelSpace,
+            is_from_xref: false,
+            is_on_locked_layer: false,
+            bounds: Some(project_schema::BoundingBox3D {
+                min: Point3D::xy(0.0, 0.0),
+                max: Point3D::xy(12000.0, 8000.0),
+            }),
+            geometry: EntityGeometry::BlockReference {
+                block_name: "REVIT_LVL2_PLAN".into(),
+                insertion: Point3D::xy(0.0, 0.0),
+                scale: Point3D::new(1.0, 1.0, 1.0),
+                rotation_rad: 0.0,
+                attributes: BTreeMap::new(),
+            },
+            source_entity_handle: None,
+            parent_block_handle: None,
+            parent_block_name: None,
+            block_instance_path: vec![],
+            block_name_path: vec![],
+            block_depth: None,
+            metadata: BTreeMap::new(),
+        };
+        let child_tag = |mut e: CadEntity, layer: &str, lt: Option<&str>| {
+            e.layer = layer.into();
+            e.linetype = lt.map(|s| s.to_string());
+            e.parent_block_handle = Some("BA".into());
+            e.parent_block_name = Some("REVIT_LVL2_PLAN".into());
+            e.block_instance_path = vec!["BA".into()];
+            e.block_name_path = vec!["REVIT_LVL2_PLAN".into()];
+            e.block_depth = Some(1);
+            e
+        };
+        let mut expanded = vec![
+            child_tag(
+                make_poly("BA:W_OUT", "A-WALL", &[(0.0, 0.0), (10000.0, 0.0), (10000.0, 6000.0), (0.0, 6000.0)], true),
+                "A-WALL",
+                None,
+            ),
+            // Paired double-line interior partition on dashed `I-WALL` at x=5000 / x=5120 (120 mm wall)
+            child_tag(
+                make_poly("BA:IW1", "I-WALL", &[(5000.0, 0.0), (5000.0, 6000.0)], false),
+                "I-WALL",
+                Some("DASHED"),
+            ),
+            child_tag(
+                make_poly("BA:IW2", "I-WALL", &[(5120.0, 0.0), (5120.0, 6000.0)], false),
+                "I-WALL",
+                Some("DASHED"),
+            ),
+            // Isolated HIDDEN overhead soffit line at y=3000 (MUST NOT split rooms!)
+            child_tag(
+                make_poly("BA:HID1", "NET_KHUAT", &[(0.0, 3000.0), (10000.0, 3000.0)], false),
+                "NET_KHUAT",
+                Some("HIDDEN"),
+            ),
+        ];
+        // Add >=38 auxiliary non-wall child entities across multiple layers so container passes >=40 children & >=3 layers heuristic
+        for i in 0..40 {
+            let x = 500.0 + (i as f64) * 200.0;
+            expanded.push(child_tag(
+                make_poly(
+                    &format!("BA:DIM{i}"),
+                    if i % 2 == 0 { "A-ANNO-DIMS" } else { "A-GRID" },
+                    &[(x, 7000.0), (x + 100.0, 7000.0)],
+                    false,
+                ),
+                if i % 2 == 0 { "A-ANNO-DIMS" } else { "A-GRID" },
+                None,
+            ));
+        }
+
+        let rep = recognize_plan(&[container_ref], &expanded, &RecognitionOptions::default(), false, vec![]);
+        assert!(
+            rep.fixtures.iter().all(|f| f.provenance.handle != "BA"),
+            "promoted BIM container block BA must NOT become a giant fake fixture"
+        );
+        assert!(
+            rep.spaces.len() == 2,
+            "paired dashed I-WALL inside promoted container must split enclosure into exactly 2 rooms (isolated HIDDEN ignored), got {}",
+            rep.spaces.len()
+        );
+    }
+
+    #[test]
+    fn alpha11_1_r2_topological_facade_trim_filter_preserves_standalone_thin_glazing() {
+        // 1. Thick host window block (1400 x 150) + parallel exterior facade molding block (1400 x 50) offset 90 mm outward -> molding filtered, host kept.
+        // 2. Standalone interior thin glass partition block (1600 x 45) far away -> MUST be preserved!
+        let wall = make_poly("W1", "A-WALL", &[(0.0, 0.0), (8000.0, 0.0), (8000.0, 5000.0), (0.0, 5000.0)], true);
+        let mk_open_blk = |h: &str, layer: &str, name: &str, x0: f64, y0: f64, x1: f64, y1: f64| CadEntity {
+            handle: h.into(),
+            persistent_id: None,
+            kts_object_id: None,
+            entity_type: EntityKind::BlockReference,
+            layer: layer.into(),
+            color_index: None,
+            linetype: None,
+            lineweight: None,
+            space: DrawingSpace::ModelSpace,
+            is_from_xref: false,
+            is_on_locked_layer: false,
+            bounds: Some(project_schema::BoundingBox3D {
+                min: Point3D::xy(x0, y0),
+                max: Point3D::xy(x1, y1),
+            }),
+            geometry: EntityGeometry::BlockReference {
+                block_name: name.into(),
+                insertion: Point3D::xy(0.5 * (x0 + x1), 0.5 * (y0 + y1)),
+                scale: Point3D::new(1.0, 1.0, 1.0),
+                rotation_rad: 0.0,
+                attributes: BTreeMap::new(),
+            },
+            source_entity_handle: None,
+            parent_block_handle: None,
+            parent_block_name: None,
+            block_instance_path: vec![],
+            block_name_path: vec![],
+            block_depth: None,
+            metadata: BTreeMap::new(),
+        };
+        let host_win = mk_open_blk("WIN_HOST", "A-GLAZ-WIND", "WD06_HOST", 1000.0, 0.0, 2400.0, 150.0);
+        let trim_molding = mk_open_blk("WIN_TRIM", "A-GLAZ-WIND", "WIN_FACADE_TRIM", 1000.0, -90.0, 2400.0, -40.0);
+        let standalone_glass = mk_open_blk("GLAZ_INT", "VACH_KINH", "VK_INT", 4000.0, 2500.0, 5600.0, 2545.0);
+
+        let rep = recognize_plan(&[wall, host_win, trim_molding, standalone_glass], &[], &RecognitionOptions::default(), false, vec![]);
+        let handles: Vec<&str> = rep.openings.iter().map(|o| o.provenance.handle.as_str()).collect();
+        assert!(handles.contains(&"WIN_HOST"), "host window must be kept: {handles:?}");
+        assert!(!handles.contains(&"WIN_TRIM"), "parallel exterior facade trim must be filtered: {handles:?}");
+        assert!(handles.contains(&"GLAZ_INT"), "standalone thin interior glass partition must NEVER be discarded: {handles:?}");
+    }
+
+    #[test]
+    fn alpha11_1_r2_compact_wc_vanity_sink_not_kitchen_conflict_and_upper_floor_balcony() {
+        // Compact 3.6 m² bathroom containing a realistic 700x400 toilet + 800x450 vanity sink classified as KitchenSink
+        let wc_wall = make_poly("W_WC", "TUONG", &[(0.0, 0.0), (2000.0, 0.0), (2000.0, 1800.0), (0.0, 1800.0)], true);
+        let mk_blk = |h: &str, name: &str, x: f64, y: f64, bw: f64, bh: f64| CadEntity {
+            handle: h.into(),
+            persistent_id: None,
+            kts_object_id: None,
+            entity_type: EntityKind::BlockReference,
+            layer: "NOITHAT".into(),
+            color_index: None,
+            linetype: None,
+            lineweight: None,
+            space: DrawingSpace::ModelSpace,
+            is_from_xref: false,
+            is_on_locked_layer: false,
+            bounds: Some(project_schema::BoundingBox3D {
+                min: Point3D::xy(x - 0.5 * bw, y - 0.5 * bh),
+                max: Point3D::xy(x + 0.5 * bw, y + 0.5 * bh),
+            }),
+            geometry: EntityGeometry::BlockReference {
+                block_name: name.into(),
+                insertion: Point3D::xy(x, y),
+                scale: Point3D::new(1.0, 1.0, 1.0),
+                rotation_rad: 0.0,
+                attributes: BTreeMap::new(),
+            },
+            source_entity_handle: None,
+            parent_block_handle: None,
+            parent_block_name: None,
+            block_instance_path: vec![],
+            block_name_path: vec![],
+            block_depth: None,
+            metadata: BTreeMap::new(),
+        };
+        let toilet = mk_blk("F_WC", "WC_TOILET", 500.0, 900.0, 700.0, 400.0);
+        let vanity_sink = mk_blk("F_SINK", "SINK_VANITY", 1450.0, 900.0, 800.0, 450.0);
+        let opts = RecognitionOptions {
+            floor_label: "Lầu 1".into(),
+            ..RecognitionOptions::default()
+        };
+        let rep = recognize_plan(&[wc_wall, toilet, vanity_sink], &[], &opts, false, vec![]);
+        assert_eq!(rep.spaces.len(), 1);
+        assert_eq!(
+            rep.spaces[0].proposed_function_code, "wc",
+            "compact bathroom with toilet + vanity sink must stay wc, not vung_gop_can_kiem_tra: {:?}",
+            rep.spaces[0].conflict_evidences
+        );
+    }
+
+    #[test]
+    fn alpha12_p1_heals_disconnected_rough_walls_and_reads_vietnamese_layers_without_bridging_doors() {
+        let mk_line = |h: &str, lyr: &str, x1: f64, y1: f64, x2: f64, y2: f64| -> CadEntity {
+            let geom = EntityGeometry::Line {
+                start: Point3D::xy(x1, y1),
+                end: Point3D::xy(x2, y2),
+            };
+            CadEntity {
+                handle: h.into(),
+                persistent_id: None,
+                kts_object_id: None,
+                entity_type: EntityKind::Line,
+                layer: lyr.into(),
+                color_index: None,
+                linetype: None,
+                lineweight: None,
+                space: DrawingSpace::ModelSpace,
+                is_from_xref: false,
+                is_on_locked_layer: false,
+                bounds: geometry_core::compute_bounds(&geom),
+                geometry: geom,
+                source_entity_handle: None,
+                parent_block_handle: None,
+                parent_block_name: None,
+                block_instance_path: vec![],
+                block_name_path: vec![],
+                block_depth: None,
+                metadata: BTreeMap::new(),
+            }
+        };
+        // Room 4000x3000 mm drawn on Vietnamese layer `KX- NET TUONG` with TWO disconnected corner/collinear gaps:
+        //  - top-right corner gap: (3920, 3000) to (4000, 2930) (shortfall 80 mm + 70 mm <= 120 mm -> MUST heal!)
+        //  - bottom collinear gap: (0, 0)-(1500, 0) and (1595, 0)-(4000, 0) (95 mm gap <= 120 mm -> MUST heal!)
+        let ents = vec![
+            mk_line("L1", "KX- NET TUONG", 0.0, 0.0, 1500.0, 0.0),
+            mk_line("L2", "KX- NET TUONG", 1595.0, 0.0, 4000.0, 0.0),
+            mk_line("L3", "KX- NET TUONG", 4000.0, 0.0, 4000.0, 2930.0),
+            mk_line("L4", "KX- NET TUONG", 3920.0, 3000.0, 0.0, 3000.0),
+            mk_line("L5", "KX- NET TUONG", 0.0, 3000.0, 0.0, 0.0),
+        ];
+        let rep = recognize_plan(&ents, &ents, &RecognitionOptions::default(), false, vec![]);
+        assert_eq!(rep.spaces.len(), 1, "Disconnected <= 120mm corner & collinear gaps must heal to enclose the 12 m² room!");
+        assert!((rep.spaces[0].area_m2 - 12.0).abs() < 0.35, "expected ~12.0 m², got {}", rep.spaces[0].area_m2);
+        assert_eq!(rep.spaces[0].space_boundary_kind, "physical_room");
+        assert!(
+            rep.space_topology_audit.as_ref().is_some_and(|a| a.healed_wall_gaps_count >= 2),
+            "expected >= 2 healed wall gaps recorded transparently"
+        );
+
+        // Now widen bottom gap to a real 900 mm doorway (1500 -> 2400) — MUST NOT be bridged by healer!
+        let open_ents = vec![
+            mk_line("D1", "KX- NET TUONG", 0.0, 0.0, 1500.0, 0.0),
+            mk_line("D2", "KX- NET TUONG", 2400.0, 0.0, 4000.0, 0.0),
+            mk_line("D3", "KX- NET TUONG", 4000.0, 0.0, 4000.0, 3000.0),
+            mk_line("D4", "KX- NET TUONG", 4000.0, 3000.0, 0.0, 3000.0),
+            mk_line("D5", "KX- NET TUONG", 0.0, 3000.0, 0.0, 0.0),
+        ];
+        let open_rep = recognize_plan(&open_ents, &open_ents, &RecognitionOptions::default(), false, vec![]);
+        assert_eq!(
+            open_rep.spaces.len(),
+            0,
+            "900 mm doorway must NEVER be falsely bridged by the 120 mm disconnected-endpoint healer!"
+        );
+    }
+
+    #[test]
+    fn alpha12_p02_p04_p06_door_assembly_office_bed_plausibility_and_space_boundary_kind() {
+        // Office room (0..5000 x 0..4000) with explicit text "VĂN PHÒNG" + a misclassified Bed block (2000x1600)
+        // plus an opening block with fixed sidelight width (overall 2700 mm vs 850 mm leaf).
+        let wall = make_poly("W_OFF", "KX- NET TUONG", &[(0.0, 0.0), (5000.0, 0.0), (5000.0, 4000.0), (0.0, 4000.0)], true);
+        let txt_office = CadEntity {
+            handle: "T_OFF".into(),
+            persistent_id: None,
+            kts_object_id: None,
+            entity_type: EntityKind::Text,
+            layer: "GHICHU".into(),
+            color_index: None,
+            linetype: None,
+            lineweight: None,
+            space: DrawingSpace::ModelSpace,
+            is_from_xref: false,
+            is_on_locked_layer: false,
+            bounds: Some(project_schema::BoundingBox3D { min: Point3D::xy(2000.0, 2000.0), max: Point3D::xy(2800.0, 2200.0) }),
+            geometry: EntityGeometry::Text {
+                content: "VĂN PHÒNG LÀM VIỆC".into(),
+                plain_text: Some("VĂN PHÒNG LÀM VIỆC".into()),
+                detected_encoding: None,
+                position: Point3D::xy(2100.0, 2100.0),
+                height: 150.0,
+                rotation_rad: 0.0,
+            },
+            source_entity_handle: None,
+            parent_block_handle: None,
+            parent_block_name: None,
+            block_instance_path: vec![],
+            block_name_path: vec![],
+            block_depth: None,
+            metadata: BTreeMap::new(),
+        };
+        let bed_blk = CadEntity {
+            handle: "B_BED".into(),
+            persistent_id: None,
+            kts_object_id: None,
+            entity_type: EntityKind::BlockReference,
+            layer: "VATDUNG".into(),
+            color_index: None,
+            linetype: None,
+            lineweight: None,
+            space: DrawingSpace::ModelSpace,
+            is_from_xref: false,
+            is_on_locked_layer: false,
+            bounds: Some(project_schema::BoundingBox3D { min: Point3D::xy(1000.0, 800.0), max: Point3D::xy(3000.0, 2400.0) }),
+            geometry: EntityGeometry::BlockReference {
+                block_name: "BED_DOUBLE".into(),
+                insertion: Point3D::xy(2000.0, 1600.0),
+                scale: Point3D::new(1.0, 1.0, 1.0),
+                rotation_rad: 0.0,
+                attributes: BTreeMap::new(),
+            },
+            source_entity_handle: None,
+            parent_block_handle: None,
+            parent_block_name: None,
+            block_instance_path: vec![],
+            block_name_path: vec![],
+            block_depth: None,
+            metadata: BTreeMap::new(),
+        };
+        let door_blk = CadEntity {
+            handle: "B_DR".into(),
+            persistent_id: None,
+            kts_object_id: None,
+            entity_type: EntityKind::BlockReference,
+            layer: "KX- CUA".into(),
+            color_index: None,
+            linetype: None,
+            lineweight: None,
+            space: DrawingSpace::ModelSpace,
+            is_from_xref: false,
+            is_on_locked_layer: false,
+            bounds: Some(project_schema::BoundingBox3D { min: Point3D::xy(500.0, 0.0), max: Point3D::xy(3200.0, 850.0) }),
+            geometry: EntityGeometry::BlockReference {
+                block_name: "DOOR_SIDELIGHT".into(),
+                insertion: Point3D::xy(1850.0, 425.0),
+                scale: Point3D::new(1.0, 1.0, 1.0),
+                rotation_rad: 0.0,
+                attributes: BTreeMap::new(),
+            },
+            source_entity_handle: None,
+            parent_block_handle: None,
+            parent_block_name: None,
+            block_instance_path: vec![],
+            block_name_path: vec![],
+            block_depth: None,
+            metadata: BTreeMap::new(),
+        };
+        let swing_arc = CadEntity {
+            handle: "B_DR:1".into(),
+            persistent_id: None,
+            kts_object_id: None,
+            entity_type: EntityKind::Arc,
+            layer: "KX- CUA".into(),
+            color_index: None,
+            linetype: None,
+            lineweight: None,
+            space: DrawingSpace::ModelSpace,
+            is_from_xref: false,
+            is_on_locked_layer: false,
+            bounds: Some(project_schema::BoundingBox3D { min: Point3D::xy(500.0, 0.0), max: Point3D::xy(1350.0, 850.0) }),
+            geometry: EntityGeometry::Arc {
+                center: Point3D::xy(500.0, 0.0),
+                radius: 850.0,
+                start_angle_rad: 0.0,
+                end_angle_rad: std::f64::consts::FRAC_PI_2,
+                normal: Point3D::new(0.0, 0.0, 1.0),
+            },
+            source_entity_handle: None,
+            parent_block_handle: Some("B_DR".into()),
+            parent_block_name: Some("DOOR_SIDELIGHT".into()),
+            block_instance_path: vec!["B_DR".into()],
+            block_name_path: vec!["DOOR_SIDELIGHT".into()],
+            block_depth: Some(1),
+            metadata: BTreeMap::new(),
+        };
+        let top = vec![wall, txt_office, bed_blk, door_blk];
+        let exp = vec![swing_arc];
+        let rep = recognize_plan(&top, &exp, &RecognitionOptions::default(), false, vec![]);
+
+        // P0.2 DoorAssemblySpec must detect door_with_fixed_sidelight (2700 overall - 850 leaf = 1850 fixed!)
+        let dr = rep.openings.iter().find(|o| o.provenance.handle == "B_DR").expect("B_DR found");
+        let asm = dr.door_assembly.as_ref().expect("door_assembly populated");
+        assert_eq!(asm.assembly_kind, "door_with_fixed_sidelight");
+        assert_eq!(asm.operation_type, "swing_plus_fixed");
+        assert_eq!(asm.has_fixed_glazing, Some(true));
+        assert_eq!(asm.fixed_glazing_width_mm, Some(1850.0));
+
+        // P0.4 Plausibility audit must flag Bed inside commercial_office WITHOUT erasing needs_confirmation!
+        let pa = rep.plausibility_audit.as_ref().expect("plausibility_audit populated");
+        assert_eq!(pa.building_typology, "commercial_office");
+        assert!(
+            pa.findings.iter().any(|f| f.code == "TYPOLOGY_MISMATCH_BED_IN_OFFICE"),
+            "expected TYPOLOGY_MISMATCH_BED_IN_OFFICE finding, got {:?}",
+            pa.findings
+        );
+        assert!(
+            rep.needs_confirmation.iter().any(|nc| nc.category == "fixture_plausibility"),
+            "plausibility anomaly must route to needs_confirmation"
+        );
     }
 }

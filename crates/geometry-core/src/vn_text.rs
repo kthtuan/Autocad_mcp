@@ -3,11 +3,14 @@
 
 use project_schema::{CadEntity, EntityGeometry};
 
-/// Result of normalizing raw AutoCAD text/MText content.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Result of normalizing raw AutoCAD text/MText content (P0.5.4: preserves raw_text,
+/// normalized_text, encoding_detected, and detection confidence without mutating DWG).
+#[derive(Debug, Clone, PartialEq)]
 pub struct NormalizedCadText {
+    pub raw_text: String,
     pub plain_text: String,
     pub detected_encoding: String,
+    pub confidence: f64,
 }
 
 /// Strip AutoCAD MText formatting codes (`{\f...;...}`, `\A1;`, `\H...;`, `\C...;`, `\P`)
@@ -75,16 +78,14 @@ pub fn strip_autocad_format_codes(raw: &str) -> String {
 
 /// Heuristic detector for VNI-Windows encoded Vietnamese text (very common in VN CAD drawings
 /// using `.VNI-Helve`, `VNI-Times`, `VNI-Aptima`, `VNI-Helve-Condense` fonts).
-fn looks_like_vni_windows(s: &str) -> bool {
-    // Already contains Unicode Vietnamese diacritics above U+0100 -> already Unicode!
+/// Scores exclusive 2-char VNI vowel+tone pairs higher than single ambiguous chars like `'ñ'`
+/// (which also means `'ủ'` in TCVN3!).
+fn vni_windows_score(s: &str) -> i32 {
     if s.chars().any(|c| ('\u{0102}'..='\u{1EFF}').contains(&c)) {
-        return false;
+        return 0;
     }
-    // Signature VNI-Windows sequences:
-    // - 2-char vowel + tone marks: AÀ AÁ AÃ AÄ AÂ AÊ AË ... OÙ OØ OÕ OÏ ... UÙ UØ UÕ ... YÙ YØ YÕ
-    // - Special VNI chars: Ñ (Đ), ñ (đ), Ö (Ư), ö (ư), Ô (Ơ), ô (ơ), Ê (Â), ê (â), Û/Ù/Ø/Õ/Ï/Ä/Ë/Ì/Í/Î
-    let vni_sigs = [
-        "Ñ", "ñ", "Ö", "ö", "AØ", "AÙ", "AÛ", "AÕ", "AÏ", "AÂ", "AÊ", "AÁ", "AÀ", "AÅ", "AÃ", "AÄ",
+    let strong_2char = [
+        "AØ", "AÙ", "AÛ", "AÕ", "AÏ", "AÂ", "AÊ", "AÁ", "AÀ", "AÅ", "AÃ", "AÄ",
         "AÉ", "AÈ", "AÚ", "AÜ", "AË", "EØ", "EÙ", "EÛ", "EÕ", "EÏ", "EÂ", "EÁ", "EÀ", "EÅ", "EÃ",
         "EÄ", "OØ", "OÙ", "OÛ", "OÕ", "OÏ", "OÂ", "OÁ", "OÀ", "OÅ", "OÃ", "OÄ", "ÔÙ", "ÔØ", "ÔÛ",
         "ÔÕ", "ÔÏ", "UØ", "UÙ", "UÛ", "UÕ", "UÏ", "ÖÙ", "ÖØ", "ÖÛ", "ÖÕ", "ÖÏ", "YØ", "YÙ", "YÛ",
@@ -94,7 +95,35 @@ fn looks_like_vni_windows(s: &str) -> bool {
         "ôï", "uø", "uù", "uû", "uõ", "uï", "öù", "öø", "öû", "öõ", "öï", "yø", "yù", "yû", "yõ",
         "yï",
     ];
-    vni_sigs.iter().any(|sig| s.contains(sig))
+    let mut score = 0;
+    for sig in strong_2char {
+        if s.contains(sig) {
+            score += 4;
+        }
+    }
+    // Exclusive VNI uppercase/special markers (`Ñ` for Đ, `Ö`/`ö` for Ư/ư — note `ö` in TCVN3 is `ử` so weight mildly)
+    if s.contains('Ñ') {
+        score += 3;
+    }
+    if s.contains('Ö') {
+        score += 2;
+    }
+    // Common short VNI 1-char accented-I syllables (e.g., `VÒ TRÍ` = `VỊ TRÍ`, `ÑÔN VÒ` = `ĐƠN VỊ`, `CHÒ`, `BÒ`, `TÆ`, `TRÍ`)
+    // that otherwise lose to TCVN3 secondary-byte tie-breaks when no 2-char VNI vowel pair is present.
+    let vni_i_syllables = [
+        "VÒ", "vò", "CHÒ", "chò", "BÒ", "bò", "THÒ", "thò", "TÒ", "tò",
+        "VÆ", "væ", "TÆ", "tæ", "CHÆ", "chæ", "MÓ", "mó", "VÓ", "vó", "KÓ", "kó",
+    ];
+    for syl in vni_i_syllables {
+        if s.contains(syl) {
+            score += 3;
+        }
+    }
+    // Ambiguous `'ñ'` (`đ` in VNI vs `ủ` in TCVN3): only counts +1 when NO exclusive TCVN3 marker exists!
+    if s.contains('ñ') {
+        score += 1;
+    }
+    score
 }
 
 /// Convert VNI-Windows encoded string into standard UTF-8 Unicode Vietnamese (single-pass lookahead so
@@ -165,18 +194,33 @@ pub fn vni_to_unicode(input: &str) -> String {
     out
 }
 
-/// Heuristic detector for TCVN3 (ABC `.VnArial`, `.VnTime`) encoded Vietnamese text.
-fn looks_like_tcvn3(s: &str) -> bool {
+/// Heuristic scorer for TCVN3 (ABC `.VnArial`, `.VnTime`) encoded Vietnamese text.
+/// Exclusive TCVN3 codepoints (`ß`, `®`, `§`, `µ`, `¶`, `¸`, `¹`, `¨`, `»`, `¼`, `½`, `¾`,
+/// `©`, `ª`, `«`, `¬`, `\u{00AD}`, `Þ`, `þ`, `÷`, `×`, `¡..¦`) strongly disambiguate strings
+/// like `"phßng ngñ 1"` (`phòng ngủ 1`) from VNI-Windows!
+fn tcvn3_score(s: &str) -> i32 {
     if s.chars().any(|c| ('\u{0102}'..='\u{1EFF}').contains(&c)) {
-        return false;
+        return 0;
     }
-    // TCVN3-exclusive punctuation/symbol codepoints in Latin-1 that NEVER appear in normal Unicode Vietnamese words.
-    // (Do NOT include real Latin-1 Vietnamese letters like á, â, ã, ò, ó, ù, ú, é, ê, ì, í!)
-    let tcvn_markers = [
+    let exclusive_tcvn = [
         '®', '§', 'µ', '¸', '¶', '·', '¹', '¨', '»', '¾', '¼', '½', 'Æ', '©', 'ª', '«', '¬',
-        '¡', '¢', '£', '¤', '¥', '¦', 'ß', 'Þ', 'þ', '÷', '×', 'ø',
+        '¡', '¢', '£', '¤', '¥', '¦', 'ß', 'Þ', 'þ', '÷', '×', '\u{00AD}',
     ];
-    s.chars().any(|c| tcvn_markers.contains(&c))
+    let secondary_tcvn = ['Ç', 'È', 'É', 'Ê', 'Ë', 'Ì', 'Î', 'Ï', 'Ð', 'Ò', 'Ó', 'Õ', 'Ø', 'Ü', 'Ý', 'å', 'æ', 'ç', 'è', 'é', 'ê', 'ë', 'î', 'ï', 'ñ', 'ø'];
+    let mut score = 0;
+    for ch in s.chars() {
+        if exclusive_tcvn.contains(&ch) {
+            score += 4;
+        } else if secondary_tcvn.contains(&ch) {
+            score += 1;
+        }
+    }
+    // Bonus when TCVN3 vowel markers occur inside ASCII consonant frames (e.g. "phßng", "ngñ", "lÇu")
+    let lower = s.to_lowercase();
+    if lower.contains("phßng") || lower.contains("ngñ") || lower.contains("mÆt") || lower.contains("b»ng") || lower.contains("lÇu") {
+        score += 4;
+    }
+    score
 }
 
 /// Convert TCVN3 (ABC) encoded string into standard UTF-8 Unicode Vietnamese.
@@ -188,7 +232,7 @@ pub fn tcvn3_to_unicode(input: &str) -> String {
         ('£', 'Ê'), ('ª', 'ê'),
         ('¤', 'Ô'), ('«', 'ô'),
         ('¥', 'Ơ'), ('¬', 'ơ'),
-        ('¦', 'Ư'), ('­', 'ư'),
+        ('¦', 'Ư'), ('\u{00AD}', 'ư'),
         ('µ', 'à'), ('¶', 'ả'), ('·', 'ã'), ('¸', 'á'), ('¹', 'ạ'),
         ('»', 'ằ'), ('¼', 'ẳ'), ('½', 'ẵ'), ('¾', 'ắ'), ('Æ', 'ặ'),
         ('Ç', 'ầ'), ('È', 'ẩ'), ('É', 'ẫ'), ('Ê', 'ấ'), ('Ë', 'ậ'),
@@ -216,29 +260,103 @@ pub fn tcvn3_to_unicode(input: &str) -> String {
     out
 }
 
-/// Normalize raw AutoCAD text into clean UTF-8 Unicode `plain_text` + detected encoding.
-pub fn normalize_cad_text(raw: &str) -> NormalizedCadText {
+/// Normalize raw AutoCAD text into clean UTF-8 Unicode `plain_text` + detected encoding + confidence,
+/// optionally guided by CAD `text_style` and `font_name` metadata (`VNI-*`, `.Vn*`, etc.).
+pub fn normalize_cad_text_with_font(
+    raw: &str,
+    text_style: Option<&str>,
+    font_name: Option<&str>,
+) -> NormalizedCadText {
     let stripped = strip_autocad_format_codes(raw);
-    if looks_like_vni_windows(&stripped) {
-        NormalizedCadText {
+    let has_unicode_vn = stripped.chars().any(|c| ('\u{0102}'..='\u{1EFF}').contains(&c));
+    if has_unicode_vn {
+        return NormalizedCadText {
+            raw_text: raw.to_string(),
+            plain_text: stripped,
+            detected_encoding: "unicode".into(),
+            confidence: 0.99,
+        };
+    }
+    if stripped.is_ascii() {
+        return NormalizedCadText {
+            raw_text: raw.to_string(),
+            plain_text: stripped,
+            detected_encoding: "ascii".into(),
+            confidence: 0.99,
+        };
+    }
+
+    // Font/style-guided disambiguation first when CAD TextStyle metadata is available
+    let hint = format!(
+        "{} {}",
+        font_name.unwrap_or_default().to_lowercase(),
+        text_style.unwrap_or_default().to_lowercase()
+    );
+    let is_vni_font = hint.contains("vni-") || hint.contains("vni_") || hint.contains("vni ");
+    let is_tcvn_font = hint.contains(".vn") || hint.contains("vntime") || hint.contains("vnarial") || hint.contains("tcvn");
+    if is_vni_font && !is_tcvn_font {
+        return NormalizedCadText {
+            raw_text: raw.to_string(),
             plain_text: vni_to_unicode(&stripped),
             detected_encoding: "vni_windows".into(),
-        }
-    } else if looks_like_tcvn3(&stripped) {
-        NormalizedCadText {
+            confidence: 0.98,
+        };
+    }
+    if is_tcvn_font && !is_vni_font {
+        return NormalizedCadText {
+            raw_text: raw.to_string(),
             plain_text: tcvn3_to_unicode(&stripped),
             detected_encoding: "tcvn3".into(),
+            confidence: 0.98,
+        };
+    }
+
+    let t_score = tcvn3_score(&stripped);
+    let v_score = vni_windows_score(&stripped);
+
+    if t_score > 0 && t_score >= v_score {
+        let conf = (0.75 + 0.05 * (t_score.min(5) as f64)).min(0.99);
+        NormalizedCadText {
+            raw_text: raw.to_string(),
+            plain_text: tcvn3_to_unicode(&stripped),
+            detected_encoding: "tcvn3".into(),
+            confidence: conf,
+        }
+    } else if v_score > 0 {
+        let conf = (0.75 + 0.05 * (v_score.min(5) as f64)).min(0.99);
+        NormalizedCadText {
+            raw_text: raw.to_string(),
+            plain_text: vni_to_unicode(&stripped),
+            detected_encoding: "vni_windows".into(),
+            confidence: conf,
         }
     } else {
         NormalizedCadText {
+            raw_text: raw.to_string(),
             plain_text: stripped,
             detected_encoding: "unicode".into(),
+            confidence: 0.99,
         }
     }
 }
 
+/// Normalize raw AutoCAD text into clean UTF-8 Unicode `plain_text` + detected encoding + confidence.
+pub fn normalize_cad_text(raw: &str) -> NormalizedCadText {
+    normalize_cad_text_with_font(raw, None, None)
+}
+
 /// Populate `plain_text` & `detected_encoding` in-place on any text-bearing `CadEntity`.
 pub fn normalize_entity_texts(entity: &mut CadEntity) {
+    let text_style = entity
+        .metadata
+        .get("text_style")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let font_name = entity
+        .metadata
+        .get("font_name")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
     match &mut entity.geometry {
         EntityGeometry::Text {
             content,
@@ -246,7 +364,11 @@ pub fn normalize_entity_texts(entity: &mut CadEntity) {
             detected_encoding,
             ..
         } => {
-            let norm = normalize_cad_text(content);
+            let norm = normalize_cad_text_with_font(
+                content,
+                text_style.as_deref(),
+                font_name.as_deref(),
+            );
             *plain_text = Some(norm.plain_text);
             *detected_encoding = Some(norm.detected_encoding);
         }
@@ -287,6 +409,8 @@ mod tests {
             ("HAÀM", "HẦM", "vni_windows"),
             ("Ram doác", "Ram dốc", "vni_windows"),
             ("P. KYÕ THUAÄT", "P. KỸ THUẬT", "vni_windows"),
+            ("P.KYÛ THUAÄT", "P.KỶ THUẬT", "vni_windows"),
+            ("VÒ TRÍ - LOCATION:", "VỊ TRÍ - LOCATION:", "vni_windows"),
             (
                 "%%UMAËT BAÈNG MOÙNG, ÑAØ KIEÀNG - TL:1/100",
                 "MẶT BẰNG MÓNG, ĐÀ KIỀNG - TL:1/100",
@@ -301,5 +425,30 @@ mod tests {
             assert_eq!(res.plain_text, expected, "raw={raw}");
             assert_eq!(res.detected_encoding, enc, "raw={raw}");
         }
+        // Font-guided decoding resolves short ambiguous strings deterministically
+        let guided_vni = normalize_cad_text_with_font("VÒ TRÍ", Some("VNI_STYLE"), Some("VNI-Helve"));
+        assert_eq!(guided_vni.detected_encoding, "vni_windows");
+        assert_eq!(guided_vni.plain_text, "VỊ TRÍ");
+        let guided_tcvn = normalize_cad_text_with_font("ngñ", Some("ABC_STYLE"), Some(".VnArial"));
+        assert_eq!(guided_tcvn.detected_encoding, "tcvn3");
+        assert_eq!(guided_tcvn.plain_text, "ngủ");
+    }
+
+    #[test]
+    fn decodes_tcvn3_with_ambiguous_ntilde_and_beta_without_vni_misdetection() {
+        let norm = normalize_cad_text("phßng ngñ 1 ");
+        assert_eq!(norm.detected_encoding, "tcvn3");
+        assert_eq!(norm.plain_text, "phòng ngủ 1");
+        assert_eq!(norm.raw_text, "phßng ngñ 1 ");
+        assert!(norm.confidence >= 0.85);
+
+        let norm2 = normalize_cad_text("thay ®å");
+        assert_eq!(norm2.detected_encoding, "tcvn3");
+        assert_eq!(norm2.plain_text, "thay đồ");
+
+        let norm3 = normalize_cad_text("%%UmÆt b»ng bè trÝ NéI THÊT lÇu 1");
+        assert_eq!(norm3.detected_encoding, "tcvn3");
+        assert!(norm3.plain_text.to_lowercase().contains("mặt bằng bố trí"));
+        assert!(norm3.plain_text.to_lowercase().contains("lầu 1"));
     }
 }

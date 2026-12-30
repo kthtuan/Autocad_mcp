@@ -69,11 +69,14 @@ public sealed class EntitySnapshot
     public double? TableHorzCellMargin { get; init; }
     public double? TableVertCellMargin { get; init; }
     public List<List<TableCellSnapshot>>? TableCells { get; init; }
+    public List<(ObjectId AttrId, string Tag, string TextString)>? BlockAttributes { get; init; }
 }
 
 public sealed class LayerSnapshot
 {
+    public ObjectId LayerId { get; init; }
     public string Name { get; init; } = string.Empty;
+    public string? RenamedTo { get; init; }
     public short ColorIndex { get; init; }
     public ObjectId LinetypeObjectId { get; init; }
     public LineWeight LineWeight { get; init; }
@@ -139,7 +142,20 @@ public sealed class DocumentRouter : IDisposable
         "rollback_execution",
         "assign_kts_ids",
         "save_drawing",
-        "capture_view"
+        "capture_view",
+        "measure_table_layout",
+        "scan_placement_obstacles",
+        "scan_dossier_sheets"
+    };
+
+    public static readonly string[] Capabilities =
+    {
+        "manage_layers.rename",
+        "modify_entities.attributes",
+        "placement_guard",
+        "mleader_waypoints",
+        "dossier_multi_floor_stack",
+        "text_style_font_metadata"
     };
 
     public DocumentRouter(MainThreadDispatcher dispatcher)
@@ -347,6 +363,7 @@ public sealed class DocumentRouter : IDisposable
                 "capture_view" => WriteHandlers.CaptureView(this, request.Params, ctx),
                 "measure_table_layout" => WriteHandlers.MeasureTableLayout(this, request.Params, ctx),
                 "scan_placement_obstacles" => ReadHandlers.ScanPlacementObstacles(this, request.Params, ctx),
+                "scan_dossier_sheets" => ReadHandlers.ScanDossierSheets(this, request.Params, ctx),
                 _ => throw new BridgeException(
                     "INVALID_PARAMETERS",
                     $"Unsupported bridge method '{request.Method}'. Arbitrary code/command execution is disabled.")

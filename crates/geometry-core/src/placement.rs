@@ -82,6 +82,53 @@ impl Rect {
     }
 }
 
+/// Exact 2D Liang-Barsky segment-vs-AABB intersection check (returns `true` if the closed segment `[p1, p2]`
+/// enters or crosses `rect` expanded by `pad`, with small numerical tolerance).
+pub fn segment_intersects_rect(p1: Point3D, p2: Point3D, rect: Rect, pad: f64) -> bool {
+    if !rect.valid() || !pad.is_finite() {
+        return false;
+    }
+    let r = rect.grow(pad.max(0.0));
+    let dx = p2.x - p1.x;
+    let dy = p2.y - p1.y;
+    let mut t0 = 0.0_f64;
+    let mut t1 = 1.0_f64;
+    let p_arr = [-dx, dx, -dy, dy];
+    let q_arr = [
+        p1.x - r.left,
+        r.right - p1.x,
+        p1.y - r.bottom,
+        r.top - p1.y,
+    ];
+    for i in 0..4 {
+        let p = p_arr[i];
+        let q = q_arr[i];
+        if p.abs() < 1e-12 {
+            if q < -1e-6 {
+                return false;
+            }
+        } else {
+            let t = q / p;
+            if p < 0.0 {
+                if t > t1 + 1e-9 {
+                    return false;
+                }
+                if t > t0 {
+                    t0 = t;
+                }
+            } else {
+                if t < t0 - 1e-9 {
+                    return false;
+                }
+                if t < t1 {
+                    t1 = t;
+                }
+            }
+        }
+    }
+    t0 <= t1 + 1e-9
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Stop {

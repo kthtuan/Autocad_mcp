@@ -5,8 +5,8 @@ use geometry_core::{distance_3d, DEFAULT_EPSILON};
 use project_schema::{
     ArcSpec, BlockInsertSpec, CadEntity, CadOperation, CircleSpec, DimensionSpec, DrawingSpace,
     EntityModification, ErrorCode, HatchSpec, LayerInfo, LayerMutationAction, LayerMutationSpec,
-    LineSpec, MTextSpec, PermissionMode, PlacementGuardSpec, Point3D, PolylineSpec, SplineSpec,
-    StructuredError, TableSpec, TextSpec,
+    LineSpec, MLeaderSpec, MTextSpec, PermissionMode, PlacementGuardSpec, Point3D, PolylineSpec,
+    SplineSpec, StructuredError, TableSpec, TextSpec,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -142,6 +142,14 @@ pub fn assess_operation_risk(
                     }
                 }
             }
+            CadOperation::CreateMLeaders { mleaders } => {
+                total_affected += mleaders.len();
+                for ml in mleaders {
+                    if let Some(layer) = &ml.layer {
+                        layers.insert(layer.to_lowercase());
+                    }
+                }
+            }
             CadOperation::CreateHatches { hatches } => {
                 total_affected += hatches.len();
                 for h in hatches {
@@ -177,10 +185,13 @@ pub fn assess_operation_risk(
             CadOperation::ManageLayers { layers: lspecs } => {
                 total_affected += lspecs.len();
                 for l in lspecs {
-                    if l.action == LayerMutationAction::Modify {
+                    if matches!(l.action, LayerMutationAction::Modify | LayerMutationAction::Rename) {
                         modify_count += 1;
                     }
                     layers.insert(l.name.to_lowercase());
+                    if let Some(nn) = &l.new_name {
+                        layers.insert(nn.trim().to_lowercase());
+                    }
                 }
             }
             CadOperation::ModifyEntities { modifications } => {
@@ -853,6 +864,54 @@ fn validate_mtext(
     }
 }
 
+fn validate_mleader(
+    ml: &MLeaderSpec,
+    op_idx: usize,
+    policy: &ValidationPolicy,
+    ctx: Option<&LiveValidationContext>,
+    diags: &mut Vec<ValidationDiagnostic>,
+) {
+    validate_point(ml.arrow_point, "mleader.arrow_point", op_idx, policy, diags);
+    validate_point(ml.text_position, "mleader.text_position", op_idx, policy, diags);
+    if ml.content.trim().is_empty() {
+        diags.push(ValidationDiagnostic {
+            severity: DiagnosticSeverity::Error,
+            code: ErrorCode::InvalidParameters,
+            operation_index: op_idx,
+            message: "mleader.content must not be empty.".to_string(),
+            handle: None,
+            layer: ml.layer.clone(),
+        });
+    }
+    if !ml.text_height.is_finite() || ml.text_height <= 1e-4 {
+        diags.push(ValidationDiagnostic {
+            severity: DiagnosticSeverity::Error,
+            code: ErrorCode::InvalidGeometry,
+            operation_index: op_idx,
+            message: format!("mleader.text_height ({}) must be finite and > 0.0001.", ml.text_height),
+            handle: None,
+            layer: ml.layer.clone(),
+        });
+    }
+    if let Some(g) = ml.landing_gap {
+        if !g.is_finite() || g < 0.0 {
+            diags.push(ValidationDiagnostic {
+                severity: DiagnosticSeverity::Error,
+                code: ErrorCode::InvalidGeometry,
+                operation_index: op_idx,
+                message: format!("mleader.landing_gap ({g}) must be finite and >= 0."),
+                handle: None,
+                layer: ml.layer.clone(),
+            });
+        }
+    }
+    validate_layer_name(ml.layer.as_deref(), op_idx, ctx, diags);
+    validate_color_index(ml.color_index, op_idx, diags);
+    if let Some(guard) = &ml.placement_guard {
+        validate_placement_guard(guard, "mleader.placement_guard", op_idx, policy, None, diags);
+    }
+}
+
 fn validate_hatch(
     h: &HatchSpec,
     op_idx: usize,
@@ -1301,6 +1360,97 @@ fn validate_layer_mutation(
                     });
                 }
             }
+            LayerMutationAction::Rename => {
+                if trimmed == "0" || trimmed.eq_ignore_ascii_case("defpoints") {
+                    diags.push(ValidationDiagnostic {
+                        severity: DiagnosticSeverity::Error,
+                        code: ErrorCode::InvalidParameters,
+                        operation_index: op_idx,
+                        message: format!("Reserved AutoCAD layer '{}' cannot be renamed.", trimmed),
+                        handle: None,
+                        layer: Some(l.name.clone()),
+                    });
+                }
+                if let Some(ex) = existing {
+                    if ex.is_xref_dependent {
+                        diags.push(ValidationDiagnostic {
+                            severity: DiagnosticSeverity::Error,
+                            code: ErrorCode::XrefReadOnly,
+                            operation_index: op_idx,
+                            message: format!("Layer '{}' is Xref-dependent and cannot be renamed.", ex.name),
+                            handle: None,
+                            layer: Some(ex.name.clone()),
+                        });
+                    }
+                } else {
+                    diags.push(ValidationDiagnostic {
+                        severity: DiagnosticSeverity::Error,
+                        code: ErrorCode::InvalidParameters,
+                        operation_index: op_idx,
+                        message: format!("Source layer '{}' does not exist and cannot be renamed.", l.name),
+                        handle: None,
+                        layer: Some(l.name.clone()),
+                    });
+                }
+                if let Some(nn_raw) = &l.new_name {
+                    let nn = nn_raw.trim();
+                    if !nn.eq_ignore_ascii_case(trimmed) && live.layers.contains_key(&nn.to_lowercase()) {
+                        diags.push(ValidationDiagnostic {
+                            severity: DiagnosticSeverity::Error,
+                            code: ErrorCode::InvalidParameters,
+                            operation_index: op_idx,
+                            message: format!("Target layer '{}' already exists; cannot rename '{}' onto an existing layer.", nn, trimmed),
+                            handle: None,
+                            layer: Some(nn.to_string()),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    if l.action == LayerMutationAction::Rename {
+        if trimmed == "0" || trimmed.eq_ignore_ascii_case("defpoints") {
+            if ctx.is_none() {
+                diags.push(ValidationDiagnostic {
+                    severity: DiagnosticSeverity::Error,
+                    code: ErrorCode::InvalidParameters,
+                    operation_index: op_idx,
+                    message: format!("Reserved AutoCAD layer '{}' cannot be renamed.", trimmed),
+                    handle: None,
+                    layer: Some(l.name.clone()),
+                });
+            }
+        }
+        match l.new_name.as_deref().map(str::trim) {
+            None | Some("") => {
+                diags.push(ValidationDiagnostic {
+                    severity: DiagnosticSeverity::Error,
+                    code: ErrorCode::InvalidParameters,
+                    operation_index: op_idx,
+                    message: format!("manage_layers action='rename' for '{}' requires a non-empty 'new_name'.", l.name),
+                    handle: None,
+                    layer: Some(l.name.clone()),
+                });
+            }
+            Some(nn) => {
+                if nn.len() > 255
+                    || nn.chars().any(|c| c.is_control() || invalid_chars.contains(&c))
+                    || nn == "0"
+                {
+                    diags.push(ValidationDiagnostic {
+                        severity: DiagnosticSeverity::Error,
+                        code: if nn.contains('|') {
+                            ErrorCode::XrefReadOnly
+                        } else {
+                            ErrorCode::InvalidParameters
+                        },
+                        operation_index: op_idx,
+                        message: format!("Invalid target layer new_name '{}'.", nn),
+                        handle: None,
+                        layer: Some(nn.to_string()),
+                    });
+                }
+            }
         }
     }
 }
@@ -1328,9 +1478,31 @@ fn validate_modification(
         || m.radius.is_some()
         || m.closed.is_some()
         || m.text_content.is_some()
+        || m.attributes.as_ref().is_some_and(|a| !a.is_empty())
         || m.move_vertices.as_ref().is_some_and(|v| !v.is_empty())
         || m.set_vertices.is_some()
         || m.table_update.is_some();
+    if let Some(attrs) = &m.attributes {
+        if attrs.is_empty() {
+            diags.push(ValidationDiagnostic {
+                severity: DiagnosticSeverity::Error,
+                code: ErrorCode::InvalidParameters,
+                operation_index: op_idx,
+                message: format!("Modification for handle '{}' specifies empty 'attributes' map.", m.handle),
+                handle: Some(m.handle.clone()),
+                layer: None,
+            });
+        } else if attrs.keys().any(|k| k.trim().is_empty()) {
+            diags.push(ValidationDiagnostic {
+                severity: DiagnosticSeverity::Error,
+                code: ErrorCode::InvalidParameters,
+                operation_index: op_idx,
+                message: format!("Modification for handle '{}' contains a blank attribute tag key.", m.handle),
+                handle: Some(m.handle.clone()),
+                layer: None,
+            });
+        }
+    }
     if !has_any_change {
         diags.push(ValidationDiagnostic {
             severity: DiagnosticSeverity::Error,
@@ -1755,6 +1927,25 @@ pub fn validate_operations(
                 }
                 for t in mtexts {
                     validate_mtext(t, op_idx, policy, ctx, &mut diags);
+                }
+            }
+            CadOperation::CreateMLeaders { mleaders } => {
+                if mleaders.is_empty() || mleaders.len() > policy.max_entities_per_operation {
+                    diags.push(ValidationDiagnostic {
+                        severity: DiagnosticSeverity::Error,
+                        code: ErrorCode::InvalidParameters,
+                        operation_index: op_idx,
+                        message: format!(
+                            "create_mleaders requires 1..={} items (got {}).",
+                            policy.max_entities_per_operation,
+                            mleaders.len()
+                        ),
+                        handle: None,
+                        layer: None,
+                    });
+                }
+                for ml in mleaders {
+                    validate_mleader(ml, op_idx, policy, ctx, &mut diags);
                 }
             }
             CadOperation::CreateHatches { hatches } => {

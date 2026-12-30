@@ -1,0 +1,60 @@
+# Data Provenance & Three-Layer Synchronization (`v0.3.0-alpha.11.1`)
+
+To prevent reconciled findings, excluded false positives, or manual edits from silently drifting across JSON, Excel BOQs, AutoCAD `AcDbTable`s, visual overlays, and `MCP_SketchUp` handoff payloads, `v0.3.0-alpha.11.1` implements a strict three-layer synchronization model (`scripts/sync_resolved_model.py`, `SHA-256: CEEA580987995D97D953A498377D86D877FDF923AD4C580EF70F4ECF46A2DA99`).
+
+---
+
+## 1. Three-Layer Data Architecture (`P0.6.1`)
+
+| Layer | File Suffix | Immutability & Role | Official BOQ Eligibility |
+|---|---|---|---|
+| **Layer 1: `raw_model`** | `*_raw_model.json`, `*_raw_takeoff.xlsx` | **Immutable** verbatim output from `recognize_architectural_plan` | Reference only — preserves raw FPs & heuristics for audit |
+| **Layer 2: `resolved_model`** | `*_resolved_model.json`, `*_resolved_takeoff.xlsx` | Deterministic projection of `raw_model` + ordered `resolutions[]`, with Xref deduplication & full `change_log[]` | Excluded FPs removed (`0` rejected objects remain); awaiting architect approval |
+| **Layer 3: `approved_model`** | `*_approved_model.json` | Contains **only** items with explicit `architect_confirmed` sign-off; unapproved items stay in `pending_approval_counts` | Official BOQ / CAD Table / SketchUp handoff gate |
+
+---
+
+## 2. Scan-Order-Independent `persistent_id` & Auditable `change_log[]` (`P0.6.2`)
+
+- Sequential display indices (`SP-01`, `OP-03`, `EL25D-02`) can shift when scan order changes. Every object therefore receives a deterministic `persistent_id` computed from `(drawing_id, category, handle, block_instance_path, quantized_centroid / boundary_hash)`.
+- Every mutation from `raw_model` → `resolved_model` appends an immutable record to `change_log[]` (exported as the 8th Excel worksheet **`NhatKy_ThayDoi`**) recording: `timestamp`, `actor`, `action`, `category`, `persistent_id`, `display_id`, `field`, `old_value`, `new_value`, `reason`, and `evidence[]`.
+
+---
+
+## 3. Pure Data-Driven Visual Presentation (`P0.3.1`)
+
+All overlays (`*_plan_overlay.png`, `*_25d_overlay.png`, `*_vertical_section.png`) are rendered exclusively from `resolved_model.json` / `raw_model.json` via `render_from_json.py`:
+- **Zero hardcoded coordinates, areas, sheet names, or elevations** inside the plotting script.
+- When `z_min_mm` or `z_max_mm` is `null`, the vertical schematic never invents slab thickness; it plots an explicit dashed datum line (if one bound is verified) or lists the element in the `Elements Missing Full Z Bounds` panel.
+- Callout boxes use staggered above/below leader arrows outside the building envelope with legends anchored outside the axes so labels never occlude geometry or titles.
+
+---
+
+## 4. Mandatory Synchronization, P0.1/P0.2/P0.4 & `--verify-excel` Suite (`28/28 PASS` in `r2`)
+
+| Suite Group | Tests | Verified Guarantees (`r2`) | Result |
+|---|---|---|---|
+| **Core 3-Layer Sync** | `SYNC-01..SYNC-10` (`10/10`) | FP exclusion, mark/room/frame propagation, verified-Z unlocking, scan-order-invariant `persistent_id`, Xref dedup, idempotency, lossless rollback | **PASS** |
+| **P0.1 Strict `approved_model` Isolation** | `P01-01..P01-04` (`4/4`) | `0` approved → `0` spaces/openings/layered/CAD rows/SketchUp/Excel/leaked IDs (`boq_release_allowed=false`); `dossier_verified` never auto-promoted; `1` door approved isolates strictly that door + prunes dangling room refs; `revoke_approve` returns cleanly to `0` | **PASS** |
+| **P0.2 WCS Z-Datum & 100% Accounting** | `P02-01..P02-06` (`6/6`) | Standard window `4500+500=5000..6700`, missing WC FFL blocked, void window blocked, split-level balcony blocked until confirmed, already-absolute WCS Z never double-added, `open_void` never solid-extruded, `ready + z_blocked == objects_count` | **PASS** |
+| **P0.4 Data-Driven Pipeline Perturbations** | `P04-01..P04-05` (`5/5`) | `apply_prediction_to_raw` preserves `relation_raw='cuts_through'`; perturbing Z (`4450→4320`), deleting datum (`→unknown/z_blocked`), changing polygon (`12.0 m²`), or flipping 2.5D relation (`above→below`) propagates automatically across JSON, Excel, CAD Tables, Overlays, and SketchUp | **PASS** |
+| **§3.4 `--verify-excel` CLI Contract** | `SYNC-VERIFY-01..03` (`3/3`) | Subprocess exits `0` (`sync_pass=True, governance_pass=True`) on valid workbook; exits non-zero (`rc=1`) on mark drift or missing/extra/reversed rows via ID-based matching | **PASS** |
+
+---
+
+## 5. Live 3-Way Parity Check (`--verify-excel`) — `r1` vs `r2`
+
+- **`r1` (`e6ac145`):** `Corpus-G` passed (`10/10`), while `Corpus-B` (`4/8` mismatch) and `Corpus-F` (`7/7` mismatch) failed due to inconsistent unverified/conflict mark string formatting (`"CHUA_XAC_MINH"` vs `"Chưa có mã (chờ KTS)"`).
+- **`r2` (`ab378db` + unified `format_door_mark_display`):** **`3/3` real DWG corpora pass subprocess `--verify-excel` cleanly (`exit_code = 0`, `sync_pass = True`, `governance_pass = True`, `0` tamper/stale rows):**
+  - `Corpus-B`: `8/8` spaces, `8/8` doors (`0` sync issues).
+  - `Corpus-F`: `8/8` spaces, `7/7` doors (`0` sync issues).
+  - `Corpus-G r2`: `7/7` spaces, `10/10` doors (`0` sync issues; `approved_model` `0`-leak verified; SketchUp `7` ready + `16` `z_blocked` == `23` total).
+
+---
+
+## 6. Build & DWG Traceability
+
+Every live evaluation run logs:
+- `server_git_commit`, `server_git_tree_state`, `bridge_git_commit`, `bridge_git_tree_state` (asserted `server == bridge` and `clean` before holdout intake)
+- SHA-256 of `autocad-mcp-server.exe`, `AutoCadMcpBridge.dll`, `Skill_autocad/dist/worker.mjs`, evaluator, sync engine, ground truth, and every source DWG before and after execution
+- Every Excel row carries `File DWG nguồn`, `Định danh ổn định (Handle/Path)`, and `Đường dẫn Block/Xref`

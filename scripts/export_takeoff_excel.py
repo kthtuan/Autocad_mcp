@@ -34,6 +34,22 @@ import xml.etree.ElementTree as ET
 import zipfile
 from xml.sax.saxutils import escape
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+try:
+    from sync_resolved_model import format_door_mark_display
+except ImportError:
+    def format_door_mark_display(op: dict):
+        ms = (op.get("mark_status") or "").strip().lower()
+        pm = (op.get("project_mark") or "").strip()
+        ok = ms in ("matched", "verified", "dossier_verified", "architect_confirmed") and bool(pm)
+        if ok:
+            return (pm, True)
+        if ms == "conflict" and pm:
+            return (f"Xung đột ({pm})", False)
+        if op.get("is_rough_candidate"):
+            return ("Chưa xác nhận (ô mở)", False)
+        return ("Chưa có mã (chờ KTS)", False)
+
 
 def col_letter(idx_1based: int) -> str:
     res = ""
@@ -276,8 +292,12 @@ def space_category_vi(sc: str) -> str:
     return {
         "room": "Phòng",
         "functional_zone": "Vùng chức năng",
-        "balcony_terrace": "Ban công / Sân",
+        "balcony_terrace": "Ban công / Lô gia / Sân",
         "stair_void": "Ô thang",
+        "void": "Thông tầng",
+        "skylight_void": "Giếng trời",
+        "open_void": "Khoảng trống",
+        "glass_roof": "Mái kính",
         "built_in_fixture": "Vật dụng / Tủ",
         "merged_needs_review": "Vùng gộp / cần kiểm tra",
     }.get(sc, "Chưa phân loại")
@@ -290,6 +310,7 @@ def measurement_kind_vi(mk: str) -> str:
         "heuristic_estimate": "Ước lượng (suy đoán / giới hạn ngưỡng)",
         "grid_estimate": "Ước lượng (lưới 25mm)",
         "open_boundary_estimate": "Ước lượng (ranh mở)",
+        "bbox_fallback_estimate": "Ước lượng (bbox fallback — chặn BOQ)",
         "unknown": "Chưa rõ nguồn đo (chặn)",
     }.get(mk or "unknown", "Chưa rõ nguồn đo (chặn)")
 
@@ -307,6 +328,7 @@ def opening_kind_vi(ok: str) -> str:
         "single_swing_door": "Cửa đi mở quay 1 cánh",
         "double_swing_door": "Cửa đi mở quay 2 cánh",
         "sliding_or_folding_door": "Cửa đi lùa / xếp trượt",
+        "glazing_partition": "Vách kính cố định",
         "window": "Cửa sổ",
         "unclassified_opening": "Ô mở chưa xác định",
     }.get(ok, ok or "Ô mở chưa xác định")
@@ -379,6 +401,11 @@ def build_takeoff_sheets(payload: dict, meta: dict):
     else:
         pass_banner = "[LƯỢT A - ĐẦY ĐỦ]"
 
+    let_layer_banner = report.get("data_layer") or meta.get("data_layer") or "raw_model"
+    snap_rev = report.get("snapshot_revision") or meta.get("snapshot_revision") or "rev-0"
+    excluded_els = report.get("excluded_elements") or []
+    change_log = report.get("change_log") or []
+
     spaces = report.get("spaces") or []
     openings = report.get("openings") or []
     fixtures = report.get("fixtures") or []
@@ -421,6 +448,8 @@ def build_takeoff_sheets(payload: dict, meta: dict):
         "Tin cậy mô hình",                       # T
         "Loại ranh, Bằng chứng & Xung đột",      # U
         "Handles nguồn & File DWG",              # V
+        "Phân loại ranh (P0.6)",                 # W
+        "Bằng chứng nguồn đầy đủ (P0.3)",        # X
     ]
     phong_rows = [
         [Cell.text(f"BẢNG PHÂN KHU KHÔNG GIAN (P0.1 CHỐNG ĐỔI NHÃN HỢP THỨC HÓA ƯỚC LƯỢNG) — {floor_label} ({option_label}) {pass_banner}", 2)]
@@ -447,9 +476,13 @@ def build_takeoff_sheets(payload: dict, meta: dict):
 
         is_merged = (sc == "merged_needs_review" or code == "vung_gop_can_kiem_tra")
         is_open = bk in ("open_plan_bay_subdivision", "semi_open_boundary")
+        is_bbox_fb = (sp.get("geometry_source") == "bbox_fallback_estimate" or mk == "bbox_fallback_estimate")
         if is_merged:
             orig_bstate = "Vùng gộp / cần kiểm tra"
             lock_key = f"MRG|{bhash}"
+        elif is_bbox_fb:
+            orig_bstate = "Ước lượng bbox (chặn BOQ)"
+            lock_key = f"EST|BBOX|{bhash}"
         elif code == "chua_xac_dinh":
             orig_bstate = "Chưa xác định"
             lock_key = f"EST|{bhash}"
@@ -463,7 +496,10 @@ def build_takeoff_sheets(payload: dict, meta: dict):
             orig_bstate = "Ranh kín (lưới ước lượng)"
             lock_key = f"EST|{bhash}"
 
-        area = round(float(sp.get("area_m2", 0.0)), 2)
+        area = round(float(sp.get("net_plan_area_m2", sp.get("area_m2", 0.0))), 2)
+        gross_a = sp.get("gross_envelope_area_m2")
+        excl_a = sp.get("excluded_holes_area_m2")
+        fin_a = sp.get("finish_floor_area_m2")
         perim = round(float(sp.get("perimeter_m", 0.0)), 2)
         conf = round(float(sp.get("confidence", 0.0)), 2)
         total_area_sum += area
@@ -497,15 +533,33 @@ def build_takeoff_sheets(payload: dict, meta: dict):
         poly_pts = sp.get("boundary_polygon") or []
         holes = sp.get("boundary_holes") or []
         poly_a = sp.get("polygon_area_m2")
+        extra_area_parts = []
+        if gross_a is not None and excl_a is not None and float(excl_a) > 0.001:
+            extra_area_parts.append(f"Bao={float(gross_a):.2f} - Lỗ={float(excl_a):.2f} = Net={area:.2f} m²")
+        if fin_a is not None:
+            extra_area_parts.append(f"DT lát hoàn thiện tách riêng={float(fin_a):.2f} m²")
+        if is_bbox_fb:
+            extra_area_parts.append("BBOX FALLBACK — CHẶN BOQ")
+        extra_area_str = ("; " + "; ".join(extra_area_parts)) if extra_area_parts else ""
         poly_note = (
-            f"{boundary_kind_vi(bk)} ({len(poly_pts)} đỉnh, {len(holes)} lỗ, DT polygon={poly_a:.2f} m²)"
+            f"{boundary_kind_vi(bk)} ({len(poly_pts)} đỉnh, {len(holes)} lỗ, DT polygon={poly_a:.2f} m²{extra_area_str})"
             if poly_a is not None
-            else boundary_kind_vi(bk)
+            else f"{boundary_kind_vi(bk)}{extra_area_str}"
         )
-        unc_txt = "; ".join(sp.get("uncertainties") or [])
-        ev_full = f"{poly_note} | {'; '.join(ev_list)}" + (f" | Chưa rõ: {unc_txt}" if unc_txt else "")
+        ev_strs = [
+            (f"{x.get('sheet_id') or x.get('sheet') or ''}:{x.get('handle') or x.get('source_handle') or ''}".strip(":") if isinstance(x, dict) else str(x))
+            for x in ev_list
+        ]
+        unc_txt = "; ".join(str(u) for u in (sp.get("uncertainties") or []))
+        ev_full = f"{poly_note} | {'; '.join(s for s in ev_strs if s)}" + (f" | Chưa rõ: {unc_txt}" if unc_txt else "")
         src_full = f'{", ".join(sp.get("source_handles") or [])} [{dwg_name}]'
 
+        sbk_p06 = sp.get("space_boundary_kind") or ""
+        prov_sum_p03 = sp.get("provenance_summary") or "; ".join(
+            f"{e.get('sheet_id') or ''}:{e.get('handle') or ''}".strip(":")
+            for e in (sp.get("source_evidence") or [])
+            if isinstance(e, dict) and (e.get("handle") or e.get("sheet_id"))
+        )
         phong_rows.append([
             Cell.text(floor_label, 0),
             Cell.text(option_label, 0),
@@ -529,12 +583,14 @@ def build_takeoff_sheets(payload: dict, meta: dict):
             Cell.num(conf, 3),
             Cell.text(ev_full, 0),
             Cell.text(src_full, 0),
+            Cell.text(sbk_p06, 0),
+            Cell.text(prov_sum_p03, 0),
         ])
         phong_csv.append([
             floor_label, option_label, sp.get("space_id", ""), sp.get("existing_name") or "",
             sp.get("proposed_function", ""), sc_vi, mk_vi, f"{area:.2f}", f"{perim:.2f}",
             lock_key, orig_bstate, "", "", "", "", "", "Chờ duyệt", "", "",
-            f"{conf:.2f}", ev_full, src_full,
+            f"{conf:.2f}", ev_full, src_full, sbk_p06, prov_sum_p03,
         ])
 
     phong_data_end = max(phong_data_start, phong_data_start + len(spaces) - 1)
@@ -557,7 +613,7 @@ def build_takeoff_sheets(payload: dict, meta: dict):
                 f'IF(COUNTIF(S{phong_data_start}:S{phong_data_end},"LỖI*")>0,"CHẶN TỔNG DO LỖI NHẬP LIỆU",IF(COUNT(S{phong_data_start}:S{phong_data_end})=0,"Số dòng đủ điều kiện = 0 (KHÔNG hiểu là khối lượng thực = 0 m²)",COUNT(S{phong_data_start}:S{phong_data_end})&" dòng đủ điều kiện đã duyệt"))',
                 "Số dòng đủ điều kiện = 0 (KHÔNG hiểu là khối lượng thực = 0 m²)", 9
             ),
-            Cell.blank(9),
+            Cell.blank(9), Cell.blank(9), Cell.blank(9),
         ])
         # Summary 2: Pending Review Total (separate from confirmed total!)
         phong_rows.append([
@@ -571,7 +627,7 @@ def build_takeoff_sheets(payload: dict, meta: dict):
             Cell.formula_num(f'COUNTIF(Q{phong_data_start}:Q{phong_data_end},"<>Đã duyệt")', len(spaces), 7),
             Cell.blank(8), Cell.blank(8),
             Cell.text("Tách riêng khỏi tổng đã duyệt; không sử dụng làm khối lượng hoàn thiện sàn", 8),
-            Cell.blank(8),
+            Cell.blank(8), Cell.blank(8), Cell.blank(8),
         ])
         # Summary 3: Breakdown by space category (Rooms vs Functional/Balcony/Stair vs Merged Excluded)
         phong_rows.append([
@@ -591,20 +647,40 @@ def build_takeoff_sheets(payload: dict, meta: dict):
             Cell.blank(5), Cell.blank(5), Cell.blank(5), Cell.blank(5), Cell.blank(5),
             Cell.blank(5), Cell.blank(5), Cell.blank(5), Cell.blank(5),
             Cell.text("Tủ áo/hộc tủ tách sang sheet VatDung; vùng gộp yêu cầu tách ranh trước khi duyệt", 5),
-            Cell.blank(5),
+            Cell.blank(5), Cell.blank(5), Cell.blank(5),
         ])
 
     # -------------------------------------------------------------------------
-    # Sheet 2: Cua (Strict validation rejecting <=0, unknown fallback, eligible count!)
+    # Sheet 2: Cua (P0.2 Separated DoorMetrics — NEVER conflate swing-arc bbox with frame_depth!)
+    # Synced 1-to-1 with JSON `openings[].door_metrics` AND `autocad_tables[]` Door Table!
     # -------------------------------------------------------------------------
     cua_headers = [
-        "Tầng", "Phương án", "Mã cửa", "Loại cửa", "Nguồn đo gốc [máy]", "Số lượng (bộ)",
-        "Rộng hình học thực (mm)", "Cao cửa (mm - trống 2D)", "Bề dày / Khung (mm)",
-        "Block / Attributes nguồn", "Phòng liên quan", "Tin cậy mô hình",
-        "Trạng thái duyệt", "DT ô cửa đủ điều kiện (m²)", "Handle nguồn", "Đường dẫn Block/Xref", "File DWG nguồn"
+        "Tầng",                                # A
+        "Phương án",                           # B
+        "Mã cửa gốc (xác minh)",               # C
+        "Phân loại",                           # D
+        "Nguồn đo gốc [máy]",                  # E
+        "Số lượng (bộ)",                       # F
+        "Rộng ô mở (mm)",                      # G (opening_width_mm)
+        "Rộng thông thủy (mm)",                # H (clear_width_mm — blank if unverified)
+        "Rộng cánh (mm)",                      # I (leaf_width_mm — blank if unverified)
+        "Dày khung (mm)",                      # J (frame_depth_mm — NEVER swing-arc bbox or host wall!)
+        "Dày tường chứa (mm)",                 # K (host_wall_thickness_mm — separate reference!)
+        "Kích thước BBox Block (mm)",          # L (block_bbox_width x block_bbox_depth)
+        "Cao cửa (mm - trống 2D)",             # M (manual input)
+        "Block / Attributes nguồn",            # N
+        "Phòng liên quan",                     # O
+        "Tin cậy mô hình",                     # P
+        "Trạng thái duyệt",                    # Q
+        "DT ô cửa đủ điều kiện (m²)",          # R (formula using F * G * M / 1e6)
+        "Định danh ổn định (Handle/Path)",     # S
+        "Đường dẫn Block/Xref",                # T
+        "File DWG nguồn",                      # U
+        "Cấu tạo cửa chuẩn hóa (P0.2)",        # V
+        "Bằng chứng nguồn đầy đủ (P0.3)",      # W
     ]
     cua_rows = [
-        [Cell.text(f"BẢNG THỐNG KÊ CỬA ĐI & CỬA SỔ — {floor_label} ({option_label}) — ĐO OBB & CHẶN KÍCH THƯỚC <= 0", 2)]
+        [Cell.text(f"BẢNG THỐNG KÊ CỬA ĐI & CỬA SỔ — {floor_label} ({option_label}) — P0.2 TÁCH Ô MỞ / THÔNG THỦY / CÁNH / KHUNG / BBOX", 2)]
         + [Cell.blank(2) for _ in range(len(cua_headers) - 1)],
         [Cell.text(h, 1) for h in cua_headers],
     ]
@@ -621,41 +697,105 @@ def build_takeoff_sheets(payload: dict, meta: dict):
         linked = ", ".join(space_name_map.get(sid, sid) for sid in (op.get("adjacent_space_ids") or []))
         mk = op.get("measurement_kind") or "unknown"
         mk_vi = measurement_kind_vi(mk)
-        w_mm = round(float(op.get("width_mm", 0.0)), 1)
+        dm = op.get("door_metrics") or {}
+        opening_w = dm.get("opening_width_mm")
+        if opening_w is None:
+            opening_w = float(op.get("width_mm", 0.0))
+        opening_w = round(float(opening_w), 1)
+        clear_w = round(float(dm["clear_width_mm"]), 1) if dm.get("clear_width_mm") is not None else None
+        leaf_w = round(float(dm["leaf_width_mm"]), 1) if dm.get("leaf_width_mm") is not None else None
+        frame_d = round(float(dm["frame_depth_mm"]), 1) if dm.get("frame_depth_mm") is not None else None
+        host_wall_t = round(float(dm["host_wall_thickness_mm"]), 1) if dm.get("host_wall_thickness_mm") is not None else None
+        bb_w = round(float(dm.get("block_bbox_width_mm") or op.get("width_mm", 0.0)), 1)
+        bb_d = round(float(dm.get("block_bbox_depth_mm") or op.get("depth_mm", 0.0)), 1)
+        bbox_str = f"{bb_w:.0f}x{bb_d:.0f}"
         h_mm = op.get("height_mm")
-        d_mm = round(float(op.get("depth_mm", 0.0)), 1)
         conf = round(float(op.get("confidence", 0.0)), 2)
         status = "Chờ duyệt (thiếu chiều cao 2D)" if h_mm is None else "Chờ duyệt"
         area_formula = (
-            f'IF(OR(AND(ISNUMBER(F{r}),F{r}<=0),AND(ISNUMBER(G{r}),G{r}<=0),AND(ISNUMBER(H{r}),H{r}<=0)),'
+            f'IF(OR(AND(ISNUMBER(F{r}),F{r}<=0),AND(ISNUMBER(G{r}),G{r}<=0),AND(ISNUMBER(M{r}),M{r}<=0)),'
             f'"LỖI: Kích thước/SL <= 0",'
-            f'IF(AND(OR(M{r}="Đã duyệt",M{r}="Đã xác nhận"),E{r}="Đo trực tiếp",ISNUMBER(F{r}),ISNUMBER(G{r}),ISNUMBER(H{r})),'
-            f'F{r}*G{r}*H{r}/1000000,""))'
+            f'IF(AND(OR(Q{r}="Đã duyệt",Q{r}="Đã xác nhận"),E{r}="Đo trực tiếp",ISNUMBER(F{r}),ISNUMBER(G{r}),ISNUMBER(M{r})),'
+            f'F{r}*G{r}*M{r}/1000000,""))'
+        )
+
+        verified_door_code, is_verified_mark = format_door_mark_display(op)
+        stid = op.get("stable_target_id") or {}
+        op_id = str(op.get("opening_id") or "").strip()
+        op_pid = str(op.get("persistent_id") or "").strip()
+        h_raw = str(stid.get("handle") or prov.get("handle") or op.get("source_handle") or "").strip()
+        if stid:
+            stable_str = f"dwg:{stid.get('drawing_id','')}|rev:{stid.get('revision','')}|h:{h_raw}"
+            if op_id:
+                stable_str += f"|id:{op_id}"
+        elif op_id and h_raw:
+            stable_str = f"id:{op_id}|h:{h_raw}"
+        elif op_pid:
+            stable_str = f"pid:{op_pid}|h:{h_raw}" if h_raw else f"pid:{op_pid}"
+        else:
+            stable_str = h_raw or op_id
+
+        da = op.get("door_assembly") or {}
+        da_parts = []
+        if da.get("assembly_kind") and da.get("assembly_kind") != "unknown":
+            da_parts.append(f"loại={da['assembly_kind']}")
+        if da.get("leaf_count") is not None:
+            da_parts.append(f"cánh={da['leaf_count']}")
+        if da.get("operation_type") and da.get("operation_type") != "unknown":
+            da_parts.append(f"mở={da['operation_type']}")
+        if da.get("has_fixed_glazing") is not None:
+            fg_s = "có" if da["has_fixed_glazing"] else "không"
+            if da.get("fixed_glazing_width_mm") is not None:
+                fg_s += f"({da['fixed_glazing_width_mm']:.0f}mm)"
+            da_parts.append(f"kính_fix={fg_s}")
+        if da.get("sill_height_mm") is not None:
+            da_parts.append(f"bậu={da['sill_height_mm']:.0f}mm")
+        if da.get("fire_rated"):
+            da_parts.append("chống_cháy")
+        if da.get("spec_consistency_issues"):
+            da_parts.append("CẢNH_BÁO=" + ";".join(da["spec_consistency_issues"][:2]))
+        da_str = " | ".join(da_parts)
+        op_prov_p03 = op.get("provenance_summary") or "; ".join(
+            f"{e.get('sheet_id') or ''}:{e.get('handle') or ''}".strip(":")
+            for e in (op.get("source_evidence") or [])
+            if isinstance(e, dict) and (e.get("handle") or e.get("sheet_id"))
         )
 
         cua_rows.append([
             Cell.text(floor_label, 0),
             Cell.text(option_label, 0),
-            Cell.text(op.get("opening_id", ""), 0),
+            Cell.text(verified_door_code, 9 if is_verified_mark else 8),
             Cell.text(opening_kind_vi(op.get("opening_kind") or op.get("kind", "")), 0),
             Cell.text(mk_vi, 9 if mk_vi == "Đo trực tiếp" else 11),
             Cell.integer(1, 4),
-            Cell.num(w_mm, 3),
+            Cell.num(opening_w, 3),
+            Cell.num(clear_w, 3) if clear_w is not None else Cell.blank(10),
+            Cell.num(leaf_w, 3) if leaf_w is not None else Cell.blank(10),
+            Cell.num(frame_d, 3) if frame_d is not None else Cell.blank(10),
+            Cell.num(host_wall_t, 3) if host_wall_t is not None else Cell.blank(11),
+            Cell.text(bbox_str, 0),
             Cell.num(h_mm, 3) if h_mm is not None else Cell.blank(10),
-            Cell.num(d_mm, 3),
             Cell.text(blk_src, 0),
             Cell.text(linked, 0),
             Cell.num(conf, 3),
             Cell.text(status, 8),
             Cell.formula_text(area_formula, "", 9),
-            Cell.text(prov.get("handle", ""), 0),
+            Cell.text(stable_str, 0),
             Cell.text(format_path(prov), 0),
             Cell.text(dwg_name, 0),
+            Cell.text(da_str, 12 if da.get("spec_consistency_issues") else 0),
+            Cell.text(op_prov_p03, 0),
         ])
         cua_csv.append([
-            floor_label, option_label, op.get("opening_id", ""), opening_kind_vi(op.get("opening_kind") or op.get("kind", "")),
-            mk_vi, "1", f"{w_mm:.1f}", "" if h_mm is None else f"{h_mm:.1f}", f"{d_mm:.1f}",
-            blk_src, linked, f"{conf:.2f}", status, "", prov.get("handle", ""), format_path(prov), dwg_name
+            floor_label, option_label, verified_door_code, opening_kind_vi(op.get("opening_kind") or op.get("kind", "")),
+            mk_vi, "1", f"{opening_w:.1f}",
+            "" if clear_w is None else f"{clear_w:.1f}",
+            "" if leaf_w is None else f"{leaf_w:.1f}",
+            "" if frame_d is None else f"{frame_d:.1f}",
+            "" if host_wall_t is None else f"{host_wall_t:.1f}",
+            bbox_str,
+            "" if h_mm is None else f"{h_mm:.1f}",
+            blk_src, linked, f"{conf:.2f}", status, "", stable_str, format_path(prov), dwg_name, da_str, op_prov_p03
         ])
     cua_end = max(cua_start, cua_start + len(openings) - 1)
     if openings:
@@ -663,18 +803,18 @@ def build_takeoff_sheets(payload: dict, meta: dict):
             Cell.text("TỔNG SỐ LƯỢNG CỬA PHÁT HIỆN (bộ) & DT Ô CỬA ĐỦ ĐIỀU KIỆN (m²)", 5), Cell.blank(5), Cell.blank(5), Cell.blank(5),
             Cell.text("Tách riêng bộ / m²", 5),
             Cell.formula_num(f"SUM(F{cua_start}:F{cua_end})", len(openings), 7),
-            Cell.blank(5), Cell.blank(5), Cell.blank(5), Cell.blank(5),
+            Cell.blank(5), Cell.blank(5), Cell.blank(5), Cell.blank(5), Cell.blank(5), Cell.blank(5), Cell.blank(5), Cell.blank(5),
             Cell.text("Số dòng đủ ĐK:", 5),
-            Cell.formula_num(f"COUNT(N{cua_start}:N{cua_end})", 0, 7),
+            Cell.formula_num(f"COUNT(R{cua_start}:R{cua_end})", 0, 7),
             Cell.formula_text(
-                f'IF(COUNT(N{cua_start}:N{cua_end})=0,"0 dòng đủ điều kiện",COUNT(N{cua_start}:N{cua_end})&" dòng đủ ĐK")',
+                f'IF(COUNT(R{cua_start}:R{cua_end})=0,"0 dòng đủ điều kiện",COUNT(R{cua_start}:R{cua_end})&" dòng đủ ĐK")',
                 "0 dòng đủ điều kiện", 5
             ),
             Cell.formula_num(
-                f'IF(COUNTIF(N{cua_start}:N{cua_end},"LỖI*")>0,"LỖI: Chặn tổng",SUM(N{cua_start}:N{cua_end}))',
+                f'IF(COUNTIF(R{cua_start}:R{cua_end},"LỖI*")>0,"LỖI: Chặn tổng",SUM(R{cua_start}:R{cua_end}))',
                 0.0, 6
             ),
-            Cell.blank(5), Cell.blank(5), Cell.blank(5),
+            Cell.blank(5), Cell.blank(5), Cell.blank(5), Cell.blank(5), Cell.blank(5),
         ])
 
     # -------------------------------------------------------------------------
@@ -684,7 +824,7 @@ def build_takeoff_sheets(payload: dict, meta: dict):
         "Tầng", "Phương án", "Mã vật dụng", "Loại vật dụng", "Nhãn / Mô tả",
         "Số lượng", "Rộng (mm)", "Sâu (mm)", "Phòng chứa", "Cơ sở nhận diện (basis)",
         "Nguồn hình học", "Tin cậy mô hình", "Trạng thái nhận diện",
-        "Handle nguồn", "Đường dẫn Block/Xref", "File DWG nguồn"
+        "Handle nguồn", "Đường dẫn Block/Xref", "File DWG nguồn", "Tính hợp lý (P0.4)"
     ]
     vd_rows = [
         [Cell.text(f"BẢNG THỐNG KÊ VẬT DỤNG & THIẾT BỊ — {floor_label} ({option_label}) {pass_banner}", 2)]
@@ -712,6 +852,8 @@ def build_takeoff_sheets(payload: dict, meta: dict):
         conf = round(float(f.get("confidence", 0.0)), 2)
         basis = f.get("detection_basis", "unknown")
 
+        plaus_st = f.get("plausibility_status") or "plausible"
+        plaus_style = 12 if plaus_st == "anomaly_high" else (8 if plaus_st == "needs_review" else 9)
         vd_rows.append([
             Cell.text(floor_label, 0),
             Cell.text(option_label, 0),
@@ -729,11 +871,12 @@ def build_takeoff_sheets(payload: dict, meta: dict):
             Cell.text(prov.get("handle", ""), 0),
             Cell.text(format_path(prov), 0),
             Cell.text(dwg_name, 0),
+            Cell.text(plaus_st, plaus_style),
         ])
         vd_csv.append([
             floor_label, option_label, f.get("fixture_id", ""), fixture_kind_vi(f.get("category") or f.get("kind", "")),
             f.get("label", ""), "1", f"{w_mm:.1f}", f"{d_mm:.1f}", sp_disp, basis, src_kind,
-            f"{conf:.2f}", status, prov.get("handle", ""), format_path(prov), dwg_name
+            f"{conf:.2f}", status, prov.get("handle", ""), format_path(prov), dwg_name, plaus_st
         ])
     vd_end = max(vd_start, vd_start + len(fixtures) - 1)
     if fixtures:
@@ -741,7 +884,7 @@ def build_takeoff_sheets(payload: dict, meta: dict):
             Cell.text("TỔNG SỐ LƯỢNG VẬT DỤNG / THIẾT BỊ", 5), Cell.blank(5), Cell.blank(5), Cell.blank(5), Cell.blank(5),
             Cell.formula_num(f"SUM(F{vd_start}:F{vd_end})", len(fixtures), 7),
             Cell.blank(5), Cell.blank(5), Cell.blank(5), Cell.blank(5), Cell.blank(5), Cell.blank(5), Cell.blank(5),
-            Cell.blank(5), Cell.blank(5), Cell.blank(5),
+            Cell.blank(5), Cell.blank(5), Cell.blank(5), Cell.blank(5),
         ])
 
     # -------------------------------------------------------------------------
@@ -1096,6 +1239,10 @@ def build_takeoff_sheets(payload: dict, meta: dict):
     dup_walls_cnt = sum(1 for w in walls if w.get("overlap_status") == "exact_duplicate_excluded")
     ov_walls_cnt = sum(1 for w in walls if w.get("overlap_status") == "overlap_conflict_needs_review")
     nq_entries = [
+        ("Lớp dữ liệu (data_layer)", str(let_layer_banner), "Tách biệt 3 lớp: raw_model -> resolved_model -> approved_model"),
+        ("Snapshot Revision", str(snap_rev), "Đồng bộ cùng phiên bản giữa JSON, Excel, CAD Table, Overlay và SketchUp intermediate"),
+        ("Đối tượng đã loại trừ (excluded)", f"{len(excluded_els)} đối tượng loại khỏi BOQ chính thức ({len(change_log)} mục nhật ký thay đổi)",
+         "Đối tượng false positive hoặc trùng Xref được tách khỏi bảng chính và ghi nhận tại sheet NhatKy_ThayDoi"),
         ("File DWG nguồn", dwg_name, "Làm việc trên bản sao độc lập; không sửa đổi file gốc"),
         ("Tầng / Phương án (Phạm vi tính)", f"{floor_label} — {option_label}", "Chỉ tổng hợp trong phạm vi đã chọn; loại trừ phương án/tầng khác"),
         ("Cửa sổ tọa độ WCS phạm vi", win_str, "Khóa phạm vi chống đếm trùng giữa nhiều mặt bằng trong cùng ModelSpace"),
@@ -1123,21 +1270,126 @@ def build_takeoff_sheets(payload: dict, meta: dict):
         nq_rows.append([Cell.text(k, 5), Cell.text(v, 0), Cell.text(note, 0)])
         nq_csv.append([k, v, note])
 
+    # -------------------------------------------------------------------------
+    # Sheet 7: CauKien_25D (P0.1 / P0.2 Layered Elements & 2.5D Spatial Relationships)
+    # -------------------------------------------------------------------------
+    layered_els = report.get("layered_elements") or []
+    l25_headers = [
+        "Mã cấu kiện 2.5D", "Loại cấu kiện", "Nhãn / Mô tả", "Kiểu hình chiếu",
+        "DT hình chiếu (m²)", "DT kính lộ (m²)", "DT khung (m²)",
+        "z_min (mm)", "z_max (mm)", "Độ dốc (°)", "Hướng thoát nước",
+        "Quan hệ không gian 2.5D", "Trạng thái xác minh", "Bằng chứng (Sheet/Handle/Layer)", "Điểm chưa rõ"
+    ]
+    l25_rows = [
+        [Cell.text(f"CẤU KIỆN KIẾN TRÚC CHỒNG LỚP & QUAN HỆ KHÔNG GIAN 2.5D — {floor_label} ({option_label}) — GIỮ NULL KHI THIẾU CHỨNG CỨ Z", 2)]
+        + [Cell.blank(2) for _ in range(len(l25_headers) - 1)],
+        [Cell.text(h, 1) for h in l25_headers],
+    ]
+    l25_csv = [l25_headers]
+    for el in layered_els:
+        rels = "; ".join(
+            f"{r.get('relation')} -> {r.get('target_element_id')} (ov={r.get('xy_overlap_area_m2')}m2, {r.get('verification_status')})"
+            for r in (el.get("spatial_relationships") or [])
+        )
+        evs = "; ".join(
+            f"{e.get('sheet_id') or e.get('layer') or ''}:{e.get('handle') or ''}".strip(":")
+            for e in (el.get("source_evidence") or [])
+            if isinstance(e, dict) and (e.get("handle") or e.get("sheet_id"))
+        )
+        uncs = "; ".join(el.get("uncertainties") or [])
+        ver = el.get("verification_status", "unknown")
+        st = 9 if ver in ("dossier_verified", "architect_confirmed") else (12 if ver == "conflict" else 8)
+        zmin = el.get("z_min_mm")
+        zmax = el.get("z_max_mm")
+        proj_a = el.get("projection_area_m2")
+        if proj_a is None:
+            proj_a = el.get("area_m2")
+        ga = el.get("glass_area_m2")
+        fa = el.get("frame_area_m2")
+        slp = el.get("slope_deg")
+        l25_rows.append([
+            Cell.text(el.get("element_id", ""), 0),
+            Cell.text(el.get("element_type", ""), 0),
+            Cell.text(el.get("label", ""), 0),
+            Cell.text(el.get("projection_type", ""), 0),
+            Cell.num(round(float(proj_a), 3), 3) if proj_a is not None else Cell.blank(10),
+            Cell.num(round(float(ga), 3), 3) if ga is not None else Cell.blank(10),
+            Cell.num(round(float(fa), 3), 3) if fa is not None else Cell.blank(10),
+            Cell.num(round(float(zmin), 1), 3) if zmin is not None else Cell.blank(10),
+            Cell.num(round(float(zmax), 1), 3) if zmax is not None else Cell.blank(10),
+            Cell.num(round(float(slp), 2), 3) if slp is not None else Cell.blank(10),
+            Cell.text(el.get("drainage_direction") or "", 0),
+            Cell.text(rels, 0),
+            Cell.text(ver, st),
+            Cell.text(evs, 0),
+            Cell.text(uncs, 8 if uncs else 0),
+        ])
+        l25_csv.append([
+            el.get("element_id", ""), el.get("element_type", ""), el.get("label", ""), el.get("projection_type", ""),
+            "" if proj_a is None else f"{float(proj_a):.3f}",
+            "" if ga is None else f"{float(ga):.3f}",
+            "" if fa is None else f"{float(fa):.3f}",
+            "" if zmin is None else f"{float(zmin):.1f}",
+            "" if zmax is None else f"{float(zmax):.1f}",
+            "" if slp is None else f"{float(slp):.2f}",
+            el.get("drainage_direction") or "", rels, ver, evs, uncs
+        ])
+
+    # -------------------------------------------------------------------------
+    # Sheet 8: NhatKy_ThayDoi (P0.6 Auditable Change Log)
+    # -------------------------------------------------------------------------
+    cl_headers = [
+        "Mã thay đổi", "Thời điểm", "Lớp nguồn -> đích", "Nguồn thực hiện",
+        "Hành động", "Nhóm", "Persistent ID", "Display ID", "Trường",
+        "Giá trị cũ", "Giá trị mới", "Lý do & Bằng chứng"
+    ]
+    cl_rows = [
+        [Cell.text(f"NHẬT KÝ THAY ĐỔI & ĐỒNG BỘ 3 LỚP ({let_layer_banner} | {snap_rev}) — {len(change_log)} mục, {len(excluded_els)} loại trừ", 2)]
+        + [Cell.blank(2) for _ in range(len(cl_headers) - 1)],
+        [Cell.text(h, 1) for h in cl_headers],
+    ]
+    cl_csv = [cl_headers]
+    for chg in change_log:
+        st_c = 12 if chg.get("action") in ("exclude", "exclude_duplicate") else (9 if chg.get("action") == "approve" else 0)
+        reason_ev = f"{chg.get('reason', '')}" + (
+            f" | EV: {', '.join(str(x) for x in (chg.get('source_evidence') or []))}" if chg.get("source_evidence") else ""
+        )
+        row_vals = [
+            chg.get("change_id", ""),
+            chg.get("timestamp", ""),
+            f"{chg.get('layer_from', '')} -> {chg.get('layer_to', '')}",
+            chg.get("actor", ""),
+            chg.get("action", ""),
+            chg.get("category", ""),
+            chg.get("target_persistent_id") or "",
+            chg.get("target_display_id") or "",
+            chg.get("field", ""),
+            "" if chg.get("old_value") is None else str(chg.get("old_value")),
+            "" if chg.get("new_value") is None else str(chg.get("new_value")),
+            reason_ev,
+        ]
+        cl_rows.append([Cell.text(v, st_c) for v in row_vals])
+        cl_csv.append(row_vals)
+
     sheets = [
-        ("Phong", phong_rows, [11, 13, 9, 16, 22, 20, 20, 14, 11, 22, 20, 16, 24, 11, 16, 16, 14, 20, 18, 12, 38, 28], 2),
-        ("Cua", cua_rows, [11, 13, 9, 22, 18, 12, 17, 17, 15, 24, 24, 13, 22, 18, 14, 24, 22], 2),
-        ("VatDung", vd_rows, [11, 13, 10, 20, 26, 10, 11, 11, 24, 20, 26, 13, 24, 14, 24, 22], 2),
+        ("Phong", phong_rows, [11, 13, 9, 16, 22, 20, 20, 14, 11, 22, 20, 16, 24, 11, 16, 16, 14, 20, 18, 12, 38, 28, 22, 38], 2),
+        ("Cua", cua_rows, [11, 13, 18, 22, 18, 12, 14, 14, 14, 14, 14, 16, 16, 24, 24, 12, 22, 18, 24, 22, 22, 32, 38], 2),
+        ("VatDung", vd_rows, [11, 13, 10, 20, 26, 10, 11, 11, 24, 20, 26, 13, 24, 14, 24, 22, 24], 2),
         ("Tuong_HoanThien", th_rows, [11, 13, 13, 18, 20, 22, 13, 13, 16, 18, 16, 18, 20, 18, 42, 10, 18, 18, 24, 26, 20], 2),
+        ("CauKien_25D", l25_rows, [14, 16, 30, 18, 14, 14, 14, 12, 12, 11, 16, 42, 16, 34, 42], 2),
         ("Can_XacNhan", nc_rows, [10, 10, 22, 16, 56, 26, 20, 22], 2),
         ("Nguon_QuyTac", nq_rows, [32, 54, 54], 2),
+        ("NhatKy_ThayDoi", cl_rows, [12, 20, 22, 20, 16, 14, 24, 12, 20, 18, 18, 44], 2),
     ]
     csv_map = {
         "Phong": phong_csv,
         "Cua": cua_csv,
         "VatDung": vd_csv,
         "Tuong_HoanThien": th_csv,
+        "CauKien_25D": l25_csv,
         "Can_XacNhan": nc_csv,
         "Nguon_QuyTac": nq_csv,
+        "NhatKy_ThayDoi": cl_csv,
     }
 
     cad_tables = report.get("autocad_tables") or []
@@ -1206,30 +1458,100 @@ def _read_xlsx_sheet_cells(xlsx_path: str, target_sheet_name: str) -> dict:
         return cells
 
 
-def verify_takeoff_excel_against_source(xlsx_path: str, source_json_path: str) -> dict:
-    """P0.1 MCP Re-Import Governance Audit: detects tampered read-only cells or stale boundary_hash!"""
+def _extract_handle_from_stable(val: str) -> str:
+    s = str(val or "").strip()
+    if "|h:" in s:
+        s = s.split("|h:", 1)[1].split("|", 1)[0]
+    elif s.startswith("h:"):
+        s = s[2:].split("|", 1)[0]
+    elif "|id:" in s or s.startswith("id:") or s.startswith("pid:"):
+        # No explicit h: segment -> leave empty for id-based matching
+        return ""
+    if "[" in s:
+        s = s.split("[", 1)[0]
+    return s.strip().upper()
+
+
+def _extract_id_from_stable(val: str) -> str:
+    s = str(val or "").strip()
+    if "|id:" in s:
+        return s.split("|id:", 1)[1].split("|", 1)[0].strip()
+    if s.startswith("id:"):
+        return s[3:].split("|", 1)[0].strip()
+    if "|pid:" in s:
+        return s.split("|pid:", 1)[1].split("|", 1)[0].strip()
+    if s.startswith("pid:"):
+        return s[4:].split("|", 1)[0].strip()
+    return ""
+
+
+def verify_takeoff_excel_against_source(
+    xlsx_path: str,
+    source_json_path: str,
+    *,
+    allow_empty_approved: bool = False,
+) -> dict:
+    """
+    P0.1, §3.4 & r4 MCP Re-Import Governance & ID-Based Cross-Artifact Sync Audit:
+      - Matches Excel rows and CAD Table rows by stable ID / handle (NEVER blind positional index!)
+      - Supports multi-opening sheets even when two openings share a block/tag handle via `id:OP-xx|h:...`
+      - Audits 2.5D layered elements (`CauKien_25D`) count & exact projection areas (Item 3)
+      - Zero-Object Guard (Item 2): NEVER reports PASS when 0 objects were verified (unless `allow_empty_approved=True`)
+      - Strictly separated Data Sync Accuracy vs Recognition Accuracy (Item 6)
+    """
     with open(source_json_path, "r", encoding="utf-8-sig") as f:
         payload = json.load(f)
     report = payload.get("report", payload)
+
     spaces = report.get("spaces") or []
     cells = _read_xlsx_sheet_cells(xlsx_path, "Phong")
     findings = []
     accepted_rows = []
     rejected_rows = []
+    space_sync_issues = []
 
-    for idx, sp in enumerate(spaces):
-        r = 3 + idx
+    xl_phong_by_id = {}
+    xl_phong_order = []
+    max_phong_r = max((r for (r, _c) in cells.keys()), default=2)
+    for r in range(3, max_phong_r + 1):
+        col_a = str(cells.get((r, "A"), "")).strip()
+        col_c = str(cells.get((r, "C"), "")).strip()
+        if col_a.startswith("TỔNG ") or col_a.startswith("PHÂN TÁCH "):
+            break
+        if col_c:
+            xl_phong_by_id[col_c] = r
+            xl_phong_order.append(col_c)
+
+    expected_space_ids = [sp.get("space_id", "") for sp in spaces]
+    if xl_phong_order != expected_space_ids and set(xl_phong_order) == set(expected_space_ids):
+        space_sync_issues.append(f"REORDERED_SPACES: excel={xl_phong_order} != json={expected_space_ids}")
+    for extra_sid in [sid for sid in xl_phong_order if sid not in set(expected_space_ids)]:
+        space_sync_issues.append(f"EXTRA_SPACE_IN_EXCEL: '{extra_sid}' not present in source JSON")
+
+    for sp in spaces:
         sid = sp.get("space_id", "")
+        r = xl_phong_by_id.get(sid)
+        if r is None:
+            space_sync_issues.append(f"MISSING_SPACE_IN_EXCEL: '{sid}' missing from Phong sheet")
+            rejected_rows.append(sid)
+            continue
         bhash = sp.get("boundary_hash") or "nohash"
         mk = sp.get("measurement_kind") or "unknown"
         expected_mk_vi = measurement_kind_vi(mk)
         sc = sp.get("space_category", "unknown")
         bk = sp.get("boundary_kind", "")
         is_merged = (sc == "merged_needs_review" or sp.get("proposed_function_code") == "vung_gop_can_kiem_tra")
-        expected_prefix = "MRG" if is_merged else ("DIR" if (mk == "direct_measurement" and bk == "wall_enclosed") else "EST")
-        expected_lock = f"{expected_prefix}|{bhash}"
+        is_bbox_fb = (sp.get("geometry_source") == "bbox_fallback_estimate" or mk == "bbox_fallback_estimate")
+        if is_merged:
+            expected_lock = f"MRG|{bhash}"
+        elif is_bbox_fb:
+            expected_lock = f"EST|BBOX|{bhash}"
+        else:
+            expected_prefix = "DIR" if (mk == "direct_measurement" and bk == "wall_enclosed") else "EST"
+            expected_lock = f"{expected_prefix}|{bhash}"
 
         g_val = cells.get((r, "G"), "")
+        h_val = cells.get((r, "H"), "")
         j_val = cells.get((r, "J"), "")
         q_val = cells.get((r, "Q"), "")
         s_val = cells.get((r, "S"), "")
@@ -1239,6 +1561,13 @@ def verify_takeoff_excel_against_source(xlsx_path: str, source_json_path: str) -
             row_issues.append(f"TAMPER_READONLY_G: expected '{expected_mk_vi}', found '{g_val}'")
         if j_val != expected_lock:
             row_issues.append(f"STALE_OR_TAMPERED_BOUNDARY_HASH: expected '{expected_lock}', found '{j_val}' -> approval invalidated!")
+        exp_area = round(float(sp.get("net_plan_area_m2", sp.get("area_m2", 0.0))), 2)
+        if h_val not in ("", None):
+            try:
+                if abs(float(h_val) - exp_area) > 0.02:
+                    row_issues.append(f"AREA_MISMATCH_H: excel={h_val} != json_net_area={exp_area:.2f}")
+            except Exception:
+                row_issues.append(f"AREA_NON_NUMERIC_H: '{h_val}'")
         if s_val.startswith("LỖI"):
             row_issues.append(f"FORMULA_ERROR_S: {s_val}")
 
@@ -1248,19 +1577,191 @@ def verify_takeoff_excel_against_source(xlsx_path: str, source_json_path: str) -
         elif q_val == "Đã duyệt" and s_val not in ("", None):
             accepted_rows.append({"space_id": sid, "row": r, "approved_area_m2": s_val})
 
+    cua_cells = _read_xlsx_sheet_cells(xlsx_path, "Cua")
+    openings = report.get("openings") or []
+    cad_tables = report.get("autocad_tables") or []
+    door_cad_tbl = next((t for t in cad_tables if "CỬA" in (t.get("title") or "").upper()), None)
+    door_sync_issues = []
+
+    max_cua_r = max((r for (r, _c) in cua_cells.keys()), default=2)
+    xl_cua_by_key = {}
+    xl_cua_by_handle = {}
+    xl_cua_order = []
+    for r in range(3, max_cua_r + 1):
+        col_a = str(cua_cells.get((r, "A"), "")).strip()
+        if col_a.startswith("TỔNG "):
+            break
+        col_s = cua_cells.get((r, "S"), "")
+        col_c = cua_cells.get((r, "C"), "")
+        if not col_s and not col_c:
+            continue
+        id_k = _extract_id_from_stable(col_s)
+        h_key = _extract_handle_from_stable(col_s)
+        row_key = id_k or h_key or f"ROW_{r}"
+        xl_cua_by_key[row_key] = r
+        if h_key and h_key not in xl_cua_by_handle:
+            xl_cua_by_handle[h_key] = r
+        xl_cua_order.append(row_key)
+
+    cad_by_pid = {}
+    cad_by_handle = {}
+    if door_cad_tbl:
+        hdrs = [str(h).lower() for h in (door_cad_tbl.get("headers") or [])]
+        pid_col = next((i for i, h in enumerate(hdrs) if "persistent" in h), None)
+        hdl_col = next((i for i, h in enumerate(hdrs) if "handle" in h or "truy vết" in h), None)
+        for crow in (door_cad_tbl.get("rows") or []):
+            if pid_col is not None and pid_col < len(crow) and crow[pid_col]:
+                cad_by_pid[str(crow[pid_col]).strip()] = crow
+            if hdl_col is not None and hdl_col < len(crow) and crow[hdl_col]:
+                hk = _extract_handle_from_stable(crow[hdl_col])
+                if hk and hk not in cad_by_handle:
+                    cad_by_handle[hk] = crow
+            elif pid_col is None and hdl_col is None and len(crow) >= 10:
+                hk = _extract_handle_from_stable(crow[9])
+                if hk and hk not in cad_by_handle:
+                    cad_by_handle[hk] = crow
+
+    expected_keys = []
+    used_xl_rows = set()
+    for idx_op, op in enumerate(openings):
+        prov = op.get("provenance") or {}
+        op_id = str(op.get("opening_id") or "").strip()
+        pid = str(op.get("persistent_id") or "").strip()
+        h_key = str(prov.get("handle") or op.get("source_handle") or "").strip().upper()
+        # Match by opening_id / persistent_id first, fallback to unique handle (handles shared handles cleanly!)
+        r = None
+        matched_key = None
+        for cand_k in (op_id, pid, h_key):
+            if cand_k and cand_k in xl_cua_by_key and xl_cua_by_key[cand_k] not in used_xl_rows:
+                r = xl_cua_by_key[cand_k]
+                matched_key = cand_k
+                break
+        if r is None and h_key and h_key in xl_cua_by_handle and xl_cua_by_handle[h_key] not in used_xl_rows:
+            r = xl_cua_by_handle[h_key]
+            matched_key = h_key
+        expected_keys.append(matched_key or op_id or h_key or f"OP_{idx_op}")
+
+        exp_mark, _ = format_door_mark_display(op)
+        dm = op.get("door_metrics") or {}
+        exp_open_w = round(float(dm.get("opening_width_mm") if dm.get("opening_width_mm") is not None else op.get("width_mm", 0.0)), 1)
+        exp_frame_d = round(float(dm["frame_depth_mm"]), 1) if dm.get("frame_depth_mm") is not None else None
+
+        if r is None:
+            door_sync_issues.append(f"MISSING_OPENING_IN_EXCEL: id='{op_id}' handle='{h_key}' missing from Cua sheet")
+            continue
+        used_xl_rows.add(r)
+
+        xl_mark = cua_cells.get((r, "C"), "")
+        xl_g = cua_cells.get((r, "G"), "")
+        xl_j = cua_cells.get((r, "J"), "")
+        if xl_mark != exp_mark:
+            door_sync_issues.append(f"Cua!C{r} ({op_id or h_key}): Excel mark='{xl_mark}' != canonical JSON mark='{exp_mark}'")
+        if xl_g == "" or abs(float(xl_g) - exp_open_w) > 0.5:
+            door_sync_issues.append(f"Cua!G{r} ({op_id or h_key}): Excel='{xl_g}' != JSON opening_width={exp_open_w}")
+        if exp_frame_d is None and xl_j != "":
+            door_sync_issues.append(f"Cua!J{r} ({op_id or h_key}): Excel frame_depth='{xl_j}' should be blank when JSON frame_depth_mm=None")
+        elif exp_frame_d is not None and (xl_j == "" or abs(float(xl_j) - exp_frame_d) > 0.5):
+            door_sync_issues.append(f"Cua!J{r} ({op_id or h_key}): Excel frame_depth='{xl_j}' != JSON {exp_frame_d}")
+
+        if door_cad_tbl is not None:
+            cad_row = cad_by_pid.get(pid) or cad_by_handle.get(h_key)
+            if cad_row is None:
+                door_sync_issues.append(f"MISSING_OPENING_IN_CAD_TABLE: id='{op_id}' handle='{h_key}' missing from CAD Table")
+            else:
+                if cad_row and cad_row[0] != xl_mark:
+                    door_sync_issues.append(f"Row {r} ({op_id or h_key}): CAD Table mark='{cad_row[0]}' != Excel mark='{xl_mark}'")
+                if len(cad_row) >= 3 and cad_row[2] != f"{exp_open_w:.0f}":
+                    door_sync_issues.append(f"Row {r} ({op_id or h_key}): CAD Table opening_w='{cad_row[2]}' != JSON {exp_open_w:.0f}")
+
+    exp_set = set(expected_keys)
+    for eh in xl_cua_order:
+        if eh not in exp_set:
+            door_sync_issues.append(f"EXTRA_OPENING_IN_EXCEL: key='{eh}' not present in source JSON")
+    if set(xl_cua_order) == exp_set and xl_cua_order != expected_keys:
+        door_sync_issues.append(f"REORDERED_OPENINGS_IN_EXCEL: excel_order={xl_cua_order} != json_order={expected_keys}")
+    if door_cad_tbl is not None and len(door_cad_tbl.get("rows") or []) != len(openings):
+        door_sync_issues.append(f"CAD_TABLE_ROW_COUNT_MISMATCH: cad_rows={len(door_cad_tbl.get('rows') or [])} != json_openings={len(openings)}")
+
+    # Audit CauKien_25D sheet (Item 3: exact 2D projection area & count parity!)
+    layered_els = report.get("layered_elements") or []
+    l25_cells = _read_xlsx_sheet_cells(xlsx_path, "CauKien_25D")
+    max_l25_r = max((r for (r, _c) in l25_cells.keys()), default=2)
+    xl_l25_by_id = {}
+    for r in range(3, max_l25_r + 1):
+        eid = str(l25_cells.get((r, "A"), "")).strip()
+        if eid:
+            xl_l25_by_id[eid] = r
+    layered_sync_issues = []
+    for el in layered_els:
+        eid = str(el.get("element_id") or "").strip()
+        r = xl_l25_by_id.get(eid)
+        if r is None:
+            layered_sync_issues.append(f"MISSING_LAYERED_25D_IN_EXCEL: '{eid}' missing from CauKien_25D sheet")
+            continue
+        proj_a = el.get("projection_area_m2")
+        if proj_a is None:
+            proj_a = el.get("area_m2")
+        fp = el.get("footprint_polygon") or []
+        xl_e = str(l25_cells.get((r, "E"), "")).strip()
+        if len(fp) >= 3 and (proj_a is None or float(proj_a) <= 0.0001):
+            layered_sync_issues.append(f"ZERO_PROJECTION_AREA_WITH_FOOTPRINT ({eid}): footprint has {len(fp)} pts but area={proj_a}")
+        if proj_a is not None:
+            if xl_e == "":
+                layered_sync_issues.append(f"CauKien_25D!E{r} ({eid}): Excel area blank != JSON {float(proj_a):.3f}")
+            else:
+                try:
+                    if abs(float(xl_e) - float(proj_a)) > 0.02:
+                        layered_sync_issues.append(f"CauKien_25D!E{r} ({eid}): Excel area={xl_e} != JSON {float(proj_a):.3f}")
+                except Exception:
+                    layered_sync_issues.append(f"CauKien_25D!E{r} ({eid}): non-numeric area '{xl_e}'")
+    for extra_eid in [k for k in xl_l25_by_id if k not in {str(e.get("element_id") or "").strip() for e in layered_els}]:
+        layered_sync_issues.append(f"EXTRA_LAYERED_25D_IN_EXCEL: '{extra_eid}'")
+
+    # Item 2 Zero-Object Guard: NEVER return PASS on 0 checked objects!
+    total_checked = len(spaces) + len(openings) + len(layered_els)
+    zero_object_issues = []
+    if total_checked == 0 and not allow_empty_approved:
+        zero_object_issues.append(
+            "ZERO_OBJECTS_CHECKED_INVALID_SYNC: source JSON contains 0 spaces, 0 openings, and 0 layered elements — vacuous PASS forbidden"
+        )
+    zero_object_guard_passed = len(zero_object_issues) == 0
+
+    all_sync_issues = zero_object_issues + space_sync_issues + door_sync_issues + layered_sync_issues
+    sync_ok = (len(all_sync_issues) == 0) and zero_object_guard_passed
+    gov_ok = (len(findings) == 0) and sync_ok
     return {
+        "metric_domain": "data_sync_and_governance_only",
         "xlsx_path": xlsx_path,
         "source_json_path": source_json_path,
         "tamper_or_stale_count": len(findings),
         "accepted_approved_rows": accepted_rows,
         "rejected_rows": rejected_rows,
         "findings": findings,
-        "governance_pass": len(findings) == 0,
+        "space_sync_checked": len(spaces),
+        "space_sync_issues": space_sync_issues,
+        "door_sync_checked": len(openings),
+        "door_sync_issues": door_sync_issues,
+        "layered_25d_sync_checked": len(layered_els),
+        "layered_25d_sync_issues": layered_sync_issues,
+        "zero_object_guard_passed": zero_object_guard_passed,
+        "zero_object_issues": zero_object_issues,
+        "sync_pass": sync_ok,
+        "governance_pass": gov_ok,
+        "data_sync_accuracy": {
+            "metric_scope": "data_sync_only_not_recognition_accuracy",
+            "sync_verdict": "PASS" if sync_ok else ("FAIL_ZERO_OBJECTS" if not zero_object_guard_passed else "FAIL"),
+            "sync_pass": sync_ok,
+            "zero_object_guard_passed": zero_object_guard_passed,
+            "spaces_checked": len(spaces),
+            "openings_checked": len(openings),
+            "layered_25d_checked": len(layered_els),
+            "total_sync_issues": len(all_sync_issues),
+        },
     }
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Export MCP_AutoCAD recognition report to 6-sheet Excel (.xlsx) & verify P0.1 governance.")
+    ap = argparse.ArgumentParser(description="Export MCP_AutoCAD recognition report to 8-sheet Excel (.xlsx) & verify P0.1 governance.")
     ap.add_argument("--input", help="Path to RecognizeArchitecturalPlanResult JSON")
     ap.add_argument("--out-dir", help="Output directory")
     ap.add_argument("--prefix", default="takeoff", help="Output filename prefix")
@@ -1269,13 +1770,43 @@ def main():
     ap.add_argument("--binary-info", default="", help="Binary hash/version metadata for Nguon_QuyTac")
     ap.add_argument("--verify-excel", default="", help="Run P0.1 MCP re-import governance audit on an edited .xlsx")
     ap.add_argument("--source-json", default="", help="Original recognition JSON for --verify-excel comparison")
+    ap.add_argument("--prediction-json", default="", help="Optional upstream prediction JSON for 5-stage sync integrity audit")
+    ap.add_argument("--overlay-json", default="", help="Optional overlay_data.json for 5-stage sync integrity audit")
+    ap.add_argument("--allow-empty-approved", action="store_true", help="Explicitly allow 0-object check only for empty approved_model verification")
     args = ap.parse_args()
 
     if args.verify_excel:
         if not args.source_json:
             ap.error("--verify-excel requires --source-json")
-        res = verify_takeoff_excel_against_source(args.verify_excel, args.source_json)
+        res = verify_takeoff_excel_against_source(
+            args.verify_excel,
+            args.source_json,
+            allow_empty_approved=args.allow_empty_approved,
+        )
+        if args.prediction_json:
+            import sync_resolved_model as _sync_mod
+            pred_j = json.load(open(args.prediction_json, "r", encoding="utf-8-sig"))
+            src_j = json.load(open(args.source_json, "r", encoding="utf-8-sig"))
+            ov_j = json.load(open(args.overlay_json, "r", encoding="utf-8-sig")) if args.overlay_json else None
+            integrity = _sync_mod.verify_pipeline_sync_integrity(
+                pred_j,
+                src_j,
+                excel_path=args.verify_excel,
+                overlay_data=ov_j,
+                allow_empty_approved=args.allow_empty_approved,
+            )
+            res["pipeline_sync_integrity"] = integrity
+            res["area_parity_audit"] = integrity["spaces_parity"]["area_parity_audit"]
+            res["data_sync_accuracy"] = integrity
+            if not integrity["sync_pass"]:
+                res["sync_pass"] = False
+                res["governance_pass"] = False
+                res["zero_object_guard_passed"] = bool(
+                    res.get("zero_object_guard_passed", True) and integrity.get("zero_object_guard_passed", True)
+                )
         print(json.dumps(res, ensure_ascii=False, indent=2))
+        if not res["sync_pass"] or not res["governance_pass"]:
+            sys.exit(1)
         return
 
     if not args.input or not args.out_dir:
@@ -1321,6 +1852,13 @@ def main():
     tbl_path = os.path.join(args.out_dir, f"{args.prefix}_autocad_table.json")
     with open(tbl_path, "w", encoding="utf-8") as tf:
         json.dump(cad_table, tf, ensure_ascii=False, indent=2)
+
+    su_payload = (payload.get("report", payload)).get("sketchup_intermediate")
+    if su_payload is not None:
+        su_path = os.path.join(args.out_dir, f"{args.prefix}_sketchup_intermediate.json")
+        with open(su_path, "w", encoding="utf-8") as sf:
+            json.dump(su_payload, sf, ensure_ascii=False, indent=2)
+        print(f"OK_SKETCHUP_JSON={su_path}")
 
     print(f"OK_XLSX={xlsx_path}")
     print(f"OK_JSON={json_path}")

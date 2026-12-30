@@ -27,13 +27,13 @@ pub fn normalize_vn_door_or_cad_token(raw: &str) -> String {
 
 /// Classify a short trimmed CAD token as a door/window/glazing project mark (preserving `D` vs `Đ`).
 /// Returns `Some((canonical_mark, tag_family))` when valid, `None` when it is a room name, number, grid axis, or note.
+/// Allows explicit alphanumeric door/window marks (`WS1`, `W4`, `VK2`, `D5`, `Đ4`) even when placed on `KICHTHUOC`/`DIM`,
+/// while strictly rejecting pure dimension numbers, grid axes, and titleblock layers!
 pub fn parse_door_or_glazing_mark(raw: &str, layer: &str) -> Option<(String, String)> {
     let lu = layer.to_uppercase();
     if lu.contains("TRUC")
         || lu.contains("AXIS")
         || lu.contains("GRID")
-        || lu.contains("KICH")
-        || lu.contains("DIM")
         || lu.contains("COT")
         || lu.contains("KHUNG")
     {
@@ -42,6 +42,10 @@ pub fn parse_door_or_glazing_mark(raw: &str, layer: &str) -> Option<(String, Str
     let clean = normalize_vn_door_or_cad_token(raw);
     let tok = clean.trim();
     if tok.is_empty() || tok.chars().count() > 8 || tok.contains(' ') || tok.contains('/') {
+        return None;
+    }
+    // Reject pure numeric dimension strings immediately
+    if tok.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | ',' | '+' | '-')) {
         return None;
     }
     // Never classify room/space prefixes (`SP-01`, `P-01`, `WC01`, `WC02`, `KT-01`) as door marks
@@ -88,7 +92,7 @@ pub fn parse_door_or_glazing_mark(raw: &str, layer: &str) -> Option<(String, Str
         return Some(("WvH".into(), "window".into()));
     }
 
-    // Multi-letter prefixes: `CĐ`, `CD`, `CS`, `CL`, `VK`, `WS` + optional `-` + 1..3 digits + optional letter
+    // Multi-letter prefixes: `CĐ`, `CD`, `CS`, `CL`, `VK`, `WS`, `WD` + optional `-` + 1..3 digits + optional letter
     for (pfx, fam) in [
         ("CĐ", "door"),
         ("cđ", "door"),
@@ -96,6 +100,7 @@ pub fn parse_door_or_glazing_mark(raw: &str, layer: &str) -> Option<(String, Str
         ("CL", "door"),
         ("CS", "window"),
         ("WS", "window"),
+        ("WD", "window"),
         ("VK", "glazing_partition"),
     ] {
         if let Some(rest) = tok.strip_prefix(pfx) {
@@ -153,6 +158,7 @@ pub fn parse_door_or_glazing_mark(raw: &str, layer: &str) -> Option<(String, Str
 pub fn parse_floor_level_line(raw_line: &str) -> Option<(String, f64, String)> {
     let norm = normalize_cad_text(raw_line)
         .plain_text
+        .replace("+/-", "±")
         .replace("+-", "±")
         .replace("-+", "±");
     let line = norm.trim();
@@ -418,8 +424,86 @@ fn simplify_orthogonal_vertices(pts: &[Point3D]) -> Vec<Point3D> {
     dedup
 }
 
+fn rdp_simplify_ring(pts: &[Point3D], eps_mm: f64) -> Vec<Point3D> {
+    if pts.len() <= 4 {
+        return pts.to_vec();
+    }
+    fn perp_dist(p: Point3D, a: Point3D, b: Point3D) -> f64 {
+        let dx = b.x - a.x;
+        let dy = b.y - a.y;
+        let l = dx.hypot(dy);
+        if l < 1e-6 {
+            return distance_2d(p, a);
+        }
+        ((p.x - a.x) * dy - (p.y - a.y) * dx).abs() / l
+    }
+    fn rdp_open(slice: &[Point3D], eps: f64, out: &mut Vec<Point3D>) {
+        if slice.len() <= 2 {
+            out.push(slice[0]);
+            return;
+        }
+        let first = slice[0];
+        let last = *slice.last().unwrap();
+        let mut max_d = 0.0_f64;
+        let mut max_i = 0usize;
+        for (i, &p) in slice.iter().enumerate().skip(1).take(slice.len() - 2) {
+            let d = perp_dist(p, first, last);
+            if d > max_d {
+                max_d = d;
+                max_i = i;
+            }
+        }
+        if max_d > eps {
+            rdp_open(&slice[..=max_i], eps, out);
+            rdp_open(&slice[max_i..], eps, out);
+        } else {
+            out.push(first);
+        }
+    }
+    // Find farthest point pair to split closed ring cleanly
+    let mut best_i = 0usize;
+    let mut best_j = pts.len() / 2;
+    let mut best_d = -1.0_f64;
+    for i in 0..pts.len() {
+        let j = (i + pts.len() / 2) % pts.len();
+        let d = distance_2d(pts[i], pts[j]);
+        if d > best_d {
+            best_d = d;
+            best_i = i;
+            best_j = j;
+        }
+    }
+    let mut chain1 = Vec::new();
+    let mut idx = best_i;
+    loop {
+        chain1.push(pts[idx]);
+        if idx == best_j {
+            break;
+        }
+        idx = (idx + 1) % pts.len();
+    }
+    let mut chain2 = Vec::new();
+    idx = best_j;
+    loop {
+        chain2.push(pts[idx]);
+        if idx == best_i {
+            break;
+        }
+        idx = (idx + 1) % pts.len();
+    }
+    let mut out = Vec::new();
+    rdp_open(&chain1, eps_mm, &mut out);
+    rdp_open(&chain2, eps_mm, &mut out);
+    if out.len() >= 3 {
+        out
+    } else {
+        pts.to_vec()
+    }
+}
+
 /// Snap 25 mm rasterized orthogonal room polygon edges back onto exact parallel CAD wall-face coordinates
-/// when within `<= 26.0 mm`, eliminating raster staircase perimeter inflation and area quantization loss!
+/// AND apply bounded Douglas-Peucker simplification (`<= 28 mm`) on oblique/curved polygons (L07/L08)
+/// to eliminate 25 mm raster staircase perimeter inflation while keeping exact shoelace area consistency!
 pub fn snap_space_polygons_to_exact_wall_faces(
     spaces: &mut [RecognizedSpace],
     wall_segments: &[(Point3D, Point3D)],
@@ -427,6 +511,7 @@ pub fn snap_space_polygons_to_exact_wall_faces(
     // Collect axis-aligned wall-face lines: vertical `(x, y_min, y_max)` and horizontal `(y, x_min, x_max)`
     let mut v_walls: Vec<(f64, f64, f64)> = Vec::new();
     let mut h_walls: Vec<(f64, f64, f64)> = Vec::new();
+    let mut has_oblique_or_curved_walls = false;
     for &(a, b) in wall_segments {
         let dx = (b.x - a.x).abs();
         let dy = (b.y - a.y).abs();
@@ -434,14 +519,38 @@ pub fn snap_space_polygons_to_exact_wall_faces(
             v_walls.push((0.5 * (a.x + b.x), a.y.min(b.y), a.y.max(b.y)));
         } else if dy <= 0.5 && dx >= 75.0 {
             h_walls.push((0.5 * (a.y + b.y), a.x.min(b.x), a.x.max(b.x)));
+        } else if dx.hypot(dy) >= 40.0 {
+            has_oblique_or_curved_walls = true;
         }
-    }
-    if v_walls.is_empty() && h_walls.is_empty() {
-        return;
     }
 
     for sp in spaces.iter_mut() {
         if sp.boundary_polygon.len() < 4 {
+            continue;
+        }
+        // On oblique/curved wall plans (L07/L08), rasterization creates 25mm zig-zag staircase edges;
+        // simplify stair-stepped runs (> 12 vertices) via Douglas-Peucker (`26 mm`) so diagonal & curved
+        // perimeter and vertices track the true CAD wall faces!
+        if has_oblique_or_curved_walls && sp.boundary_polygon.len() >= 12 {
+            let simp = rdp_simplify_ring(&sp.boundary_polygon, 42.0);
+            if simp.len() >= 3 && simp.len() < sp.boundary_polygon.len() {
+                let (outer_a, new_perim) = shoelace_area_and_perim(&simp);
+                let holes_a: f64 = sp.boundary_holes.iter().map(|h| shoelace_area_and_perim(h).0).sum();
+                let new_area = (outer_a - holes_a).max(0.0);
+                let old_area = sp.polygon_area_m2.max(sp.area_m2);
+                if old_area > 0.1 && (new_area - old_area).abs() / old_area <= 0.05 {
+                    sp.boundary_polygon = simp;
+                    sp.polygon_area_m2 = (new_area * 10_000.0).round() / 10_000.0;
+                    sp.area_m2 = (new_area * 100.0).round() / 100.0;
+                    sp.perimeter_m = (new_perim * 100.0).round() / 100.0;
+                    if let Some(bb) = BoundingBox3D::from_points(&sp.boundary_polygon) {
+                        sp.bounds = bb;
+                    }
+                    continue;
+                }
+            }
+        }
+        if v_walls.is_empty() && h_walls.is_empty() {
             continue;
         }
         // Only snap purely orthogonal outer polygons (every edge axis-aligned)
@@ -543,8 +652,9 @@ pub fn snap_space_polygons_to_exact_wall_faces(
     }
 }
 
-/// L01: Detect wall micro-gaps (`0.05..35 mm`), paired-break rough openings (`450..4500 mm` with/without jamb caps),
-/// unclassified isolated single strokes (`>= 300 mm`), and conditional virtual closure scenarios.
+/// L01/P0: Detect wall micro-gaps (`0.05..35 mm`), paired-break rough openings (`450..4500 mm` with/without jamb caps),
+/// rejected false gaps (`rejected_false_gaps[]`), unclassified isolated single strokes (`>= 300 mm`),
+/// and conditional virtual closure scenarios.
 pub fn analyze_rough_plan_features(
     top_entities: &[CadEntity],
     extracted: &mut ExtractedElements,
@@ -554,10 +664,12 @@ pub fn analyze_rough_plan_features(
     Vec<WallMicroGap>,
     Vec<UnclassifiedStroke>,
     Vec<VirtualClosureScenario>,
+    Vec<RejectedFalseGap>,
 ) {
     let segs = collect_linework_segments(top_entities, opts.scope_window);
     let mut micro_gaps: Vec<WallMicroGap> = Vec::new();
     let mut virtual_face_closures: Vec<(Point3D, Point3D)> = Vec::new();
+    let mut rejected_false_gaps: Vec<RejectedFalseGap> = Vec::new();
 
     // 1. Detect collinear wall-face micro-gaps (0.05 < gap <= 35.0 mm)
     let mut seen_gaps: HashSet<(String, String)> = HashSet::new();
@@ -742,14 +854,61 @@ pub fn analyze_rough_plan_features(
                 0.25 * (ba.p1.x + ba.p2.x + bb.p1.x + bb.p2.x),
                 0.25 * (ba.p1.y + ba.p2.y + bb.p1.y + bb.p2.y),
             );
-            // Skip if an existing door/window opening already covers this break
-            if extracted
-                .openings
-                .iter()
-                .any(|o| distance_2d(o.center, ctr) <= 350.0)
-            {
+            let obb_cand = BoundingBox3D::from_points(&[ba.p1, ba.p2, bb.p1, bb.p2]).unwrap_or(
+                BoundingBox3D {
+                    min: ctr,
+                    max: ctr,
+                },
+            );
+            // P0.3 False-gap rejection: if an existing physical Door/Window/GlazingPartition overlaps or sits
+            // within 450 mm of this break span, record transparently in `rejected_false_gaps[]` instead of duplicating!
+            let overlapping_op = extracted.openings.iter().find(|o| {
+                !o.is_rough_candidate
+                    && (distance_2d(o.center, ctr) <= 480.0
+                        || point_to_bbox_dist_2d(ctr, &o.bounds) <= 420.0
+                        || (o.bounds.min.x <= obb_cand.max.x + 250.0
+                            && o.bounds.max.x >= obb_cand.min.x - 250.0
+                            && o.bounds.min.y <= obb_cand.max.y + 250.0
+                            && o.bounds.max.y >= obb_cand.min.y - 250.0))
+            });
+            if let Some(op) = overlapping_op {
                 used_break[i] = true;
                 used_break[j] = true;
+                rejected_false_gaps.push(RejectedFalseGap {
+                    gap_id: format!("FGAP-{:02}", rejected_false_gaps.len() + 1),
+                    handles: vec![ba.h1.clone(), ba.h2.clone(), bb.h1.clone(), bb.h2.clone()],
+                    center: ctr,
+                    width_mm: (0.5 * (ba.width_mm + bb.width_mm) * 10.0).round() / 10.0,
+                    reason: format!(
+                        "Loại bỏ khoảng hở giả: trùng phạm vi cấu kiện cửa/vách kính hiện hữu {} (handle {})",
+                        op.opening_id, op.provenance.handle
+                    ),
+                });
+                break;
+            }
+            // Also reject if any interior solid wall segment spans across the middle third of the break!
+            let crossed_by_solid = segs.iter().any(|sc| {
+                if sc.handle == ba.h1 || sc.handle == ba.h2 || sc.handle == bb.h1 || sc.handle == bb.h2 {
+                    return false;
+                }
+                if sc.len < wall_th * 1.4 {
+                    return false;
+                }
+                let smid = Point3D::xy(0.5 * (sc.a.x + sc.b.x), 0.5 * (sc.a.y + sc.b.y));
+                let perp_d = ((smid.x - ctr.x) * (-ba.uy) + (smid.y - ctr.y) * ba.ux).abs();
+                let along_d = ((smid.x - ctr.x) * ba.ux + (smid.y - ctr.y) * ba.uy).abs();
+                perp_d <= wall_th * 0.75 && along_d <= 0.35 * ba.width_mm
+            });
+            if crossed_by_solid {
+                used_break[i] = true;
+                used_break[j] = true;
+                rejected_false_gaps.push(RejectedFalseGap {
+                    gap_id: format!("FGAP-{:02}", rejected_false_gaps.len() + 1),
+                    handles: vec![ba.h1.clone(), ba.h2.clone(), bb.h1.clone(), bb.h2.clone()],
+                    center: ctr,
+                    width_mm: (0.5 * (ba.width_mm + bb.width_mm) * 10.0).round() / 10.0,
+                    reason: "Loại bỏ khoảng hở giả: có đoạn tường đặc nằm chắn giữa khoảng đứt".into(),
+                });
                 break;
             }
 
@@ -776,9 +935,75 @@ pub fn analyze_rough_plan_features(
                 .collect();
 
             // Require jamb caps (or dedicated wall layer) so random exterior room gaps don't hallucinate openings!
-            let wall_layer_hint = ba.layer.to_uppercase().contains("TUONG")
-                || ba.layer.to_uppercase().contains("WALL")
-                || ba.layer.to_uppercase().contains("VACH");
+            let ba_lu = ba.layer.to_uppercase();
+            let bb_lu = bb.layer.to_uppercase();
+            let is_non_cut_visible_or_pergola = |lu: &str| {
+                lu.contains("NTHAY")
+                    || lu.contains("NETTHAY")
+                    || lu.contains("NET THAY")
+                    || lu.contains("CHITIET")
+                    || lu.contains("PERGOLA")
+                    || lu.contains("LAM")
+                    || lu.contains("LOUVER")
+                    || lu.contains("CAY")
+                    || lu.contains("TREE")
+                    || lu.contains("LAND")
+            };
+            if is_non_cut_visible_or_pergola(&ba_lu) || is_non_cut_visible_or_pergola(&bb_lu) {
+                used_break[i] = true;
+                used_break[j] = true;
+                rejected_false_gaps.push(RejectedFalseGap {
+                    gap_id: format!("FGAP-{:02}", rejected_false_gaps.len() + 1),
+                    handles: vec![ba.h1.clone(), ba.h2.clone(), bb.h1.clone(), bb.h2.clone()],
+                    center: ctr,
+                    width_mm: (0.5 * (ba.width_mm + bb.width_mm) * 10.0).round() / 10.0,
+                    reason: format!(
+                        "Loại bỏ khoảng mở giả tại pergola / nét thấy / chi tiết trên layer '{}' (không phải tường xây cắt)",
+                        ba.layer
+                    ),
+                });
+                break;
+            }
+
+            // P0.5 #2: Reject false openings inside/bordering planter/greenery hatches (`HATCH-TREE`)
+            // or greenery fixtures (`GreeneryOrCourt`) not adjoining any enclosed interior room!
+            let in_greenery_planter = extracted.greenery_bounds.iter().any(|gb| {
+                ctr.x >= gb.min.x - 550.0
+                    && ctr.x <= gb.max.x + 550.0
+                    && ctr.y >= gb.min.y - 550.0
+                    && ctr.y <= gb.max.y + 550.0
+            }) || extracted.fixtures.iter().any(|f| {
+                f.category == crate::model::FixtureCategory::GreeneryOrCourt
+                    && ctr.x >= f.bounds.min.x - 650.0
+                    && ctr.x <= f.bounds.max.x + 650.0
+                    && ctr.y >= f.bounds.min.y - 650.0
+                    && ctr.y <= f.bounds.max.y + 650.0
+            });
+            if in_greenery_planter {
+                let probe_n = Point3D::xy(ctr.x - ba.uy * (wall_th + 220.0), ctr.y + ba.ux * (wall_th + 220.0));
+                let probe_s = Point3D::xy(ctr.x + ba.uy * (wall_th + 220.0), ctr.y - ba.ux * (wall_th + 220.0));
+                let touches_interior_room = spaces.iter().any(|sp| {
+                    sp.space_category == SpaceCategory::Room
+                        && (point_in_polygon_2d(probe_n, &sp.boundary_polygon)
+                            || point_in_polygon_2d(probe_s, &sp.boundary_polygon))
+                });
+                if !touches_interior_room {
+                    used_break[i] = true;
+                    used_break[j] = true;
+                    rejected_false_gaps.push(RejectedFalseGap {
+                        gap_id: format!("FGAP-{:02}", rejected_false_gaps.len() + 1),
+                        handles: vec![ba.h1.clone(), ba.h2.clone(), bb.h1.clone(), bb.h2.clone()],
+                        center: ctr,
+                        width_mm: (0.5 * (ba.width_mm + bb.width_mm) * 10.0).round() / 10.0,
+                        reason: "Loại bỏ khoảng mở giả tại bồn cây / tiểu cảnh (HATCH-TREE) không tiếp giáp phòng kín".into(),
+                    });
+                    break;
+                }
+            }
+
+            let wall_layer_hint = ba_lu.contains("TUONG")
+                || ba_lu.contains("WALL")
+                || ba_lu.contains("VACH");
             if jamb_handles.len() < 2 && !wall_layer_hint {
                 continue;
             }
@@ -818,11 +1043,31 @@ pub fn analyze_rough_plan_features(
 
             extracted.openings.push(RecognizedOpening {
                 opening_id: format!("OP-{next_open_idx:02}"),
+                stable_target_id: None,
                 opening_kind: OpeningKind::UnclassifiedOpening,
+                opening_role: "rough_opening_candidate".into(),
                 center: ctr,
                 bounds: obb,
                 width_mm,
-                depth_mm,
+                depth_mm: 0.0,
+                door_metrics: DoorMetrics {
+                    opening_width_mm: Some((width_mm * 10.0).round() / 10.0),
+                    rough_opening_width_mm: Some((width_mm * 10.0).round() / 10.0),
+                    clear_width_mm: None,
+                    leaf_width_mm: None,
+                    frame_width_mm: None,
+                    frame_depth_mm: None,
+                    host_wall_thickness_mm: if (60.0..=360.0).contains(&depth_mm) {
+                        Some((depth_mm * 10.0).round() / 10.0)
+                    } else {
+                        None
+                    },
+                    block_bbox_width_mm: (width_mm * 10.0).round() / 10.0,
+                    block_bbox_depth_mm: (depth_mm * 10.0).round() / 10.0,
+                    swing_envelope_mm: None,
+                    metric_basis: "rough_paired_wall_break: opening_width from masonry break, frame_depth=unknown (host_wall_thickness recorded separately)".into(),
+                },
+                door_assembly: None,
                 measurement_kind: MeasurementKind::DirectMeasurement,
                 closure_line: Some((c1, c2)),
                 adjacent_space_ids: vec![],
@@ -1106,10 +1351,15 @@ pub fn analyze_rough_plan_features(
         }
     }
 
-    (micro_gaps, unclassified_strokes, virtual_scenarios)
+    (
+        micro_gaps,
+        unclassified_strokes,
+        virtual_scenarios,
+        rejected_false_gaps,
+    )
 }
 
-fn point_to_bbox_dist_2d(p: Point3D, b: &BoundingBox3D) -> f64 {
+pub fn point_to_bbox_dist_2d(p: Point3D, b: &BoundingBox3D) -> f64 {
     let dx = if p.x < b.min.x {
         b.min.x - p.x
     } else if p.x > b.max.x {
@@ -1127,7 +1377,7 @@ fn point_to_bbox_dist_2d(p: Point3D, b: &BoundingBox3D) -> f64 {
     (dx * dx + dy * dy).sqrt()
 }
 
-fn point_in_polygon_2d(p: Point3D, poly: &[Point3D]) -> bool {
+pub fn point_in_polygon_2d(p: Point3D, poly: &[Point3D]) -> bool {
     if poly.len() < 3 {
         return false;
     }
@@ -1144,6 +1394,515 @@ fn point_in_polygon_2d(p: Point3D, poly: &[Point3D]) -> bool {
         j = i;
     }
     inside
+}
+
+/// True ONLY when all 4 corners and center of `bb` lie strictly inside `sp.boundary_polygon`
+/// and outside every interior hole in `sp.boundary_holes` (P0.4 room-scope containment check!).
+pub fn rect_inside_space_polygon(bb: BoundingBox3D, sp: &RecognizedSpace) -> bool {
+    if sp.boundary_polygon.len() < 3 {
+        return false;
+    }
+    let pts = [
+        Point3D::xy(bb.min.x, bb.min.y),
+        Point3D::xy(bb.max.x, bb.min.y),
+        Point3D::xy(bb.max.x, bb.max.y),
+        Point3D::xy(bb.min.x, bb.max.y),
+        bbox_center(&bb),
+    ];
+    for p in pts {
+        if !point_in_polygon_2d(p, &sp.boundary_polygon) {
+            return false;
+        }
+        if sp.boundary_holes.iter().any(|h| point_in_polygon_2d(p, h)) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Compute a reliable point strictly inside `sp.boundary_polygon` (outside holes) to serve as
+/// the arrowhead target of an `MLeader` when the room is too small/crowded to fit a `DBText` inside.
+pub fn interior_point_of_space(sp: &RecognizedSpace) -> Point3D {
+    let ctr = bbox_center(&sp.bounds);
+    if point_in_polygon_2d(ctr, &sp.boundary_polygon)
+        && !sp.boundary_holes.iter().any(|h| point_in_polygon_2d(ctr, h))
+    {
+        return ctr;
+    }
+    // Sample a 7x7 interior grid across `sp.bounds` and pick the interior point closest to centroid
+    let mut best: Option<(Point3D, f64)> = None;
+    for ix in 1..=7 {
+        for iy in 1..=7 {
+            let fx = ix as f64 / 8.0;
+            let fy = iy as f64 / 8.0;
+            let p = Point3D::xy(
+                sp.bounds.min.x + (sp.bounds.max.x - sp.bounds.min.x) * fx,
+                sp.bounds.min.y + (sp.bounds.max.y - sp.bounds.min.y) * fy,
+            );
+            if point_in_polygon_2d(p, &sp.boundary_polygon)
+                && !sp.boundary_holes.iter().any(|h| point_in_polygon_2d(p, h))
+            {
+                let d = distance_2d(p, ctr);
+                if best.is_none_or(|(_, bd)| d < bd) {
+                    best = Some((p, d));
+                }
+            }
+        }
+    }
+    best.map(|x| x.0).unwrap_or(ctr)
+}
+
+/// Return multiple interior anchor points strictly inside `sp.boundary_polygon` (outside holes)
+/// — centroid plus near-top/bottom/left/right interior candidates — so `MLeader` path planning can
+/// exit cleanly across the shortest unobstructed side of a compact room without slashing across DIM/TEXT!
+pub fn candidate_interior_points_of_space(sp: &RecognizedSpace) -> Vec<Point3D> {
+    let mut out = Vec::new();
+    let ctr = interior_point_of_space(sp);
+    out.push(ctr);
+    let w = sp.bounds.max.x - sp.bounds.min.x;
+    let h = sp.bounds.max.y - sp.bounds.min.y;
+    for (fx, fy) in [
+        (0.5, 0.80),
+        (0.5, 0.20),
+        (0.20, 0.5),
+        (0.80, 0.5),
+        (0.25, 0.75),
+        (0.75, 0.75),
+        (0.25, 0.25),
+        (0.75, 0.25),
+    ] {
+        let p = Point3D::xy(sp.bounds.min.x + w * fx, sp.bounds.min.y + h * fy);
+        if point_in_polygon_2d(p, &sp.boundary_polygon)
+            && !sp.boundary_holes.iter().any(|h| point_in_polygon_2d(p, h))
+            && out.iter().all(|q| distance_2d(*q, p) > 120.0)
+        {
+            out.push(p);
+        }
+    }
+    out
+}
+
+fn classify_label_semantic_family(text: &str) -> &'static str {
+    let norm = normalize_vn_door_or_cad_token(text).to_uppercase();
+    let padded = format!(" {} ", norm.replace([',', '.', '-', '/', '(', ')'], " "));
+    let has_any = |needles: &[&str]| needles.iter().any(|n| padded.contains(n));
+
+    if has_any(&[
+        " WC", "WC ", "VỆ SINH", "VE SINH", "TOILET", "PHÒNG TẮM", "PHONG TAM", " BATH ", "LAVABO",
+    ]) || norm.starts_with("WC")
+    {
+        return "wc_bath";
+    }
+    if has_any(&[
+        "THÔNG TẦNG",
+        "THONG TANG",
+        "GIẾNG TRỜI",
+        "GIENG TROI",
+        "KHOẢNG TRỐNG",
+        "KHOANG TRONG",
+        "Ô THÔNG",
+        "MÁI KÍNH",
+        "MAI KINH",
+        "Ô LẤY SÁNG",
+        "HỐ THANG",
+    ]) {
+        return "void_skylight_glass";
+    }
+    if has_any(&[
+        "BAN CÔNG",
+        "BAN CONG",
+        "LÔ GIA",
+        "LOGIA",
+        "SÂN THƯỢNG",
+        "SAN THUONG",
+        "SÂN PHƠI",
+        "SAN PHOI",
+        "SÂN VƯỜN",
+        "VƯỜN KHÔ",
+        "VUON KHO",
+    ]) {
+        return "balcony_exterior";
+    }
+    if has_any(&[
+        "PHÒNG NGỦ",
+        "PHONG NGU",
+        "P NGỦ",
+        "P NGU",
+        " NGỦ ",
+        " NGU ",
+        "BEDROOM",
+        "MASTER",
+    ]) {
+        return "bedroom";
+    }
+    if has_any(&["BẾP", " BEP ", "KITCHEN"]) {
+        return "kitchen";
+    }
+    if has_any(&["PHÒNG THỜ", "PHONG THO", "P THỜ", "P THO", " THỜ "]) {
+        return "worship";
+    }
+    if has_any(&["CẦU THANG", "CAU THANG", "Ô THANG", "O THANG", "SẢNH THANG", "SANH THANG"]) {
+        return "stair_circulation";
+    }
+    if has_any(&["PHÒNG KHÁCH", "PHONG KHACH", "P KHÁCH", "P KHACH", "SINH HOẠT", "LIVING"]) {
+        return "living_dining";
+    }
+    if has_any(&["KHO ", " KHO", "GIẶT", "ỦI ĐỒ", "GARA", "GARAGE"]) {
+        return "storage_utility";
+    }
+    "other"
+}
+
+fn space_category_slug(cat: SpaceCategory) -> &'static str {
+    match cat {
+        SpaceCategory::Room => "room",
+        SpaceCategory::FunctionalZone => "functional_zone",
+        SpaceCategory::BalconyTerrace => "balcony_terrace",
+        SpaceCategory::StairVoid => "stair_void",
+        SpaceCategory::Void => "void",
+        SpaceCategory::SkylightVoid => "skylight_void",
+        SpaceCategory::OpenVoid => "open_void",
+        SpaceCategory::GlassRoof => "glass_roof",
+        SpaceCategory::BuiltInFixture => "built_in_fixture",
+        SpaceCategory::MergedNeedsReview => "merged_needs_review",
+    }
+}
+
+/// P0.1 Semantic Compatibility Guard for `room_label`:
+/// Verifies consistency between approved label text, target space category, detected function,
+/// existing DWG text, contained physical fixtures, and target polygon validity.
+/// Blocks errors such as labeling a void/glass-roof (`SP-01` `thong_tang` / `khoang_trong`) as `"WC PHÒNG NGỦ"`.
+pub fn check_space_label_semantic_compatibility(
+    sp: &RecognizedSpace,
+    fixtures: &[RecognizedFixture],
+    label_text: &str,
+) -> SemanticCompatibilityReport {
+    let label_fam = classify_label_semantic_family(label_text);
+    let cat_slug = space_category_slug(sp.space_category).to_string();
+    let contained: Vec<&RecognizedFixture> = fixtures
+        .iter()
+        .filter(|f| sp.contained_fixture_ids.contains(&f.fixture_id))
+        .collect();
+    let fx_names: Vec<String> = contained
+        .iter()
+        .map(|f| format!("{:?}", f.category))
+        .collect();
+
+    let has_sanitary = contained.iter().any(|f| {
+        matches!(
+            f.category,
+            FixtureCategory::Toilet
+                | FixtureCategory::Lavabo
+                | FixtureCategory::SanitarySet
+                | FixtureCategory::ShowerOrBathtub
+        )
+    });
+    let has_bed = contained
+        .iter()
+        .any(|f| matches!(f.category, FixtureCategory::Bed));
+    let has_kitchen = contained.iter().any(|f| {
+        matches!(
+            f.category,
+            FixtureCategory::Cooktop
+                | FixtureCategory::KitchenSink
+                | FixtureCategory::KitchenCounter
+        )
+    });
+    let has_stair = contained
+        .iter()
+        .any(|f| matches!(f.category, FixtureCategory::Staircase | FixtureCategory::Elevator));
+
+    let make_res = |compatible: bool, severity: &str, reason: String| SemanticCompatibilityReport {
+        target_id: sp.space_id.clone(),
+        target_kind: "room_label".into(),
+        approved_text: label_text.to_string(),
+        detected_category: cat_slug.clone(),
+        detected_function_code: sp.proposed_function_code.clone(),
+        existing_name: sp.existing_name.clone(),
+        contained_fixtures: fx_names.clone(),
+        compatible,
+        severity: severity.into(),
+        reason,
+    };
+
+    // 1. Polygon validity check
+    if sp.boundary_polygon.len() < 3 || sp.area_m2 < 0.3 {
+        return make_res(
+            false,
+            "error",
+            format!(
+                "{} có polygon không hợp lệ ({} đỉnh, {:.2} m²) — từ chối ghi nhãn '{}'.",
+                sp.space_id,
+                sp.boundary_polygon.len(),
+                sp.area_m2,
+                label_text
+            ),
+        );
+    }
+
+    // 2. Merged conflict space MUST NOT receive a single room label until split!
+    if sp.space_category == SpaceCategory::MergedNeedsReview
+        || sp.proposed_function_code == "vung_gop_can_kiem_tra"
+    {
+        return make_res(
+            false,
+            "error",
+            format!(
+                "{} đang ở trạng thái vùng gộp/xung đột ({}) — phải tách ranh trước khi gắn nhãn đơn '{}'.",
+                sp.space_id,
+                sp.conflict_evidences.join(" vs "),
+                label_text
+            ),
+        );
+    }
+
+    // 3. Non-habitable voids, skylights, glass roofs & stair voids CANNOT receive habitable/wet room labels!
+    let is_void_or_roof = matches!(
+        sp.space_category,
+        SpaceCategory::Void
+            | SpaceCategory::SkylightVoid
+            | SpaceCategory::OpenVoid
+            | SpaceCategory::GlassRoof
+            | SpaceCategory::StairVoid
+    ) || matches!(
+        sp.proposed_function_code.as_str(),
+        "thong_tang" | "gieng_troi" | "khoang_trong" | "mai_kinh" | "o_thang"
+    );
+    if is_void_or_roof
+        && matches!(
+            label_fam,
+            "wc_bath" | "bedroom" | "living_dining" | "kitchen" | "worship"
+        )
+    {
+        return make_res(
+            false,
+            "error",
+            format!(
+                "KHÔNG TƯƠNG THÍCH NGỮ NGHĨA: {} được nhận diện là '{}' (category={}, existing={:?}, fixtures={:?}) — KHÔNG được gắn nhãn phòng ở/WC '{}'.",
+                sp.space_id,
+                sp.proposed_function_code,
+                cat_slug,
+                sp.existing_name,
+                fx_names,
+                label_text
+            ),
+        );
+    }
+
+    // 4. Balconies / terraces cannot be labeled WC, Bedroom, Kitchen, or Worship
+    if (sp.space_category == SpaceCategory::BalconyTerrace
+        || sp.proposed_function_code == "ban_cong")
+        && matches!(label_fam, "wc_bath" | "bedroom" | "kitchen" | "worship")
+    {
+        return make_res(
+            false,
+            "error",
+            format!(
+                "KHÔNG TƯƠNG THÍCH NGỮ NGHĨA: {} là ban công/lô gia (category={}) — không tương thích với nhãn '{}'.",
+                sp.space_id, cat_slug, label_text
+            ),
+        );
+    }
+
+    // 5. Cross-check against existing DWG text if present
+    if let Some(ex) = sp.existing_name.as_deref() {
+        let ex_fam = classify_label_semantic_family(ex);
+        if ex_fam != "other" && label_fam != "other" && ex_fam != label_fam {
+            return make_res(
+                false,
+                "error",
+                format!(
+                    "KHÔNG TƯƠNG THÍCH NGỮ NGHĨA: {} đã có nhãn DWG '{}' (nhóm {}) mâu thuẫn với nhãn yêu cầu '{}' (nhóm {}).",
+                    sp.space_id, ex, ex_fam, label_text, label_fam
+                ),
+            );
+        }
+    }
+
+    // 6. Cross-check against physical fixtures & strong detected function
+    let func = sp.proposed_function_code.as_str();
+    match label_fam {
+        "wc_bath" => {
+            if has_bed || has_kitchen || has_stair || matches!(func, "phong_ngu" | "phong_khach" | "bep" | "bep_an" | "o_thang") {
+                return make_res(
+                    false,
+                    "error",
+                    format!(
+                        "KHÔNG TƯƠNG THÍCH VẬT DỤNG: {} có công năng '{}' và vật dụng {:?} (không phải WC) — từ chối nhãn '{}'.",
+                        sp.space_id, func, fx_names, label_text
+                    ),
+                );
+            }
+            if !has_sanitary && func != "wc" && func != "phong_tam" && sp.area_m2 > 12.0 {
+                return make_res(
+                    false,
+                    "error",
+                    format!(
+                        "KHÔNG TƯƠNG THÍCH: {} rộng {:.2} m² và có 0 thiết bị vệ sinh — không phù hợp gắn nhãn WC '{}'.",
+                        sp.space_id, sp.area_m2, label_text
+                    ),
+                );
+            }
+        }
+        "bedroom" => {
+            if has_sanitary || has_stair || matches!(func, "wc" | "phong_tam" | "o_thang" | "bep") {
+                return make_res(
+                    false,
+                    "error",
+                    format!(
+                        "KHÔNG TƯƠNG THÍCH VẬT DỤNG: {} có công năng '{}' và vật dụng {:?} — từ chối nhãn phòng ngủ '{}'.",
+                        sp.space_id, func, fx_names, label_text
+                    ),
+                );
+            }
+        }
+        "kitchen" => {
+            if has_sanitary || has_bed || matches!(func, "wc" | "phong_tam" | "phong_ngu") {
+                return make_res(
+                    false,
+                    "error",
+                    format!(
+                        "KHÔNG TƯƠNG THÍCH VẬT DỤNG: {} có công năng '{}' và vật dụng {:?} — từ chối nhãn bếp '{}'.",
+                        sp.space_id, func, fx_names, label_text
+                    ),
+                );
+            }
+        }
+        "void_skylight_glass" => {
+            if has_sanitary || has_bed || has_kitchen || matches!(func, "wc" | "phong_ngu" | "bep" | "phong_khach") {
+                return make_res(
+                    false,
+                    "error",
+                    format!(
+                        "KHÔNG TƯƠNG THÍCH: {} là phòng chức năng '{}' có nội thất {:?} — không phải thông tầng/khoảng trống '{}'.",
+                        sp.space_id, func, fx_names, label_text
+                    ),
+                );
+            }
+        }
+        _ => {}
+    }
+
+    make_res(
+        true,
+        "ok",
+        format!(
+            "Tương thích ngữ nghĩa: {} (category={}, func={}, area={:.2} m², fixtures={:?}) khớp nhãn '{}'.",
+            sp.space_id, cat_slug, sp.proposed_function_code, sp.area_m2, fx_names, label_text
+        ),
+    )
+}
+
+/// P0.1 Semantic Compatibility Guard for `door_mark`:
+/// Verifies that the approved mark is a valid door/window/glazing code compatible with the target opening role.
+pub fn check_door_mark_semantic_compatibility(
+    op: &RecognizedOpening,
+    mark_text: &str,
+) -> SemanticCompatibilityReport {
+    let parsed = parse_door_or_glazing_mark(mark_text, "0");
+    let make_res = |compatible: bool, severity: &str, reason: String| SemanticCompatibilityReport {
+        target_id: op.opening_id.clone(),
+        target_kind: "door_mark".into(),
+        approved_text: mark_text.to_string(),
+        detected_category: op.opening_role.clone(),
+        detected_function_code: format!("{:?}", op.opening_kind),
+        existing_name: op.project_mark.clone(),
+        contained_fixtures: vec![],
+        compatible,
+        severity: severity.into(),
+        reason,
+    };
+    let Some((canon, fam)) = parsed else {
+        return make_res(
+            false,
+            "error",
+            format!(
+                "KHÔNG TƯƠNG THÍCH MÃ CỬA: '{}' không phải mã cửa/vách kính hợp lệ cho {}.",
+                mark_text, op.opening_id
+            ),
+        );
+    };
+    if fam == "glazing_partition" && matches!(op.opening_kind, OpeningKind::SingleSwingDoor | OpeningKind::DoubleSwingDoor) {
+        return make_res(
+            false,
+            "error",
+            format!(
+                "KHÔNG TƯƠNG THÍCH LOẠI CỬA: {} là cửa đi mở quay ({:?}) — không gắn mã vách kính '{}'.",
+                op.opening_id, op.opening_kind, canon
+            ),
+        );
+    }
+    if fam == "window" && matches!(op.opening_kind, OpeningKind::SingleSwingDoor | OpeningKind::DoubleSwingDoor) {
+        return make_res(
+            false,
+            "error",
+            format!(
+                "KHÔNG TƯƠNG THÍCH LOẠI CỬA: {} là cửa đi mở quay ({:?}) — không gắn mã cửa sổ '{}'.",
+                op.opening_id, op.opening_kind, canon
+            ),
+        );
+    }
+    make_res(
+        true,
+        "ok",
+        format!(
+            "Tương thích mã cửa: {} ({:?}, role={}) khớp mã '{}' (nhóm {}).",
+            op.opening_id, op.opening_kind, op.opening_role, canon, fam
+        ),
+    )
+}
+
+/// P0.1 Semantic Compatibility Guard for `floor_level_note`:
+/// Verifies that the approved text is a valid architectural floor elevation note AND target is not an open void/skylight.
+pub fn check_floor_level_semantic_compatibility(
+    sp: &RecognizedSpace,
+    level_text: &str,
+) -> SemanticCompatibilityReport {
+    let cat_slug = space_category_slug(sp.space_category).to_string();
+    let make_res = |compatible: bool, severity: &str, reason: String| SemanticCompatibilityReport {
+        target_id: sp.space_id.clone(),
+        target_kind: "floor_level_note".into(),
+        approved_text: level_text.to_string(),
+        detected_category: cat_slug.clone(),
+        detected_function_code: sp.proposed_function_code.clone(),
+        existing_name: sp.existing_name.clone(),
+        contained_fixtures: vec![],
+        compatible,
+        severity: severity.into(),
+        reason,
+    };
+    if parse_floor_level_line(level_text).is_none() {
+        return make_res(
+            false,
+            "error",
+            format!(
+                "KHÔNG TƯƠNG THÍCH CỐT SÀN: '{}' không đúng định dạng cao độ kiến trúc (±0.000 / NT +3.700 / KC +2.950).",
+                level_text
+            ),
+        );
+    }
+    if matches!(
+        sp.space_category,
+        SpaceCategory::Void | SpaceCategory::SkylightVoid | SpaceCategory::OpenVoid
+    ) || matches!(sp.proposed_function_code.as_str(), "thong_tang" | "gieng_troi" | "khoang_trong")
+    {
+        return make_res(
+            false,
+            "error",
+            format!(
+                "KHÔNG TƯƠNG THÍCH CỐT SÀN: {} là khoảng trống/thông tầng ({}) không có sàn — từ chối ghi cốt sàn '{}'.",
+                sp.space_id, sp.proposed_function_code, level_text
+            ),
+        );
+    }
+    make_res(
+        true,
+        "ok",
+        format!(
+            "Tương thích cốt sàn: {} (category={}) hợp lệ với ghi chú '{}'.",
+            sp.space_id, cat_slug, level_text
+        ),
+    )
 }
 
 /// L02: Extract door/window/glazing marks (`D` vs `Đ`, `VK`, `WS`, `CĐ`, `CS`, `CL`, `S`),
@@ -1280,6 +2039,7 @@ pub fn extract_and_reconcile_door_tags(
             }
             let fam_penalty = match (tag.tag_family.as_str(), op.opening_kind) {
                 ("window", OpeningKind::Window) => 0.0,
+                ("glazing_partition", OpeningKind::GlazingPartition) => 0.0,
                 ("door", OpeningKind::SingleSwingDoor | OpeningKind::DoubleSwingDoor | OpeningKind::SlidingOrFoldingDoor) => 0.0,
                 _ => 220.0,
             };
@@ -1686,8 +2446,8 @@ pub fn build_idempotent_completion_proposals(
         }
     };
 
-    // Collect existing text/MText/Line markers to enforce strict 1-to-1 idempotency on re-runs
-    // even after `Scene::suggest` shifts labels away from their initial anchors to avoid collisions!
+    // Collect existing text/MText/MLeader/Line markers to enforce strict 1-to-1 idempotency on re-runs
+    // even after `Scene::suggest` shifts labels away from their initial anchors or converts to MLeader!
     let mut existing_texts: Vec<(String, Point3D, String)> = Vec::new();
     let mut existing_review_lines: Vec<(Point3D, Point3D)> = Vec::new();
     for e in existing_entities {
@@ -1704,6 +2464,22 @@ pub fn build_idempotent_completion_proposals(
                 .trim()
                 .to_uppercase();
                 let pos = e.bounds.as_ref().map(bbox_center).unwrap_or(*position);
+                existing_texts.push((s, pos, e.layer.to_uppercase()));
+            }
+            EntityGeometry::MLeader {
+                text,
+                plain_text,
+                text_position,
+                ..
+            } => {
+                let s = normalize_vn_door_or_cad_token(
+                    plain_text.as_deref().unwrap_or(text.as_str()),
+                )
+                .trim()
+                .to_uppercase();
+                let pos = text_position
+                    .or_else(|| e.bounds.as_ref().map(bbox_center))
+                    .unwrap_or(Point3D::xy(0.0, 0.0));
                 existing_texts.push((s, pos, e.layer.to_uppercase()));
             }
             EntityGeometry::Line { start, end }
@@ -1792,6 +2568,7 @@ pub fn build_idempotent_completion_proposals(
                     action_id: format!("ACT-{:02}", actions.len() + 1),
                     kind: "virtual_closure_overlay".into(),
                     target_id: tid,
+                    stable_target_id: None,
                     target_layer: "KTS_REVIEW_VIRTUAL_CLOSURE".into(),
                     text_or_summary: format!(
                         "LINE khép ảo ({:.1},{:.1})->({:.1},{:.1})",
@@ -1799,6 +2576,12 @@ pub fn build_idempotent_completion_proposals(
                     ),
                     position: mid,
                     estimated_bounds: bb,
+                    placement_mode: "overlay_line".into(),
+                    inside_target_room: None,
+                    arrow_point: None,
+                    waypoints: vec![],
+                    leader_path_audit: None,
+                    placement_status: "planned".into(),
                     is_review_only_overlay: true,
                     requires_architect_approval: false,
                     source_handles: vec![],
@@ -1826,10 +2609,17 @@ pub fn build_idempotent_completion_proposals(
                 action_id: format!("ACT-{:02}", actions.len() + 1),
                 kind: "review_marker".into(),
                 target_id: mg.gap_id.clone(),
+                stable_target_id: None,
                 target_layer: "KTS_REVIEW_CHECK_MARKERS".into(),
                 text_or_summary: tag,
                 position: pos,
                 estimated_bounds: est_bb,
+                placement_mode: "local_proximity".into(),
+                inside_target_room: None,
+                arrow_point: None,
+                waypoints: vec![],
+                leader_path_audit: None,
+                placement_status: "planned".into(),
                 is_review_only_overlay: true,
                 requires_architect_approval: false,
                 source_handles: vec![mg.handle_a.clone(), mg.handle_b.clone()],
@@ -1855,10 +2645,17 @@ pub fn build_idempotent_completion_proposals(
                 action_id: format!("ACT-{:02}", actions.len() + 1),
                 kind: "review_marker".into(),
                 target_id: st.stroke_id.clone(),
+                stable_target_id: None,
                 target_layer: "KTS_REVIEW_CHECK_MARKERS".into(),
                 text_or_summary: tag,
                 position: pos,
                 estimated_bounds: est_bb,
+                placement_mode: "local_proximity".into(),
+                inside_target_room: None,
+                arrow_point: None,
+                waypoints: vec![],
+                leader_path_audit: None,
+                placement_status: "planned".into(),
                 is_review_only_overlay: true,
                 requires_architect_approval: false,
                 source_handles: vec![st.handle.clone()],
@@ -1886,14 +2683,22 @@ pub fn build_idempotent_completion_proposals(
                 continue;
             }
             let est_bb = estimate_dbtext_bounds(ctr, approved_lbl);
+            let arrow_pt = interior_point_of_space(sp);
             actions.push(ProposedCompletionAction {
                 action_id: format!("ACT-{:02}", actions.len() + 1),
                 kind: "room_label".into(),
                 target_id: sp.space_id.clone(),
+                stable_target_id: sp.stable_target_id.clone(),
                 target_layer: "KTS_COMPLETED_ROOM_LABELS".into(),
                 text_or_summary: approved_lbl.clone(),
                 position: ctr,
                 estimated_bounds: est_bb,
+                placement_mode: "inside_room_polygon".into(),
+                inside_target_room: Some(rect_inside_space_polygon(est_bb, sp)),
+                arrow_point: Some(arrow_pt),
+                waypoints: vec![],
+                leader_path_audit: None,
+                placement_status: "needs_confirmation".into(),
                 is_review_only_overlay: false,
                 requires_architect_approval: true,
                 source_handles: sp.source_handles.clone(),
@@ -1925,10 +2730,17 @@ pub fn build_idempotent_completion_proposals(
                 action_id: format!("ACT-{:02}", actions.len() + 1),
                 kind: "door_mark".into(),
                 target_id: op.opening_id.clone(),
+                stable_target_id: op.stable_target_id.clone(),
                 target_layer: "KTS_COMPLETED_DOOR_TAGS".into(),
                 text_or_summary: approved_mark.clone(),
                 position: pos,
                 estimated_bounds: est_bb,
+                placement_mode: "local_proximity".into(),
+                inside_target_room: None,
+                arrow_point: Some(op.center),
+                waypoints: vec![],
+                leader_path_audit: None,
+                placement_status: "needs_confirmation".into(),
                 is_review_only_overlay: false,
                 requires_architect_approval: true,
                 source_handles: vec![op.provenance.handle.clone()],
@@ -1957,14 +2769,22 @@ pub fn build_idempotent_completion_proposals(
             }
             let pos = Point3D::xy(c.x, c.y - th * 1.8);
             let est_bb = estimate_dbtext_bounds(pos, approved_lvl);
+            let arrow_pt = interior_point_of_space(sp);
             actions.push(ProposedCompletionAction {
                 action_id: format!("ACT-{:02}", actions.len() + 1),
                 kind: "floor_level_note".into(),
                 target_id: sp.space_id.clone(),
+                stable_target_id: sp.stable_target_id.clone(),
                 target_layer: "KTS_COMPLETED_LEVELS".into(),
                 text_or_summary: approved_lvl.clone(),
                 position: pos,
                 estimated_bounds: est_bb,
+                placement_mode: "inside_room_polygon".into(),
+                inside_target_room: Some(rect_inside_space_polygon(est_bb, sp)),
+                arrow_point: Some(arrow_pt),
+                waypoints: vec![],
+                leader_path_audit: None,
+                placement_status: "needs_confirmation".into(),
                 is_review_only_overlay: false,
                 requires_architect_approval: true,
                 source_handles: sp.source_handles.clone(),

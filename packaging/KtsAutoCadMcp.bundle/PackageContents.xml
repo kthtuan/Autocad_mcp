@@ -23,7 +23,7 @@
       SeriesMax="R25.1" />
     <ComponentEntry
       AppName="AutoCadMcpBridge"
-      Version="0.2.3"
+      Version="0.3.0"
       ModuleName="./Contents/AutoCadMcpBridge.dll"
       AppDescription="KTS Data AutoCAD MCP Named Pipe Bridge (.NET 8)"
       LoadOnAutoCADStartup="True">

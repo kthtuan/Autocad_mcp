@@ -42,6 +42,7 @@ async fn enforces_high_risk_policy_and_detects_rollback_conflicts() {
                     radius: None,
                     closed: None,
                     text_content: None,
+                    attributes: None,
                     move_vertices: None,
                     set_vertices: None,
                     table_update: None,

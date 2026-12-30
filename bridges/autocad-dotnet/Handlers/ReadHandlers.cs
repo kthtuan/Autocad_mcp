@@ -27,6 +27,7 @@ public static class ReadHandlers
             ["open_drawing_count"] = docs.Count,
             ["active_drawing_name"] = active is not null ? Path.GetFileName(active.Name) : null,
             ["supported_methods"] = DocumentRouter.SupportedMethods,
+            ["capabilities"] = DocumentRouter.Capabilities,
             ["simulated"] = false,
             ["bridge_git_commit"] = BuildProvenance.GitCommit,
             ["bridge_git_tree_state"] = BuildProvenance.GitTreeState
@@ -933,8 +934,8 @@ public static class ReadHandlers
         bool isXref = ent.Database != hostDb || ent.Layer.Contains('|');
         if (ent is BlockReference br && br.BlockTableRecord.IsValid)
         {
-            using var btr = br.BlockTableRecord.GetObject(OpenMode.ForRead) as BlockTableRecord;
-            if (btr is { IsFromExternalReference: true })
+            if (tr.GetObject(br.BlockTableRecord, OpenMode.ForRead, false) is BlockTableRecord btr &&
+                btr.IsFromExternalReference)
             {
                 isXref = true;
             }
@@ -977,8 +978,38 @@ public static class ReadHandlers
             IsFromXref = isXref,
             IsOnLockedLayer = lockedLayers.Contains(ent.Layer),
             Bounds = bounds,
-            Geometry = geometry
+            Geometry = geometry,
+            Metadata = BuildEntityMetadata(ent, tr)
         };
+    }
+
+    private static Dictionary<string, object?> BuildEntityMetadata(Entity ent, Transaction tr)
+    {
+        var meta = new Dictionary<string, object?>();
+        ObjectId styleId = ent switch
+        {
+            DBText dbt => dbt.TextStyleId,
+            MText mtxt => mtxt.TextStyleId,
+            _ => ObjectId.Null
+        };
+        if (!styleId.IsNull && !styleId.IsErased)
+        {
+            try
+            {
+                if (tr.GetObject(styleId, OpenMode.ForRead, false) is TextStyleTableRecord tstr)
+                {
+                    if (!string.IsNullOrWhiteSpace(tstr.Name))
+                        meta["text_style"] = tstr.Name;
+                    var fontFace = !string.IsNullOrWhiteSpace(tstr.Font.TypeFace)
+                        ? tstr.Font.TypeFace
+                        : tstr.FileName;
+                    if (!string.IsNullOrWhiteSpace(fontFace))
+                        meta["font_name"] = fontFace;
+                }
+            }
+            catch { }
+        }
+        return meta;
     }
 
     private static void ExpandBlockRecursive(
@@ -1002,16 +1033,35 @@ public static class ReadHandlers
     {
         if (depth > maxDepth || output.Count >= maxCap) return;
         if (!br.BlockTableRecord.IsValid || br.BlockTableRecord.IsErased) return;
-        if (tr.GetObject(br.BlockTableRecord, OpenMode.ForRead, false) is not BlockTableRecord btr) return;
+        BlockTableRecord? btr;
+        try
+        {
+            btr = tr.GetObject(br.BlockTableRecord, OpenMode.ForRead, false) as BlockTableRecord;
+        }
+        catch
+        {
+            return;
+        }
+        if (btr is null || btr.IsUnloaded) return;
 
-        var composed = parentTransform * br.BlockTransform;
+        Matrix3d composed;
+        string brName;
+        try
+        {
+            composed = parentTransform * br.BlockTransform;
+            brName = br.Name;
+        }
+        catch
+        {
+            return;
+        }
         var nextInstancePath = new List<string>(parentInstancePath.Count + 1);
         nextInstancePath.AddRange(parentInstancePath);
         nextInstancePath.Add(br.Handle.ToString());
 
         var nextBlockNamePath = new List<string>(parentBlockNamePath.Count + 1);
         nextBlockNamePath.AddRange(parentBlockNamePath);
-        nextBlockNamePath.Add(br.Name);
+        nextBlockNamePath.Add(brName);
 
         var nextInheritLayer0 = (string.Equals(br.Layer, "0", StringComparison.Ordinal) && !string.IsNullOrEmpty(inheritLayer0))
             ? inheritLayer0
@@ -1066,12 +1116,78 @@ public static class ReadHandlers
             if (output.Count >= maxCap) break;
             if ((i++ & 0xFF) == 0) ctx.ThrowIfCancelledOrExpired();
             if (eid.IsErased) continue;
-            if (tr.GetObject(eid, OpenMode.ForRead, false) is not Entity child || child.IsErased) continue;
+            Entity? child;
+            try
+            {
+                child = tr.GetObject(eid, OpenMode.ForRead, false) as Entity;
+            }
+            catch
+            {
+                continue;
+            }
+            if (child is null || child.IsErased) continue;
             if (!child.Visible) continue;
             if (child is AttributeDefinition) continue; // Skip uninstantiated template ATTDEFs
 
             if (child is BlockReference nestedBr && child is not Table)
             {
+                // Window-cull nested blocks before recursing so multi-floor Xrefs don't exhaust safety cap on off-window floors
+                BoundingBox3DDto? nestedBounds = null;
+                if (window is not null)
+                {
+                    nestedBounds = TransformBounds(TryGetBounds(nestedBr), xf);
+                    if (nestedBounds is not null && !Intersects2D(nestedBounds, window))
+                        continue;
+                }
+
+                // For top-level Xref containers (depth 1), also emit direct nested BlockReference summaries
+                // (preserving block name, attributes, rotation, and bounds for architectural door/fixture recognition)
+                if (btr.IsFromExternalReference && depth == 1)
+                {
+                    var effBrLayer = (string.Equals(nestedBr.Layer, "0", StringComparison.Ordinal) && !string.IsNullOrEmpty(inheritLayer0))
+                        ? inheritLayer0!
+                        : nestedBr.Layer;
+                    bool layerOk = layerFilter is null || layerFilter.Contains(effBrLayer);
+                    bool typeOk = typeFilter is null || typeFilter.Contains("block_reference");
+                    if (layerOk && typeOk)
+                    {
+                        try
+                        {
+                            var brGeom = BuildGeometryPayload(nestedBr, tr, xf);
+                            var brBb = nestedBounds ?? TransformBounds(TryGetBounds(nestedBr), xf);
+                            if (window is null || (brBb is not null && Intersects2D(brBb, window)))
+                            {
+                                var nestedHandle = nestedBr.Handle.ToString();
+                                output.Add(new CadEntityDto
+                                {
+                                    Handle = $"{pathKey}:{nestedHandle}",
+                                    PersistentId = $"dwg:{hostDb.FingerprintGuid}:{pathKey}:{nestedHandle}",
+                                    SourceEntityHandle = nestedHandle,
+                                    EntityType = "block_reference",
+                                    Layer = effBrLayer,
+                                    ColorIndex = nestedBr.ColorIndex,
+                                    Linetype = nestedBr.Linetype,
+                                    Lineweight = (int)nestedBr.LineWeight,
+                                    Space = "model_space",
+                                    IsFromXref = true,
+                                    IsOnLockedLayer = lockedLayers.Contains(effBrLayer),
+                                    Bounds = brBb,
+                                    Geometry = brGeom,
+                                    ParentBlockHandle = immediateParentHandle,
+                                    ParentBlockName = immediateParentName,
+                                    BlockInstancePath = new List<string>(instancePath),
+                                    BlockNamePath = new List<string>(blockNamePath),
+                                    BlockDepth = depth
+                                });
+                            }
+                        }
+                        catch
+                        {
+                            // Skip malformed nested block summary; expansion below still runs safely
+                        }
+                    }
+                }
+
                 if (depth < maxDepth)
                 {
                     ExpandBlockRecursive(
@@ -1105,8 +1221,19 @@ public static class ReadHandlers
             var kindKey = ClassifyEntityKindKey(child);
             if (typeFilter is not null && !typeFilter.Contains(kindKey)) continue;
 
-            var geom = BuildGeometryPayload(child, tr, xf);
-            var bounds = TryComputeFastBounds(child, xf) ?? TransformBounds(TryGetBounds(child), xf);
+            Dictionary<string, object?> geom;
+            BoundingBox3DDto? bounds;
+            try
+            {
+                geom = BuildGeometryPayload(child, tr, xf);
+                bounds = TryComputeFastBounds(child, xf) ?? TransformBounds(TryGetBounds(child), xf);
+            }
+            catch
+            {
+                // Real-world Xrefs/blocks may contain degenerate curves (e.g. zero-length bulged segments or corrupt splines);
+                // skip only the malformed entity instead of aborting the entire drawing query with eInvalidInput.
+                continue;
+            }
             if (window is not null && (bounds is null || !Intersects2D(bounds, window))) continue;
 
             // Match entity_type to the actual transformed geometry payload (e.g., a non-uniformly
@@ -1156,7 +1283,8 @@ public static class ReadHandlers
                 ParentBlockName = immediateParentName,
                 BlockInstancePath = new List<string>(instancePath),
                 BlockNamePath = new List<string>(blockNamePath),
-                BlockDepth = depth
+                BlockDepth = depth,
+                Metadata = BuildEntityMetadata(child, tr)
             });
         }
     }
@@ -1460,19 +1588,26 @@ public static class ReadHandlers
                     for (int i = 0; i < segCount; i++)
                     {
                         if (Math.Abs(pl.GetBulgeAt(i)) <= 1e-9) continue;
-                        var arcSeg = pl.GetArcSegmentAt(i);
-                        var ctrT = arcSeg.Center.TransformBy(xf);
-                        var refDir = arcSeg.ReferenceVector.GetNormal();
-                        var orthoDir = arcSeg.Normal.CrossProduct(refDir).GetNormal();
-                        var uT = (refDir * arcSeg.Radius).TransformBy(xf);
-                        var vT = (orthoDir * arcSeg.Radius).TransformBy(xf);
-                        double sa = arcSeg.StartAngle;
-                        double ea = arcSeg.EndAngle;
-                        var arcBb = ComputeAnalyticalConicBounds(ctrT, uT, vT, sa, ArcSweepRad(sa, ea));
-                        if (arcBb is not null)
+                        try
                         {
-                            pts.Add(new Point3d(arcBb.Min.X, arcBb.Min.Y, arcBb.Min.Z));
-                            pts.Add(new Point3d(arcBb.Max.X, arcBb.Max.Y, arcBb.Max.Z));
+                            var arcSeg = pl.GetArcSegmentAt(i);
+                            var ctrT = arcSeg.Center.TransformBy(xf);
+                            var refDir = arcSeg.ReferenceVector.GetNormal();
+                            var orthoDir = arcSeg.Normal.CrossProduct(refDir).GetNormal();
+                            var uT = (refDir * arcSeg.Radius).TransformBy(xf);
+                            var vT = (orthoDir * arcSeg.Radius).TransformBy(xf);
+                            double sa = arcSeg.StartAngle;
+                            double ea = arcSeg.EndAngle;
+                            var arcBb = ComputeAnalyticalConicBounds(ctrT, uT, vT, sa, ArcSweepRad(sa, ea));
+                            if (arcBb is not null)
+                            {
+                                pts.Add(new Point3d(arcBb.Min.X, arcBb.Min.Y, arcBb.Min.Z));
+                                pts.Add(new Point3d(arcBb.Max.X, arcBb.Max.Y, arcBb.Max.Z));
+                            }
+                        }
+                        catch
+                        {
+                            // Zero-length or degenerate bulged segment (coincident vertices) throws eInvalidInput in AutoCAD
                         }
                     }
                 }
@@ -1684,19 +1819,27 @@ public static class ReadHandlers
             case Spline sp:
             {
                 var ctrl = new List<Point3DDto>();
-                int nc = Math.Min(sp.NumControlPoints, 512);
-                for (int i = 0; i < nc; i++)
+                try
                 {
-                    var p = sp.GetControlPointAt(i);
-                    ctrl.Add(ToDto(isId ? p : p.TransformBy(xf)));
+                    int nc = Math.Min(sp.NumControlPoints, 512);
+                    for (int i = 0; i < nc; i++)
+                    {
+                        var p = sp.GetControlPointAt(i);
+                        ctrl.Add(ToDto(isId ? p : p.TransformBy(xf)));
+                    }
                 }
+                catch { }
                 var fit = new List<Point3DDto>();
-                int nf = Math.Min(sp.NumFitPoints, 512);
-                for (int i = 0; i < nf; i++)
+                try
                 {
-                    var p = sp.GetFitPointAt(i);
-                    fit.Add(ToDto(isId ? p : p.TransformBy(xf)));
+                    int nf = Math.Min(sp.NumFitPoints, 512);
+                    for (int i = 0; i < nf; i++)
+                    {
+                        var p = sp.GetFitPointAt(i);
+                        fit.Add(ToDto(isId ? p : p.TransformBy(xf)));
+                    }
                 }
+                catch { }
                 return new Dictionary<string, object?>
                 {
                     ["kind"] = "spline",
@@ -2429,8 +2572,12 @@ public static class ReadHandlers
                 continue;
             }
 
-            // Enclosing standalone outer frame Polyline -> emit its border edges instead of a solid interior box!
-            if (ent is Polyline topPl && ShouldExpandBlock(bb))
+            // Enclosing standalone frame or large hollow room-outline Polyline (>= 500x500 mm, <= 64 verts):
+            // emit its exact border edges instead of blocking its hollow interior as a solid box!
+            if (ent is Polyline topPl &&
+                (ShouldExpandBlock(bb) ||
+                 (topPl.NumberOfVertices is >= 3 and <= 64 &&
+                  (bb.Max.X - bb.Min.X) >= 500.0 && (bb.Max.Y - bb.Min.Y) >= 500.0)))
             {
                 AddPolylineEdgeObstacles(topPl, Matrix3d.Identity, handleStr, ent.Layer, null, false);
                 continue;
@@ -2516,6 +2663,504 @@ public static class ReadHandlers
         Solid => "solid",
         _ => ent.GetType().Name.ToLowerInvariant()
     };
+
+    /// <summary>
+    /// P1 Full-Dossier Read-Only Scanner: extracts texts, tables, dimensions, block summaries, and sheet frame
+    /// candidates from the active drawing plus optional sibling reference `.dwg` files (via read-only
+    /// side `Database.ReadDwgFile`, zero active-tab switching, zero DWG mutation).
+    /// </summary>
+    public static ScanDossierSheetsResultDto ScanDossierSheets(
+        DocumentRouter router,
+        JsonElement paramsElem,
+        RequestExecutionContext ctx)
+    {
+        ctx.ThrowIfCancelledOrExpired();
+        var sw = Stopwatch.StartNew();
+        var doc = router.RequireActiveDocument();
+        var activeDb = doc.Database;
+        string token = router.GetDrawingToken(activeDb);
+
+        bool includeActive = !paramsElem.TryGetProperty("include_active_drawing", out var ia) || ia.ValueKind != JsonValueKind.False;
+        int maxItems = paramsElem.TryGetProperty("max_items_per_drawing", out var mi) && mi.ValueKind == JsonValueKind.Number
+            ? Math.Clamp(mi.GetInt32(), 500, 50_000) : 20_000;
+
+        var refPaths = new List<string>();
+        if (paramsElem.TryGetProperty("reference_dwg_paths", out var rpArr) && rpArr.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var p in rpArr.EnumerateArray())
+            {
+                if (p.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(p.GetString()))
+                    refPaths.Add(p.GetString()!.Trim());
+            }
+        }
+
+        var result = new ScanDossierSheetsResultDto { DrawingToken = token };
+
+        if (includeActive)
+        {
+            using (doc.LockDocument())
+            using (router.BeginDryRunReadOnly(activeDb))
+            {
+                string activeName = Path.GetFileName(doc.Name);
+                string activeId = router.GetRevisionState(activeDb).DrawingId;
+                result.Drawings.Add(ExtractDossierFromDatabase(activeDb, activeName, activeId, true, maxItems, ctx));
+            }
+        }
+
+        foreach (var path in refPaths.Distinct(StringComparer.OrdinalIgnoreCase))
+        {
+            ctx.ThrowIfCancelledOrExpired();
+            if (!File.Exists(path) || !path.EndsWith(".dwg", StringComparison.OrdinalIgnoreCase))
+            {
+                result.Warnings.Add($"Reference DWG skipped (not found or non-.dwg): '{Path.GetFileName(path)}'.");
+                continue;
+            }
+            try
+            {
+                using var sideDb = new Database(false, true);
+                sideDb.ReadDwgFile(path, FileOpenMode.OpenForReadAndAllShare, true, string.Empty);
+                string fileName = Path.GetFileName(path);
+                string sideId = string.IsNullOrWhiteSpace(sideDb.FingerprintGuid)
+                    ? fileName
+                    : sideDb.FingerprintGuid;
+                result.Drawings.Add(ExtractDossierFromDatabase(sideDb, fileName, sideId, false, maxItems, ctx));
+            }
+            catch (Exception ex)
+            {
+                result.Warnings.Add($"Failed to read reference DWG '{Path.GetFileName(path)}': {ex.Message}");
+            }
+        }
+
+        sw.Stop();
+        ctx.Timings.AutocadReadMs = sw.Elapsed.TotalMilliseconds;
+        return result;
+    }
+
+    private static DossierDrawingScanDto ExtractDossierFromDatabase(
+        Database db,
+        string drawingName,
+        string drawingId,
+        bool isActive,
+        int maxItems,
+        RequestExecutionContext ctx)
+    {
+        var dto = new DossierDrawingScanDto
+        {
+            DrawingName = drawingName,
+            DrawingId = drawingId,
+            Units = MapUnits(db.Insunits),
+            IsActiveDrawing = isActive
+        };
+
+        using var tr = db.TransactionManager.StartTransaction();
+        var bt = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
+        var ms = (BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForRead);
+        var hiddenLayers = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var lt = (LayerTable)tr.GetObject(db.LayerTableId, OpenMode.ForRead);
+        foreach (ObjectId lid in lt)
+        {
+            if (lid.IsErased) continue;
+            if (tr.GetObject(lid, OpenMode.ForRead) is LayerTableRecord ltr && (ltr.IsOff || ltr.IsFrozen))
+                hiddenLayers.Add(ltr.Name);
+        }
+
+        int totalEnts = 0;
+        int collected = 0;
+        foreach (ObjectId id in ms)
+        {
+            if (id.IsErased) continue;
+            totalEnts++;
+            if ((totalEnts & 511) == 0) ctx.ThrowIfCancelledOrExpired();
+            if (collected >= maxItems) continue;
+
+            if (tr.GetObject(id, OpenMode.ForRead, false) is not Entity ent) continue;
+            if (hiddenLayers.Contains(ent.Layer)) continue;
+
+            var bb = TryGetBounds(ent);
+            string handle = ent.Handle.ToString();
+
+            switch (ent)
+            {
+                case DBText dt:
+                {
+                    try
+                    {
+                        var txt = dt.TextString?.Trim() ?? string.Empty;
+                        if (!string.IsNullOrEmpty(txt))
+                        {
+                            dto.Texts.Add(new DossierTextItemDto
+                            {
+                                Handle = handle,
+                                Layer = ent.Layer,
+                                Text = txt,
+                                Position = ToDto(dt.Position),
+                                Bounds = bb,
+                                Height = dt.Height,
+                                SourceKind = "text"
+                            });
+                            collected++;
+                        }
+                    }
+                    catch { }
+                    break;
+                }
+                case MText mt:
+                {
+                    try
+                    {
+                        var txt = (mt.Text ?? mt.Contents)?.Trim() ?? string.Empty;
+                        if (!string.IsNullOrEmpty(txt))
+                        {
+                            dto.Texts.Add(new DossierTextItemDto
+                            {
+                                Handle = handle,
+                                Layer = ent.Layer,
+                                Text = txt,
+                                Position = ToDto(mt.Location),
+                                Bounds = bb,
+                                Height = mt.TextHeight,
+                                SourceKind = "mtext"
+                            });
+                            collected++;
+                        }
+                    }
+                    catch { }
+                    break;
+                }
+                case MLeader ml when ml.ContentType == ContentType.MTextContent:
+                {
+                    try
+                    {
+                        var mtxt = ml.MText;
+                        var txt = mtxt?.Text?.Trim() ?? string.Empty;
+                        if (!string.IsNullOrEmpty(txt))
+                        {
+                            dto.Texts.Add(new DossierTextItemDto
+                            {
+                                Handle = handle,
+                                Layer = ent.Layer,
+                                Text = txt,
+                                Position = ToDto(ml.TextLocation),
+                                Bounds = bb,
+                                Height = mtxt?.TextHeight ?? 0.0,
+                                SourceKind = "mleader"
+                            });
+                            collected++;
+                        }
+                    }
+                    catch { }
+                    break;
+                }
+                case Table tb:
+                {
+                    try
+                    {
+                        var rows = new List<List<string>>();
+                        for (int r = 0; r < tb.Rows.Count; r++)
+                        {
+                            var row = new List<string>();
+                            for (int c = 0; c < tb.Columns.Count; c++)
+                            {
+                                string cellTxt = string.Empty;
+                                try { cellTxt = tb.Cells[r, c].TextString ?? string.Empty; } catch { }
+                                row.Add(cellTxt.Trim());
+                            }
+                            rows.Add(row);
+                        }
+                        dto.Tables.Add(new DossierTableItemDto
+                        {
+                            Handle = handle,
+                            Layer = ent.Layer,
+                            Bounds = bb,
+                            Cells = rows
+                        });
+                        collected++;
+                    }
+                    catch { }
+                    break;
+                }
+                case Dimension dim:
+                {
+                    try
+                    {
+                        double meas = 0.0;
+                        try
+                        {
+                            meas = dim.Measurement;
+                        }
+                        catch
+                        {
+                            if (bb is not null)
+                                meas = Math.Max(bb.Max.X - bb.Min.X, bb.Max.Y - bb.Min.Y);
+                        }
+                        string? ov = null;
+                        try
+                        {
+                            ov = string.IsNullOrWhiteSpace(dim.DimensionText) ? null : dim.DimensionText.Trim();
+                        }
+                        catch { }
+                        dto.Dimensions.Add(new DossierDimItemDto
+                        {
+                            Handle = handle,
+                            Layer = ent.Layer,
+                            Bounds = bb,
+                            Measurement = meas,
+                            TextOverride = ov
+                        });
+                        collected++;
+                    }
+                    catch { }
+                    break;
+                }
+                case Hatch ht when bb is not null && dto.Hatches.Count < 1500:
+                {
+                    try
+                    {
+                        double area = 0.0;
+                        try { area = Math.Abs(ht.Area); } catch { }
+                        if (area < 1.0)
+                            area = Math.Abs((bb.Max.X - bb.Min.X) * (bb.Max.Y - bb.Min.Y));
+                        string pat = ht.PatternName ?? string.Empty;
+                        if (area >= 100000.0 && !string.IsNullOrWhiteSpace(pat))
+                        {
+                            dto.Hatches.Add(new DossierHatchItemDto
+                            {
+                                Handle = handle,
+                                Layer = ent.Layer,
+                                PatternName = pat.Trim(),
+                                Area = area,
+                                Bounds = bb
+                            });
+                        }
+                    }
+                    catch { }
+                    break;
+                }
+                case Polyline pl when bb is not null:
+                {
+                    double w = bb.Max.X - bb.Min.X;
+                    double h = bb.Max.Y - bb.Min.Y;
+                    if (w >= 9000.0 && h >= 6000.0 && w <= 120000.0 && h <= 90000.0 && pl.NumberOfVertices >= 4 && pl.NumberOfVertices <= 8)
+                    {
+                        dto.FrameCandidates.Add(new DossierFrameCandidateDto
+                        {
+                            Handle = handle,
+                            Layer = ent.Layer,
+                            Bounds = bb
+                        });
+                    }
+                    break;
+                }
+                case BlockReference br:
+                {
+                    string bname = GetEffectiveBlockName(br, tr);
+                    if (bb is not null)
+                    {
+                        double w = bb.Max.X - bb.Min.X;
+                        double h = bb.Max.Y - bb.Min.Y;
+                        if (w >= 9000.0 && h >= 6000.0 && w <= 120000.0 && h <= 90000.0)
+                        {
+                            dto.FrameCandidates.Add(new DossierFrameCandidateDto
+                            {
+                                Handle = handle,
+                                Layer = ent.Layer,
+                                BlockName = bname,
+                                Bounds = bb
+                            });
+                        }
+                    }
+
+                    var attrs = new Dictionary<string, string>();
+                    foreach (ObjectId attId in br.AttributeCollection)
+                    {
+                        if (attId.IsErased) continue;
+                        if (tr.GetObject(attId, OpenMode.ForRead, false) is AttributeReference ar)
+                        {
+                            var val = ar.TextString?.Trim() ?? string.Empty;
+                            if (!string.IsNullOrEmpty(val))
+                            {
+                                attrs[ar.Tag] = val;
+                                dto.Texts.Add(new DossierTextItemDto
+                                {
+                                    Handle = $"{handle}:{ar.Handle}",
+                                    Layer = ar.Layer == "0" ? ent.Layer : ar.Layer,
+                                    Text = val,
+                                    Position = ToDto(ar.Position),
+                                    Bounds = TryGetBounds(ar) ?? bb,
+                                    Height = ar.Height,
+                                    SourceKind = "block_attr",
+                                    ParentBlockHandle = handle,
+                                    ParentBlockName = bname
+                                });
+                            }
+                        }
+                    }
+
+                    var childLayers = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    try
+                    {
+                        if (br.BlockTableRecord.IsValid && tr.GetObject(br.BlockTableRecord, OpenMode.ForRead) is BlockTableRecord btr && !btr.IsUnloaded)
+                        {
+                            int childCount = 0;
+                            int childLimit = btr.IsFromExternalReference ? 6000 : 120;
+                            var xf = br.BlockTransform;
+                            foreach (ObjectId cid in btr)
+                            {
+                                if (cid.IsErased || ++childCount > childLimit) break;
+                                if (tr.GetObject(cid, OpenMode.ForRead, false) is not Entity ce) continue;
+                                childLayers.Add(ce.Layer);
+                                if (ce is DBText cdt)
+                                {
+                                    var ct = cdt.TextString?.Trim() ?? string.Empty;
+                                    if (!string.IsNullOrEmpty(ct))
+                                    {
+                                        var pos = cdt.Position.TransformBy(xf);
+                                        var cbb = TryComputeFastBounds(cdt, xf) ?? bb;
+                                        dto.Texts.Add(new DossierTextItemDto
+                                        {
+                                            Handle = $"{handle}:{cdt.Handle}",
+                                            Layer = cdt.Layer == "0" ? ent.Layer : cdt.Layer,
+                                            Text = ct,
+                                            Position = ToDto(pos),
+                                            Bounds = cbb,
+                                            Height = cdt.Height * UniformScaleApprox(xf),
+                                            SourceKind = btr.IsFromExternalReference ? "xref_text" : "nested_block_text",
+                                            ParentBlockHandle = handle,
+                                            ParentBlockName = bname
+                                        });
+                                    }
+                                }
+                                else if (ce is MText cmt)
+                                {
+                                    var ct = cmt.Text?.Trim() ?? string.Empty;
+                                    if (!string.IsNullOrEmpty(ct))
+                                    {
+                                        var pos = cmt.Location.TransformBy(xf);
+                                        var cbb = TryComputeFastBounds(cmt, xf) ?? bb;
+                                        dto.Texts.Add(new DossierTextItemDto
+                                        {
+                                            Handle = $"{handle}:{cmt.Handle}",
+                                            Layer = cmt.Layer == "0" ? ent.Layer : cmt.Layer,
+                                            Text = ct,
+                                            Position = ToDto(pos),
+                                            Bounds = cbb,
+                                            Height = cmt.TextHeight * UniformScaleApprox(xf),
+                                            SourceKind = btr.IsFromExternalReference ? "xref_mtext" : "nested_block_text",
+                                            ParentBlockHandle = handle,
+                                            ParentBlockName = bname
+                                        });
+                                    }
+                                }
+                                else if (ce is BlockReference nestedBr && ce is not Table)
+                                {
+                                    // P0.5.5: Extract depth-2 nested titleblock attributes & texts inside sheet frame blocks
+                                    var nestedName = GetEffectiveBlockName(nestedBr, tr);
+                                    var nestedXf = xf.PreMultiplyBy(nestedBr.BlockTransform);
+                                    foreach (ObjectId nAttId in nestedBr.AttributeCollection)
+                                    {
+                                        if (nAttId.IsErased) continue;
+                                        if (tr.GetObject(nAttId, OpenMode.ForRead, false) is AttributeReference nar)
+                                        {
+                                            var nval = nar.TextString?.Trim() ?? string.Empty;
+                                            if (!string.IsNullOrEmpty(nval))
+                                            {
+                                                var npos = nar.Position.TransformBy(xf);
+                                                dto.Texts.Add(new DossierTextItemDto
+                                                {
+                                                    Handle = $"{handle}:{nestedBr.Handle}:{nar.Handle}",
+                                                    Layer = nar.Layer == "0" ? ent.Layer : nar.Layer,
+                                                    Text = nval,
+                                                    Position = ToDto(npos),
+                                                    Bounds = TryComputeFastBounds(nar, xf) ?? bb,
+                                                    Height = nar.Height * UniformScaleApprox(xf),
+                                                    SourceKind = "block_attr",
+                                                    ParentBlockHandle = $"{handle}:{nestedBr.Handle}",
+                                                    ParentBlockName = nestedName
+                                                });
+                                            }
+                                        }
+                                    }
+                                    if (nestedBr.BlockTableRecord.IsValid && tr.GetObject(nestedBr.BlockTableRecord, OpenMode.ForRead) is BlockTableRecord nbtr && !nbtr.IsUnloaded)
+                                    {
+                                        int ncnt = 0;
+                                        foreach (ObjectId ncid in nbtr)
+                                        {
+                                            if (ncid.IsErased || ++ncnt > 80) break;
+                                            if (tr.GetObject(ncid, OpenMode.ForRead, false) is DBText ndt)
+                                            {
+                                                var nt = ndt.TextString?.Trim() ?? string.Empty;
+                                                if (!string.IsNullOrEmpty(nt))
+                                                {
+                                                    dto.Texts.Add(new DossierTextItemDto
+                                                    {
+                                                        Handle = $"{handle}:{nestedBr.Handle}:{ndt.Handle}",
+                                                        Layer = ndt.Layer == "0" ? ent.Layer : ndt.Layer,
+                                                        Text = nt,
+                                                        Position = ToDto(ndt.Position.TransformBy(nestedXf)),
+                                                        Bounds = TryComputeFastBounds(ndt, nestedXf) ?? bb,
+                                                        Height = ndt.Height * UniformScaleApprox(nestedXf),
+                                                        SourceKind = "nested_block_text",
+                                                        ParentBlockHandle = $"{handle}:{nestedBr.Handle}",
+                                                        ParentBlockName = nestedName
+                                                    });
+                                                }
+                                            }
+                                            else if (tr.GetObject(ncid, OpenMode.ForRead, false) is MText nmt)
+                                            {
+                                                var nt = nmt.Text?.Trim() ?? string.Empty;
+                                                if (!string.IsNullOrEmpty(nt))
+                                                {
+                                                    dto.Texts.Add(new DossierTextItemDto
+                                                    {
+                                                        Handle = $"{handle}:{nestedBr.Handle}:{nmt.Handle}",
+                                                        Layer = nmt.Layer == "0" ? ent.Layer : nmt.Layer,
+                                                        Text = nt,
+                                                        Position = ToDto(nmt.Location.TransformBy(nestedXf)),
+                                                        Bounds = TryComputeFastBounds(nmt, nestedXf) ?? bb,
+                                                        Height = nmt.TextHeight * UniformScaleApprox(nestedXf),
+                                                        SourceKind = "nested_block_text",
+                                                        ParentBlockHandle = $"{handle}:{nestedBr.Handle}",
+                                                        ParentBlockName = nestedName
+                                                    });
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    catch { }
+
+                    if (bb is not null)
+                    {
+                        double bw = bb.Max.X - bb.Min.X;
+                        double bh = bb.Max.Y - bb.Min.Y;
+                        if (Math.Max(bw, bh) >= 150.0 && Math.Max(bw, bh) <= 6000.0)
+                        {
+                            dto.Blocks.Add(new DossierBlockItemDto
+                            {
+                                Handle = handle,
+                                BlockName = bname,
+                                Layer = ent.Layer,
+                                Bounds = bb,
+                                ChildLayers = childLayers.Take(8).ToList(),
+                                Attributes = attrs
+                            });
+                            collected++;
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+
+        dto.EntityCount = totalEnts;
+        if (collected >= maxItems)
+            dto.Warnings.Add($"Dossier scan reached max_items_per_drawing={maxItems} on '{drawingName}'.");
+        tr.Commit();
+        return dto;
+    }
 
     private static string MapUnits(UnitsValue insunits) => insunits switch
     {
