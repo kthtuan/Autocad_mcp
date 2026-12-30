@@ -104,9 +104,15 @@ pub fn extract_and_infer_spaces(
         }
     };
 
+    // Alpha.12 P1: Locally heal disconnected rough-draft wall endpoints (gap <= 120 mm, strictly < 600 mm doorway!)
+    // on a local working copy before flood-fill rasterization, leaving `elems.wall_segments` untouched for exact
+    // micro-gap reporting (L01) and exact wall-face snapping!
+    let (healed_wall_segs, healed_cnt) = heal_disconnected_wall_endpoints(&elems.wall_segments, 120.0);
+    elems.healed_wall_gaps_count = healed_cnt;
+
     // Rasterize all wall/glazing segments as 4-connected 1-cell (25 mm) razor-sharp leak-proof barriers
     // so true polygon shoelace area stays within ~1% of exact clear area with ZERO ad-hoc erosion hacks!
-    for (a, b) in &elems.wall_segments {
+    for (a, b) in &healed_wall_segs {
         rasterize_segment(&mut grid, *a, *b, 0);
     }
 
@@ -782,6 +788,7 @@ pub fn extract_and_infer_spaces(
             boundary_hash,
             bounds: bb,
             boundary_kind,
+            space_boundary_kind: String::new(),
             measurement_kind,
             area_m2,
             polygon_area_m2,
@@ -1201,9 +1208,160 @@ pub fn extract_and_infer_spaces(
                     .into(),
             );
         }
+        // Alpha.12 P0.6: Classify canonical space_boundary_kind separating physical_room,
+        // functional_zone, continuous_circulation, exterior_space, vertical_void_shaft,
+        // technical_shaft, and planter_box!
+        sp.space_boundary_kind = classify_space_boundary_kind(sp);
     }
 
     kept_spaces
+}
+
+/// Alpha.12 P1: Heal disconnected rough-plan wall endpoints (collinear or corner shortfall <= `max_gap_mm`,
+/// strictly below 600 mm minimum doorway width) by emitting short bridging segments for flood-fill closure.
+pub fn heal_disconnected_wall_endpoints(
+    segments: &[(Point3D, Point3D)],
+    max_gap_mm: f64,
+) -> (Vec<(Point3D, Point3D)>, usize) {
+    let mut out = segments.to_vec();
+    if segments.len() < 2 || max_gap_mm <= 5.0 || segments.len() > 2500 {
+        return (out, 0);
+    }
+    // Extract endpoints with outward unit direction pointing AWAY from the segment
+    let mut endpoints: Vec<(Point3D, f64, f64, usize)> = Vec::with_capacity(segments.len() * 2);
+    for (idx, &(a, b)) in segments.iter().enumerate() {
+        let dx = b.x - a.x;
+        let dy = b.y - a.y;
+        let len = dx.hypot(dy);
+        if len < 80.0 {
+            continue;
+        }
+        let ux = dx / len;
+        let uy = dy / len;
+        endpoints.push((a, -ux, -uy, idx));
+        endpoints.push((b, ux, uy, idx));
+    }
+
+    // Only heal truly dangling/disconnected endpoints (no other segment endpoint within 20 mm)
+    let n = endpoints.len();
+    let mut dangling = vec![true; n];
+    for i in 0..n {
+        for j in (i + 1)..n {
+            if endpoints[i].3 == endpoints[j].3 {
+                continue;
+            }
+            let d = (endpoints[i].0.x - endpoints[j].0.x).hypot(endpoints[i].0.y - endpoints[j].0.y);
+            if d <= 20.0 {
+                dangling[i] = false;
+                dangling[j] = false;
+            }
+        }
+    }
+
+    let mut healed = 0usize;
+    let mut used = vec![false; n];
+    for i in 0..n {
+        if !dangling[i] || used[i] {
+            continue;
+        }
+        let (pi, uix, uiy, si) = endpoints[i];
+        let mut best_j: Option<(usize, f64, Option<Point3D>)> = None;
+        for j in (i + 1)..n {
+            if !dangling[j] || used[j] || endpoints[j].3 == si {
+                continue;
+            }
+            let (pj, ujx, ujy, _) = endpoints[j];
+            let dx = pj.x - pi.x;
+            let dy = pj.y - pi.y;
+            let dist = dx.hypot(dy);
+            if dist <= 20.0 || dist > max_gap_mm {
+                continue;
+            }
+            // Case 1: Collinear facing endpoints (within ~15 deg & transverse offset <= 35 mm)
+            let dot_dir = uix * ujx + uiy * ujy;
+            if dot_dir <= -0.95 {
+                let fwd_i = dx * uix + dy * uiy;
+                let fwd_j = (-dx) * ujx + (-dy) * ujy;
+                let perp = (dx * (-uiy) + dy * uix).abs();
+                if fwd_i > 0.0 && fwd_j > 0.0 && perp <= 35.0 {
+                    if best_j.is_none_or(|(_, bd, _)| dist < bd) {
+                        best_j = Some((j, dist, None));
+                    }
+                    continue;
+                }
+            }
+            // Case 2: Corner L-snap (outward rays intersect forward within max_gap_mm of both endpoints)
+            let det = uix * (-ujy) - uiy * (-ujx);
+            if det.abs() >= 0.45 {
+                let ti = (dx * (-ujy) - dy * (-ujx)) / det;
+                let tj = (uix * dy - uiy * dx) / det;
+                if ti >= 0.0 && ti <= max_gap_mm && tj >= 0.0 && tj <= max_gap_mm {
+                    let corner = Point3D::xy(pi.x + uix * ti, pi.y + uiy * ti);
+                    let score = ti + tj;
+                    if best_j.is_none_or(|(_, bd, _)| score < bd) {
+                        best_j = Some((j, score, Some(corner)));
+                    }
+                }
+            }
+        }
+        if let Some((j, _, corner_opt)) = best_j {
+            used[i] = true;
+            used[j] = true;
+            let pj = endpoints[j].0;
+            if let Some(corner) = corner_opt {
+                out.push((pi, corner));
+                out.push((corner, pj));
+            } else {
+                out.push((pi, pj));
+            }
+            healed += 1;
+        }
+    }
+    (out, healed)
+}
+
+/// Alpha.12 P0.6: Map a recognized space to one of the 7 canonical boundary kinds.
+pub fn classify_space_boundary_kind(sp: &RecognizedSpace) -> String {
+    let fc = sp.proposed_function_code.to_lowercase();
+    let nm = sp.existing_name.as_deref().unwrap_or("").to_uppercase();
+    if fc.contains("bon_hoa") || nm.contains("BỒN HOA") || nm.contains("BỒN CÂY") || nm.contains("PLANTER") {
+        return "planter_box".into();
+    }
+    if fc.contains("hop_ky_thuat") || fc.contains("ky_thuat") || nm.contains("HỘP GEN") || nm.contains("KỸ THUẬT") || nm.contains("SHAFT") {
+        return "technical_shaft".into();
+    }
+    if matches!(
+        sp.space_category,
+        SpaceCategory::Void | SpaceCategory::SkylightVoid | SpaceCategory::OpenVoid | SpaceCategory::StairVoid | SpaceCategory::GlassRoof
+    ) || matches!(
+        fc.as_str(),
+        "thong_tang" | "gieng_troi" | "khoang_trong" | "o_thang" | "thang_may" | "mai_kinh"
+    ) {
+        return "vertical_void_shaft".into();
+    }
+    if sp.space_category == SpaceCategory::BalconyTerrace
+        || matches!(
+            fc.as_str(),
+            "ban_cong" | "san_vuon" | "san_truoc" | "san_sau" | "san_thuong" | "san_ngoai_troi"
+        )
+    {
+        return "exterior_space".into();
+    }
+    if matches!(fc.as_str(), "sanh_thang" | "hanh_lang" | "sanh" | "giao_thong")
+        || nm.contains("SẢNH")
+        || nm.contains("HÀNH LANG")
+        || nm.contains("CORRIDOR")
+        || nm.contains("LOBBY")
+    {
+        return "continuous_circulation".into();
+    }
+    if sp.boundary_kind == SpaceBoundaryKind::OpenPlanBaySubdivision
+        || sp.boundary_kind == SpaceBoundaryKind::SemiOpenBoundary
+        || sp.space_category == SpaceCategory::FunctionalZone
+    {
+        return "functional_zone".into();
+    }
+    "physical_room".into()
 }
 
 fn is_upper_floor_label(floor_label: Option<&str>) -> bool {
@@ -2211,6 +2369,7 @@ pub fn audit_space_topology(
 ) -> SpaceTopologyAudit {
     let mut audit = SpaceTopologyAudit {
         excluded_non_boundary_handles: elems.excluded_non_boundary_handles.clone(),
+        healed_wall_gaps_count: elems.healed_wall_gaps_count,
         ..Default::default()
     };
 

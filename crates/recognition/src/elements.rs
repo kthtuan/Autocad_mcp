@@ -42,6 +42,7 @@ pub struct ExtractedElements {
     pub wall_segments: Vec<(Point3D, Point3D)>,
     pub thin_partition_segments: Vec<(Point3D, Point3D)>,
     pub excluded_non_boundary_handles: Vec<String>,
+    pub healed_wall_gaps_count: usize,
     pub hidden_projection_entities: Vec<HiddenProjectionEntity>,
     pub architectural_hatches: Vec<ArchitecturalHatchEntity>,
     pub greenery_bounds: Vec<BoundingBox3D>,
@@ -217,10 +218,16 @@ fn is_annotation_layer(layer: &str) -> bool {
 
 fn is_cut_wall_layer(layer: &str) -> bool {
     let u = upper_ascii(layer);
+    if u.contains("VACH KINH") || u.contains("VACH TAM") || u.contains("KINH") {
+        return false;
+    }
     u.contains("NET CAT")
         || u.contains("NETCAT")
         || u.contains("WALL")
         || u.contains("TUONG")
+        || u.contains("NET TUONG")
+        || u.contains("NETTUONG")
+        || u.contains("VACH")
         || u.contains("A-WALL")
         || u.contains("KT-TUONG")
         || u.contains("CAT")
@@ -228,7 +235,12 @@ fn is_cut_wall_layer(layer: &str) -> bool {
 
 fn is_door_layer(layer: &str) -> bool {
     let u = upper_ascii(layer);
-    u.contains("CUA") || u.contains("DOOR") || u.contains("WIN") || u.contains("GLAZ")
+    u.contains("CUA")
+        || u.contains("NCUA")
+        || u.contains("DOOR")
+        || u.contains("WIN")
+        || u.contains("GLAZ")
+        || u.contains("VACH KINH")
 }
 
 fn is_sanitary_fixture_layer(layer: &str) -> bool {
@@ -249,10 +261,17 @@ fn is_railing_or_balustrade_layer(layer: &str) -> bool {
         || u.contains("RAIL")
         || u.contains("LANCAN")
         || u.contains("LAN CAN")
+        || u.contains("TAY VIN")
+        || u.contains("TAYVIN")
+        || u.contains("BALUSTRADE")
+        || u.contains("GUARDRAIL")
         || u.contains("PARAPET")
         || u.contains("BALC")
         || u.contains("BANCONG")
         || u.contains("BAN CONG")
+        || u.contains("TERRACE")
+        || u.contains("LOGIA")
+        || u.contains("LO GIA")
 }
 
 fn is_column_outline_layer(layer: &str) -> bool {
@@ -278,6 +297,9 @@ fn is_furniture_or_fixture_layer(layer: &str) -> bool {
         || u.contains("NOI THAT")
         || u.contains("NOITHAT")
         || u.contains("THIET BI")
+        || u.contains("THIETBI")
+        || u.contains("DO DUNG")
+        || u.contains("DODUNG")
         || u.contains("EQUIP")
         || u.contains("BEP")
         || u.contains("KITCHEN")
@@ -1442,6 +1464,7 @@ pub fn extract_elements(
                                 swing_envelope_mm: Some(round1(min_s)),
                                 metric_basis: "sanitary_shower_partition: separated from architectural doors & excluded from WC room splitting".into(),
                             },
+                            door_assembly: None,
                             measurement_kind: if use_obb { MeasurementKind::DirectMeasurement } else { MeasurementKind::HeuristicEstimate },
                             closure_line: None,
                             adjacent_space_ids: vec![],
@@ -1881,6 +1904,7 @@ pub fn extract_elements(
                             width_mm: open_w,
                             depth_mm: open_d,
                             door_metrics,
+                            door_assembly: None,
                             measurement_kind: open_meas,
                             closure_line: if matches!(
                                 kind,
@@ -3476,6 +3500,7 @@ fn extract_layer_independent_structure(
                             swing_envelope_mm: None,
                             metric_basis: "concentric_glazing_polyline".into(),
                         },
+                        door_assembly: None,
                         measurement_kind: MeasurementKind::DirectMeasurement,
                         closure_line: Some((ep1, ep2)),
                         adjacent_space_ids: vec![],
@@ -4325,6 +4350,7 @@ fn extract_layer_independent_structure(
                             swing_envelope_mm: Some((*r * 10.0).round() / 10.0),
                             metric_basis: "exploded_swing_arc_and_leaf: frame_depth=unknown (NEVER swing bbox or host wall)".into(),
                         },
+                        door_assembly: None,
                         measurement_kind: MeasurementKind::DirectMeasurement,
                         closure_line: Some((*ctr, latch)),
                         adjacent_space_ids: vec![],
@@ -4526,6 +4552,7 @@ fn extract_layer_independent_structure(
                             max_leaf
                         ),
                     },
+                    door_assembly: None,
                     measurement_kind: MeasurementKind::DirectMeasurement,
                     closure_line: Some((sill.a, sill.b)),
                     adjacent_space_ids: vec![],
@@ -4633,6 +4660,7 @@ fn extract_layer_independent_structure(
                     swing_envelope_mm: None,
                     metric_basis: "closed_window_frame_polyline: opening_width=long, frame_depth=short".into(),
                 },
+                door_assembly: None,
                 measurement_kind: MeasurementKind::DirectMeasurement,
                 closure_line: Some(dr.centerline),
                 adjacent_space_ids: vec![],

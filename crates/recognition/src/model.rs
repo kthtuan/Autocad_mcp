@@ -298,6 +298,78 @@ pub struct DoorMetrics {
     pub metric_basis: String,
 }
 
+/// Alpha.12 P0.2: Canonical door/window assembly specification separating leaf count,
+/// operation mode, fixed glazing / sidelights, overall vs operable dimensions, sill height,
+/// fire rating, and internal contradiction checks.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct DoorAssemblySpec {
+    /// `"single_swing_door"` | `"double_swing_door"` | `"four_leaf_door"` | `"sliding_door"` |
+    /// `"folding_door"` | `"door_with_fixed_sidelight"` | `"window"` | `"curtain_wall_or_glazing"` |
+    /// `"roller_shutter"` | `"rough_opening"`
+    #[serde(default)]
+    pub assembly_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leaf_count: Option<u8>,
+    /// `"swing"` | `"sliding"` | `"folding"` | `"fixed"` | `"swing_plus_fixed"` | `"sliding_plus_fixed"` | `"roller"` | `"unknown"`
+    #[serde(default)]
+    pub operation_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_fixed_glazing: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fixed_glazing_width_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overall_width_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overall_height_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operable_leaf_width_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sill_height_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fire_rated: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contradictions: Vec<String>,
+}
+
+/// Alpha.12 P0.4: Single building-typology & room-function plausibility finding for a fixture.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct FixturePlausibilityFinding {
+    pub fixture_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space_id: Option<String>,
+    pub fixture_category: String,
+    pub space_function: String,
+    pub severity: String,
+    pub code: String,
+    pub reason: String,
+}
+
+/// Alpha.12 P0.4: Typology-aware plausibility audit (flags anomalies without mutating room functions).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct FixturePlausibilityAudit {
+    /// `"commercial_office"` | `"residential_villa_or_house"` | `"apartment"` | `"mixed_or_unknown"`
+    pub building_typology: String,
+    pub checked_fixture_count: usize,
+    pub anomaly_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub findings: Vec<FixturePlausibilityFinding>,
+}
+
+/// Alpha.12 P3: Unified collision audit across room labels, MLeaders, door marks, floor levels, and tables.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct BatchCollisionAudit {
+    pub total_planned_items: usize,
+    pub room_labels_inside_polygon: usize,
+    pub mleader_callouts: usize,
+    pub schedule_tables_placed: usize,
+    pub unplaceable_count: usize,
+    pub obstacle_collisions: usize,
+    pub inter_annotation_collisions: usize,
+    pub leader_dim_text_crossings: usize,
+    pub min_clearance_mm: f64,
+    pub all_clear: bool,
+}
+
 /// Recognized door, window, glazing partition, or rough opening candidate with stable target ID & provenance.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct RecognizedOpening {
@@ -317,6 +389,9 @@ pub struct RecognizedOpening {
     /// P0.2: Strictly separated opening, clear, leaf, frame depth, and raw block bounding-box measurements.
     #[serde(default)]
     pub door_metrics: DoorMetrics,
+    /// Alpha.12 P0.2: Standardized door/window assembly spec (leaf count, operation, fixed glazing, contradictions).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub door_assembly: Option<DoorAssemblySpec>,
     #[serde(default = "default_unknown_measurement")]
     pub measurement_kind: MeasurementKind,
     /// Exact oriented closure centerline `(p1, p2)` in WCS (mm) derived from true geometry/OBB,
@@ -428,6 +503,10 @@ pub struct RecognizedSpace {
     pub boundary_hash: String,
     pub bounds: BoundingBox3D,
     pub boundary_kind: SpaceBoundaryKind,
+    /// Alpha.12 P0.6: Explicit architectural boundary taxonomy (`physical_room`, `functional_zone`,
+    /// `continuous_circulation`, `exterior_space`, `vertical_void_shaft`, `technical_shaft`, `planter_box`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub space_boundary_kind: String,
     #[serde(default = "default_grid_estimate")]
     pub measurement_kind: MeasurementKind,
     /// Reported zone area (m²), mathematically consistent with `polygon_area_m2` (within 0.01 m² rounding).
@@ -737,6 +816,9 @@ pub struct SpaceTopologyAudit {
     /// Non-structural line handles excluded from room boundaries (section cuts, axes, HIDDEN/DASHED linetypes, symbols).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub excluded_non_boundary_handles: Vec<String>,
+    /// Alpha.12 P1: Number of disconnected wall endpoints (gap <= 120 mm) healed locally during flood-fill closure.
+    #[serde(default)]
+    pub healed_wall_gaps_count: usize,
 }
 
 /// Proposed idempotent, preview-first drawing completion action (never executed without explicit approval & `placement_guard`).
@@ -837,6 +919,9 @@ pub struct RecognitionReport {
     /// P2: Intermediate `MCP_SketchUp`-compatible payload (data preparation only; `auto_3d_generation_enabled = false`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sketchup_intermediate: Option<project_schema::SketchUpIntermediateExport>,
+    /// Alpha.12 P0.4: Building typology & space-function plausibility audit for recognized fixtures.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plausibility_audit: Option<FixturePlausibilityAudit>,
     pub needs_confirmation: Vec<NeedsConfirmationItem>,
     pub autocad_tables: Vec<TakeoffTablePayload>,
 }

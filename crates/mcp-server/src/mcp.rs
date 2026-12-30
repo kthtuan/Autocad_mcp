@@ -333,6 +333,9 @@ pub struct PlanDrawingCompletionArgs {
     /// Must match the `subdivide_open_plan_by_columns` setting used when `StableTargetId` was recognized (default `true`).
     #[serde(default = "default_true_mcp")]
     pub subdivide_open_plan_by_columns: bool,
+    /// Alpha.12 P3: When true, also places recognized room/door schedule `AcDbTable`s inside the same shared collision-free obstacle grid alongside labels & MLeaders.
+    #[serde(default)]
+    pub include_schedule_tables: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1299,7 +1302,7 @@ impl AutoCadMcpServer {
         Parameters(args): Parameters<PlanDrawingCompletionArgs>,
     ) -> Result<Json<crate::service::PlanDrawingCompletionResult>, ErrorData> {
         self.service
-            .plan_drawing_completion(
+            .plan_drawing_completion_with_tables(
                 args.approved_zone,
                 args.window,
                 args.floor_label,
@@ -1313,6 +1316,7 @@ impl AutoCadMcpServer {
                 args.paper_margin_mm,
                 args.sheet_scale,
                 args.subdivide_open_plan_by_columns,
+                args.include_schedule_tables,
             )
             .await
             .map(Json)

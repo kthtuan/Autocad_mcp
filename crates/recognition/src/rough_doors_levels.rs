@@ -1067,6 +1067,7 @@ pub fn analyze_rough_plan_features(
                     swing_envelope_mm: None,
                     metric_basis: "rough_paired_wall_break: opening_width from masonry break, frame_depth=unknown (host_wall_thickness recorded separately)".into(),
                 },
+                door_assembly: None,
                 measurement_kind: MeasurementKind::DirectMeasurement,
                 closure_line: Some((c1, c2)),
                 adjacent_space_ids: vec![],

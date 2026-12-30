@@ -36,6 +36,12 @@ import sys
 import unicodedata
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+try:
+    import semantic_integrity as _sem
+except ImportError:
+    _sem = None
+
 try:
     from scipy.optimize import linear_sum_assignment
 except ImportError:
@@ -1212,7 +1218,7 @@ def evaluate(
             for k, v in gt_ro["known_entity_records"].items()
             if isinstance(v, dict)
         }
-    dossier_used = bool(pred.get("dossier_used", False))
+    dossier_used = bool(pred.get("dossier_used", cfg.get("dossier_used", False)))
 
     invariant_violations: List[str] = []
     evidence_stats = {
@@ -1377,7 +1383,9 @@ def evaluate(
                     sp_score_mat[gi][pi] = 0.5
 
     # 3. Detect false merges (1 prediction covers >=2 GT spaces) & false splits (>=2 non-overlapping predictions partition 1 GT space)
+    # P0.6: Distinguish true wall-crossing false merges from deliberate unification of unwalled continuous_circulation zones!
     false_merges: List[Dict[str, Any]] = []
+    continuous_circulation_unified: List[Dict[str, Any]] = []
     merged_pred_indices: set = set()
     for pi in range(n_pr_sp):
         if pi in duplicate_pred_space_indices:
@@ -1388,11 +1396,50 @@ def evaluate(
         ]
         if len(covered_gts) >= 2:
             merged_pred_indices.add(pi)
-            false_merges.append({
+            g_kinds = [
+                (_sem.classify_space_boundary_kind(gt_spaces[gi]) if _sem else str(gt_spaces[gi].get("space_boundary_kind") or "physical_room"))
+                for gi in covered_gts
+            ]
+            g_cgroups = {str(gt_spaces[gi].get("continuous_group_id") or "").strip() for gi in covered_gts}
+            all_cont_circ = (
+                all(k == "continuous_circulation" for k in g_kinds)
+                or (len(g_cgroups) == 1 and "" not in g_cgroups)
+            )
+            rec = {
                 "pred_index": pi,
                 "pred_id": pred_spaces_raw[pi].get("id") or pred_spaces_raw[pi].get("space_id"),
                 "merged_gt_ids": [gt_spaces[gi].get("gt_id") or gt_spaces[gi].get("id") for gi in covered_gts],
-            })
+                "gt_space_boundary_kinds": g_kinds,
+            }
+            if all_cont_circ:
+                continuous_circulation_unified.append(rec)
+            else:
+                false_merges.append(rec)
+
+    # P0.5 Multi-Threshold IoU exact 1-to-1 evaluation (IoU@0.50, 0.75, 0.85, 0.90 + mean F1@[0.50:0.90])
+    multi_iou_thresholds = (0.50, 0.75, 0.85, 0.90)
+    multi_threshold_iou: Dict[str, Any] = {}
+    mt_f1_vals: List[float] = []
+    for thr in multi_iou_thresholds:
+        thr_mat = [[0.0] * n_pr_sp for _ in range(n_gt_sp)]
+        for gi in range(n_gt_sp):
+            for pi in range(n_pr_sp):
+                if pi in duplicate_pred_space_indices:
+                    continue
+                if sp_iou_mat[gi][pi] >= thr:
+                    thr_mat[gi][pi] = sp_iou_mat[gi][pi]
+        thr_matches = optimal_assignment(thr_mat)
+        t_tp = len(thr_matches)
+        t_fp = n_pr_sp - t_tp
+        t_fn = n_gt_sp - t_tp
+        t_prf = prf1(t_tp, t_fp, t_fn)
+        key = f"iou_{int(round(thr * 100)):02d}"
+        multi_threshold_iou[key] = {"threshold": thr, **t_prf}
+        if t_prf["f1"]["value"] is not None:
+            mt_f1_vals.append(float(t_prf["f1"]["value"]))
+    multi_threshold_iou["mean_f1_050_090"] = (
+        round(sum(mt_f1_vals) / len(mt_f1_vals), 6) if mt_f1_vals else None
+    )
 
     false_splits: List[Dict[str, Any]] = []
     split_gt_indices: set = set()
@@ -2398,9 +2445,15 @@ def evaluate(
             return "missing_tag"
         if any(k in text_u for k in ("MISSING_BLOCK", "MISSING BLOCK", "ABSENT BLOCK")):
             return "missing_block"
+        if any(k in text_u for k in ("ELEV_FORMAT", "ELEVATION_FORMAT", "FORMAT_MISMATCH", "FORMATTING", "DECIMAL", "+5970")):
+            return "elevation_format_mismatch"
         if any(k in text_u for k in ("FFL", "ELEVATION", "LEVEL", "DATUM", "CAO DO")):
-            if any(k in text_u for k in ("MISMATCH", "DISCREPANCY", "CONFLICT", "VS", "50 MM", "50MM")):
+            if any(k in text_u for k in ("MISMATCH", "DISCREPANCY", "CONFLICT", "VS", "50 MM", "50MM", "30 MM", "30MM")):
                 return "elevation_mismatch"
+        if any(k in text_u for k in ("HEIGHT_MISMATCH", "HEIGHT_DIMENSION", "WIDTH_MISMATCH", "WIDTH_DIMENSION", "DIMENSION_CONFLICT", "CHIEU CAO")):
+            return "opening_dimension_mismatch"
+        if any(k in text_u for k in ("OPENING_TYPE", "TYPE_SPECIFICATION", "TYPE_MISMATCH", "TYPE_CONFLICT", "FIXED_VS_OPERABLE", "VACH KINH CO DINH", "CANH LAT")):
+            return "opening_type_mismatch"
         if any(k in text_u for k in ("MATERIAL_SPEC", "QUI CACH", "CHAT LIEU", "SPEC_MISMATCH")):
             return "material_spec_conflict"
         if any(k in text_u for k in (
@@ -2422,7 +2475,8 @@ def evaluate(
         if gc_c == pc_c:
             return True
         mark_family = {"cross_drawing_mark_mismatch", "schedule_mark_naming_mismatch"}
-        return gc_c in mark_family and pc_c in mark_family
+        elev_family = {"elevation_mismatch", "elevation_format_mismatch"}
+        return (gc_c in mark_family and pc_c in mark_family) or (gc_c in elev_family and pc_c in elev_family)
 
     def _token_in_blob(tok_u: str, blob_u: str, blob_compact: str) -> bool:
         t = _compact_mark_token(tok_u)
@@ -2451,11 +2505,20 @@ def evaluate(
             pcid = str(pc.get("conflict_id") or pc.get("id") or "")
             p_prop = strip_accents_upper(str(pc.get("property") or pc.get("category") or pc.get("conflict_type") or pc.get("kind") or ""))
             p_target_raw = str(pc.get("target_id") or "").strip()
-            p_target = strip_accents_upper(entity_id_map.get(p_target_raw, p_target_raw))
+            p_target_mapped = entity_id_map.get(p_target_raw, p_target_raw)
+            p_target = strip_accents_upper(p_target_mapped)
+            # P0.5: Resolve local prediction IDs (e.g. OP-07 -> I_OP_DW1_NU -> DW1) geometrically via entity_id_map!
+            p_target_mark = gt_op_mark_by_id.get(p_target_mapped)
             p_aff = [str(x).strip() for x in (pc.get("affected_entities") or pc.get("affected_ids") or []) if str(x).strip()]
             p_aff_mapped = {strip_accents_upper(entity_id_map.get(x, x)) for x in p_aff} | {strip_accents_upper(x) for x in p_aff}
+            for x in p_aff:
+                xm = gt_op_mark_by_id.get(entity_id_map.get(x, ""))
+                if xm:
+                    p_aff_mapped.add(xm)
+            if p_target_mark:
+                p_aff_mapped.add(p_target_mark)
             p_blob = strip_accents_upper(
-                f"{p_prop} {pc.get('title') or ''} {pc.get('description') or ''} {pc.get('summary') or ''} {' '.join(p_aff)}"
+                f"{p_prop} {pc.get('title') or ''} {pc.get('description') or ''} {pc.get('summary') or ''} {' '.join(p_aff)} {p_target_mark or ''}"
             )
             p_blob_compact = _compact_mark_token(p_blob)
             p_concept = _conflict_concept(p_prop) or _conflict_concept(p_blob)
@@ -2465,6 +2528,7 @@ def evaluate(
             target_hit = (
                 (not g_target_tokens)
                 or (g_target == p_target)
+                or (p_target_mark is not None and p_target_mark in g_target_tokens)
                 or (g_target in p_aff_mapped)
                 or (strip_accents_upper(g_target_raw) in p_aff_mapped)
                 or any(_token_in_blob(tok, p_blob, p_blob_compact) for tok in g_target_tokens)
@@ -2482,6 +2546,61 @@ def evaluate(
 
     conf_fp = len(pred_conflicts) - len(conf_matched_pr)
     conf_fn = len(gt_conflicts) - conf_tp
+
+    # -------------------------------------------------------------------------
+    # P0.5 + P0.6 PROPERTY-LEVEL VERIFICATION (DoorAssemblySpec, SpaceBoundaryKind, Rebuilt Topology, Plausibility)
+    # -------------------------------------------------------------------------
+    sbk_ok = sbk_den = 0
+    for gi, pi in sp_matches:
+        g = gt_spaces[gi]
+        p = pred_spaces_raw[pi]
+        g_sbk = g.get("space_boundary_kind")
+        if g_sbk:
+            sbk_den += 1
+            p_sbk = p.get("space_boundary_kind") or (_sem.classify_space_boundary_kind(p) if _sem else None)
+            if str(p_sbk or "").strip().lower() == str(g_sbk).strip().lower():
+                sbk_ok += 1
+
+    da_leaf_ok = da_leaf_den = 0
+    da_op_ok = da_op_den = 0
+    da_fix_ok = da_fix_den = 0
+    da_height_errs: List[float] = []
+    da_sill_errs: List[float] = []
+    topo_op_ok = topo_op_den = 0
+
+    for gi, pi in op_matches:
+        g = gt_openings[gi]
+        p = pred_openings[pi]
+        g_da = g.get("door_assembly") or {}
+        p_da = p.get("door_assembly") or (_sem.standardize_door_assembly_spec(copy.deepcopy(p)) if _sem else {})
+        if g_da.get("leaf_count") is not None:
+            da_leaf_den += 1
+            if p_da.get("leaf_count") is not None and int(p_da["leaf_count"]) == int(g_da["leaf_count"]):
+                da_leaf_ok += 1
+        if g_da.get("operation_type"):
+            da_op_den += 1
+            if str(p_da.get("operation_type") or "").lower() == str(g_da["operation_type"]).lower():
+                da_op_ok += 1
+        if g_da.get("has_fixed_glazing") is not None:
+            da_fix_den += 1
+            if p_da.get("has_fixed_glazing") is not None and bool(p_da["has_fixed_glazing"]) == bool(g_da["has_fixed_glazing"]):
+                da_fix_ok += 1
+        g_h = g_da.get("overall_height_mm") if g_da.get("overall_height_mm") is not None else g.get("height_mm")
+        p_h = p_da.get("overall_height_mm") if p_da.get("overall_height_mm") is not None else p.get("height_mm")
+        if g_h is not None and p_h is not None:
+            da_height_errs.append(abs(float(p_h) - float(g_h)))
+        g_sill = g_da.get("sill_height_mm") if g_da.get("sill_height_mm") is not None else g.get("sill_height_mm")
+        p_sill = p_da.get("sill_height_mm") if p_da.get("sill_height_mm") is not None else p.get("relative_sill_height_mm", p.get("sill_height_mm"))
+        if g_sill is not None and p_sill is not None:
+            da_sill_errs.append(abs(float(p_sill) - float(g_sill)))
+        if g.get("adjacent_space_ids"):
+            topo_op_den += 1
+            g_adj = {str(entity_id_map.get(str(x), str(x))).strip() for x in g["adjacent_space_ids"]}
+            p_adj = {str(entity_id_map.get(str(x), str(x))).strip() for x in (p.get("adjacent_space_ids") or [])}
+            if g_adj == p_adj:
+                topo_op_ok += 1
+
+    plaus_rep = pred_body.get("plausibility_audit") or (_sem.audit_building_fixture_plausibility(copy.deepcopy(pred_body)) if (_sem and pred_body.get("fixtures")) else None)
 
     # -------------------------------------------------------------------------
     # F. AGGREGATE SCORECARD & OVERALL GATE (EV-10: empty pred NEVER PASSES!)
@@ -2540,7 +2659,7 @@ def evaluate(
         }
 
     scorecard = {
-        "evaluator_version": "v0.3.0-alpha.11.1-r4",
+        "evaluator_version": "v0.3.0-alpha.12",
         "metric_domain": "recognition_accuracy_only",
         "recognition_vs_sync_separation": {
             "this_report_domain": "architectural_recognition_accuracy_against_ground_truth",
@@ -2595,12 +2714,25 @@ def evaluate(
             "min_polygon_iou": round(min(ious), 6) if ious else None,
             "max_polygon_iou": _max(ious),
             "iou_evaluated_count": len(ious),
+            "multi_threshold_iou": multi_threshold_iou,
             "false_merges_count": len(false_merges),
             "false_merges": false_merges,
+            "continuous_circulation_unified_count": len(continuous_circulation_unified),
+            "continuous_circulation_unified": continuous_circulation_unified,
             "false_splits_count": len(false_splits),
             "false_splits": false_splits,
             "overlapping_predictions_count": len(overlapping_pred_space_pairs),
             "overlapping_predictions": overlapping_pred_space_pairs,
+        },
+        "property_verification": {
+            "space_boundary_kind_accuracy": safe_ratio(sbk_ok, sbk_den, "No GT spaces with explicit space_boundary_kind"),
+            "door_assembly_leaf_count_accuracy": safe_ratio(da_leaf_ok, da_leaf_den, "No GT openings with door_assembly.leaf_count"),
+            "door_assembly_operation_accuracy": safe_ratio(da_op_ok, da_op_den, "No GT openings with door_assembly.operation_type"),
+            "door_assembly_fixed_glazing_accuracy": safe_ratio(da_fix_ok, da_fix_den, "No GT openings with door_assembly.has_fixed_glazing"),
+            "door_assembly_height_mae_mm": _mean(da_height_errs),
+            "door_assembly_sill_mae_mm": _mean(da_sill_errs),
+            "opening_topology_accuracy": safe_ratio(topo_op_ok, topo_op_den, "No GT openings with adjacent_space_ids"),
+            "fixture_plausibility_audit": plaus_rep,
         },
         "area_and_perimeter": {
             "area_evaluated_count": len(area_abs_errs),

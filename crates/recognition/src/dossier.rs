@@ -287,6 +287,83 @@ pub struct StructuredClaimResolution {
     pub implementation_conditions: Vec<String>,
 }
 
+/// Alpha.12 P2: Ordered floor entry in the building vertical story stack linked across
+/// floor plans, elevations, and sections.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct StoryStackEntry {
+    pub floor_label: String,
+    pub canonical_rank: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elevation_m: Option<f64>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub surface_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub floor_to_floor_above_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plan_sheet_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub section_elevation_sheets: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_handles: Vec<String>,
+}
+
+/// Alpha.12 P2: Elevation text format anomaly detected on elevations/sections (e.g. `+5970` missing
+/// a decimal point next to meter-formatted peers `+0.000`, `+3.000`, `+6.000`).
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ElevationFormatAnomaly {
+    pub raw_text: String,
+    pub parsed_raw_value: f64,
+    pub suspected_issue: String,
+    pub implied_meter_value: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nearest_peer_elevation_m: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_to_peer_mm: Option<f64>,
+    pub source_drawing: String,
+    pub source_sheet: String,
+    pub source_handle: String,
+    pub note: String,
+}
+
+/// Alpha.12 P2: Opening height/mark/sill cue recovered directly from an elevation or section sheet.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct OpeningElevationLink {
+    pub mark: String,
+    pub tag_family: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sill_height_mm: Option<f64>,
+    pub source_drawing: String,
+    pub source_sheet: String,
+    pub source_handle: String,
+    pub raw_excerpt: String,
+}
+
+/// Alpha.12 P2: Complete multi-floor vertical stack linking `below_floor + target_floor + above_floor`,
+/// elevation format anomalies, and opening elevation/section cross-links.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct MultiFloorLinkReport {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_floor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_story_index: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adjacent_below_floor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adjacent_above_floor: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub story_stack: Vec<StoryStackEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub elevation_format_anomalies: Vec<ElevationFormatAnomaly>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub opening_elevation_links: Vec<OpeningElevationLink>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub summary: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct DossierSearchReport {
     pub drawings_searched: Vec<String>,
@@ -295,6 +372,9 @@ pub struct DossierSearchReport {
     pub door_schedule_origin_audit: DoorScheduleOriginAudit,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cross_drawing_alignment: Option<CrossDrawingAlignmentReport>,
+    /// Alpha.12 P2: Multi-floor vertical story stack (`below + target + above`), format anomalies, and elevation opening links.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub multi_floor_links: Option<MultiFloorLinkReport>,
     pub recovered_door_specs: Vec<RecoveredDoorSpec>,
     pub recovered_level_specs: Vec<RecoveredLevelSpec>,
     pub recovered_conventions: Vec<RecoveredConventionNote>,
@@ -321,21 +401,35 @@ fn upper_vi_ascii_hint(raw: &str) -> String {
 fn detect_floor_hint(text: &str) -> Option<String> {
     let u = upper_vi_ascii_hint(text);
     for (pat, canon) in [
+        ("TANG HAM", "Tầng Hầm"),
+        ("BASEMENT", "Tầng Hầm"),
         ("TANG TRET", "Tầng Trệt"),
         ("MAT BANG TRET", "Tầng Trệt"),
+        ("GROUND FLOOR", "Tầng Trệt"),
         ("TANG LUNG", "Tầng Lửng"),
         ("MAT BANG LUNG", "Tầng Lửng"),
+        ("MEZZANINE", "Tầng Lửng"),
         ("LAU 1", "Lầu 1"),
         ("LAU 2", "Lầu 2"),
         ("LAU 3", "Lầu 3"),
+        ("LAU 4", "Lầu 4"),
         ("TANG 1", "Tầng 1"),
+        ("LEVEL 1", "Tầng 1"),
         ("TANG 2", "Tầng 2"),
+        ("LEVEL 2", "Tầng 2"),
         ("TANG 3", "Tầng 3"),
+        ("LEVEL 3", "Tầng 3"),
         ("TANG 4", "Tầng 4"),
+        ("LEVEL 4", "Tầng 4"),
         ("TANG 5", "Tầng 5"),
+        ("LEVEL 5", "Tầng 5"),
+        ("TANG 6", "Tầng 6"),
         ("TANG THUONG", "Tầng Thượng"),
         ("SAN THUONG", "Sân Thượng"),
+        ("ROOF TERRACE", "Sân Thượng"),
+        ("TANG TUM", "Tầng Tum"),
         ("TANG MAI", "Tầng Mái"),
+        ("ROOF PLAN", "Tầng Mái"),
     ] {
         if u.contains(pat) {
             return Some(canon.to_string());
@@ -351,6 +445,64 @@ fn detect_floor_hint(text: &str) -> Option<String> {
         return Some("Tầng Mái".to_string());
     }
     None
+}
+
+fn canonical_floor_rank(floor_label: &str) -> i32 {
+    let u = upper_vi_ascii_hint(floor_label);
+    if u.contains("HAM") || u.contains("BASEMENT") {
+        -10
+    } else if u.contains("TRET") || u.contains("GROUND") || u.contains("TANG 1") || u.contains("LEVEL 1") {
+        0
+    } else if u.contains("LUNG") || u.contains("MEZZ") {
+        5
+    } else if u.contains("LAU 1") || u.contains("TANG 2") || u.contains("LEVEL 2") {
+        10
+    } else if u.contains("LAU 2") || u.contains("TANG 3") || u.contains("LEVEL 3") {
+        20
+    } else if u.contains("LAU 3") || u.contains("TANG 4") || u.contains("LEVEL 4") {
+        30
+    } else if u.contains("LAU 4") || u.contains("TANG 5") || u.contains("LEVEL 5") {
+        40
+    } else if u.contains("TANG 6") {
+        50
+    } else if u.contains("THUONG") || u.contains("TERRACE") {
+        80
+    } else if u.contains("TUM") {
+        85
+    } else if u.contains("MAI") || u.contains("ROOF") {
+        90
+    } else {
+        50
+    }
+}
+
+/// Detect signed 4-5 digit integer elevation callouts without decimal points (e.g. `+5970`, `+3600`, `-150`)
+/// on elevations/sections whose sibling datums are written in meters (`+0.000`, `+3.000`, `+6.000`).
+fn parse_signed_integer_elevation_mm_token(raw: &str) -> Option<(String, f64)> {
+    let trimmed = normalize_vn_door_or_cad_token(raw).trim().to_string();
+    let stripped = trimmed
+        .trim_start_matches("NT ")
+        .trim_start_matches("KC ")
+        .trim_start_matches("FFL ")
+        .trim_start_matches("SSL ")
+        .trim();
+    if !(stripped.starts_with('+') || stripped.starts_with('-')) {
+        return None;
+    }
+    let sign = if stripped.starts_with('-') { -1.0 } else { 1.0 };
+    let rest = stripped[1..].trim();
+    if rest.contains('.') || rest.contains(',') || rest.len() < 4 || rest.len() > 5 {
+        return None;
+    }
+    if !rest.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let val = rest.parse::<f64>().ok()?;
+    if (1000.0..=60000.0).contains(&val) {
+        Some((trimmed, sign * val))
+    } else {
+        None
+    }
 }
 
 fn parse_w_x_h_mm(raw: &str) -> Option<(f64, f64)> {
@@ -1392,6 +1544,7 @@ pub fn run_full_dossier_search(
     let mut s3_sheets = 0usize;
     let mut s3_hits = 0usize;
     let mut s3_block_to_marks: BTreeMap<String, BTreeSet<(String, String, String)>> = BTreeMap::new();
+    let mut raw_mm_elev_candidates: Vec<(String, f64, String, String, String)> = Vec::new();
     for &(di, ref sh, ref tb, _) in &all_sheets {
         if sh.sheet_kind != "floor_plan" {
             continue;
@@ -1426,6 +1579,14 @@ pub fn run_full_dossier_search(
                         source_handle: t.handle.clone(),
                     });
                     s3_hits += 1;
+                } else if let Some((raw_tok, val_mm)) = parse_signed_integer_elevation_mm_token(line) {
+                    raw_mm_elev_candidates.push((
+                        raw_tok,
+                        val_mm,
+                        dwg.drawing_name.clone(),
+                        sh.title.clone(),
+                        t.handle.clone(),
+                    ));
                 }
             }
         }
@@ -1815,11 +1976,14 @@ pub fn run_full_dossier_search(
     });
 
     // =========================================================================
-    // STAGE 6: Elevations and Sections (`MẶT ĐỨNG`, `MẶT CẮT`)
+    // STAGE 6: Elevations and Sections (`MẶT ĐỨNG`, `MẶT CẮT`) + Alpha.12 P2 Anomalies & Opening Links
     // =========================================================================
     let mut s6_sheets = 0usize;
     let mut s6_hits = 0usize;
     let mut seen_lvl_keys: BTreeSet<(String, i64, String)> = BTreeSet::new();
+    let mut opening_elevation_links: Vec<OpeningElevationLink> = Vec::new();
+    let mut seen_elev_open_keys: BTreeSet<(String, String, String)> = BTreeSet::new();
+
     for &(di, ref sh, ref tb, _) in &all_sheets {
         if sh.sheet_kind != "section" && sh.sheet_kind != "elevation" {
             continue;
@@ -1850,6 +2014,70 @@ pub fn run_full_dossier_search(
                         });
                         s6_hits += 1;
                     }
+                } else if let Some((raw_tok, val_mm)) = parse_signed_integer_elevation_mm_token(line) {
+                    raw_mm_elev_candidates.push((
+                        raw_tok,
+                        val_mm,
+                        dwg.drawing_name.clone(),
+                        sh.title.clone(),
+                        t.handle.clone(),
+                    ));
+                }
+            }
+
+            // Alpha.12 P2: Cross-link door/window marks visible on elevations/sections with nearby WxH / dims
+            if let Some((mark, fam)) = parse_door_or_glazing_mark(&t.text, &t.layer) {
+                if seen_elev_open_keys.insert((mark.clone(), dwg.drawing_name.clone(), sh.title.clone())) {
+                    let mut wh: Option<(f64, f64)> = None;
+                    for other in &sh_texts {
+                        if distance_2d(t.position, other.position) <= 2600.0 {
+                            if let Some(p) = parse_w_x_h_mm(&other.text) {
+                                wh = Some(p);
+                                break;
+                            }
+                        }
+                    }
+                    let mut height_mm = wh.map(|x| x.1);
+                    let mut width_mm = wh.map(|x| x.0);
+                    let mut sill_mm: Option<f64> = None;
+                    if height_mm.is_none() {
+                        let mut near_dims: Vec<f64> = dwg
+                            .dimensions
+                            .iter()
+                            .filter(|d| {
+                                d.bounds.is_some_and(|b| {
+                                    let dc = Point3D::xy(0.5 * (b.min.x + b.max.x), 0.5 * (b.min.y + b.max.y));
+                                    distance_2d(dc, t.position) <= 2500.0
+                                }) && (500.0..=4500.0).contains(&d.measurement)
+                            })
+                            .map(|d| (d.measurement * 10.0).round() / 10.0)
+                            .collect();
+                        near_dims.sort_by(|a, b| a.total_cmp(b));
+                        if let Some(&h) = near_dims.iter().find(|&&v| (1800.0..=3600.0).contains(&v)) {
+                            height_mm = Some(h);
+                        }
+                        if fam == "window" {
+                            if let Some(&sill) = near_dims.iter().find(|&&v| (600.0..=1400.0).contains(&v)) {
+                                sill_mm = Some(sill);
+                            }
+                        }
+                        if width_mm.is_none() {
+                            if let Some(&w) = near_dims.iter().find(|&&v| (600.0..=3600.0).contains(&v) && Some(v) != height_mm && Some(v) != sill_mm) {
+                                width_mm = Some(w);
+                            }
+                        }
+                    }
+                    opening_elevation_links.push(OpeningElevationLink {
+                        mark,
+                        tag_family: fam,
+                        width_mm,
+                        height_mm,
+                        sill_height_mm: sill_mm,
+                        source_drawing: dwg.drawing_name.clone(),
+                        source_sheet: sh.title.clone(),
+                        source_handle: t.handle.clone(),
+                        raw_excerpt: normalize_vn_door_or_cad_token(&t.text),
+                    });
                 }
             }
         }
@@ -2040,6 +2268,17 @@ pub fn run_full_dossier_search(
     let sheets_discovered: Vec<ClassifiedDossierSheet> =
         all_sheets.into_iter().map(|(_, s, _, _)| s).collect();
     let cross_drawing_alignment = Some(build_cross_drawing_alignment(&sheets_discovered));
+    let eff_target_floor = query
+        .target_floor
+        .as_deref()
+        .or_else(|| active_report.and_then(|r| if r.floor_label.is_empty() { None } else { Some(r.floor_label.as_str()) }));
+    let multi_floor_links = Some(build_multi_floor_link_report(
+        eff_target_floor,
+        &sheets_discovered,
+        &recovered_level_specs,
+        &raw_mm_elev_candidates,
+        opening_elevation_links,
+    ));
 
     DossierSearchReport {
         drawings_searched,
@@ -2047,10 +2286,200 @@ pub fn run_full_dossier_search(
         stages_trace,
         door_schedule_origin_audit,
         cross_drawing_alignment,
+        multi_floor_links,
         recovered_door_specs,
         recovered_level_specs,
         recovered_conventions,
         target_resolutions,
+    }
+}
+
+/// Alpha.12 P2: Build ordered vertical story stack (`below_floor + target_floor + above_floor`),
+/// detect missing-decimal elevation anomalies (`+5970` vs meter peers `+6.000`), and attach elevation opening links.
+fn build_multi_floor_link_report(
+    target_floor: Option<&str>,
+    sheets: &[ClassifiedDossierSheet],
+    levels: &[RecoveredLevelSpec],
+    raw_mm_candidates: &[(String, f64, String, String, String)],
+    opening_elevation_links: Vec<OpeningElevationLink>,
+) -> MultiFloorLinkReport {
+    let mut by_floor: BTreeMap<String, StoryStackEntry> = BTreeMap::new();
+
+    for sh in sheets {
+        if let Some(fh) = &sh.floor_hint {
+            let entry = by_floor.entry(fh.clone()).or_insert_with(|| StoryStackEntry {
+                floor_label: fh.clone(),
+                canonical_rank: canonical_floor_rank(fh),
+                elevation_m: None,
+                surface_kind: String::new(),
+                floor_to_floor_above_mm: None,
+                plan_sheet_ids: vec![],
+                section_elevation_sheets: vec![],
+                source_handles: vec![],
+            });
+            if sh.sheet_kind == "floor_plan" && !entry.plan_sheet_ids.contains(&sh.sheet_id) {
+                entry.plan_sheet_ids.push(sh.sheet_id.clone());
+            } else if (sh.sheet_kind == "section" || sh.sheet_kind == "elevation")
+                && !entry.section_elevation_sheets.contains(&sh.sheet_id)
+            {
+                entry.section_elevation_sheets.push(sh.sheet_id.clone());
+            }
+        }
+    }
+
+    // Prefer Stage 6 (section/elevation) over Stage 3 (floor plan) when assigning floor elevation
+    let mut sorted_lvls: Vec<&RecoveredLevelSpec> = levels.iter().collect();
+    sorted_lvls.sort_by_key(|lv| if lv.stage_found == 6 { 0 } else { 1 });
+    let floor_label_plausible_for_elev = |lbl: &str, elev_m: f64| -> bool {
+        let rk = canonical_floor_rank(lbl);
+        if rk < 0 && elev_m > 0.5 {
+            return false; // Basement cannot sit at +23.25m!
+        }
+        if rk == 0 && (elev_m > 2.0 || elev_m < -1.0) {
+            return false; // Ground floor cannot sit at +12m or -3m!
+        }
+        if rk >= 10 && elev_m < 1.5 {
+            return false; // Upper story cannot sit below +1.5m!
+        }
+        true
+    };
+    for lv in sorted_lvls {
+        let fl = lv
+            .floor_hint
+            .as_deref()
+            .filter(|fh| floor_label_plausible_for_elev(fh, lv.elevation_m))
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| format!("Cao độ {:+.3}m", lv.elevation_m));
+        let entry = by_floor.entry(fl.clone()).or_insert_with(|| StoryStackEntry {
+            floor_label: fl.clone(),
+            canonical_rank: canonical_floor_rank(&fl),
+            elevation_m: None,
+            surface_kind: String::new(),
+            floor_to_floor_above_mm: None,
+            plan_sheet_ids: vec![],
+            section_elevation_sheets: vec![],
+            source_handles: vec![],
+        });
+        if entry.elevation_m.is_none() {
+            entry.elevation_m = Some(lv.elevation_m);
+            entry.surface_kind = lv.surface_kind.clone();
+        }
+        if !entry.source_handles.contains(&lv.source_handle) {
+            entry.source_handles.push(lv.source_handle.clone());
+        }
+        if lv.stage_found == 6 && !entry.section_elevation_sheets.contains(&lv.source_sheet) {
+            entry.section_elevation_sheets.push(lv.source_sheet.clone());
+        }
+    }
+
+    let mut stack: Vec<StoryStackEntry> = by_floor.into_values().collect();
+    stack.sort_by(|a, b| {
+        match (a.elevation_m, b.elevation_m) {
+            (Some(ea), Some(eb)) => ea.total_cmp(&eb),
+            _ => a.canonical_rank.cmp(&b.canonical_rank),
+        }
+        .then_with(|| a.floor_label.cmp(&b.floor_label))
+    });
+
+    for i in 0..stack.len().saturating_sub(1) {
+        if let (Some(e0), Some(e1)) = (stack[i].elevation_m, stack[i + 1].elevation_m) {
+            let diff_mm = ((e1 - e0) * 1000.0).round();
+            if diff_mm > 500.0 {
+                stack[i].floor_to_floor_above_mm = Some(diff_mm);
+            }
+        }
+    }
+
+    let target_norm = target_floor.map(upper_vi_ascii_hint);
+    let target_rank = target_floor.map(canonical_floor_rank);
+    let target_idx = target_norm.as_ref().and_then(|tn| {
+        stack
+            .iter()
+            .position(|e| upper_vi_ascii_hint(&e.floor_label) == *tn)
+            .or_else(|| {
+                // Match Vietnamese North/South floor aliases via canonical_rank (e.g. "Lầu 1" == "Tầng 2" -> rank 10!)
+                target_rank.and_then(|tr| {
+                    stack
+                        .iter()
+                        .position(|e| e.canonical_rank == tr && e.elevation_m.is_some())
+                        .or_else(|| stack.iter().position(|e| e.canonical_rank == tr))
+                })
+            })
+    });
+    let below = target_idx
+        .and_then(|i| if i > 0 { Some(stack[i - 1].floor_label.clone()) } else { None });
+    let above = target_idx.and_then(|i| {
+        if i + 1 < stack.len() {
+            Some(stack[i + 1].floor_label.clone())
+        } else {
+            None
+        }
+    });
+
+    // Detect elevation format anomalies when sibling meter-formatted datums exist (`levels.len() >= 1`)
+    let mut anomalies: Vec<ElevationFormatAnomaly> = Vec::new();
+    let mut seen_anom: BTreeSet<(String, String, String)> = BTreeSet::new();
+    let meter_peers: Vec<f64> = levels.iter().map(|l| l.elevation_m).collect();
+    if !meter_peers.is_empty() {
+        for (raw_txt, val_mm, dwg_name, sheet_title, handle) in raw_mm_candidates {
+            if !seen_anom.insert((raw_txt.clone(), dwg_name.clone(), handle.clone())) {
+                continue;
+            }
+            let implied_m = *val_mm / 1000.0;
+            let nearest = meter_peers
+                .iter()
+                .copied()
+                .min_by(|a, b| (a - implied_m).abs().total_cmp(&(b - implied_m).abs()));
+            let delta_mm = nearest.map(|p| ((implied_m - p) * 1000.0).round());
+            anomalies.push(ElevationFormatAnomaly {
+                raw_text: raw_txt.clone(),
+                parsed_raw_value: *val_mm,
+                suspected_issue: "missing_decimal_point_mm_vs_meter".into(),
+                implied_meter_value: (implied_m * 1000.0).round() / 1000.0,
+                nearest_peer_elevation_m: nearest,
+                delta_to_peer_mm: delta_mm,
+                source_drawing: dwg_name.clone(),
+                source_sheet: sheet_title.clone(),
+                source_handle: handle.clone(),
+                note: format!(
+                    "Mốc cao độ '{}' thiếu dấu chấm thập phân (dạng mm) trong khi các mốc cùng hồ sơ ghi theo mét; quy đổi hàm ý {:+.3} m{}.",
+                    raw_txt,
+                    implied_m,
+                    nearest
+                        .map(|p| format!(" (lệch {:+.0} mm so với mốc lân cận {:+.3} m)", (implied_m - p) * 1000.0, p))
+                        .unwrap_or_default()
+                ),
+            });
+        }
+    }
+
+    let summary = format!(
+        "Chuỗi tầng dọc gồm {} tầng ({}); tầng mục tiêu={:?} (dưới={:?}, trên={:?}); phát hiện {} bất thường định dạng cao độ và {} liên kết cửa trên mặt đứng/mặt cắt.",
+        stack.len(),
+        stack
+            .iter()
+            .map(|e| match e.elevation_m {
+                Some(v) => format!("{} ({:+.3}m)", e.floor_label, v),
+                None => e.floor_label.clone(),
+            })
+            .collect::<Vec<_>>()
+            .join(" -> "),
+        target_floor,
+        below,
+        above,
+        anomalies.len(),
+        opening_elevation_links.len()
+    );
+
+    MultiFloorLinkReport {
+        target_floor: target_floor.map(|s| s.to_string()),
+        target_story_index: target_idx,
+        adjacent_below_floor: below,
+        adjacent_above_floor: above,
+        story_stack: stack,
+        elevation_format_anomalies: anomalies,
+        opening_elevation_links,
+        summary,
     }
 }
 
@@ -2490,6 +2919,7 @@ mod tests {
                     swing_envelope_mm: Some(900.0),
                     metric_basis: "test_fixture".into(),
                 },
+                door_assembly: None,
                 measurement_kind: MeasurementKind::DirectMeasurement,
                 closure_line: None,
                 adjacent_space_ids: vec!["SP-01".into()],
@@ -2541,6 +2971,7 @@ mod tests {
                     max: Point3D::xy(4000.0, 4000.0),
                 },
                 boundary_kind: SpaceBoundaryKind::WallEnclosed,
+                space_boundary_kind: "physical_room".into(),
                 measurement_kind: MeasurementKind::GridEstimate,
                 area_m2: 16.0,
                 polygon_area_m2: 16.0,
@@ -2579,6 +3010,7 @@ mod tests {
             hidden_projection_entities_count: 0,
             layered_elements: vec![],
             sketchup_intermediate: None,
+            plausibility_audit: None,
             needs_confirmation: vec![],
             autocad_tables: vec![],
         };
@@ -2691,5 +3123,75 @@ mod tests {
         assert_ne!(grp_of("S-C1A"), grp_of("S-ROOF"), "Rooftop Axis 4-5 canopy must be separated from Axis A-B canopy");
         assert_ne!(grp_of("S-WC"), grp_of("S-ROOF"), "WC01 canopy must be separated from Rooftop canopy");
         assert_eq!(grp_of("S-C1A"), grp_of("S-C1B"), "Matching 150x150 detail plan + section should group together");
+    }
+
+    #[test]
+    fn alpha12_p2_builds_multifloor_story_stack_and_detects_missing_decimal_elevation_anomaly() {
+        let mk_txt = |h: &str, x: f64, y: f64, s: &str| DossierTextItem {
+            handle: h.into(),
+            layer: "TEXT".into(),
+            text: s.into(),
+            position: Point3D::xy(x, y),
+            bounds: None,
+            height: 180.0,
+            source_kind: "text".into(),
+            parent_block_handle: None,
+            parent_block_name: None,
+        };
+        let dwg = DossierDrawingScan {
+            drawing_name: "OFFICE_STACK.dwg".into(),
+            drawing_id: "dwg_office".into(),
+            units: "millimeters".into(),
+            is_active_drawing: true,
+            entity_count: 60,
+            texts: vec![
+                // Sheet 1: Section A-A with Mezzanine, Level 2, Level 3 + missing-decimal `+5970` anomaly + door D1
+                mk_txt("E1", 0.0, 12000.0, "MẶT CẮT A-A"),
+                mk_txt("E2", 0.0, 2000.0, "TẦNG TRỆT"),
+                mk_txt("E3", 1200.0, 2000.0, "NT ±0.000"),
+                mk_txt("E4", 0.0, 5000.0, "TẦNG LỬNG"),
+                mk_txt("E5", 1200.0, 5000.0, "NT +3.000"),
+                mk_txt("E6", 0.0, 8000.0, "LẦU 1"),
+                mk_txt("E7", 1200.0, 8000.0, "NT +6.000"),
+                mk_txt("E8", 2200.0, 7950.0, "+5970"),
+                mk_txt("E9", 0.0, 11200.0, "LẦU 2"),
+                mk_txt("E10", 1200.0, 11200.0, "NT +9.300"),
+                mk_txt("E11", 3500.0, 8200.0, "D1"),
+                mk_txt("E12", 4200.0, 8200.0, "1800 x 2400"),
+            ],
+            tables: vec![],
+            dimensions: vec![],
+            blocks: vec![],
+            hatches: vec![],
+            frame_candidates: vec![],
+            warnings: vec![],
+        };
+        let rep = run_full_dossier_search(
+            &[dwg],
+            None,
+            &DossierSearchQuery {
+                active_window: None,
+                target_floor: Some("Lầu 1".into()),
+                requested_mark_prefixes: vec![],
+            },
+        );
+        let mfl = rep.multi_floor_links.expect("multi_floor_links populated");
+        assert_eq!(mfl.story_stack.len(), 4);
+        assert_eq!(mfl.adjacent_below_floor.as_deref(), Some("Tầng Lửng"));
+        assert_eq!(mfl.adjacent_above_floor.as_deref(), Some("Lầu 2"));
+        assert_eq!(mfl.story_stack[0].floor_to_floor_above_mm, Some(3000.0));
+        assert_eq!(mfl.story_stack[2].floor_to_floor_above_mm, Some(3300.0));
+
+        assert_eq!(mfl.elevation_format_anomalies.len(), 1);
+        let anom = &mfl.elevation_format_anomalies[0];
+        assert_eq!(anom.raw_text, "+5970");
+        assert!((anom.implied_meter_value - 5.97).abs() < 1e-3);
+        assert_eq!(anom.nearest_peer_elevation_m, Some(6.0));
+        assert_eq!(anom.delta_to_peer_mm, Some(-30.0));
+
+        assert_eq!(mfl.opening_elevation_links.len(), 1);
+        assert_eq!(mfl.opening_elevation_links[0].mark, "D1");
+        assert_eq!(mfl.opening_elevation_links[0].width_mm, Some(1800.0));
+        assert_eq!(mfl.opening_elevation_links[0].height_mm, Some(2400.0));
     }
 }

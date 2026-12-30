@@ -20,6 +20,7 @@ pub use dossier::{
     run_full_dossier_search, CrossDrawingAlignmentReport, CrossSheetElementGroup, DossierBlockItem,
     DossierDimItem, DossierDrawingScan, DossierFrameCandidate, DossierHatchItem,
     DossierSearchQuery, DossierSearchReport, DossierTableItem, DossierTextItem,
+    ElevationFormatAnomaly, MultiFloorLinkReport, OpeningElevationLink, StoryStackEntry,
 };
 pub use rough_doors_levels::{
     build_idempotent_completion_proposals, candidate_interior_points_of_space,
@@ -30,8 +31,8 @@ pub use rough_doors_levels::{
 };
 
 pub use layout::{
-    analyze_sheet_context, analyze_sheet_context_with_drawing, evaluate_placement_layout,
-    preferred_anchors_for_source_plan, ArchitecturalPlacementEvaluation,
+    analyze_sheet_context, analyze_sheet_context_with_drawing, audit_unified_annotation_batch,
+    evaluate_placement_layout, preferred_anchors_for_source_plan, ArchitecturalPlacementEvaluation,
     DedicatedScheduleSheetProposal, DedicatedSheetRecommendation, DrawingLayoutConventions,
     NamedPlacementZone, PlanAssociationAssessment, SheetContextReport, SheetFrameInfo,
     SheetLayoutScorecard, SheetPlanView,
@@ -112,6 +113,15 @@ pub fn recognize_plan(
         &mut spaces,
         opts,
     );
+
+    // Alpha.12 P0.2: Populate canonical DoorAssemblySpec on every recognized opening
+    for op in &mut extracted.openings {
+        op.door_assembly = Some(derive_door_assembly_spec(op));
+    }
+
+    // Alpha.12 P0.4: Audit fixture plausibility against building typology & room function
+    // (never silently mutates room functions; routes anomalies to `needs_confirmation[]`!).
+    let plausibility_audit = audit_fixture_plausibility(&spaces, &extracted.fixtures);
 
     // P0.1: Stamp deterministic StableTargetId (drawing + revision + handle + block_instance_path + boundary_hash)
     // onto every recognized element so edits never rely solely on ephemeral `OP-xx` / `SP-xx` indices!
@@ -459,6 +469,19 @@ pub fn recognize_plan(
         );
     }
 
+    for pf in &plausibility_audit.findings {
+        push_nc(
+            "fixture_plausibility",
+            &pf.severity,
+            pf.space_id.clone().or_else(|| Some(pf.fixture_id.clone())),
+            format!(
+                "[P0.4 {}] {}: {} ({})",
+                pf.code, pf.fixture_id, pf.reason, plausibility_audit.building_typology
+            ),
+            vec![],
+        );
+    }
+
     // Prepare native AutoCAD AcDbTable payloads with proper Vietnamese Unicode display strings,
     // human-readable status labels (keeping machine codes inside `RecognizedSpace.confirmation_status`),
     // clean numeric right-alignment, code center-alignment, and content-aware column widths!
@@ -675,8 +698,268 @@ pub fn recognize_plan(
         hidden_projection_entities_count,
         layered_elements,
         sketchup_intermediate: Some(sketchup_intermediate),
+        plausibility_audit: Some(plausibility_audit),
         needs_confirmation,
         autocad_tables: vec![room_table, door_table],
+    }
+}
+
+/// Alpha.12 P0.2: Standardize door/window assembly spec from opening geometry, block name, and evidence.
+pub fn derive_door_assembly_spec(op: &RecognizedOpening) -> DoorAssemblySpec {
+    let overall_w = op.door_metrics.opening_width_mm.or(Some(op.width_mm));
+    let operable_w = op.door_metrics.leaf_width_mm;
+    let joined_hint = format!(
+        "{} {} {}",
+        op.block_name.as_deref().unwrap_or(""),
+        op.project_mark.as_deref().unwrap_or(""),
+        op.evidence.join(" ")
+    )
+    .to_uppercase();
+
+    let (mut assembly_kind, leaf_count, mut operation_type, mut has_fixed) = if op.is_rough_candidate {
+        ("rough_opening".to_string(), None, "unknown".to_string(), None)
+    } else {
+        match op.opening_kind {
+            OpeningKind::SingleSwingDoor => ("single_swing_door".into(), Some(1), "swing".into(), Some(false)),
+            OpeningKind::DoubleSwingDoor => ("double_swing_door".into(), Some(2), "swing".into(), Some(false)),
+            OpeningKind::SlidingOrFoldingDoor => {
+                let is_fold = joined_hint.contains("XẾP") || joined_hint.contains("XEP") || joined_hint.contains("FOLD");
+                let lc = if joined_hint.contains("4 CÁNH") || joined_hint.contains("4 CANH") || joined_hint.contains("4 LEAF") {
+                    Some(4)
+                } else if let (Some(ow), Some(lw)) = (overall_w, operable_w) {
+                    if lw >= 350.0 {
+                        let est = (ow / lw).round() as u8;
+                        Some(est.clamp(2, 6))
+                    } else {
+                        Some(2)
+                    }
+                } else {
+                    Some(2)
+                };
+                let ak = if lc == Some(4) {
+                    "four_leaf_door".into()
+                } else if is_fold {
+                    "folding_door".into()
+                } else {
+                    "sliding_door".into()
+                };
+                (ak, lc, if is_fold { "folding".into() } else { "sliding".into() }, None)
+            }
+            OpeningKind::Window => ("window".into(), None, "unknown".into(), None),
+            OpeningKind::GlazingPartition => (
+                "curtain_wall_or_glazing".into(),
+                Some(0),
+                "fixed".into(),
+                Some(true),
+            ),
+            OpeningKind::UnclassifiedOpening => ("rough_opening".into(), None, "unknown".into(), None),
+        }
+    };
+
+    // Detect fixed sidelight / fixed glass panel when overall width meaningfully exceeds operable leaf span
+    let mut fixed_w: Option<f64> = None;
+    let mentions_fixed = joined_hint.contains("VÁCH KÍNH")
+        || joined_hint.contains("VACH KINH")
+        || joined_hint.contains("CỐ ĐỊNH")
+        || joined_hint.contains("CO DINH")
+        || joined_hint.contains("FIXED")
+        || joined_hint.contains("SIDELIGHT");
+    if mentions_fixed && operation_type != "fixed" {
+        has_fixed = Some(true);
+        if operation_type == "swing" {
+            operation_type = "swing_plus_fixed".into();
+            assembly_kind = "door_with_fixed_sidelight".into();
+        } else if operation_type == "sliding" {
+            operation_type = "sliding_plus_fixed".into();
+        }
+    }
+    if let (Some(ow), Some(lw)) = (overall_w, operable_w) {
+        if matches!(op.opening_kind, OpeningKind::SingleSwingDoor | OpeningKind::DoubleSwingDoor)
+            && ow > lw + 250.0
+        {
+            has_fixed = Some(true);
+            fixed_w = Some(((ow - lw) * 10.0).round() / 10.0);
+            if operation_type == "swing" {
+                operation_type = "swing_plus_fixed".into();
+                assembly_kind = "door_with_fixed_sidelight".into();
+            }
+        }
+    }
+    if operation_type == "fixed" && fixed_w.is_none() {
+        fixed_w = overall_w;
+    }
+
+    let fire_rated = if joined_hint.contains("CHỐNG CHÁY")
+        || joined_hint.contains("CHONG CHAY")
+        || joined_hint.contains("FIRE")
+        || op.project_mark.as_deref().is_some_and(|m| m.to_uppercase().starts_with("DCC"))
+    {
+        Some(true)
+    } else {
+        None
+    };
+
+    let mut contradictions: Vec<String> = Vec::new();
+    if operation_type == "fixed" && leaf_count.is_some_and(|c| c > 0) {
+        contradictions.push("FIXED_OPERATION_WITH_NONZERO_LEAVES".into());
+    }
+    if let (Some(ow), Some(lw), Some(fw)) = (overall_w, operable_w, fixed_w) {
+        if (lw + fw - ow).abs() > 120.0 {
+            contradictions.push("WIDTH_SUM_MISMATCH".into());
+        }
+    }
+
+    DoorAssemblySpec {
+        assembly_kind,
+        leaf_count,
+        operation_type,
+        has_fixed_glazing: has_fixed,
+        fixed_glazing_width_mm: fixed_w,
+        overall_width_mm: overall_w,
+        overall_height_mm: None,
+        operable_leaf_width_mm: operable_w,
+        sill_height_mm: None,
+        fire_rated,
+        contradictions,
+    }
+}
+
+/// Alpha.12 P0.4: Infer building typology and flag fixture-vs-typology / fixture-vs-function anomalies
+/// without silently modifying any space function.
+pub fn audit_fixture_plausibility(
+    spaces: &[RecognizedSpace],
+    fixtures: &[RecognizedFixture],
+) -> FixturePlausibilityAudit {
+    let mut office_signals = 0usize;
+    let mut res_signals = 0usize;
+    let mut space_map: std::collections::HashMap<&str, &RecognizedSpace> = std::collections::HashMap::new();
+    for sp in spaces {
+        space_map.insert(sp.space_id.as_str(), sp);
+        let txt = format!(
+            "{} {}",
+            sp.existing_name.as_deref().unwrap_or(""),
+            sp.proposed_function
+        )
+        .to_uppercase();
+        if txt.contains("VĂN PHÒNG")
+            || txt.contains("VAN PHONG")
+            || txt.contains("OFFICE")
+            || txt.contains("HỌP")
+            || txt.contains("MEETING")
+            || txt.contains("LÀM VIỆC")
+            || txt.contains("LAM VIEC")
+            || txt.contains("LỄ TÂN")
+            || txt.contains("THƯƠNG MẠI")
+        {
+            office_signals += 1;
+        }
+        if txt.contains("NGỦ")
+            || txt.contains("KHÁCH")
+            || txt.contains("BẾP")
+            || txt.contains("BEDROOM")
+            || txt.contains("LIVING")
+            || txt.contains("KITCHEN")
+        {
+            res_signals += 1;
+        }
+    }
+    let desk_cnt = fixtures.iter().filter(|f| f.category == FixtureCategory::DeskOrStudy).count();
+    let bed_cnt = fixtures.iter().filter(|f| f.category == FixtureCategory::Bed).count();
+    if desk_cnt >= 3 && bed_cnt == 0 {
+        office_signals += 1;
+    }
+    if bed_cnt >= 2 && office_signals == 0 {
+        res_signals += 1;
+    }
+
+    let building_typology = if office_signals >= 1 && office_signals >= res_signals {
+        "commercial_office".to_string()
+    } else if res_signals >= 1 {
+        "residential_villa_or_house".to_string()
+    } else {
+        "mixed_or_unknown".to_string()
+    };
+
+    let mut findings: Vec<FixturePlausibilityFinding> = Vec::new();
+    for fx in fixtures {
+        let sp = fx.space_id.as_deref().and_then(|sid| space_map.get(sid).copied());
+        let sp_fn = sp.map(|s| s.proposed_function_code.as_str()).unwrap_or("unassigned");
+        let sp_name_u = sp
+            .and_then(|s| s.existing_name.as_deref())
+            .unwrap_or("")
+            .to_uppercase();
+        let cat_str = format!("{:?}", fx.category).to_lowercase();
+
+        let mut push_finding = |sev: &str, code: &str, reason: String| {
+            findings.push(FixturePlausibilityFinding {
+                fixture_id: fx.fixture_id.clone(),
+                space_id: fx.space_id.clone(),
+                fixture_category: cat_str.clone(),
+                space_function: sp_fn.to_string(),
+                severity: sev.into(),
+                code: code.into(),
+                reason,
+            });
+        };
+
+        // 1. Typology anomaly: Bed inside a commercial office building (often misclassified meeting table!)
+        if fx.category == FixtureCategory::Bed
+            && (building_typology == "commercial_office"
+                || sp_name_u.contains("VĂN PHÒNG")
+                || sp_name_u.contains("OFFICE")
+                || sp_name_u.contains("HỌP"))
+        {
+            push_finding(
+                "high",
+                "TYPOLOGY_MISMATCH_BED_IN_OFFICE",
+                format!(
+                    "Giường ngủ ({:.0}x{:.0} mm) xuất hiện trong công trình/không gian văn phòng ('{}') — nghi nhận nhầm bàn họp/cụm bàn làm việc.",
+                    fx.width_mm, fx.depth_mm, sp_fn
+                ),
+            );
+            continue;
+        }
+        // 2. Space-function anomalies (Bed in WC/Stair/Lobby, Cooktop in WC/Bedroom, Toilet in Kitchen/Office/Bedroom)
+        if fx.category == FixtureCategory::Bed
+            && matches!(sp_fn, "wc" | "phong_tam" | "o_thang" | "sanh_thang" | "ban_cong" | "thong_tang")
+        {
+            push_finding(
+                "high",
+                "FUNCTION_MISMATCH_BED",
+                format!("Vật dụng nhận diện là Giường ngủ nằm trong không gian '{sp_fn}' — cần KTS kiểm tra."),
+            );
+        } else if fx.category == FixtureCategory::Cooktop
+            && matches!(sp_fn, "wc" | "phong_tam" | "phong_ngu" | "o_thang" | "thong_tang")
+        {
+            push_finding(
+                "high",
+                "FUNCTION_MISMATCH_COOKTOP",
+                format!("Bếp nấu xuất hiện trong không gian '{sp_fn}' — bất hợp lý về công năng."),
+            );
+        } else if matches!(fx.category, FixtureCategory::Toilet | FixtureCategory::SanitarySet)
+            && matches!(sp_fn, "bep" | "bep_an" | "phong_khach" | "phong_an" | "o_thang" | "thong_tang")
+        {
+            push_finding(
+                "high",
+                "FUNCTION_MISMATCH_SANITARY",
+                format!("Thiết bị vệ sinh (bàn cầu) xuất hiện trong không gian '{sp_fn}' — nghi gộp ranh hoặc nhận nhầm block."),
+            );
+        } else if fx.category == FixtureCategory::SofaSet
+            && matches!(sp_fn, "wc" | "phong_tam" | "o_thang" | "thong_tang")
+        {
+            push_finding(
+                "medium",
+                "FUNCTION_MISMATCH_SOFA",
+                format!("Bộ sofa nằm trong không gian '{sp_fn}' — cần kiểm tra ranh hoặc phân loại vật dụng."),
+            );
+        }
+    }
+
+    FixturePlausibilityAudit {
+        building_typology,
+        checked_fixture_count: fixtures.len(),
+        anomaly_count: findings.len(),
+        findings,
     }
 }
 
@@ -2477,6 +2760,215 @@ mod tests {
             rep.spaces[0].proposed_function_code, "wc",
             "compact bathroom with toilet + vanity sink must stay wc, not vung_gop_can_kiem_tra: {:?}",
             rep.spaces[0].conflict_evidences
+        );
+    }
+
+    #[test]
+    fn alpha12_p1_heals_disconnected_rough_walls_and_reads_vietnamese_layers_without_bridging_doors() {
+        let mk_line = |h: &str, lyr: &str, x1: f64, y1: f64, x2: f64, y2: f64| -> CadEntity {
+            let geom = EntityGeometry::Line {
+                start: Point3D::xy(x1, y1),
+                end: Point3D::xy(x2, y2),
+            };
+            CadEntity {
+                handle: h.into(),
+                persistent_id: None,
+                kts_object_id: None,
+                entity_type: EntityKind::Line,
+                layer: lyr.into(),
+                color_index: None,
+                linetype: None,
+                lineweight: None,
+                space: DrawingSpace::ModelSpace,
+                is_from_xref: false,
+                is_on_locked_layer: false,
+                bounds: geometry_core::compute_bounds(&geom),
+                geometry: geom,
+                source_entity_handle: None,
+                parent_block_handle: None,
+                parent_block_name: None,
+                block_instance_path: vec![],
+                block_name_path: vec![],
+                block_depth: None,
+                metadata: BTreeMap::new(),
+            }
+        };
+        // Room 4000x3000 mm drawn on Vietnamese layer `KX- NET TUONG` with TWO disconnected corner/collinear gaps:
+        //  - top-right corner gap: (3920, 3000) to (4000, 2930) (shortfall 80 mm + 70 mm <= 120 mm -> MUST heal!)
+        //  - bottom collinear gap: (0, 0)-(1500, 0) and (1595, 0)-(4000, 0) (95 mm gap <= 120 mm -> MUST heal!)
+        let ents = vec![
+            mk_line("L1", "KX- NET TUONG", 0.0, 0.0, 1500.0, 0.0),
+            mk_line("L2", "KX- NET TUONG", 1595.0, 0.0, 4000.0, 0.0),
+            mk_line("L3", "KX- NET TUONG", 4000.0, 0.0, 4000.0, 2930.0),
+            mk_line("L4", "KX- NET TUONG", 3920.0, 3000.0, 0.0, 3000.0),
+            mk_line("L5", "KX- NET TUONG", 0.0, 3000.0, 0.0, 0.0),
+        ];
+        let rep = recognize_plan(&ents, &ents, &RecognitionOptions::default(), false, vec![]);
+        assert_eq!(rep.spaces.len(), 1, "Disconnected <= 120mm corner & collinear gaps must heal to enclose the 12 m² room!");
+        assert!((rep.spaces[0].area_m2 - 12.0).abs() < 0.35, "expected ~12.0 m², got {}", rep.spaces[0].area_m2);
+        assert_eq!(rep.spaces[0].space_boundary_kind, "physical_room");
+        assert!(
+            rep.space_topology_audit.as_ref().is_some_and(|a| a.healed_wall_gaps_count >= 2),
+            "expected >= 2 healed wall gaps recorded transparently"
+        );
+
+        // Now widen bottom gap to a real 900 mm doorway (1500 -> 2400) — MUST NOT be bridged by healer!
+        let open_ents = vec![
+            mk_line("D1", "KX- NET TUONG", 0.0, 0.0, 1500.0, 0.0),
+            mk_line("D2", "KX- NET TUONG", 2400.0, 0.0, 4000.0, 0.0),
+            mk_line("D3", "KX- NET TUONG", 4000.0, 0.0, 4000.0, 3000.0),
+            mk_line("D4", "KX- NET TUONG", 4000.0, 3000.0, 0.0, 3000.0),
+            mk_line("D5", "KX- NET TUONG", 0.0, 3000.0, 0.0, 0.0),
+        ];
+        let open_rep = recognize_plan(&open_ents, &open_ents, &RecognitionOptions::default(), false, vec![]);
+        assert_eq!(
+            open_rep.spaces.len(),
+            0,
+            "900 mm doorway must NEVER be falsely bridged by the 120 mm disconnected-endpoint healer!"
+        );
+    }
+
+    #[test]
+    fn alpha12_p02_p04_p06_door_assembly_office_bed_plausibility_and_space_boundary_kind() {
+        // Office room (0..5000 x 0..4000) with explicit text "VĂN PHÒNG" + a misclassified Bed block (2000x1600)
+        // plus an opening block with fixed sidelight width (overall 2700 mm vs 850 mm leaf).
+        let wall = make_poly("W_OFF", "KX- NET TUONG", &[(0.0, 0.0), (5000.0, 0.0), (5000.0, 4000.0), (0.0, 4000.0)], true);
+        let txt_office = CadEntity {
+            handle: "T_OFF".into(),
+            persistent_id: None,
+            kts_object_id: None,
+            entity_type: EntityKind::Text,
+            layer: "GHICHU".into(),
+            color_index: None,
+            linetype: None,
+            lineweight: None,
+            space: DrawingSpace::ModelSpace,
+            is_from_xref: false,
+            is_on_locked_layer: false,
+            bounds: Some(project_schema::BoundingBox3D { min: Point3D::xy(2000.0, 2000.0), max: Point3D::xy(2800.0, 2200.0) }),
+            geometry: EntityGeometry::Text {
+                content: "VĂN PHÒNG LÀM VIỆC".into(),
+                plain_text: Some("VĂN PHÒNG LÀM VIỆC".into()),
+                detected_encoding: None,
+                position: Point3D::xy(2100.0, 2100.0),
+                height: 150.0,
+                rotation_rad: 0.0,
+            },
+            source_entity_handle: None,
+            parent_block_handle: None,
+            parent_block_name: None,
+            block_instance_path: vec![],
+            block_name_path: vec![],
+            block_depth: None,
+            metadata: BTreeMap::new(),
+        };
+        let bed_blk = CadEntity {
+            handle: "B_BED".into(),
+            persistent_id: None,
+            kts_object_id: None,
+            entity_type: EntityKind::BlockReference,
+            layer: "VATDUNG".into(),
+            color_index: None,
+            linetype: None,
+            lineweight: None,
+            space: DrawingSpace::ModelSpace,
+            is_from_xref: false,
+            is_on_locked_layer: false,
+            bounds: Some(project_schema::BoundingBox3D { min: Point3D::xy(1000.0, 800.0), max: Point3D::xy(3000.0, 2400.0) }),
+            geometry: EntityGeometry::BlockReference {
+                block_name: "BED_DOUBLE".into(),
+                insertion: Point3D::xy(2000.0, 1600.0),
+                scale: Point3D::new(1.0, 1.0, 1.0),
+                rotation_rad: 0.0,
+                attributes: BTreeMap::new(),
+            },
+            source_entity_handle: None,
+            parent_block_handle: None,
+            parent_block_name: None,
+            block_instance_path: vec![],
+            block_name_path: vec![],
+            block_depth: None,
+            metadata: BTreeMap::new(),
+        };
+        let door_blk = CadEntity {
+            handle: "B_DR".into(),
+            persistent_id: None,
+            kts_object_id: None,
+            entity_type: EntityKind::BlockReference,
+            layer: "KX- CUA".into(),
+            color_index: None,
+            linetype: None,
+            lineweight: None,
+            space: DrawingSpace::ModelSpace,
+            is_from_xref: false,
+            is_on_locked_layer: false,
+            bounds: Some(project_schema::BoundingBox3D { min: Point3D::xy(500.0, 0.0), max: Point3D::xy(3200.0, 850.0) }),
+            geometry: EntityGeometry::BlockReference {
+                block_name: "DOOR_SIDELIGHT".into(),
+                insertion: Point3D::xy(1850.0, 425.0),
+                scale: Point3D::new(1.0, 1.0, 1.0),
+                rotation_rad: 0.0,
+                attributes: BTreeMap::new(),
+            },
+            source_entity_handle: None,
+            parent_block_handle: None,
+            parent_block_name: None,
+            block_instance_path: vec![],
+            block_name_path: vec![],
+            block_depth: None,
+            metadata: BTreeMap::new(),
+        };
+        let swing_arc = CadEntity {
+            handle: "B_DR:1".into(),
+            persistent_id: None,
+            kts_object_id: None,
+            entity_type: EntityKind::Arc,
+            layer: "KX- CUA".into(),
+            color_index: None,
+            linetype: None,
+            lineweight: None,
+            space: DrawingSpace::ModelSpace,
+            is_from_xref: false,
+            is_on_locked_layer: false,
+            bounds: Some(project_schema::BoundingBox3D { min: Point3D::xy(500.0, 0.0), max: Point3D::xy(1350.0, 850.0) }),
+            geometry: EntityGeometry::Arc {
+                center: Point3D::xy(500.0, 0.0),
+                radius: 850.0,
+                start_angle_rad: 0.0,
+                end_angle_rad: std::f64::consts::FRAC_PI_2,
+                normal: Point3D::new(0.0, 0.0, 1.0),
+            },
+            source_entity_handle: None,
+            parent_block_handle: Some("B_DR".into()),
+            parent_block_name: Some("DOOR_SIDELIGHT".into()),
+            block_instance_path: vec!["B_DR".into()],
+            block_name_path: vec!["DOOR_SIDELIGHT".into()],
+            block_depth: Some(1),
+            metadata: BTreeMap::new(),
+        };
+        let top = vec![wall, txt_office, bed_blk, door_blk];
+        let exp = vec![swing_arc];
+        let rep = recognize_plan(&top, &exp, &RecognitionOptions::default(), false, vec![]);
+
+        // P0.2 DoorAssemblySpec must detect door_with_fixed_sidelight (2700 overall - 850 leaf = 1850 fixed!)
+        let dr = rep.openings.iter().find(|o| o.provenance.handle == "B_DR").expect("B_DR found");
+        let asm = dr.door_assembly.as_ref().expect("door_assembly populated");
+        assert_eq!(asm.assembly_kind, "door_with_fixed_sidelight");
+        assert_eq!(asm.operation_type, "swing_plus_fixed");
+        assert_eq!(asm.has_fixed_glazing, Some(true));
+        assert_eq!(asm.fixed_glazing_width_mm, Some(1850.0));
+
+        // P0.4 Plausibility audit must flag Bed inside commercial_office WITHOUT erasing needs_confirmation!
+        let pa = rep.plausibility_audit.as_ref().expect("plausibility_audit populated");
+        assert_eq!(pa.building_typology, "commercial_office");
+        assert!(
+            pa.findings.iter().any(|f| f.code == "TYPOLOGY_MISMATCH_BED_IN_OFFICE"),
+            "expected TYPOLOGY_MISMATCH_BED_IN_OFFICE finding, got {:?}",
+            pa.findings
+        );
+        assert!(
+            rep.needs_confirmation.iter().any(|nc| nc.category == "fixture_plausibility"),
+            "plausibility anomaly must route to needs_confirmation"
         );
     }
 }

@@ -3305,6 +3305,43 @@ impl AutoCadMcpService {
         sheet_scale: Option<f64>,
         subdivide_open_plan_by_columns: bool,
     ) -> Result<PlanDrawingCompletionResult, StructuredError> {
+        self.plan_drawing_completion_with_tables(
+            approved_zone,
+            window,
+            floor_label,
+            option_label,
+            include_review_overlay,
+            approved_targets,
+            approved_room_labels,
+            approved_door_marks,
+            approved_floor_levels,
+            text_height_mm,
+            paper_margin_mm,
+            sheet_scale,
+            subdivide_open_plan_by_columns,
+            false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn plan_drawing_completion_with_tables(
+        &self,
+        approved_zone: BoundingBox3D,
+        window: Option<BoundingBox3D>,
+        floor_label: Option<String>,
+        option_label: Option<String>,
+        include_review_overlay: bool,
+        approved_targets: Vec<recognition::ApprovedCompletionTarget>,
+        approved_room_labels: std::collections::BTreeMap<String, String>,
+        approved_door_marks: std::collections::BTreeMap<String, String>,
+        approved_floor_levels: std::collections::BTreeMap<String, String>,
+        text_height_mm: Option<f64>,
+        paper_margin_mm: Option<f64>,
+        sheet_scale: Option<f64>,
+        subdivide_open_plan_by_columns: bool,
+        include_schedule_tables: bool,
+    ) -> Result<PlanDrawingCompletionResult, StructuredError> {
         // P0.1 Strict Governance: NEVER accept ephemeral `OP-xx` / `SP-xx` maps as the sole approval key!
         if (!approved_room_labels.is_empty()
             || !approved_door_marks.is_empty()
@@ -3552,12 +3589,14 @@ impl AutoCadMcpService {
 
         let mut proposed_texts: Vec<TextSpec> = Vec::new();
         let mut proposed_mleaders: Vec<MLeaderSpec> = Vec::new();
+        let mut proposed_tables: Vec<project_schema::TableSpec> = Vec::new();
         let mut obstacle_scan_complete = true;
         let mut placement_guard_out: Option<project_schema::PlacementGuardSpec> = None;
         let mut unplaceable_indices: std::collections::HashSet<usize> =
             std::collections::HashSet::new();
+        let mut batch_collision_audit: Option<recognition::BatchCollisionAudit> = None;
 
-        if !text_action_indices.is_empty() {
+        if !text_action_indices.is_empty() || (include_schedule_tables && !rec.report.autocad_tables.is_empty()) {
             let pm = paper_margin_mm.unwrap_or(1.0).max(0.5);
             let eff_clearance = (pm * scale).max(50.0);
             let pad = eff_clearance * 2.0 + 500.0;
@@ -3587,11 +3626,16 @@ impl AutoCadMcpService {
                 .await?;
             obstacle_scan_complete = scan.complete;
             let full_zone_rect = geometry_core::Rect::from_bbox_2d(&approved_zone);
+            let existing_obstacle_bounds: Vec<BoundingBox3D> =
+                scan.obstacles.iter().map(|o| o.bounds).collect();
             let mut occupied: Vec<geometry_core::Rect> = scan
                 .obstacles
                 .iter()
                 .map(|o| geometry_core::Rect::from_bbox_2d(&o.bounds))
                 .collect();
+            let mut newly_placed_bounds: Vec<BoundingBox3D> = Vec::new();
+            let mut room_labels_inside_count = 0usize;
+            let mut total_leader_crossings = 0usize;
 
             let guard = if scan.complete && scan.unmeasurable_entity_count == 0 {
                 Some(project_schema::PlacementGuardSpec {
@@ -3760,6 +3804,18 @@ impl AutoCadMcpService {
                                 }
                             }
                         }
+                        // Alpha.12 P3: Also check leader segments against previously placed items in this batch!
+                        for (p_idx, pbb) in newly_placed_bounds.iter().enumerate() {
+                            let pr = geometry_core::Rect::from_bbox_2d(pbb);
+                            if pts.windows(2).any(|seg| {
+                                geometry_core::segment_intersects_rect(seg[0], seg[1], pr, path_pad)
+                            }) {
+                                dim_txt_hits += 1;
+                                if crossed.len() < 8 {
+                                    crossed.push(format!("BATCH_ITEM_{}", p_idx + 1));
+                                }
+                            }
+                        }
                         let len: f64 = pts
                             .windows(2)
                             .map(|seg| (seg[1].x - seg[0].x).hypot(seg[1].y - seg[0].y))
@@ -3923,7 +3979,6 @@ impl AutoCadMcpService {
                 }
 
                 if let Some(prop_r) = found_rect {
-                    occupied.push(prop_r);
                     let dx = prop_r.left - req_rect.left;
                     let dy = prop_r.bottom - req_rect.bottom;
                     let p_pos = Point3D::new(req_pos.x + dx, req_pos.y + dy, req_pos.z);
@@ -3937,6 +3992,9 @@ impl AutoCadMcpService {
                     if let Some((_, arrow_pt, wps, _, text_anchor, from_right, path_audit)) =
                         best_mleader_pick
                     {
+                        occupied.push(prop_r);
+                        newly_placed_bounds.push(p_bb);
+                        total_leader_crossings += path_audit.dim_text_symbol_crossings;
                         actions[a_idx].placement_mode = if wps.is_empty() {
                             "mleader_callout".into()
                         } else {
@@ -3973,6 +4031,8 @@ impl AutoCadMcpService {
                             actions[a_idx].target_id, actions[a_idx].text_or_summary
                         ));
                     } else {
+                        occupied.push(prop_r);
+                        newly_placed_bounds.push(p_bb);
                         actions[a_idx].placement_status = if actions[a_idx].requires_architect_approval {
                             "needs_confirmation".into()
                         } else {
@@ -3980,8 +4040,11 @@ impl AutoCadMcpService {
                         };
                         if let Some(sp) = target_space {
                             actions[a_idx].placement_mode = "inside_room_polygon".into();
-                            actions[a_idx].inside_target_room =
-                                Some(rect_inside_space_polygon(p_bb, sp));
+                            let is_in = rect_inside_space_polygon(p_bb, sp);
+                            actions[a_idx].inside_target_room = Some(is_in);
+                            if is_in {
+                                room_labels_inside_count += 1;
+                            }
                         }
                         proposed_texts.push(TextSpec {
                             content: actions[a_idx].text_or_summary.clone(),
@@ -4007,6 +4070,114 @@ impl AutoCadMcpService {
                     ));
                 }
             }
+
+            // Alpha.12 P3: Place schedule AcDbTables inside the exact SAME shared `occupied` grid!
+            let mut unplaceable_tables = 0usize;
+            if include_schedule_tables && guard.is_some() {
+                let row_h = (th * 2.6).max(320.0);
+                let scene_tbl = geometry_core::Scene {
+                    zone: Some(full_zone_rect),
+                    occupied: &occupied,
+                    complete: scan.complete,
+                    clearance: eff_clearance,
+                };
+                let _ = scene_tbl; // rebuilt per table below after pushing placed table into `occupied`
+                for (t_idx, tbl) in rec.report.autocad_tables.iter().enumerate() {
+                    if tbl.headers.is_empty() || tbl.rows.is_empty() {
+                        continue;
+                    }
+                    let col_widths: Vec<f64> = if tbl.recommended_column_widths.len() == tbl.headers.len() {
+                        tbl.recommended_column_widths
+                            .iter()
+                            .map(|&w| (w * (th / 140.0).clamp(0.75, 1.45)).round())
+                            .collect()
+                    } else {
+                        vec![(th * 12.0).max(1600.0); tbl.headers.len()]
+                    };
+                    let est_w: f64 = col_widths.iter().sum();
+                    let total_rows = tbl.rows.len() + 2; // title + header + data rows
+                    let est_h: f64 = (total_rows as f64) * row_h * 1.15;
+                    let init_rect = geometry_core::Rect::new(
+                        scope_win.max.x + eff_clearance,
+                        scope_win.max.y - est_h,
+                        scope_win.max.x + eff_clearance + est_w,
+                        scope_win.max.y,
+                    );
+                    let cur_scene = geometry_core::Scene {
+                        zone: Some(full_zone_rect),
+                        occupied: &occupied,
+                        complete: scan.complete,
+                        clearance: eff_clearance,
+                    };
+                    if let Ok(prop) = cur_scene.suggest(init_rect) {
+                        let pbb = BoundingBox3D {
+                            min: Point3D::xy(prop.bounds.left, prop.bounds.bottom),
+                            max: Point3D::xy(prop.bounds.right, prop.bounds.top),
+                        };
+                        let ins_pt = Point3D::xy(prop.bounds.left, prop.bounds.top);
+                        occupied.push(prop.bounds);
+                        newly_placed_bounds.push(pbb);
+                        proposed_tables.push(project_schema::TableSpec {
+                            position: ins_pt,
+                            title: Some(tbl.title.clone()),
+                            headers: tbl.headers.clone(),
+                            rows: tbl.rows.clone(),
+                            row_height: Some(row_h),
+                            column_width: None,
+                            column_widths: Some(col_widths),
+                            column_alignments: if tbl.column_alignments.is_empty() {
+                                None
+                            } else {
+                                Some(tbl.column_alignments.clone())
+                            },
+                            text_height: Some(th),
+                            table_style: None,
+                            layer: Some("KTS_COMPLETED_TABLES".into()),
+                            color_index: Some(7),
+                            placement_guard: guard.clone(),
+                        });
+                        actions.push(recognition::ProposedCompletionAction {
+                            action_id: format!("ACT-{:02}", actions.len() + 1),
+                            kind: "schedule_table".into(),
+                            target_id: format!("TBL-{:02}", t_idx + 1),
+                            stable_target_id: None,
+                            target_layer: "KTS_COMPLETED_TABLES".into(),
+                            text_or_summary: tbl.title.clone(),
+                            position: ins_pt,
+                            estimated_bounds: pbb,
+                            placement_mode: "unified_schedule_pocket".into(),
+                            inside_target_room: None,
+                            arrow_point: None,
+                            waypoints: vec![],
+                            leader_path_audit: None,
+                            placement_status: "needs_confirmation".into(),
+                            is_review_only_overlay: false,
+                            requires_architect_approval: true,
+                            source_handles: vec![],
+                        });
+                    } else {
+                        unplaceable_tables += 1;
+                        skipped_existing_items.push(format!(
+                            "no_safe_placement: TBL-{:02} ('{}') — insufficient empty pocket ({:.0}x{:.0} mm) inside approved_zone; propose dedicated schedule sheet",
+                            t_idx + 1,
+                            tbl.title,
+                            est_w,
+                            est_h
+                        ));
+                    }
+                }
+            }
+
+            batch_collision_audit = Some(recognition::audit_unified_annotation_batch(
+                &existing_obstacle_bounds,
+                &newly_placed_bounds,
+                room_labels_inside_count,
+                proposed_mleaders.len(),
+                proposed_tables.len(),
+                unplaceable_indices.len() + unplaceable_tables,
+                total_leader_crossings,
+                eff_clearance,
+            ));
         }
 
         if !unplaceable_indices.is_empty() {
@@ -4034,6 +4205,8 @@ impl AutoCadMcpService {
             proposed_review_lines,
             proposed_texts,
             proposed_mleaders,
+            proposed_tables,
+            batch_collision_audit,
             recommended_placement_guard: placement_guard_out,
         })
     }
@@ -4074,6 +4247,12 @@ pub struct PlanDrawingCompletionResult {
     pub proposed_texts: Vec<TextSpec>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub proposed_mleaders: Vec<MLeaderSpec>,
+    /// Alpha.12 P3: Collision-free schedule tables planned in the same shared obstacle grid as labels & MLeaders.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub proposed_tables: Vec<project_schema::TableSpec>,
+    /// Alpha.12 P3: Unified batch collision audit verifying 0 obstacle collisions & 0 inter-annotation collisions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_collision_audit: Option<recognition::BatchCollisionAudit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recommended_placement_guard: Option<project_schema::PlacementGuardSpec>,
 }

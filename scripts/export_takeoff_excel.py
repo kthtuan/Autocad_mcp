@@ -448,6 +448,8 @@ def build_takeoff_sheets(payload: dict, meta: dict):
         "Tin cậy mô hình",                       # T
         "Loại ranh, Bằng chứng & Xung đột",      # U
         "Handles nguồn & File DWG",              # V
+        "Phân loại ranh (P0.6)",                 # W
+        "Bằng chứng nguồn đầy đủ (P0.3)",        # X
     ]
     phong_rows = [
         [Cell.text(f"BẢNG PHÂN KHU KHÔNG GIAN (P0.1 CHỐNG ĐỔI NHÃN HỢP THỨC HÓA ƯỚC LƯỢNG) — {floor_label} ({option_label}) {pass_banner}", 2)]
@@ -552,6 +554,12 @@ def build_takeoff_sheets(payload: dict, meta: dict):
         ev_full = f"{poly_note} | {'; '.join(s for s in ev_strs if s)}" + (f" | Chưa rõ: {unc_txt}" if unc_txt else "")
         src_full = f'{", ".join(sp.get("source_handles") or [])} [{dwg_name}]'
 
+        sbk_p06 = sp.get("space_boundary_kind") or ""
+        prov_sum_p03 = sp.get("provenance_summary") or "; ".join(
+            f"{e.get('sheet_id') or ''}:{e.get('handle') or ''}".strip(":")
+            for e in (sp.get("source_evidence") or [])
+            if isinstance(e, dict) and (e.get("handle") or e.get("sheet_id"))
+        )
         phong_rows.append([
             Cell.text(floor_label, 0),
             Cell.text(option_label, 0),
@@ -575,12 +583,14 @@ def build_takeoff_sheets(payload: dict, meta: dict):
             Cell.num(conf, 3),
             Cell.text(ev_full, 0),
             Cell.text(src_full, 0),
+            Cell.text(sbk_p06, 0),
+            Cell.text(prov_sum_p03, 0),
         ])
         phong_csv.append([
             floor_label, option_label, sp.get("space_id", ""), sp.get("existing_name") or "",
             sp.get("proposed_function", ""), sc_vi, mk_vi, f"{area:.2f}", f"{perim:.2f}",
             lock_key, orig_bstate, "", "", "", "", "", "Chờ duyệt", "", "",
-            f"{conf:.2f}", ev_full, src_full,
+            f"{conf:.2f}", ev_full, src_full, sbk_p06, prov_sum_p03,
         ])
 
     phong_data_end = max(phong_data_start, phong_data_start + len(spaces) - 1)
@@ -603,7 +613,7 @@ def build_takeoff_sheets(payload: dict, meta: dict):
                 f'IF(COUNTIF(S{phong_data_start}:S{phong_data_end},"LỖI*")>0,"CHẶN TỔNG DO LỖI NHẬP LIỆU",IF(COUNT(S{phong_data_start}:S{phong_data_end})=0,"Số dòng đủ điều kiện = 0 (KHÔNG hiểu là khối lượng thực = 0 m²)",COUNT(S{phong_data_start}:S{phong_data_end})&" dòng đủ điều kiện đã duyệt"))',
                 "Số dòng đủ điều kiện = 0 (KHÔNG hiểu là khối lượng thực = 0 m²)", 9
             ),
-            Cell.blank(9),
+            Cell.blank(9), Cell.blank(9), Cell.blank(9),
         ])
         # Summary 2: Pending Review Total (separate from confirmed total!)
         phong_rows.append([
@@ -617,7 +627,7 @@ def build_takeoff_sheets(payload: dict, meta: dict):
             Cell.formula_num(f'COUNTIF(Q{phong_data_start}:Q{phong_data_end},"<>Đã duyệt")', len(spaces), 7),
             Cell.blank(8), Cell.blank(8),
             Cell.text("Tách riêng khỏi tổng đã duyệt; không sử dụng làm khối lượng hoàn thiện sàn", 8),
-            Cell.blank(8),
+            Cell.blank(8), Cell.blank(8), Cell.blank(8),
         ])
         # Summary 3: Breakdown by space category (Rooms vs Functional/Balcony/Stair vs Merged Excluded)
         phong_rows.append([
@@ -637,7 +647,7 @@ def build_takeoff_sheets(payload: dict, meta: dict):
             Cell.blank(5), Cell.blank(5), Cell.blank(5), Cell.blank(5), Cell.blank(5),
             Cell.blank(5), Cell.blank(5), Cell.blank(5), Cell.blank(5),
             Cell.text("Tủ áo/hộc tủ tách sang sheet VatDung; vùng gộp yêu cầu tách ranh trước khi duyệt", 5),
-            Cell.blank(5),
+            Cell.blank(5), Cell.blank(5), Cell.blank(5),
         ])
 
     # -------------------------------------------------------------------------
@@ -666,6 +676,8 @@ def build_takeoff_sheets(payload: dict, meta: dict):
         "Định danh ổn định (Handle/Path)",     # S
         "Đường dẫn Block/Xref",                # T
         "File DWG nguồn",                      # U
+        "Cấu tạo cửa chuẩn hóa (P0.2)",        # V
+        "Bằng chứng nguồn đầy đủ (P0.3)",      # W
     ]
     cua_rows = [
         [Cell.text(f"BẢNG THỐNG KÊ CỬA ĐI & CỬA SỔ — {floor_label} ({option_label}) — P0.2 TÁCH Ô MỞ / THÔNG THỦY / CÁNH / KHUNG / BBOX", 2)]
@@ -723,6 +735,32 @@ def build_takeoff_sheets(payload: dict, meta: dict):
         else:
             stable_str = h_raw or op_id
 
+        da = op.get("door_assembly") or {}
+        da_parts = []
+        if da.get("assembly_kind") and da.get("assembly_kind") != "unknown":
+            da_parts.append(f"loại={da['assembly_kind']}")
+        if da.get("leaf_count") is not None:
+            da_parts.append(f"cánh={da['leaf_count']}")
+        if da.get("operation_type") and da.get("operation_type") != "unknown":
+            da_parts.append(f"mở={da['operation_type']}")
+        if da.get("has_fixed_glazing") is not None:
+            fg_s = "có" if da["has_fixed_glazing"] else "không"
+            if da.get("fixed_glazing_width_mm") is not None:
+                fg_s += f"({da['fixed_glazing_width_mm']:.0f}mm)"
+            da_parts.append(f"kính_fix={fg_s}")
+        if da.get("sill_height_mm") is not None:
+            da_parts.append(f"bậu={da['sill_height_mm']:.0f}mm")
+        if da.get("fire_rated"):
+            da_parts.append("chống_cháy")
+        if da.get("spec_consistency_issues"):
+            da_parts.append("CẢNH_BÁO=" + ";".join(da["spec_consistency_issues"][:2]))
+        da_str = " | ".join(da_parts)
+        op_prov_p03 = op.get("provenance_summary") or "; ".join(
+            f"{e.get('sheet_id') or ''}:{e.get('handle') or ''}".strip(":")
+            for e in (op.get("source_evidence") or [])
+            if isinstance(e, dict) and (e.get("handle") or e.get("sheet_id"))
+        )
+
         cua_rows.append([
             Cell.text(floor_label, 0),
             Cell.text(option_label, 0),
@@ -745,6 +783,8 @@ def build_takeoff_sheets(payload: dict, meta: dict):
             Cell.text(stable_str, 0),
             Cell.text(format_path(prov), 0),
             Cell.text(dwg_name, 0),
+            Cell.text(da_str, 12 if da.get("spec_consistency_issues") else 0),
+            Cell.text(op_prov_p03, 0),
         ])
         cua_csv.append([
             floor_label, option_label, verified_door_code, opening_kind_vi(op.get("opening_kind") or op.get("kind", "")),
@@ -755,7 +795,7 @@ def build_takeoff_sheets(payload: dict, meta: dict):
             "" if host_wall_t is None else f"{host_wall_t:.1f}",
             bbox_str,
             "" if h_mm is None else f"{h_mm:.1f}",
-            blk_src, linked, f"{conf:.2f}", status, "", stable_str, format_path(prov), dwg_name
+            blk_src, linked, f"{conf:.2f}", status, "", stable_str, format_path(prov), dwg_name, da_str, op_prov_p03
         ])
     cua_end = max(cua_start, cua_start + len(openings) - 1)
     if openings:
@@ -774,7 +814,7 @@ def build_takeoff_sheets(payload: dict, meta: dict):
                 f'IF(COUNTIF(R{cua_start}:R{cua_end},"LỖI*")>0,"LỖI: Chặn tổng",SUM(R{cua_start}:R{cua_end}))',
                 0.0, 6
             ),
-            Cell.blank(5), Cell.blank(5), Cell.blank(5),
+            Cell.blank(5), Cell.blank(5), Cell.blank(5), Cell.blank(5), Cell.blank(5),
         ])
 
     # -------------------------------------------------------------------------
@@ -784,7 +824,7 @@ def build_takeoff_sheets(payload: dict, meta: dict):
         "Tầng", "Phương án", "Mã vật dụng", "Loại vật dụng", "Nhãn / Mô tả",
         "Số lượng", "Rộng (mm)", "Sâu (mm)", "Phòng chứa", "Cơ sở nhận diện (basis)",
         "Nguồn hình học", "Tin cậy mô hình", "Trạng thái nhận diện",
-        "Handle nguồn", "Đường dẫn Block/Xref", "File DWG nguồn"
+        "Handle nguồn", "Đường dẫn Block/Xref", "File DWG nguồn", "Tính hợp lý (P0.4)"
     ]
     vd_rows = [
         [Cell.text(f"BẢNG THỐNG KÊ VẬT DỤNG & THIẾT BỊ — {floor_label} ({option_label}) {pass_banner}", 2)]
@@ -812,6 +852,8 @@ def build_takeoff_sheets(payload: dict, meta: dict):
         conf = round(float(f.get("confidence", 0.0)), 2)
         basis = f.get("detection_basis", "unknown")
 
+        plaus_st = f.get("plausibility_status") or "plausible"
+        plaus_style = 12 if plaus_st == "anomaly_high" else (8 if plaus_st == "needs_review" else 9)
         vd_rows.append([
             Cell.text(floor_label, 0),
             Cell.text(option_label, 0),
@@ -829,11 +871,12 @@ def build_takeoff_sheets(payload: dict, meta: dict):
             Cell.text(prov.get("handle", ""), 0),
             Cell.text(format_path(prov), 0),
             Cell.text(dwg_name, 0),
+            Cell.text(plaus_st, plaus_style),
         ])
         vd_csv.append([
             floor_label, option_label, f.get("fixture_id", ""), fixture_kind_vi(f.get("category") or f.get("kind", "")),
             f.get("label", ""), "1", f"{w_mm:.1f}", f"{d_mm:.1f}", sp_disp, basis, src_kind,
-            f"{conf:.2f}", status, prov.get("handle", ""), format_path(prov), dwg_name
+            f"{conf:.2f}", status, prov.get("handle", ""), format_path(prov), dwg_name, plaus_st
         ])
     vd_end = max(vd_start, vd_start + len(fixtures) - 1)
     if fixtures:
@@ -841,7 +884,7 @@ def build_takeoff_sheets(payload: dict, meta: dict):
             Cell.text("TỔNG SỐ LƯỢNG VẬT DỤNG / THIẾT BỊ", 5), Cell.blank(5), Cell.blank(5), Cell.blank(5), Cell.blank(5),
             Cell.formula_num(f"SUM(F{vd_start}:F{vd_end})", len(fixtures), 7),
             Cell.blank(5), Cell.blank(5), Cell.blank(5), Cell.blank(5), Cell.blank(5), Cell.blank(5), Cell.blank(5),
-            Cell.blank(5), Cell.blank(5), Cell.blank(5),
+            Cell.blank(5), Cell.blank(5), Cell.blank(5), Cell.blank(5),
         ])
 
     # -------------------------------------------------------------------------
@@ -1249,8 +1292,9 @@ def build_takeoff_sheets(payload: dict, meta: dict):
             for r in (el.get("spatial_relationships") or [])
         )
         evs = "; ".join(
-            f"{e.get('handle')}({e.get('layer')}/{e.get('linetype') or 'ByLayer'})"
-            for e in (el.get("source_evidence") or [])[:6]
+            f"{e.get('sheet_id') or e.get('layer') or ''}:{e.get('handle') or ''}".strip(":")
+            for e in (el.get("source_evidence") or [])
+            if isinstance(e, dict) and (e.get("handle") or e.get("sheet_id"))
         )
         uncs = "; ".join(el.get("uncertainties") or [])
         ver = el.get("verification_status", "unknown")
@@ -1328,9 +1372,9 @@ def build_takeoff_sheets(payload: dict, meta: dict):
         cl_csv.append(row_vals)
 
     sheets = [
-        ("Phong", phong_rows, [11, 13, 9, 16, 22, 20, 20, 14, 11, 22, 20, 16, 24, 11, 16, 16, 14, 20, 18, 12, 38, 28], 2),
-        ("Cua", cua_rows, [11, 13, 18, 22, 18, 12, 14, 14, 14, 14, 14, 16, 16, 24, 24, 12, 22, 18, 24, 22, 22], 2),
-        ("VatDung", vd_rows, [11, 13, 10, 20, 26, 10, 11, 11, 24, 20, 26, 13, 24, 14, 24, 22], 2),
+        ("Phong", phong_rows, [11, 13, 9, 16, 22, 20, 20, 14, 11, 22, 20, 16, 24, 11, 16, 16, 14, 20, 18, 12, 38, 28, 22, 38], 2),
+        ("Cua", cua_rows, [11, 13, 18, 22, 18, 12, 14, 14, 14, 14, 14, 16, 16, 24, 24, 12, 22, 18, 24, 22, 22, 32, 38], 2),
+        ("VatDung", vd_rows, [11, 13, 10, 20, 26, 10, 11, 11, 24, 20, 26, 13, 24, 14, 24, 22, 24], 2),
         ("Tuong_HoanThien", th_rows, [11, 13, 13, 18, 20, 22, 13, 13, 16, 18, 16, 18, 20, 18, 42, 10, 18, 18, 24, 26, 20], 2),
         ("CauKien_25D", l25_rows, [14, 16, 30, 18, 14, 14, 14, 12, 12, 11, 16, 42, 16, 34, 42], 2),
         ("Can_XacNhan", nc_rows, [10, 10, 22, 16, 56, 26, 20, 22], 2),

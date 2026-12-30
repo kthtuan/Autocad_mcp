@@ -30,6 +30,7 @@ try:
     import evaluate_architectural_predictions as _eval_geom
 except ImportError:
     _eval_geom = None
+import semantic_integrity as _sem
 
 
 def canonical_hash(obj: Any) -> str:
@@ -747,6 +748,7 @@ def _rebuild_sketchup_intermediate(report: Dict[str, Any]) -> Dict[str, Any]:
             "persistent_id": pid,
             "display_id": sp.get("space_id"),
             "object_type": cat,
+            "space_boundary_kind": sp.get("space_boundary_kind") or _sem.classify_space_boundary_kind(sp),
             "geometry_role": "void_opening_cutout" if is_void else "floor_space_volume",
             "name": sp.get("existing_name") or sp.get("proposed_function"),
             "room_code": sp.get("room_code"),
@@ -756,6 +758,8 @@ def _rebuild_sketchup_intermediate(report: Dict[str, Any]) -> Dict[str, Any]:
             "z_min_mm": z_min,
             "z_max_mm": z_max,
             "confirmation_status": sp.get("confirmation_status"),
+            "source_evidence": copy.deepcopy(sp.get("source_evidence") or []),
+            "provenance_summary": sp.get("provenance_summary") or "",
             "ready_for_3d_extrusion": ready,
             "block_reason": reason,
         })
@@ -795,6 +799,8 @@ def _rebuild_sketchup_intermediate(report: Dict[str, Any]) -> Dict[str, Any]:
             "opening_width_mm": dm.get("opening_width_mm", op.get("width_mm")),
             "frame_depth_mm": dm.get("frame_depth_mm"),
             "height_mm": h_mm,
+            "door_assembly": copy.deepcopy(op.get("door_assembly") or {}),
+            "adjacent_space_ids": list(op.get("adjacent_space_ids") or []),
             "relative_sill_height_mm": z_info["relative_sill_height_mm"],
             "reference_datum_mm": z_info["reference_datum_mm"],
             "reference_datum_kind": z_info["reference_datum_kind"],
@@ -803,6 +809,8 @@ def _rebuild_sketchup_intermediate(report: Dict[str, Any]) -> Dict[str, Any]:
             "z_min_mm": z_info["z_min_mm"],
             "z_max_mm": z_info["z_max_mm"],
             "verification_status": op.get("verification_status") or op.get("mark_status"),
+            "source_evidence": copy.deepcopy(op.get("source_evidence") or []),
+            "provenance_summary": op.get("provenance_summary") or "",
             "ready_for_3d_extrusion": ready,
             "block_reason": reason,
         })
@@ -848,6 +856,8 @@ def _rebuild_sketchup_intermediate(report: Dict[str, Any]) -> Dict[str, Any]:
             "z_min_mm": zmin,
             "z_max_mm": zmax,
             "verification_status": el.get("verification_status"),
+            "source_evidence": copy.deepcopy(el.get("source_evidence") or []),
+            "provenance_summary": el.get("provenance_summary") or "",
             "spatial_relationships": el.get("spatial_relationships") or [],
             "ready_for_3d_extrusion": ready,
             "block_reason": reason,
@@ -1105,6 +1115,23 @@ def apply_resolutions(
                         "reversible": True,
                     })
 
+    # Alpha.12 P0.1–P0.6 Semantic Integrity pass on resolved_model BEFORE building tables / SketchUp / Overlays:
+    #   - P0.3: Normalize & preserve structured `source_evidence[]` across every entity family
+    #   - P0.2: Standardize `door_assembly` spec on every opening (leaves, operation, fixed glazing, dimensions)
+    #   - P0.6: Classify `space_boundary_kind` (physical_room / functional_zone / continuous_circulation / ...)
+    #   - P0.1: Rebuild room <-> wall <-> opening <-> fixture spatial relationships directly from current polygons
+    #   - P0.4: Audit building-typology & space-function fixture plausibility
+    for _bk in ("spaces", "openings", "fixtures", "walls", "layered_elements"):
+        for _it in (res_report.get(_bk) or []):
+            _sem.normalize_provenance_refs(_it)
+    for _op in (res_report.get("openings") or []):
+        _sem.standardize_door_assembly_spec(_op)
+    for _sp in (res_report.get("spaces") or []):
+        _sp["space_boundary_kind"] = _sem.classify_space_boundary_kind(_sp)
+    if any(len(_sp.get("boundary_polygon") or []) >= 3 for _sp in (res_report.get("spaces") or [])):
+        _sem.rebuild_spatial_relationships(res_report)
+    _sem.audit_building_fixture_plausibility(res_report)
+
     res_report["excluded_elements"] = excluded_elements
     res_report["change_log"] = change_log
     res_report["id_mapping"] = _attach_persistent_ids(res_report)
@@ -1163,6 +1190,7 @@ def apply_resolutions(
         "micro_gaps", "unclassified_strokes", "virtual_closure_scenarios",
         "rejected_false_gaps", "needs_confirmation", "excluded_elements",
         "crossed_void_bays", "single_line_schematic_walls", "space_topology_audit",
+        "rebuilt_topology_audit", "plausibility_audit",
         "door_tags", "floor_levels", "approved_spaces", "pending_spaces",
         "approved_openings", "pending_openings",
     ):
@@ -1217,9 +1245,12 @@ def apply_resolutions(
                     "room_code": sp.get("room_code"),
                     "label": sp.get("existing_name") or sp.get("proposed_function"),
                     "space_category": sp.get("space_category"),
+                    "space_boundary_kind": sp.get("space_boundary_kind") or _sem.classify_space_boundary_kind(sp),
                     "area_m2": sp.get("area_m2"),
                     "boundary_polygon": sp.get("boundary_polygon") or [],
                     "boundary_holes": sp.get("boundary_holes") or [],
+                    "source_evidence": copy.deepcopy(sp.get("source_evidence") or []),
+                    "provenance_summary": sp.get("provenance_summary") or "",
                 }
                 for sp in (rep_obj.get("spaces") or [])
             ],
@@ -1234,8 +1265,12 @@ def apply_resolutions(
                     "opening_kind": op.get("opening_kind"),
                     "opening_width_mm": (op.get("door_metrics") or {}).get("opening_width_mm", op.get("width_mm")),
                     "frame_depth_mm": (op.get("door_metrics") or {}).get("frame_depth_mm"),
+                    "door_assembly": copy.deepcopy(op.get("door_assembly") or {}),
+                    "adjacent_space_ids": list(op.get("adjacent_space_ids") or []),
                     "center": op.get("center"),
                     "bounds": op.get("bounds"),
+                    "source_evidence": copy.deepcopy(op.get("source_evidence") or []),
+                    "provenance_summary": op.get("provenance_summary") or "",
                 }
                 for op in (rep_obj.get("openings") or [])
             ],
@@ -1254,6 +1289,8 @@ def apply_resolutions(
                     "verification_status": el.get("verification_status"),
                     "footprint_polygon": el.get("footprint_polygon") or [],
                     "spatial_relationships": el.get("spatial_relationships") or [],
+                    "source_evidence": copy.deepcopy(el.get("source_evidence") or []),
+                    "provenance_summary": el.get("provenance_summary") or "",
                 }
                 for el in (rep_obj.get("layered_elements") or [])
             ],
@@ -1439,11 +1476,12 @@ def apply_prediction_to_raw(
             sp_obj = {
                 "space_id": sp.get("space_id") or sp.get("id") or f"SP-{len(reconciled_spaces)+1:02d}",
                 "persistent_id": f"pid:space:{bhash}",
-                "existing_name": sp.get("existing_name"),
+                "existing_name": sp.get("existing_name") or sp.get("official_name") or sp.get("name"),
                 "room_code": sp.get("room_code"),
                 "proposed_function": fn_code,
                 "proposed_function_code": fn_code,
                 "space_category": sp_cat,
+                "space_boundary_kind": sp.get("space_boundary_kind"),
                 "area_m2": net_area,
                 "polygon_area_m2": net_area,
                 "gross_envelope_area_m2": gross_area,
@@ -1466,6 +1504,7 @@ def apply_prediction_to_raw(
                 "architect_approved": bool(sp.get("architect_approved", False)),
                 "confidence": 0.90 if sp.get("verification_status") == "dossier_verified" else 0.78,
                 "evidence": [sp.get("evidence")] if isinstance(sp.get("evidence"), str) else list(sp.get("evidence") or []),
+                "source_evidence": copy.deepcopy(sp.get("source_evidence") or []),
                 "uncertainties": uncs,
                 "source_handles": list(sp.get("source_handles") or []),
                 "provenance": {
@@ -1682,6 +1721,12 @@ def apply_prediction_to_raw(
 
             if po.get("evidence") is not None:
                 op["evidence"] = copy.deepcopy(po["evidence"])
+            if po.get("source_evidence") is not None:
+                op["source_evidence"] = copy.deepcopy(po["source_evidence"])
+            if po.get("door_assembly") is not None:
+                op["door_assembly"] = copy.deepcopy(po["door_assembly"])
+            _sem.normalize_provenance_refs(op)
+            _sem.standardize_door_assembly_spec(op)
 
             adj = list(po.get("adjacent_space_ids") or op.get("adjacent_space_ids") or [])
             if po.get("host_space_id") and po["host_space_id"] not in adj:
@@ -2261,8 +2306,52 @@ def verify_pipeline_sync_integrity(
         zero_obj_issues.append(f"LAYERED_25D_DROPPED_TO_ZERO: pred={len(pred_layered)} -> resolved=0")
     zero_object_guard_passed = len(zero_obj_issues) == 0
 
-    all_issues = zero_obj_issues + space_issues + opening_issues + l25_issues
-    sync_pass = (len(all_issues) == 0) and area_parity["parity_pass"] and zero_object_guard_passed
+    # --- 5. P0.3 End-to-End Provenance Preservation Audit ---
+    xl_prov_by_sheet = None
+    if xl_checked:
+        import export_takeoff_excel as exporter
+        xl_prov_by_sheet = {"Phong": {}, "Cua": {}, "CauKien_25D": {}}
+        p_cells_pv = exporter._read_xlsx_sheet_cells(excel_path, "Phong")
+        p_max_pv = max((r for (r, _c) in p_cells_pv.keys()), default=2)
+        for r in range(3, p_max_pv + 1):
+            ca = str(p_cells_pv.get((r, "A"), "")).strip()
+            if ca.startswith("TỔNG ") or ca.startswith("PHÂN TÁCH "):
+                break
+            sid_c = str(p_cells_pv.get((r, "C"), "")).strip()
+            if sid_c:
+                xl_prov_by_sheet["Phong"][sid_c] = (
+                    f"{p_cells_pv.get((r, 'U'), '')} {p_cells_pv.get((r, 'V'), '')} {p_cells_pv.get((r, 'W'), '')} {p_cells_pv.get((r, 'X'), '')}"
+                ).strip()
+        c_cells_pv = exporter._read_xlsx_sheet_cells(excel_path, "Cua")
+        c_max_pv = max((r for (r, _c) in c_cells_pv.keys()), default=2)
+        for r in range(3, c_max_pv + 1):
+            ca = str(c_cells_pv.get((r, "A"), "")).strip()
+            if ca.startswith("TỔNG "):
+                break
+            cs = str(c_cells_pv.get((r, "S"), "")).strip()
+            oid_c = exporter._extract_id_from_stable(cs)
+            if oid_c:
+                xl_prov_by_sheet["Cua"][oid_c] = (
+                    f"{cs} {c_cells_pv.get((r, 'T'), '')} {c_cells_pv.get((r, 'W'), '')} {c_cells_pv.get((r, 'X'), '')}"
+                ).strip()
+        l_cells_pv = exporter._read_xlsx_sheet_cells(excel_path, "CauKien_25D")
+        l_max_pv = max((r for (r, _c) in l_cells_pv.keys()), default=2)
+        for r in range(3, l_max_pv + 1):
+            eid_c = str(l_cells_pv.get((r, "A"), "")).strip()
+            if eid_c:
+                xl_prov_by_sheet["CauKien_25D"][eid_c] = (
+                    f"{l_cells_pv.get((r, 'L'), '')} {l_cells_pv.get((r, 'M'), '')} {l_cells_pv.get((r, 'N'), '')}"
+                ).strip()
+
+    prov_audit = _sem.audit_provenance_preservation(
+        prediction_payload,
+        res_rep,
+        overlay_data=overlay_data,
+        excel_provenance_by_sheet=xl_prov_by_sheet,
+    )
+
+    all_issues = zero_obj_issues + space_issues + opening_issues + l25_issues + list(prov_audit.get("issues") or [])
+    sync_pass = (len(all_issues) == 0) and area_parity["parity_pass"] and zero_object_guard_passed and prov_audit["provenance_preservation_pass"]
     if not zero_object_guard_passed:
         verdict = "FAIL_ZERO_OBJECTS"
     elif not sync_pass:
@@ -2282,6 +2371,9 @@ def verify_pipeline_sync_integrity(
         "zero_object_guard_passed": zero_object_guard_passed,
         "zero_object_guard_issues": zero_obj_issues,
         "total_objects_synced": total_checked,
+        "provenance_preservation": prov_audit,
+        "rebuilt_topology_audit": res_rep.get("rebuilt_topology_audit"),
+        "plausibility_audit": res_rep.get("plausibility_audit"),
         "spaces_parity": {
             "pred_count": len(pred_spaces),
             "resolved_count": len(res_spaces),

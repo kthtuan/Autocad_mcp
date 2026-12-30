@@ -1539,6 +1539,67 @@ pub fn evaluate_placement_layout(
     }
 }
 
+/// Alpha.12 P3: Audit an entire unified annotation batch (room labels, MLeaders, door marks,
+/// floor levels, and schedule tables) against both existing DWG obstacles and pairwise overlaps.
+#[allow(clippy::too_many_arguments)]
+pub fn audit_unified_annotation_batch(
+    existing_obstacles: &[BoundingBox3D],
+    placed_item_bounds: &[BoundingBox3D],
+    room_labels_inside_polygon: usize,
+    mleader_callouts: usize,
+    schedule_tables_placed: usize,
+    unplaceable_count: usize,
+    leader_dim_text_crossings: usize,
+    required_clearance_mm: f64,
+) -> crate::model::BatchCollisionAudit {
+    let tol = (required_clearance_mm - 1.0).max(0.0);
+    let mut obstacle_collisions = 0usize;
+    let mut inter_annotation_collisions = 0usize;
+    let mut min_clearance = f64::INFINITY;
+
+    for pb in placed_item_bounds {
+        for ob in existing_obstacles {
+            let d = bbox_distance_2d(pb, ob);
+            if d < min_clearance {
+                min_clearance = d;
+            }
+            if d < tol {
+                obstacle_collisions += 1;
+            }
+        }
+    }
+    for i in 0..placed_item_bounds.len() {
+        for j in (i + 1)..placed_item_bounds.len() {
+            let d = bbox_distance_2d(&placed_item_bounds[i], &placed_item_bounds[j]);
+            if d < min_clearance {
+                min_clearance = d;
+            }
+            if d < tol {
+                inter_annotation_collisions += 1;
+            }
+        }
+    }
+    if !min_clearance.is_finite() {
+        min_clearance = required_clearance_mm;
+    }
+    let all_clear = obstacle_collisions == 0
+        && inter_annotation_collisions == 0
+        && leader_dim_text_crossings == 0;
+
+    crate::model::BatchCollisionAudit {
+        total_planned_items: placed_item_bounds.len(),
+        room_labels_inside_polygon,
+        mleader_callouts,
+        schedule_tables_placed,
+        unplaceable_count,
+        obstacle_collisions,
+        inter_annotation_collisions,
+        leader_dim_text_crossings,
+        min_clearance_mm: (min_clearance * 10.0).round() / 10.0,
+        all_clear,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1788,5 +1849,32 @@ mod tests {
         assert_eq!(eval_cross.plan_association.status, "cross_option_confusion");
         assert!(eval_cross.plan_association.risk_of_plan_confusion);
         assert_eq!(eval_cross.architectural_layout_verdict, "NEEDS_ARCHITECT_DECISION");
+    }
+
+    #[test]
+    fn alpha12_p3_unified_batch_collision_audit_catches_obstacle_and_inter_annotation_overlaps() {
+        let obs = vec![BoundingBox3D {
+            min: Point3D::xy(0.0, 0.0),
+            max: Point3D::xy(5000.0, 4000.0),
+        }];
+        let clean_items = vec![
+            BoundingBox3D { min: Point3D::xy(5500.0, 3000.0), max: Point3D::xy(7200.0, 3400.0) },
+            BoundingBox3D { min: Point3D::xy(5500.0, 1200.0), max: Point3D::xy(9500.0, 2600.0) },
+        ];
+        let clean_audit = audit_unified_annotation_batch(&obs, &clean_items, 0, 1, 1, 0, 0, 150.0);
+        assert!(clean_audit.all_clear, "clean batch must pass: {clean_audit:?}");
+        assert_eq!(clean_audit.obstacle_collisions, 0);
+        assert_eq!(clean_audit.inter_annotation_collisions, 0);
+        assert!(clean_audit.min_clearance_mm >= 400.0);
+
+        // Now place a second item colliding with the first item AND close to the obstacle
+        let bad_items = vec![
+            BoundingBox3D { min: Point3D::xy(5050.0, 3000.0), max: Point3D::xy(7200.0, 3400.0) },
+            BoundingBox3D { min: Point3D::xy(6800.0, 3200.0), max: Point3D::xy(9000.0, 3600.0) },
+        ];
+        let bad_audit = audit_unified_annotation_batch(&obs, &bad_items, 1, 1, 0, 0, 0, 150.0);
+        assert!(!bad_audit.all_clear);
+        assert_eq!(bad_audit.obstacle_collisions, 1);
+        assert_eq!(bad_audit.inter_annotation_collisions, 1);
     }
 }
