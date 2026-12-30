@@ -37,6 +37,11 @@ pub use layout::{
     NamedPlacementZone, PlanAssociationAssessment, SheetContextReport, SheetFrameInfo,
     SheetLayoutScorecard, SheetPlanView,
 };
+pub use spaces::{
+    classify_space_boundary_kind, disambiguate_lavabo_vs_kitchen_sink,
+    heal_disconnected_wall_endpoints, heal_disconnected_wall_endpoints_excluding_openings,
+    rebuild_spatial_topology, TopologyRebuildAudit,
+};
 pub use model::*;
 
 use blind::apply_blind_filter;
@@ -822,6 +827,79 @@ pub fn derive_door_assembly_spec(op: &RecognizedOpening) -> DoorAssemblySpec {
         fire_rated,
         contradictions,
     }
+}
+
+/// P1.1: Reconcile floor-plan `DoorAssemblySpec` against a construction-detail / schedule spec
+/// (e.g. Corpus-I `Đ4` / `Đ6`): NEVER silently overwrite either source or default unknown doors
+/// to 1 leaf; preserve BOTH sources and record explicit contradictions whenever leaf count,
+/// operation type, fixed glazing, or overall width disagree!
+pub fn reconcile_door_plan_vs_detail_spec(
+    plan_spec: &DoorAssemblySpec,
+    detail_spec: &DoorAssemblySpec,
+    plan_source: &str,
+    detail_source: &str,
+) -> DoorAssemblySpec {
+    let mut merged = plan_spec.clone();
+    let mut contradictions = plan_spec.contradictions.clone();
+
+    if let (Some(pl), Some(dl)) = (plan_spec.leaf_count, detail_spec.leaf_count) {
+        if pl != dl {
+            contradictions.push(format!(
+                "LEAF_COUNT_PLAN_VS_DETAIL_CONFLICT: plan({plan_source})={pl} vs detail({detail_source})={dl}"
+            ));
+        }
+    } else if merged.leaf_count.is_none() {
+        merged.leaf_count = detail_spec.leaf_count;
+    }
+
+    if plan_spec.operation_type != "unknown"
+        && detail_spec.operation_type != "unknown"
+        && plan_spec.operation_type != detail_spec.operation_type
+    {
+        contradictions.push(format!(
+            "OPERATION_TYPE_PLAN_VS_DETAIL_CONFLICT: plan({plan_source})={} vs detail({detail_source})={}",
+            plan_spec.operation_type, detail_spec.operation_type
+        ));
+    } else if merged.operation_type == "unknown" {
+        merged.operation_type = detail_spec.operation_type.clone();
+    }
+
+    if let (Some(pf), Some(df)) = (plan_spec.has_fixed_glazing, detail_spec.has_fixed_glazing) {
+        if pf != df {
+            contradictions.push(format!(
+                "FIXED_GLAZING_PLAN_VS_DETAIL_CONFLICT: plan({plan_source})={pf} vs detail({detail_source})={df}"
+            ));
+        }
+    } else if merged.has_fixed_glazing.is_none() {
+        merged.has_fixed_glazing = detail_spec.has_fixed_glazing;
+    }
+
+    if let (Some(pw), Some(dw)) = (plan_spec.overall_width_mm, detail_spec.overall_width_mm) {
+        if (pw - dw).abs() > 30.0 {
+            contradictions.push(format!(
+                "WIDTH_PLAN_VS_DETAIL_CONFLICT: plan({plan_source})={pw:.0}mm vs detail({detail_source})={dw:.0}mm"
+            ));
+        }
+    } else if merged.overall_width_mm.is_none() {
+        merged.overall_width_mm = detail_spec.overall_width_mm;
+    }
+
+    if merged.fixed_glazing_width_mm.is_none() {
+        merged.fixed_glazing_width_mm = detail_spec.fixed_glazing_width_mm;
+    }
+    if merged.overall_height_mm.is_none() {
+        merged.overall_height_mm = detail_spec.overall_height_mm;
+    }
+    if merged.sill_height_mm.is_none() {
+        merged.sill_height_mm = detail_spec.sill_height_mm;
+    }
+    for c in &detail_spec.contradictions {
+        if !contradictions.contains(c) {
+            contradictions.push(c.clone());
+        }
+    }
+    merged.contradictions = contradictions;
+    merged
 }
 
 /// Alpha.12 P0.4: Infer building typology and flag fixture-vs-typology / fixture-vs-function anomalies

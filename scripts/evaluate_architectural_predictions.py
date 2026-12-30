@@ -718,20 +718,34 @@ def _extract_elev_values_mm(txt: str) -> List[float]:
     return vals
 
 
+def _bbox_point_distance_mm(bb: Sequence[float], pt: Tuple[float, float]) -> float:
+    x0, y0, x1, y1 = float(bb[0]), float(bb[1]), float(bb[2]), float(bb[3])
+    dx = max(x0 - pt[0], 0.0, pt[0] - x1)
+    dy = max(y0 - pt[1], 0.0, pt[1] - y1)
+    return math.hypot(dx, dy)
+
+
+def _bbox_bbox_distance_mm(a: Sequence[float], b: Sequence[float]) -> float:
+    dx = max(float(a[0]) - float(b[2]), 0.0, float(b[0]) - float(a[2]))
+    dy = max(float(a[1]) - float(b[3]), 0.0, float(b[1]) - float(a[3]))
+    return math.hypot(dx, dy)
+
+
 def _verify_entity_content_for_claim(
     rec: Dict[str, Any],
     claim_context: Optional[Dict[str, Any]],
 ) -> Tuple[bool, Optional[str], str]:
     """
-    P0.2 Actual Entity Content Verification:
-    Verifies that the cited CAD entity's actual text/type/measurement/table-row/block-name content
-    genuinely supports the claimed field & value — rejecting column headers (e.g. 6101:601
-    'NG/ QUANTITY' cited for WD-07), swapped mark/qty cells, and adjacent-row dimensions!
+    P0.1 / P0.2 Actual Entity Content & Geometry Verification:
+    Verifies that the cited CAD entity's actual text/type/geometry/measurement/table-row/block-name
+    content genuinely supports the claimed field & value — rejecting column headers, swapped mark/qty
+    cells, adjacent-row dimensions, AND same-sheet geometry handles pointing to the wrong entity!
     Returns (content_ok, mismatch_reason_or_None, verdict_tier) where verdict_tier is one of:
-      - "proves_claim": positively corroborates the claimed mark/dimension/elevation
+      - "proves_claim": positively corroborates the claimed mark/dimension/elevation/geometry
+      - "counter_evidence": opposing dimension/mark legitimately proving the contradicting side of a conflict
       - "supporting_valid": valid non-contradictory geometry/context ref
       - "soft_fail": does not prove mark (fails if no sibling ref proves mark)
-      - "hard_fail": header cell misuse, contradictory mark, or contradictory dimension/elevation
+      - "hard_fail": header cell misuse, wrong entity location, contradictory mark, or contradictory dim
     """
     if not claim_context:
         return (True, None, "supporting_valid")
@@ -741,8 +755,40 @@ def _verify_entity_content_for_claim(
     txt = _decode_vni_d_bar(str(rec.get("text") or "").strip())
     txt_u = strip_accents_upper(txt)
     bname = _decode_vni_d_bar(str(rec.get("block_name") or "").strip())
-    bname_u = strip_accents_upper(bname)
     is_hdr = _is_header_record(rec)
+    is_conflict = bool(claim_context.get("is_conflict_claim", False))
+
+    # 0. Same-sheet spatial geometry check (catches valid handle belonging to a completely wrong entity!)
+    rec_sh = str(rec.get("sheet_id") or "").strip().upper()
+    active_sh = str(claim_context.get("active_sheet_id") or "").strip().upper()
+    rec_bb = rec.get("bounds")
+    rec_pos = rec.get("position")
+    if rec_bb is None and isinstance(rec_pos, (list, tuple)) and len(rec_pos) >= 2:
+        rec_bb = [float(rec_pos[0]), float(rec_pos[1]), float(rec_pos[0]), float(rec_pos[1])]
+
+    same_plan_sheet = bool(rec_sh and active_sh and (rec_sh == active_sh or re.sub(r"^(?:SH-|SHEET\s+)", "", rec_sh) == re.sub(r"^(?:SH-|SHEET\s+)", "", active_sh)))
+    if same_plan_sheet and rec_bb is not None and len(rec_bb) == 4:
+        if ckind == "space" and claim_context.get("claimed_bounds") is not None:
+            dist_sp = _bbox_bbox_distance_mm(rec_bb, claim_context["claimed_bounds"])
+            if dist_sp > 1500.0:
+                return (
+                    False,
+                    f"wrong_entity_location: same-sheet entity {rec.get('handle')} ({et}) is {dist_sp:.0f} mm outside claimed space bounds",
+                    "hard_fail",
+                )
+            if et in ("line", "arc", "polyline", "lwpolyline", "circle", "hatch", "block_reference", "text", "m_text"):
+                return (True, None, "proves_claim")
+        if ckind in ("door_mark", "opening", "opening_dim") and claim_context.get("claimed_centroid") is not None:
+            if et in ("line", "arc", "polyline", "lwpolyline", "circle", "block_reference"):
+                dist_op = _bbox_point_distance_mm(rec_bb, claim_context["claimed_centroid"])
+                if dist_op > 1500.0:
+                    return (
+                        False,
+                        f"wrong_entity_location: same-sheet entity {rec.get('handle')} ({et}) is {dist_op:.0f} mm from claimed opening",
+                        "hard_fail",
+                    )
+                if not txt:
+                    return (True, None, "proves_claim")
 
     # 1. Header cell misuse: column/field headers NEVER prove a concrete data value!
     if is_hdr and ckind in ("door_mark", "opening_dim", "elevation", "qty", "opening"):
@@ -757,7 +803,6 @@ def _verify_entity_content_for_claim(
 
         # Check text / mtext / mleader cells strictly!
         if et in ("text", "m_text", "m_leader") and txt:
-            # Pure integer cell (e.g. "10" = quantity cell or "50" = step note) CANNOT alone prove a door mark!
             if re.fullmatch(r"\d{1,3}", txt_u):
                 if ckind in ("door_mark", "opening_dim"):
                     return (False, f"qty_cell_cited_for_{ckind}: cell text '{txt}' is a numeric/quantity integer", "soft_fail")
@@ -776,23 +821,30 @@ def _verify_entity_content_for_claim(
                         any_dim_ok = True
                         break
                 if not any_dim_ok:
+                    if is_conflict:
+                        return (
+                            True,
+                            f"conflict_counter_evidence_dimension: cell '{txt}' opposes claimed {claimed_w}x{claimed_h} mm",
+                            "counter_evidence",
+                        )
                     return (False, f"adjacent_or_wrong_dimension: cell '{txt}' contradicts claimed {claimed_w}x{claimed_h} mm", "hard_fail")
                 if cm_compact and cm_compact in _compact_mark_token(txt):
                     return (True, None, "proves_claim")
                 return (True, None, "supporting_valid")
 
-            # If text contains door/window mark token(s), verify match with claimed_mark!
-            # Recognize standard international & Vietnamese door/window marks (WD-07, DR-03, VK4, D3/Đ3, S5, DW, etc.)
             found_marks = re.findall(r"\b(?:WD|DW|DR|CD|CS|CL|VK|LV|DWC|D|S|L)\s*-?\s*\d{1,3}[A-Z]?\b|\bDW\b", txt_u)
             if cm_compact:
                 if cm_compact in _compact_mark_token(txt) and re.search(rf"(?<![A-Z0-9]){re.escape(cm_compact)}(?![A-Z0-9])", _compact_mark_token(txt)):
                     return (True, None, "proves_claim")
-                # Also match hyphenated/spaced mark inside longer titles (e.g. "CHI TIẾT CỬA Đ3,Đ4" or "CỬA SỔ S5")
                 if any(_compact_mark_token(fm) == cm_compact for fm in found_marks):
                     return (True, None, "proves_claim")
-                # Allow non-contradictory detail specification notes (e.g. "VỊ TRÍ : 01 BỘ LẦU (...)", "SỐ LƯỢNG : 01 BỘ")
-                # as supporting context ONLY when they don't cite a conflicting door mark!
                 if found_marks:
+                    if is_conflict:
+                        return (
+                            True,
+                            f"conflict_counter_evidence_mark: cell '{txt}' shows opposing mark {found_marks} vs '{claimed_mark}'",
+                            "counter_evidence",
+                        )
                     return (False, f"wrong_mark_content: cell '{txt}' contains {found_marks}, not '{claimed_mark}'", "hard_fail")
                 if re.search(r":\s*\S+", txt) or any(k in txt_u for k in ("VI TRI", "SO LUONG", "VAT LIEU", "BO LAU", "BO TRET", "PHONG", "CUA DI", "CUA SO", "VACH KINH")):
                     return (True, None, "supporting_valid")
@@ -949,11 +1001,13 @@ def audit_evidence_list(
     valid = 0
     content_ok_refs = 0
     proved_claim_refs = 0
+    counter_evidence_refs = 0
     hard_fail_refs = 0
     soft_fail_refs = 0
     header_misuse = 0
     hard_mismatch_reasons: List[str] = []
     soft_mismatch_reasons: List[str] = []
+    counter_evidence_notes: List[str] = []
     matched_records: List[Dict[str, Any]] = []
     untraceable = 0
     unstructured_prose = 0
@@ -962,7 +1016,7 @@ def audit_evidence_list(
     invalid_pairs = 0
 
     def _audit_rec(ref_label: str, rec: Optional[Dict[str, Any]]) -> None:
-        nonlocal content_ok_refs, proved_claim_refs, hard_fail_refs, soft_fail_refs, header_misuse
+        nonlocal content_ok_refs, proved_claim_refs, counter_evidence_refs, hard_fail_refs, soft_fail_refs, header_misuse
         if rec is None:
             content_ok_refs += 1
             return
@@ -972,6 +1026,10 @@ def audit_evidence_list(
             content_ok_refs += 1
             if tier == "proves_claim":
                 proved_claim_refs += 1
+            elif tier == "counter_evidence":
+                counter_evidence_refs += 1
+                if creason:
+                    counter_evidence_notes.append(f"{ref_label} -> {creason}")
         elif tier == "hard_fail":
             hard_fail_refs += 1
             if creason and "header_cell_misuse" in creason:
@@ -1084,9 +1142,15 @@ def audit_evidence_list(
                     proved_claim_refs += 1
                     break
 
+    # For conflict claims carrying counter_evidence_refs, verify that BOTH a proving side AND
+    # the opposing counter-evidence side are backed with zero header misuse!
+    if counter_evidence_refs > 0 and not (claim_context or {}).get("is_conflict_claim"):
+        hard_fail_refs += counter_evidence_refs
+        hard_mismatch_reasons.extend(counter_evidence_notes)
+        content_ok_refs = max(0, content_ok_refs - counter_evidence_refs)
+        counter_evidence_refs = 0
+
     if ckind_l == "door_mark" and proved_claim_refs > 0 and hard_fail_refs == 0:
-        # Mark genuinely proved by at least 1 ref with zero header/contradiction violations ->
-        # sibling contextual refs (e.g. step-down '50', finish 'FF-3', FFL) are valid supporting context!
         content_ok_refs += soft_fail_refs
         wrong_content_refs = 0
         mismatch_reasons = []
@@ -1095,15 +1159,13 @@ def audit_evidence_list(
         and (claim_context or {}).get("is_conflict_claim") is True
         and proved_claim_refs > 0
         and header_misuse == 0
-        and not any("adjacent_or_wrong_dimension" in r for r in hard_mismatch_reasons)
     ):
-        # Cross-sheet conflict openings (`mark_status == "conflict"`) legitimately cite BOTH the
-        # proving mark handles AND the opposing sheet's mis-tagged handle as conflict documentation!
+        # Cross-sheet conflict openings legitimately cite BOTH proving mark/geometry handles
+        # AND opposing spec/dimension counter-evidence handles (zero header misuse required)!
         content_ok_refs += hard_fail_refs + soft_fail_refs
         wrong_content_refs = 0
         mismatch_reasons = []
     elif ckind_l == "door_mark" and content_audit_active and matched_records and proved_claim_refs == 0:
-        # ZERO refs positively proved the claimed mark (e.g. only citing qty cell '10' or unrelated handles)!
         wrong_content_refs = hard_fail_refs + max(1, soft_fail_refs)
         mismatch_reasons = hard_mismatch_reasons + soft_mismatch_reasons
         if not mismatch_reasons:
@@ -1125,6 +1187,9 @@ def audit_evidence_list(
         "content_audit_active": content_audit_active,
         "valid_refs": valid,
         "content_verified_refs": content_ok_refs,
+        "proves_content_refs": proved_claim_refs,
+        "counter_evidence_refs": counter_evidence_refs,
+        "counter_evidence_notes": counter_evidence_notes,
         "wrong_content_refs": wrong_content_refs,
         "header_cell_misuse": header_misuse,
         "content_mismatch_reasons": mismatch_reasons,
@@ -1190,6 +1255,7 @@ def evaluate(
     pred: Dict[str, Any],
     config: Optional[Dict[str, Any]] = None,
     file_hashes: Optional[Dict[str, str]] = None,
+    extra_manifest: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     # P0.3 Immutability Guard: snapshot GT SHA-256 before scoring and operate strictly read-only!
     gt_sha256_before = sha256_obj(gt)
@@ -1199,9 +1265,27 @@ def evaluate(
     if config:
         cfg.update(config)
 
-    known_handles = set(gt_ro.get("known_source_handles") or []) or None
-    known_sheets = set(gt_ro.get("known_sheet_ids") or []) or None
-    raw_pairs = gt_ro.get("known_sheet_handle_pairs") or []
+    known_handles = set(gt_ro.get("known_source_handles") or [])
+    known_sheets = set(gt_ro.get("known_sheet_ids") or [])
+    raw_pairs = list(gt_ro.get("known_sheet_handle_pairs") or [])
+    known_entity_records: Dict[str, Dict[str, Any]] = {}
+    if isinstance(gt_ro.get("known_entity_records"), dict):
+        for k, v in gt_ro["known_entity_records"].items():
+            if isinstance(v, dict):
+                known_entity_records[str(k).strip().upper()] = v
+
+    # Optional non-destructive geometry/manifest overlay (never mutates frozen GT!)
+    if isinstance(extra_manifest, dict):
+        known_handles.update(extra_manifest.get("known_source_handles") or [])
+        known_sheets.update(extra_manifest.get("known_sheet_ids") or [])
+        raw_pairs.extend(extra_manifest.get("known_sheet_handle_pairs") or [])
+        if isinstance(extra_manifest.get("known_entity_records"), dict):
+            for k, v in extra_manifest["known_entity_records"].items():
+                if isinstance(v, dict):
+                    known_entity_records.setdefault(str(k).strip().upper(), v)
+
+    known_handles = known_handles or None
+    known_sheets = known_sheets or None
     known_pairs = set()
     for p in raw_pairs:
         if isinstance(p, (list, tuple)) and len(p) >= 2:
@@ -1211,13 +1295,10 @@ def evaluate(
             if sh_p.strip() and h_p.strip():
                 known_pairs.add((sh_p.strip(), h_p.strip()))
     known_pairs = known_pairs or None
-    known_entity_records: Optional[Dict[str, Dict[str, Any]]] = None
-    if isinstance(gt_ro.get("known_entity_records"), dict) and gt_ro["known_entity_records"]:
-        known_entity_records = {
-            str(k).strip().upper(): v
-            for k, v in gt_ro["known_entity_records"].items()
-            if isinstance(v, dict)
-        }
+    known_entity_records_opt: Optional[Dict[str, Dict[str, Any]]] = known_entity_records or None
+    active_sheet_id = str(
+        gt_ro.get("active_sheet_id") or gt_ro.get("sheet_id") or cfg.get("active_sheet_id") or ""
+    ).strip().upper()
     dossier_used = bool(pred.get("dossier_used", cfg.get("dossier_used", False)))
 
     invariant_violations: List[str] = []
@@ -1229,10 +1310,13 @@ def evaluate(
         "claims_with_valid_evidence": 0,
         "valid_refs_total": 0,
         "content_verified_refs_total": 0,
+        "proves_content_refs_total": 0,
+        "counter_evidence_refs_total": 0,
         "wrong_content_evidence": 0,
         "header_cell_misuse": 0,
         "downgraded_claims": [],
         "content_mismatch_details": [],
+        "counter_evidence_details": [],
         "untraceable_refs_total": 0,
         "unstructured_prose_evidence": 0,
         "invalid_source_handles": 0,
@@ -1240,7 +1324,7 @@ def evaluate(
         "invalid_sheet_handle_pairs": 0,
         "missing_evidence_ids": [],
         "manifest_verified_against_gt": bool(known_handles or known_sheets or known_pairs),
-        "content_verified_against_gt": bool(known_entity_records),
+        "content_verified_against_gt": bool(known_entity_records_opt),
     }
     inference_stats = {
         "total_scorable_slots": 0,
@@ -1267,11 +1351,13 @@ def evaluate(
             known_handles,
             known_sheets,
             known_pairs,
-            known_entity_records=known_entity_records,
+            known_entity_records=known_entity_records_opt,
             claim_context=claim_context,
         )
         evidence_stats["valid_refs_total"] += res["valid_refs"]
         evidence_stats["content_verified_refs_total"] += res.get("content_verified_refs", 0)
+        evidence_stats["proves_content_refs_total"] += res.get("proves_content_refs", 0)
+        evidence_stats["counter_evidence_refs_total"] += res.get("counter_evidence_refs", 0)
         evidence_stats["wrong_content_evidence"] += res.get("wrong_content_refs", 0)
         evidence_stats["header_cell_misuse"] += res.get("header_cell_misuse", 0)
         evidence_stats["untraceable_refs_total"] += res["untraceable_refs"]
@@ -1285,6 +1371,8 @@ def evaluate(
             evidence_stats["claims_with_existing_reference"] += 1
         if res.get("content_verified"):
             evidence_stats["claims_with_content_verified_evidence"] += 1
+        for cn in (res.get("counter_evidence_notes") or []):
+            evidence_stats["counter_evidence_details"].append(f"{claim_id}: {cn}")
         if res.get("content_mismatch_reasons"):
             for mr in res["content_mismatch_reasons"]:
                 evidence_stats["content_mismatch_details"].append(f"{claim_id}: {mr}")
@@ -1488,7 +1576,17 @@ def evaluate(
         p = pred_spaces_raw[pi]
         gid = str(g.get("gt_id") or g.get("id") or f"GT-S{gi+1}")
         pid = str(p.get("id") or p.get("space_id") or f"PR-S{pi+1}")
-        has_ev = record_evidence(f"space:{pid}", p)
+        sp_claimed_bb = None
+        if pred_polys[pi] is not None:
+            xs_sp = [pt[0] for pt in pred_polys[pi][0]]
+            ys_sp = [pt[1] for pt in pred_polys[pi][0]]
+            sp_claimed_bb = [min(xs_sp), min(ys_sp), max(xs_sp), max(ys_sp)]
+        sp_ctx = {
+            "claim_kind": "space",
+            "active_sheet_id": active_sheet_id,
+            "claimed_bounds": sp_claimed_bb,
+        }
+        has_ev = record_evidence(f"space:{pid}", p, claim_context=sp_ctx)
 
         gp, pp = gt_polys[gi], pred_polys[pi]
         iou_val: Optional[float] = None
@@ -1795,15 +1893,35 @@ def evaluate(
         pr_h = p.get("height_mm")
         if pr_h is None and isinstance(p.get("door_metrics"), dict):
             pr_h = p["door_metrics"].get("height_mm") or p["door_metrics"].get("opening_height_mm")
+        # Only permit opposing dimension counter-evidence when the opening itself is marked 'conflict'
+        # OR an explicit DIMENSION/WIDTH/HEIGHT conflict targets this opening and cites opposing spec handles
+        # (a quantity-only conflict like EV-24 must NEVER excuse an adjacent door's wrong dimension!).
+        dim_conflict_handles = set()
+        for _cf in (pred_body.get("conflicts") or []):
+            if not isinstance(_cf, dict):
+                continue
+            _cf_t = str(_cf.get("target_id") or "").strip().upper()
+            _cf_p = strip_accents_upper(f"{_cf.get('property') or ''} {_cf.get('conflict_type') or ''} {_cf.get('category') or ''}")
+            if _cf_t in (pid.upper(), (pr_norm_m or "").upper(), _op_handle(p).upper()) and any(
+                k in _cf_p for k in ("DIMENSION", "WIDTH", "HEIGHT", "SIZE", "KICH THUOC")
+            ):
+                for _evc in collect_item_evidence(_cf):
+                    if isinstance(_evc, dict) and (_evc.get("handle") or _evc.get("source_handle")):
+                        dim_conflict_handles.add(str(_evc.get("handle") or _evc.get("source_handle")).strip().upper())
+
         op_claim_ctx = {
             "claim_kind": "door_mark" if pr_norm_m else "opening",
             "claimed_mark": pr_norm_m,
             "claimed_width_mm": pr_w,
             "claimed_height_mm": pr_h,
+            "active_sheet_id": active_sheet_id,
+            "claimed_centroid": extract_centroid(p),
             "is_conflict_claim": (
                 str(pr_m_st or "").strip().lower() == "conflict"
                 or str(p.get("verification_status") or "").strip().lower() == "conflict"
+                or bool(dim_conflict_handles)
             ),
+            "conflict_counter_handles": dim_conflict_handles,
         }
         has_ev = record_evidence(f"opening:{pid}", p, claim_context=op_claim_ctx)
 
@@ -1952,6 +2070,18 @@ def evaluate(
         s = str(raw or "finished_floor_ffl").strip().lower()
         if s in ("finished_floor_level", "finished_floor_ffl", "ffl"):
             return "finished_floor_ffl"
+        if s in ("structural_slab_level", "structural_slab_top", "ssl", "top_of_slab"):
+            return "structural_slab_top"
+        if s in ("slab_soffit", "bottom_of_slab", "day_san", "ceiling_soffit", "soffit"):
+            return "slab_soffit"
+        if s in ("beam_soffit", "bottom_of_beam", "day_dam"):
+            return "beam_soffit"
+        if s in ("stair_landing", "chieu_nghi", "landing"):
+            return "stair_landing"
+        if s in ("void_opening", "open_void", "void"):
+            return "void_opening"
+        if s in ("stair_flight", "ve_thang"):
+            return "stair_flight"
         return s
 
     def _elev_val_mm(obj: Optional[Dict[str, Any]]) -> Optional[float]:
@@ -2024,9 +2154,59 @@ def evaluate(
     gt_25d_z = [_el_z_interval(x, gt_elev_by_tid) for x in gt_25d]
     pr_25d_z = [_el_z_interval(x, pr_elev_by_tid) for x in pred_25d]
 
+    def _el_floor_key(el: Dict[str, Any]) -> str:
+        raw_l = strip_accents_upper(str(el.get("reference_level") or el.get("floor") or el.get("level") or ""))
+        if not raw_l:
+            return ""
+        if any(k in raw_l for k in ("HAM", "BASEMENT", "B1", "B2")):
+            return "basement"
+        if any(k in raw_l for k in ("TRET", "TANG 1", "GROUND", "L0", "LEVEL 1")):
+            return "floor_1"
+        if any(k in raw_l for k in ("LUNG", "MEZZANINE")):
+            return "mezzanine"
+        if any(k in raw_l for k in ("LAU 1", "TANG 2", "LEVEL 2", "FIRST FLOOR")):
+            return "floor_2"
+        if any(k in raw_l for k in ("LAU 2", "TANG 3", "LEVEL 3", "SECOND FLOOR")):
+            return "floor_3"
+        if any(k in raw_l for k in ("LAU 3", "TANG 4", "LEVEL 4")):
+            return "floor_4"
+        if any(k in raw_l for k in ("TUM", "ATTIC", "AP MAI")):
+            return "attic"
+        if any(k in raw_l for k in ("MAI", "ROOF")):
+            return "roof"
+        return raw_l
+
+    def _el_type_family(t: str) -> str:
+        s = str(t or "").strip().lower()
+        if s in ("slab", "floor_slab", "attic_slab", "roof", "roof_slab", "deck", "terrace", "terrace_slab", "balcony", "cantilever_balcony_slab"):
+            return "slab_horizontal"
+        if s in ("ceiling_soffit", "dropped_ceiling_soffit", "slab_soffit", "beam_soffit", "beam"):
+            return "soffit_or_beam"
+        if s in ("void", "open_void", "skylight_void", "atrium_void", "stair_void"):
+            return "void_shaft"
+        if s in ("staircase", "stair_flight", "stair_flight_below", "stair_flight_above", "stair_landing", "stair_core"):
+            return "stair"
+        if s in ("skylight_canopy", "glass_roof", "canopy", "roof_canopy", "pergola", "roof_overhang"):
+            return "canopy_roof"
+        if s in ("water_tank", "water_tank_slab", "roof_tank"):
+            return "water_tank"
+        return s
+
     el_score_mat = [[0.0] * len(pred_25d) for _ in range(len(gt_25d))]
     for gi, g in enumerate(gt_25d):
+        g_proj = strip_accents_upper(str(g.get("project_id") or ""))
+        g_axes = {strip_accents_upper(str(x)) for x in (g.get("grid_axes") or []) if str(x).strip()}
+        g_fl = _el_floor_key(g)
+        g_fam = _el_type_family(g.get("element_type"))
         for pi, p in enumerate(pred_25d):
+            # P0.2: Reject mismatched project_id or explicit non-overlapping grid_axes
+            p_proj = strip_accents_upper(str(p.get("project_id") or ""))
+            if g_proj and p_proj and g_proj != p_proj:
+                continue
+            p_axes = {strip_accents_upper(str(x)) for x in (p.get("grid_axes") or []) if str(x).strip()}
+            if g_axes and p_axes and not (g_axes & p_axes):
+                continue
+
             base_2d = 0.0
             if gt_25d_polys[gi] and pr_25d_polys[pi]:
                 bm = exact_boolean_metrics_mm2([gt_25d_polys[gi]], [pr_25d_polys[pi]])
@@ -2046,27 +2226,94 @@ def evaluate(
             if base_2d <= 0.0:
                 continue
 
+            p_fam = _el_type_family(p.get("element_type"))
             type_bonus = _el_type_bonus(g.get("element_type"), p.get("element_type"))
+            # Penalize incompatible families (e.g. skylight_canopy matching void_shaft or soffit matching slab)
+            if g_fam and p_fam and g_fam != p_fam:
+                if (g_fam == "void_shaft" and p_fam == "canopy_roof") or (g_fam == "slab_horizontal" and p_fam == "soffit_or_beam"):
+                    type_bonus = -0.35
+
             z_bonus = 0.0
             gz_int, pz_int = gt_25d_z[gi], pr_25d_z[pi]
             if gz_int is not None and pz_int is not None:
                 dz = _z_interval_distance_mm(gz_int, pz_int)
-                # Smooth monotonic vertical proximity score (1.50 at dz=0, ~0.54 at 2.7m, ~0.19 at 10m):
-                # keeps score positive so a unique slab with a real Z error still matches and reports its error,
-                # while preventing a ground-floor slab 10m below from stealing a match from a roof/attic element!
                 z_bonus = 1.50 / (1.0 + dz / 1500.0)
-            else:
-                # Level-name tie-breaker when numeric Z is absent (e.g. blind modes)
-                g_lvl = strip_accents_upper(str(g.get("reference_level") or g.get("level") or ""))
-                p_lvl = strip_accents_upper(str(p.get("reference_level") or p.get("level") or ""))
-                if g_lvl and p_lvl and (g_lvl == p_lvl or g_lvl in p_lvl or p_lvl in g_lvl):
-                    z_bonus = 0.25
-            el_score_mat[gi][pi] = base_2d + type_bonus + z_bonus
+            p_fl = _el_floor_key(p)
+            if g_fl and p_fl:
+                if g_fl == p_fl:
+                    z_bonus += 0.30
+                elif gz_int is None or pz_int is None:
+                    z_bonus -= 0.25
+            if g_axes and p_axes and (g_axes & p_axes):
+                z_bonus += 0.20
+
+            total_s = base_2d + type_bonus + z_bonus
+            if total_s > 0.0:
+                el_score_mat[gi][pi] = total_s
 
     el_matches = optimal_assignment(el_score_mat)
     el_tp = len(el_matches)
     el_fp = len(pred_25d) - el_tp
     el_fn = len(gt_25d) - el_tp
+
+    # P0.2 Explicit Audit Breakdown of ALL predicted 2.5D elements (never silently discard real building elements!)
+    el_match_by_pi = {pi: gi for gi, pi in el_matches}
+    el_25d_audit_breakdown: List[Dict[str, Any]] = []
+    el_25d_audit_counts: Dict[str, int] = {
+        "matched_gt_correct": 0,
+        "matched_gt_type_or_z_mismatch": 0,
+        "split_or_duplicate_of_gt": 0,
+        "valid_out_of_gt_scope": 0,
+        "insufficient_evidence": 0,
+    }
+    for pi, p in enumerate(pred_25d):
+        pid_e = str(p.get("element_id") or p.get("id") or f"PR-EL{pi+1}")
+        p_fam = _el_type_family(p.get("element_type"))
+        p_ev = collect_item_evidence(p)
+        if pi in el_match_by_pi:
+            gi = el_match_by_pi[pi]
+            g = gt_25d[gi]
+            gid_e = str(g.get("element_id") or g.get("id") or f"GT-EL{gi+1}")
+            g_fam = _el_type_family(g.get("element_type"))
+            gz_i, pz_i = gt_25d_z[gi], pr_25d_z[pi]
+            dz = _z_interval_distance_mm(gz_i, pz_i) if (gz_i and pz_i) else None
+            if (g_fam and p_fam and g_fam != p_fam) or (dz is not None and dz > 300.0):
+                cat = "matched_gt_type_or_z_mismatch"
+                note = f"Matched {gid_e} ({g.get('element_type')}) by XY but type_family={p_fam}!={g_fam} or dz={dz}"
+            else:
+                cat = "matched_gt_correct"
+                note = f"Matched {gid_e} ({g.get('element_type')}) cleanly"
+        else:
+            # Check if this unmatched prediction is a split/duplicate of a matched GT element (same XY + same family + adjacent/overlapping Z)
+            split_of = None
+            for gi_m, _pi_m in el_matches:
+                g = gt_25d[gi_m]
+                if _el_type_family(g.get("element_type")) == p_fam and gt_25d_polys[gi_m] and pr_25d_polys[pi]:
+                    bm_s = exact_boolean_metrics_mm2([gt_25d_polys[gi_m]], [pr_25d_polys[pi]])
+                    if bm_s["iou"] >= 0.40:
+                        gz_m, pz_u = gt_25d_z[gi_m], pr_25d_z[pi]
+                        if gz_m is None or pz_u is None or _z_interval_distance_mm(gz_m, pz_u) <= 500.0:
+                            split_of = str(g.get("element_id") or g.get("id"))
+                            break
+            if split_of:
+                cat = "split_or_duplicate_of_gt"
+                note = f"Split/sub-component overlapping GT {split_of} ({p.get('element_type')}, {p.get('reference_level')})"
+            elif not p_ev and pr_25d_z[pi] is None:
+                cat = "insufficient_evidence"
+                note = "No source_evidence and no Z bounds"
+            else:
+                cat = "valid_out_of_gt_scope"
+                note = f"Evidenced building element outside frozen GT subset ({p.get('element_type')}, z={pr_25d_z[pi]})"
+        el_25d_audit_counts[cat] += 1
+        el_25d_audit_breakdown.append({
+            "pred_element_id": pid_e,
+            "element_type": p.get("element_type"),
+            "reference_level": p.get("reference_level"),
+            "z_interval_mm": list(pr_25d_z[pi]) if pr_25d_z[pi] else None,
+            "evidence_count": len(p_ev),
+            "audit_category": cat,
+            "note": note,
+        })
 
     for gi, pi in el_matches:
         gid_e = str(gt_25d[gi].get("element_id") or gt_25d[gi].get("id") or f"GT-EL{gi+1}").strip()
@@ -2266,41 +2513,106 @@ def evaluate(
             )
 
     # -------------------------------------------------------------------------
-    # E. 2.5D SPATIAL RELATIONSHIPS (ID-invariant via entity_id_map + EV-05!)
+    # E. 2.5D SPATIAL RELATIONSHIPS (P0.2: Directional Inversion + XY-Only Guard + Space/Element Crossref Audit)
     # -------------------------------------------------------------------------
     OPPOSITE_RELATIONS = {
         "above": "below",
         "directly_above": "below",
+        "above_slab": "below_slab",
         "below": "above",
-        "below_slab": "above",
+        "below_slab": "above_slab",
+        "directly_below": "above",
         "overhead": "below",
         "supports": "supported_by",
         "supported_by": "supports",
+        "covers": "covered_by",
+        "covered_by": "covers",
     }
+    VERTICAL_DIRECTIONAL_RELS = {
+        "above", "directly_above", "above_slab", "below", "below_slab",
+        "directly_below", "overhead", "supports", "supported_by",
+    }
+
+    def _is_opposite_relation(r1: str, r2: str) -> bool:
+        if OPPOSITE_RELATIONS.get(r1) == r2 or OPPOSITE_RELATIONS.get(r2) == r1:
+            return True
+        above_set = {"above", "directly_above", "above_slab", "overhead"}
+        below_set = {"below", "directly_below", "below_slab"}
+        return (r1 in above_set and r2 in below_set) or (r1 in below_set and r2 in above_set)
+
     def _semantic_match_rule(grel: str, prel: str, pr_obj: Dict[str, Any]) -> Optional[str]:
         if prel == grel:
             return "lexical_exact"
-        if grel == "above" and prel == "directly_above":
+        if grel == "above" and prel in ("directly_above", "above_slab"):
             ov_val = pr_obj.get("xy_overlap_area_m2")
             if ov_val is not None:
                 if float(ov_val) > 1e-4:
-                    return "semantic:directly_above_with_xy_overlap->above"
+                    return f"semantic:{prel}_with_xy_overlap->above"
                 return None
             ev_txt = str(pr_obj.get("evidence") or "").lower()
             has_overlap_proof = any(
                 k in ev_txt for k in ("footprint", "overlap", "align", "directly above", "same axes", "identical axes", "bay")
             )
             if has_overlap_proof:
-                return "semantic:directly_above_with_xy_overlap->above"
+                return f"semantic:{prel}_with_xy_overlap->above"
         if grel == "penetrates" and prel == "cuts_through":
             return "semantic:cuts_through->penetrates"
-        if grel == "below" and prel == "below_slab":
-            return "semantic:below_slab->below"
+        if grel == "below" and prel in ("below_slab", "directly_below"):
+            return f"semantic:{prel}->below"
         return None
 
     gt_rels: List[Dict[str, Any]] = list(gt_ro.get("spatial_relationships") or [])
     raw_pred_rels = pred_body.get("spatial_relationships") or pred_body.get("vertical_relationships_2_5d") or []
     pred_rels: List[Dict[str, Any]] = [x for x in raw_pred_rels if isinstance(x, dict)] if isinstance(raw_pred_rels, list) else []
+
+    # P0.2 Guard: XY overlap alone NEVER proves vertical above/below/supports without Z or section/detail proof!
+    pred_el_has_z: Dict[str, bool] = {}
+    for pi_e, pe_e in enumerate(pred_25d):
+        z_ok = pr_25d_z[pi_e] is not None
+        for k_e in ("element_id", "id", "persistent_id"):
+            if pe_e.get(k_e):
+                pred_el_has_z[str(pe_e[k_e]).strip()] = z_ok
+    xy_only_unsupported_vertical_claims: List[Dict[str, Any]] = []
+    for pr_idx, pr in enumerate(pred_rels):
+        prel_l = str(pr.get("relation") or pr.get("verb") or pr.get("predicate") or "").strip().lower()
+        pst_l = str(pr.get("verification_status") or pr.get("status") or "").strip().lower()
+        ps_r = str(pr.get("subject_id") or pr.get("subject") or "").strip()
+        pt_r = str(pr.get("target_id") or pr.get("object_id") or pr.get("target") or "").strip()
+        if prel_l in VERTICAL_DIRECTIONAL_RELS and pst_l in ("dossier_verified", "observed", "verified"):
+            has_any_z = pred_el_has_z.get(ps_r, False) or pred_el_has_z.get(pt_r, False) or (pr.get("z_delta_mm") is not None)
+            has_ev_r = len(collect_item_evidence(pr)) > 0
+            if (not has_any_z) and (not has_ev_r):
+                xy_only_unsupported_vertical_claims.append({
+                    "pred_index": pr_idx,
+                    "subject_id": ps_r,
+                    "relation": prel_l,
+                    "target_id": pt_r,
+                    "reason": "Vertical/structural relation claimed verified with XY overlap only (no Z bounds and no section/detail evidence)",
+                })
+
+    # P0.2 Space-to-Element geometric cross-reference map (for transparent diagnostic, NEVER mutating frozen GT!)
+    space_to_gt_el_alias: Dict[str, Tuple[str, float]] = {}
+    for pi_s, p_sp in enumerate(pred_spaces_raw):
+        pp_s = pred_polys[pi_s]
+        if pp_s is None:
+            continue
+        sp_func = normalize_function_code(
+            p_sp.get("function_code") or p_sp.get("proposed_function") or p_sp.get("function") or p_sp.get("space_boundary_kind")
+        )
+        sp_fam = "void_shaft" if (sp_func in ("void", "stair_void") or str(p_sp.get("space_boundary_kind") or "") == "vertical_void_shaft") else (
+            "stair" if sp_func in ("staircase", "stair_hall") else ""
+        )
+        if not sp_fam:
+            continue
+        for gi_e, g_el in enumerate(gt_25d):
+            if _el_type_family(g_el.get("element_type")) != sp_fam or gt_25d_polys[gi_e] is None:
+                continue
+            bm_se = exact_boolean_metrics_mm2([gt_25d_polys[gi_e]], [pp_s])
+            if bm_se["iou"] >= 0.70:
+                gid_el = str(g_el.get("element_id") or g_el.get("id") or "").strip()
+                for pk_s in ("id", "space_id"):
+                    if p_sp.get(pk_s):
+                        space_to_gt_el_alias[str(p_sp[pk_s]).strip()] = (gid_el, round(bm_se["iou"], 4))
 
     rel_tp = 0
     rel_semantic_tp = 0
@@ -2310,8 +2622,21 @@ def evaluate(
     rel_missed = 0
     matched_pred_rel_indices: set = set()
     rel_match_details: List[Dict[str, Any]] = []
+    rel_space_crossref_hits: List[Dict[str, Any]] = []
 
-    for gr in gt_rels:
+    # Canonicalize order for order-invariant relationship matching
+    gt_rel_order = sorted(
+        range(len(gt_rels)),
+        key=lambda i: (
+            str(gt_rels[i].get("subject_id") or ""),
+            str(gt_rels[i].get("relation") or ""),
+            str(gt_rels[i].get("target_id") or ""),
+            i,
+        ),
+    )
+
+    for gi_r in gt_rel_order:
+        gr = gt_rels[gi_r]
         gs_raw = str(gr.get("subject_id") or "").strip()
         gtgt_raw = str(gr.get("target_id") or "").strip()
         gs = entity_id_map.get(gs_raw, gs_raw)
@@ -2334,11 +2659,11 @@ def evaluate(
                 if prel == grel:
                     found_exact = idx
                     break
-                if OPPOSITE_RELATIONS.get(grel) == prel:
+                if _is_opposite_relation(grel, prel):
                     found_dir_err = idx
                 else:
                     found_type_err = idx
-            elif ps == gtgt and ptgt == gs and OPPOSITE_RELATIONS.get(grel) == prel:
+            elif ps == gtgt and ptgt == gs and _is_opposite_relation(grel, prel):
                 found_exact = idx
                 break
             elif ps == gtgt and ptgt == gs and prel == grel and grel in OPPOSITE_RELATIONS:
@@ -2401,16 +2726,36 @@ def evaluate(
         else:
             rel_missed += 1
             inference_stats["abstentions"] += 1
+            # Transparent P0.2 diagnostic: check whether prediction expressed this exact relation using a space ID (e.g. SP-06/SP-10)
+            crossref_note = None
+            for idx, pr in enumerate(pred_rels):
+                if idx in matched_pred_rel_indices:
+                    continue
+                ps_raw = str(pr.get("subject_id") or pr.get("subject") or "").strip()
+                ptgt_raw = str(pr.get("target_id") or pr.get("object_id") or pr.get("target") or "").strip()
+                ps_alt = space_to_gt_el_alias[ps_raw][0] if ps_raw in space_to_gt_el_alias else entity_id_map.get(ps_raw, ps_raw)
+                pt_alt = space_to_gt_el_alias[ptgt_raw][0] if ptgt_raw in space_to_gt_el_alias else entity_id_map.get(ptgt_raw, ptgt_raw)
+                prel = str(pr.get("relation") or pr.get("verb") or pr.get("predicate") or "").strip().lower()
+                if (ps_alt == gs and pt_alt == gtgt and prel == grel) or (ps_alt == gtgt and pt_alt == gs and _is_opposite_relation(grel, prel)):
+                    crossref_note = f"Prediction emitted ({ps_raw} {prel} {ptgt_raw}) referencing space_id instead of layered element_id"
+                    rel_space_crossref_hits.append({
+                        "gt_subject": gs, "gt_relation": grel, "gt_target": gtgt,
+                        "pred_subject": ps_raw, "pred_relation": prel, "pred_target": ptgt_raw,
+                        "space_alias_iou": space_to_gt_el_alias.get(ps_raw, space_to_gt_el_alias.get(ptgt_raw, (None, None)))[1],
+                        "explanation": crossref_note,
+                    })
+                    break
             rel_match_details.append({
                 "subject_id": gs, "target_id": gtgt, "gt_relation": grel,
                 "pred_relation": None, "lexical_outcome": "missed", "semantic_outcome": "missed",
+                "space_crossref_diagnostic": crossref_note,
             })
 
     out_of_gt_scope_extra_rels = [
         {
             "subject_id": pred_rels[i].get("subject_id"),
             "relation": pred_rels[i].get("relation"),
-            "target_id": pred_rels[i].get("target_id"),
+            "target_id": pred_rels[i].get("target_id") or pred_rels[i].get("object_id"),
         }
         for i in range(len(pred_rels))
         if i not in matched_pred_rel_indices
@@ -2421,131 +2766,404 @@ def evaluate(
     rel_fp = rel_lexical_fp
 
     # -------------------------------------------------------------------------
-    # F. CONFLICTS EVALUATION (ID-invariant via entity_id_map + generic property/concept match!)
+    # F. P0.1 CONFLICTS EVALUATION — EVENT-LEVEL GLOBAL OPTIMAL 1-TO-1 MATCHING
+    #    - NEVER matches by bare conflict_id equality (cid == pcid REMOVED!)
+    #    - Strictly preserves Vietnamese D vs Đ on door marks
+    #    - Enforces floor consistency, explicit target consistency, and property compatibility
+    #    - Order-invariant (canonical pre-sort + Hungarian global optimal assignment)
+    #    - Deduplicates duplicate predicted conflicts (penalized as FP)
+    #    - Audits two-sided conflict evidence and emits complete match_trace[]
     # -------------------------------------------------------------------------
     gt_conflicts: List[Dict[str, Any]] = list(gt_ro.get("conflicts") or [])
     raw_pred_conflicts = pred_body.get("conflicts") or []
     pred_conflicts: List[Dict[str, Any]] = [x for x in raw_pred_conflicts if isinstance(x, dict)] if isinstance(raw_pred_conflicts, list) else []
-    conf_matched_pr: set = set()
-    conf_tp = 0
-    missed_conflicts: List[str] = []
 
-    # Map GT opening gt_id -> official_mark (so target_id='H_OP_VK4' also matches descriptions citing 'VK4'!)
+    # Map GT opening gt_id -> official_mark PRESERVING Vietnamese D vs Đ, and track genuinely untagged GT openings!
     gt_op_mark_by_id: Dict[str, str] = {}
+    gt_untagged_op_ids: set = set()
     for go in gt_openings:
         goid = str(go.get("gt_id") or go.get("id") or "").strip()
         _, gnm, _ = normalize_door_mark(go.get("official_mark") or go.get("project_mark"))
         if goid and gnm:
-            gt_op_mark_by_id[goid] = strip_accents_upper(gnm)
+            gt_op_mark_by_id[goid] = gnm  # preserves Đ vs D!
+        elif goid:
+            gt_untagged_op_ids.add(goid.upper())
 
-    def _conflict_concept(text_u: str) -> Optional[str]:
-        if any(k in text_u for k in ("QTY", "QUANTITY", "COUNT", "SO LUONG", "OPENING_QUANTITY", "SCHEDULE_QUANTITY")):
-            return "schedule_quantity_mismatch"
-        if any(k in text_u for k in ("MISSING_TAG", "MISSING TAG", "UNTAGGED", "KEYPLAN TAG", "NO TAG")):
-            return "missing_tag"
-        if any(k in text_u for k in ("MISSING_BLOCK", "MISSING BLOCK", "ABSENT BLOCK")):
-            return "missing_block"
-        if any(k in text_u for k in ("ELEV_FORMAT", "ELEVATION_FORMAT", "FORMAT_MISMATCH", "FORMATTING", "DECIMAL", "+5970")):
-            return "elevation_format_mismatch"
-        if any(k in text_u for k in ("FFL", "ELEVATION", "LEVEL", "DATUM", "CAO DO")):
-            if any(k in text_u for k in ("MISMATCH", "DISCREPANCY", "CONFLICT", "VS", "50 MM", "50MM", "30 MM", "30MM")):
-                return "elevation_mismatch"
-        if any(k in text_u for k in ("HEIGHT_MISMATCH", "HEIGHT_DIMENSION", "WIDTH_MISMATCH", "WIDTH_DIMENSION", "DIMENSION_CONFLICT", "CHIEU CAO")):
-            return "opening_dimension_mismatch"
-        if any(k in text_u for k in ("OPENING_TYPE", "TYPE_SPECIFICATION", "TYPE_MISMATCH", "TYPE_CONFLICT", "FIXED_VS_OPERABLE", "VACH KINH CO DINH", "CANH LAT")):
-            return "opening_type_mismatch"
-        if any(k in text_u for k in ("MATERIAL_SPEC", "QUI CACH", "CHAT LIEU", "SPEC_MISMATCH")):
-            return "material_spec_conflict"
-        if any(k in text_u for k in (
-            "SCHEDULE_MARK_NAMING", "MARK_NAMING", "NAMING_MISMATCH", "NAMING CONFLICT",
-            "PROJECT_MARK_NAMING", "DESIGNATED", "RENAMES", "ORTHOGRAPHY",
-        )):
-            return "schedule_mark_naming_mismatch"
-        if any(k in text_u for k in (
-            "CROSS_DRAWING_MARK", "CROSS_DWG_MARK", "CROSS-DWG MARK", "CROSS-SHEET",
-            "MARK_MISMATCH", "MARK CONFLICT", "OPENING_MARK", "PROJECT_MARK",
-            "MIS-TAGGED", "MISTAGGED", "TAG_MISMATCH", "TAGGED",
-        )):
-            return "cross_drawing_mark_mismatch"
-        return None
+    def _norm_target_preserve_dbar(raw: Any) -> Optional[str]:
+        s = _decode_vni_d_bar(str(raw or "").strip())
+        if not s:
+            return None
+        mapped = entity_id_map.get(s, s)
+        if mapped in gt_op_mark_by_id:
+            return gt_op_mark_by_id[mapped]
+        if s in gt_op_mark_by_id:
+            return gt_op_mark_by_id[s]
+        _, nm, _ = normalize_door_mark(mapped)
+        return nm or mapped.upper()
 
-    def _concepts_compatible(gc_c: Optional[str], pc_c: Optional[str]) -> bool:
-        if not gc_c or not pc_c:
-            return False
-        if gc_c == pc_c:
-            return True
-        mark_family = {"cross_drawing_mark_mismatch", "schedule_mark_naming_mismatch"}
-        elev_family = {"elevation_mismatch", "elevation_format_mismatch"}
-        return (gc_c in mark_family and pc_c in mark_family) or (gc_c in elev_family and pc_c in elev_family)
+    def _extract_floor_tag(obj: Dict[str, Any]) -> Optional[str]:
+        raw_fl = str(obj.get("floor") or obj.get("level") or obj.get("reference_level") or "").strip()
+        text_src = raw_fl if raw_fl else ""
+        u = strip_accents_upper(text_src)
+        if not u:
+            # Also check explicit single-floor scope tags in description ONLY when unambiguous
+            desc_u = strip_accents_upper(f"{obj.get('title') or ''} {obj.get('description') or ''}")
+            hits = set()
+            if re.search(r"\b(?:TANG\s*TRET|TANG\s*1|GROUND\s*FLOOR)\b", desc_u):
+                hits.add("floor_1")
+            if re.search(r"\b(?:LAU\s*1|TANG\s*2|LEVEL\s*2)\b", desc_u):
+                hits.add("floor_2")
+            if re.search(r"\b(?:LAU\s*2|TANG\s*3|LEVEL\s*3)\b", desc_u):
+                hits.add("floor_3")
+            if re.search(r"\b(?:LAU\s*3|TANG\s*4|LEVEL\s*4)\b", desc_u):
+                hits.add("floor_4")
+            if re.search(r"\b(?:TANG\s*LUNG|MEZZANINE)\b", desc_u):
+                hits.add("mezzanine")
+            if re.search(r"\b(?:TANG\s*HAM|BASEMENT)\b", desc_u):
+                hits.add("basement")
+            if len(hits) == 1:
+                return next(iter(hits))
+            return None
+        if any(k in u for k in ("HAM", "BASEMENT")):
+            return "basement"
+        if any(k in u for k in ("TRET", "TANG 1", "GROUND", "LEVEL 1")):
+            return "floor_1"
+        if any(k in u for k in ("LUNG", "MEZZANINE")):
+            return "mezzanine"
+        if any(k in u for k in ("LAU 1", "TANG 2", "LEVEL 2")):
+            return "floor_2"
+        if any(k in u for k in ("LAU 2", "TANG 3", "LEVEL 3")):
+            return "floor_3"
+        if any(k in u for k in ("LAU 3", "TANG 4", "LEVEL 4")):
+            return "floor_4"
+        if any(k in u for k in ("TUM", "ATTIC")):
+            return "attic"
+        if any(k in u for k in ("MAI", "ROOF")):
+            return "roof"
+        return u
 
-    def _token_in_blob(tok_u: str, blob_u: str, blob_compact: str) -> bool:
-        t = _compact_mark_token(tok_u)
-        if not t or len(t) < 2:
-            return False
-        if len(t) >= 3 and t in blob_compact:
-            return True
-        # Word-boundary match for 2-char architectural marks like S5, D8, DW, D3, W1
-        return bool(re.search(rf"(?<![A-Z0-9]){re.escape(t)}(?![A-Z0-9])", blob_u))
+    def _extract_conflict_properties(obj: Dict[str, Any]) -> set:
+        prop_raw = strip_accents_upper(
+            f"{obj.get('property') or ''} {obj.get('category') or ''} {obj.get('conflict_type') or ''} {obj.get('kind') or ''}"
+        )
+        desc_raw = strip_accents_upper(f"{obj.get('title') or ''} {obj.get('description') or ''} {obj.get('summary') or ''}")
+        props = set()
 
-    for gc in gt_conflicts:
-        cid = str(gc.get("conflict_id") or gc.get("id") or "")
-        g_prop = strip_accents_upper(str(gc.get("property") or gc.get("category") or gc.get("kind") or ""))
-        g_target_raw = str(gc.get("target_id") or "").strip()
-        g_target = strip_accents_upper(entity_id_map.get(g_target_raw, g_target_raw))
-        g_target_mark = gt_op_mark_by_id.get(g_target_raw) or gt_op_mark_by_id.get(entity_id_map.get(g_target_raw, ""))
-        g_concept = _conflict_concept(g_prop) or _conflict_concept(f"{g_prop} {strip_accents_upper(cid)} {strip_accents_upper(str(gc.get('description') or ''))}")
+        def _scan(txt: str, strict_field: bool) -> None:
+            if any(k in txt for k in (
+                "OPERATION_TYPE", "OPERATION_CONTRADICTION", "DOOR_OPERATION", "OPENING_TYPE",
+                "TYPE_SPECIFICATION", "TYPE_MISMATCH", "TYPE_CONFLICT", "FIXED_VS_OPERABLE",
+                "VACH KINH CO DINH", "CANH LAT", "SLIDING", "SWING", "CASEMENT",
+            )):
+                if strict_field or (
+                    ("SLIDING" in txt and ("SWING" in txt or "CASEMENT" in txt))
+                    or ("CUA LUA" in txt and ("SWING" in txt or "CASEMENT" in txt or "HINGE" in txt))
+                    or ("VACH KINH CO DINH" in txt and "CANH LAT" in txt)
+                    or "OPERATION" in txt
+                ):
+                    props.add("operation_contradiction")
+            if any(k in txt for k in ("STAIR_RISER", "RISER_DIMENSION", "BAC THANG")):
+                props.add("stair_riser_mismatch")
+            if any(k in txt for k in (
+                "WIDTH", "HEIGHT", "DIMENSION", "SIZE_MISMATCH", "KICH THUOC", "CHIEU CAO", "CHIEU RONG",
+                "TEXT_VS_DRAWING", "INTERNAL_DIMENSION",
+            )):
+                if strict_field or re.search(r"\d{3,4}\s*[X×]\s*\d{3,4}", txt) or any(k in txt for k in ("WIDTH", "HEIGHT", "DIMENSION")):
+                    props.add("dimension_mismatch")
+            if any(k in txt for k in ("QTY", "QUANTITY", "COUNT", "SO LUONG", "SL: 01", "SL:01", "OPENING_QUANTITY", "SCHEDULE_QUANTITY")):
+                props.add("quantity_mismatch")
+            if any(k in txt for k in ("MISSING_TAG", "MISSING TAG", "UNTAGGED", "KEYPLAN TAG", "NO TAG")):
+                props.add("missing_tag")
+            if any(k in txt for k in ("MISSING_BLOCK", "MISSING BLOCK", "ABSENT BLOCK")):
+                props.add("missing_block")
+            if any(k in txt for k in ("ELEV_FORMAT", "ELEVATION_FORMAT", "FORMAT_MISMATCH", "FORMATTING", "DECIMAL", "+5970")):
+                props.add("elevation_format_mismatch")
+            if any(k in txt for k in ("FFL", "ELEVATION", "DATUM", "CAO DO")):
+                if strict_field or any(k in txt for k in ("MISMATCH", "DISCREPANCY", "CONFLICT", "50 MM", "50MM", "30 MM", "30MM")):
+                    props.add("elevation_mismatch")
+            if any(k in txt for k in ("MATERIAL_SPEC", "QUI CACH", "CHAT LIEU", "SPEC_MISMATCH")):
+                props.add("material_spec_conflict")
+            if any(k in txt for k in (
+                "MARK_REUSE", "CROSS_DRAWING_MARK", "CROSS_DWG_MARK", "CROSS-DWG MARK",
+                "MARK_MISMATCH", "MARK_NAMING", "NAMING_MISMATCH", "MIS-TAGGED", "MISTAGGED",
+                "TAG_MISMATCH", "DESIGNATED", "RENAMES", "ORTHOGRAPHY",
+            )):
+                props.add("cross_drawing_mark_mismatch")
 
-        # Collect candidate target tokens (ID, mapped ID, opening official_mark)
-        g_target_tokens = [x for x in (g_target, strip_accents_upper(g_target_raw), g_target_mark) if x]
+        _scan(prop_raw, strict_field=True)
+        # Only pull from description if prop_raw was empty OR to enrich compound conflicts (e.g. width+qty)
+        if not props or ("quantity_mismatch" in props or "dimension_mismatch" in props or "cross_drawing_mark_mismatch" in props):
+            _scan(desc_raw, strict_field=False)
+        # Prevent stair_riser from colliding with door dimension_mismatch
+        if "stair_riser_mismatch" in props:
+            props.discard("dimension_mismatch")
+        return props
 
-        hit = None
-        for idx, pc in enumerate(pred_conflicts):
-            if idx in conf_matched_pr:
+    def _extract_conflict_evidence_pairs(obj: Dict[str, Any]) -> set:
+        pairs = set()
+        for ev in collect_item_evidence(obj):
+            if isinstance(ev, dict):
+                sh = str(ev.get("sheet_id") or ev.get("sheet") or "").strip().upper()
+                h = str(ev.get("handle") or ev.get("source_handle") or "").strip().upper()
+                if h:
+                    pairs.add((sh, h))
+        # Also parse explicit sheet:handle citations in description (used by GT conflict descriptions)
+        desc = str(obj.get("description") or "")
+        for m in re.finditer(r"\b(SH-\d+|SHEET\s+\d+)\s*(?:\([^)]*\))?\s*[:]\s*([0-9A-F]{3,12}(?::[0-9A-F]{3,12})?)", desc, re.I):
+            pairs.add((m.group(1).upper(), m.group(2).upper()))
+        for m in re.finditer(r"\b([0-9A-F]{4,8})\b", desc):
+            hx = m.group(1).upper()
+            if re.search(r"[A-F]", hx) and re.search(r"[0-9]", hx):
+                pairs.add(("", hx))
+        return pairs
+
+    def _extract_conflict_values(obj: Dict[str, Any]) -> set:
+        desc = strip_accents_upper(f"{obj.get('title') or ''} {obj.get('description') or ''} {obj.get('summary') or ''}")
+        vals = set()
+        for m in re.finditer(r"\b(\d{3,4})\b", desc):
+            v = int(m.group(1))
+            if 100 <= v <= 6000 and v not in (2020, 2021, 2022, 2023, 2024, 2025, 2026):
+                vals.add(str(v))
+        for tok in ("SLIDING", "SWING", "CASEMENT", "FIXED", "AWNING", "POCKET"):
+            if tok in desc:
+                vals.add(tok)
+        return vals
+
+    def _is_unresolved_ephemeral_id(raw_id: str) -> bool:
+        return bool(re.fullmatch(r"(?:OP|SP|EL|PR-[A-Z]+)[-_]?\d+", raw_id.strip().upper())) and (raw_id.strip() not in entity_id_map)
+
+    def _parse_conflict_event(obj: Dict[str, Any], idx_orig: int) -> Dict[str, Any]:
+        t_raw = str(obj.get("target_id") or "").strip()
+        is_unres_eph = bool(t_raw and _is_unresolved_ephemeral_id(t_raw))
+        t_norm = None if is_unres_eph else (_norm_target_preserve_dbar(t_raw) if t_raw else None)
+        aff_raw = [str(x).strip() for x in (obj.get("affected_entities") or obj.get("affected_ids") or []) if str(x).strip()]
+        aff_norms = {
+            _norm_target_preserve_dbar(x)
+            for x in aff_raw
+            if not _is_unresolved_ephemeral_id(x) and _norm_target_preserve_dbar(x)
+        }
+        explicit_targets = set()
+        if t_norm:
+            explicit_targets.add(t_norm)
+        explicit_targets.update(aff_norms)
+        t_mapped_id = "" if is_unres_eph else (entity_id_map.get(t_raw, t_raw).upper() if t_raw else "")
+        if t_mapped_id:
+            explicit_targets.add(t_mapped_id)
+        props = _extract_conflict_properties(obj)
+        floor = _extract_floor_tag(obj)
+        ev_pairs = _extract_conflict_evidence_pairs(obj)
+        vals = _extract_conflict_values(obj)
+        # Canonical signature for deterministic tie-breaking (completely independent of input order!)
+        canon_key = (
+            t_norm or t_mapped_id or "",
+            floor or "",
+            tuple(sorted(props)),
+            tuple(sorted(vals))[:8],
+            tuple(sorted(f"{s}:{h}" for s, h in ev_pairs))[:8],
+            str(obj.get("description") or "")[:80],
+        )
+        return {
+            "orig_index": idx_orig,
+            "raw": obj,
+            "conflict_id": str(obj.get("conflict_id") or obj.get("id") or f"CF-{idx_orig+1}"),
+            "primary_target": t_norm or (t_mapped_id or None),
+            "explicit_targets": explicit_targets,
+            "floor": floor,
+            "properties": props,
+            "evidence_pairs": ev_pairs,
+            "evidence_handles": {h for (_s, h) in ev_pairs if h},
+            "values": vals,
+            "canon_key": canon_key,
+        }
+
+    gt_ev_list = [_parse_conflict_event(gc, i) for i, gc in enumerate(gt_conflicts)]
+    pr_ev_list = [_parse_conflict_event(pc, i) for i, pc in enumerate(pred_conflicts)]
+
+    # Canonical sort BEFORE deduplication & assignment -> 100% invariant to input permutation/reversal!
+    gt_ev_sorted = sorted(gt_ev_list, key=lambda e: e["canon_key"])
+    pr_ev_sorted = sorted(pr_ev_list, key=lambda e: e["canon_key"])
+
+    # Deduplicate duplicate predicted conflicts (same target + same property set + high evidence/value overlap -> FP!)
+    dup_pred_conflict_indices: set = set()
+    for i in range(len(pr_ev_sorted)):
+        if i in dup_pred_conflict_indices:
+            continue
+        ei = pr_ev_sorted[i]
+        for j in range(i + 1, len(pr_ev_sorted)):
+            if j in dup_pred_conflict_indices:
                 continue
-            pcid = str(pc.get("conflict_id") or pc.get("id") or "")
-            p_prop = strip_accents_upper(str(pc.get("property") or pc.get("category") or pc.get("conflict_type") or pc.get("kind") or ""))
-            p_target_raw = str(pc.get("target_id") or "").strip()
-            p_target_mapped = entity_id_map.get(p_target_raw, p_target_raw)
-            p_target = strip_accents_upper(p_target_mapped)
-            # P0.5: Resolve local prediction IDs (e.g. OP-07 -> I_OP_DW1_NU -> DW1) geometrically via entity_id_map!
-            p_target_mark = gt_op_mark_by_id.get(p_target_mapped)
-            p_aff = [str(x).strip() for x in (pc.get("affected_entities") or pc.get("affected_ids") or []) if str(x).strip()]
-            p_aff_mapped = {strip_accents_upper(entity_id_map.get(x, x)) for x in p_aff} | {strip_accents_upper(x) for x in p_aff}
-            for x in p_aff:
-                xm = gt_op_mark_by_id.get(entity_id_map.get(x, ""))
-                if xm:
-                    p_aff_mapped.add(xm)
-            if p_target_mark:
-                p_aff_mapped.add(p_target_mark)
-            p_blob = strip_accents_upper(
-                f"{p_prop} {pc.get('title') or ''} {pc.get('description') or ''} {pc.get('summary') or ''} {' '.join(p_aff)} {p_target_mark or ''}"
-            )
-            p_blob_compact = _compact_mark_token(p_blob)
-            p_concept = _conflict_concept(p_prop) or _conflict_concept(p_blob)
-            exact_match = (cid and pcid and cid == pcid) or (
-                g_prop and g_prop == p_prop and (not g_target or not p_target or g_target == p_target)
-            )
-            target_hit = (
-                (not g_target_tokens)
-                or (g_target == p_target)
-                or (p_target_mark is not None and p_target_mark in g_target_tokens)
-                or (g_target in p_aff_mapped)
-                or (strip_accents_upper(g_target_raw) in p_aff_mapped)
-                or any(_token_in_blob(tok, p_blob, p_blob_compact) for tok in g_target_tokens)
-            )
-            semantic_match = bool(_concepts_compatible(g_concept, p_concept) and target_hit)
-            if exact_match or semantic_match:
-                hit = idx
-                break
-        if hit is not None:
-            conf_matched_pr.add(hit)
-            conf_tp += 1
-            record_evidence(f"conflict:{cid or g_prop}", pred_conflicts[hit])
-        else:
-            missed_conflicts.append(cid or f"{g_prop}:{g_target}")
+            ej = pr_ev_sorted[j]
+            same_tgt = bool(ei["explicit_targets"] and ej["explicit_targets"] and (ei["explicit_targets"] & ej["explicit_targets"]))
+            same_fl = (ei["floor"] == ej["floor"])
+            same_props = bool(ei["properties"] and ei["properties"] == ej["properties"])
+            val_ov = len(ei["values"] & ej["values"])
+            hdl_ov = len(ei["evidence_handles"] & ej["evidence_handles"])
+            if same_tgt and same_fl and same_props and (
+                (val_ov >= max(1, min(len(ei["values"]), len(ej["values"])) // 2))
+                or (hdl_ov >= max(1, min(len(ei["evidence_handles"]), len(ej["evidence_handles"])) // 2))
+                or (not ei["values"] and not ej["values"] and not ei["evidence_handles"] and not ej["evidence_handles"])
+            ):
+                dup_pred_conflict_indices.add(j)
 
-    conf_fp = len(pred_conflicts) - len(conf_matched_pr)
-    conf_fn = len(gt_conflicts) - conf_tp
+    def _score_conflict_pair(ge: Dict[str, Any], pe: Dict[str, Any]) -> Tuple[float, Dict[str, Any]]:
+        reasons: List[str] = []
+        # 1. Floor guard: conflicting explicit floors on same mark MUST be rejected!
+        if ge["floor"] and pe["floor"] and ge["floor"] != pe["floor"]:
+            return (0.0, {"rejected": True, "reason": f"floor_mismatch: gt={ge['floor']} != pred={pe['floor']}"})
+
+        # 2. Explicit target consistency guard (strictly preserves D vs Đ; NEVER trusts bare conflict_id!)
+        target_score = 0.0
+        g_tgts = ge["explicit_targets"]
+        p_tgts = pe["explicit_targets"]
+        if g_tgts and p_tgts:
+            if g_tgts & p_tgts:
+                target_score = 2.0
+            else:
+                # Special principled case: Pred targeted a genuinely UNTAGGED GT opening (no official_mark in GT),
+                # while GT named the expected door mark (e.g. Đ2) as target_id -> bridge ONLY if exact mark (preserving D vs Đ)
+                # appears in Pred's description/title AND Pred target is an untagged opening (NEVER bridges two different tagged doors!).
+                pred_is_untagged_op = bool(p_tgts & gt_untagged_op_ids)
+                gt_is_untagged_op = bool(g_tgts & gt_untagged_op_ids)
+                p_desc_dbar = _decode_vni_d_bar(f"{pe['raw'].get('title') or ''} {pe['raw'].get('description') or ''}").upper()
+                g_desc_dbar = _decode_vni_d_bar(f"{ge['raw'].get('title') or ''} {ge['raw'].get('description') or ''}").upper()
+                if pred_is_untagged_op and any(re.search(rf"(?<![A-ZĐ0-9]){re.escape(t)}(?![A-ZĐ0-9])", p_desc_dbar) for t in g_tgts if len(t) >= 2):
+                    target_score = 1.6
+                    reasons.append("untagged_opening_target_bridged_to_mark")
+                elif gt_is_untagged_op and any(re.search(rf"(?<![A-ZĐ0-9]){re.escape(t)}(?![A-ZĐ0-9])", g_desc_dbar) for t in p_tgts if len(t) >= 2):
+                    target_score = 1.6
+                    reasons.append("gt_untagged_opening_bridged_to_pred_mark")
+                else:
+                    return (0.0, {"rejected": True, "reason": f"explicit_target_mismatch: gt={sorted(g_tgts)} != pred={sorted(p_tgts)}"})
+        elif g_tgts and not p_tgts:
+            # Description mention is only a weak fallback clue when prediction omitted target_id!
+            p_desc_dbar = _decode_vni_d_bar(str(pe["raw"].get("description") or "")).upper()
+            if any(re.search(rf"(?<![A-ZĐ0-9]){re.escape(t)}(?![A-ZĐ0-9])", p_desc_dbar) for t in g_tgts if len(t) >= 2):
+                target_score = 0.8
+                reasons.append("target_from_description_clue_only")
+            else:
+                return (0.0, {"rejected": True, "reason": f"missing_target_match: gt={sorted(g_tgts)}"})
+        else:
+            target_score = 0.5
+
+        # 3. Property compatibility guard (same door with disjoint property families MUST NOT match!)
+        g_props = ge["properties"]
+        p_props = pe["properties"]
+        prop_overlap = g_props & p_props
+        # Allow close compatible pairs (elevation_mismatch <-> elevation_format_mismatch)
+        if not prop_overlap:
+            elev_fam = {"elevation_mismatch", "elevation_format_mismatch"}
+            if (g_props & elev_fam) and (p_props & elev_fam):
+                prop_overlap = {"elevation_family"}
+        if not prop_overlap:
+            return (0.0, {"rejected": True, "reason": f"property_mismatch: gt={sorted(g_props)} vs pred={sorted(p_props)}"})
+
+        # Jaccard property overlap so a pure operation conflict strongly prefers operation over dimension!
+        prop_union = g_props | p_props
+        prop_score = 2.0 * (len(prop_overlap) / max(1, len(prop_union)))
+
+        # 4. Evidence handle & opposing-value overlap
+        hdl_ov = len(ge["evidence_handles"] & pe["evidence_handles"])
+        hdl_score = min(1.5, 0.35 * hdl_ov)
+        val_ov = len(ge["values"] & pe["values"])
+        val_score = min(1.5, 0.30 * val_ov)
+        fl_bonus = 0.4 if (ge["floor"] and pe["floor"] and ge["floor"] == pe["floor"]) else 0.0
+
+        total = round(target_score + prop_score + hdl_score + val_score + fl_bonus, 6)
+        return (total, {
+            "rejected": False,
+            "score": total,
+            "target_score": target_score,
+            "property_overlap": sorted(prop_overlap),
+            "property_score": round(prop_score, 4),
+            "evidence_handle_overlap": hdl_ov,
+            "value_overlap": val_ov,
+            "floor_bonus": fl_bonus,
+            "notes": reasons,
+        })
+
+    conf_score_mat = [[0.0] * len(pr_ev_sorted) for _ in range(len(gt_ev_sorted))]
+    conf_pair_info: Dict[Tuple[int, int], Dict[str, Any]] = {}
+    for gi_s, ge in enumerate(gt_ev_sorted):
+        for pi_s, pe in enumerate(pr_ev_sorted):
+            if pi_s in dup_pred_conflict_indices:
+                conf_pair_info[(gi_s, pi_s)] = {"rejected": True, "reason": "duplicate_pred_conflict"}
+                continue
+            sc_v, info = _score_conflict_pair(ge, pe)
+            conf_score_mat[gi_s][pi_s] = sc_v
+            conf_pair_info[(gi_s, pi_s)] = info
+
+    conf_matches_sorted = optimal_assignment(conf_score_mat)
+    matched_gt_s = {gi_s: pi_s for gi_s, pi_s in conf_matches_sorted}
+    matched_pr_s = {pi_s for _gi_s, pi_s in conf_matches_sorted}
+
+    conf_tp = len(conf_matches_sorted)
+    conf_fp = len(pr_ev_sorted) - len(matched_pr_s)
+    conf_fn = len(gt_ev_sorted) - conf_tp
+    missed_conflicts: List[str] = []
+    conflict_match_trace: List[Dict[str, Any]] = []
+    two_sided_evidenced_count = 0
+    one_sided_conflict_evidence_count = 0
+    one_sided_details: List[Dict[str, Any]] = []
+
+    for gi_s, ge in enumerate(gt_ev_sorted):
+        cid = ge["conflict_id"]
+        cand_trace = []
+        for pi_s, pe in enumerate(pr_ev_sorted):
+            info = conf_pair_info[(gi_s, pi_s)]
+            cand_trace.append({
+                "pred_conflict_id": pe["conflict_id"],
+                "pred_target": pe["primary_target"],
+                "pred_properties": sorted(pe["properties"]),
+                "selected": matched_gt_s.get(gi_s) == pi_s,
+                **info,
+            })
+
+        if gi_s in matched_gt_s:
+            pi_s = matched_gt_s[gi_s]
+            pe = pr_ev_sorted[pi_s]
+            pc_obj = pe["raw"]
+            ev_list_pc = collect_item_evidence(pc_obj)
+            distinct_handles = {
+                (str(e.get("sheet_id") or "").upper(), str(e.get("handle") or e.get("source_handle") or "").upper())
+                for e in ev_list_pc if isinstance(e, dict) and (e.get("handle") or e.get("source_handle"))
+            }
+            # Two-sided conflict check: requires >= 2 distinct evidence refs (representing both sides of the contradiction)
+            is_two_sided = len(distinct_handles) >= 2
+            if is_two_sided:
+                two_sided_evidenced_count += 1
+            else:
+                one_sided_conflict_evidence_count += 1
+                one_sided_details.append({
+                    "gt_conflict_id": cid,
+                    "pred_conflict_id": pe["conflict_id"],
+                    "distinct_evidence_refs": len(distinct_handles),
+                    "reason": "Conflict cites fewer than 2 distinct evidence handles (missing opposing side of contradiction)",
+                })
+            record_evidence(
+                f"conflict:{cid}",
+                pc_obj,
+                claim_context={"claim_kind": "conflict", "is_conflict_claim": True, "active_sheet_id": active_sheet_id},
+            )
+            conflict_match_trace.append({
+                "gt_conflict_id": cid,
+                "gt_target": ge["primary_target"],
+                "gt_properties": sorted(ge["properties"]),
+                "matched_pred_conflict_id": pe["conflict_id"],
+                "match_score": conf_score_mat[gi_s][pi_s],
+                "two_sided_evidence": is_two_sided,
+                "candidates": cand_trace,
+            })
+        else:
+            missed_conflicts.append(cid)
+            conflict_match_trace.append({
+                "gt_conflict_id": cid,
+                "gt_target": ge["primary_target"],
+                "gt_properties": sorted(ge["properties"]),
+                "matched_pred_conflict_id": None,
+                "match_score": 0.0,
+                "two_sided_evidence": False,
+                "candidates": cand_trace,
+            })
 
     # -------------------------------------------------------------------------
     # P0.5 + P0.6 PROPERTY-LEVEL VERIFICATION (DoorAssemblySpec, SpaceBoundaryKind, Rebuilt Topology, Plausibility)
@@ -2659,7 +3277,7 @@ def evaluate(
         }
 
     scorecard = {
-        "evaluator_version": "v0.3.0-alpha.12",
+        "evaluator_version": "v0.3.0-alpha.13",
         "metric_domain": "recognition_accuracy_only",
         "recognition_vs_sync_separation": {
             "this_report_domain": "architectural_recognition_accuracy_against_ground_truth",
@@ -2707,7 +3325,11 @@ def evaluate(
                 **prf1(op_tp, op_fp, op_fn),
                 "duplicate_predictions": len(dup_pred_op_indices),
             },
-            "layered_25d_elements": prf1(el_tp, el_fp, el_fn),
+            "layered_25d_elements": {
+                **prf1(el_tp, el_fp, el_fn),
+                "audit_counts": el_25d_audit_counts,
+                "audit_breakdown": el_25d_audit_breakdown,
+            },
         },
         "room_boundaries": {
             "mean_polygon_iou": _mean(ious),
@@ -2779,6 +3401,10 @@ def evaluate(
             "wrong_type_in_scope": rel_type_errors,
             "relation_type_errors": rel_type_errors,
             "directly_above_missing_xy_proof": rel_directly_above_missing_xy,
+            "xy_only_unsupported_vertical_claims_count": len(xy_only_unsupported_vertical_claims),
+            "xy_only_unsupported_vertical_claims": xy_only_unsupported_vertical_claims,
+            "space_element_crossref_hits_count": len(rel_space_crossref_hits),
+            "space_element_crossref_hits": rel_space_crossref_hits,
             "out_of_gt_scope_extra_count": rel_out_of_scope_fp,
             "out_of_gt_scope_extra_relations": out_of_gt_scope_extra_rels,
             "missed_relations": rel_missed,
@@ -2809,7 +3435,12 @@ def evaluate(
         },
         "conflicts": {
             **prf1(conf_tp, conf_fp, conf_fn),
+            "duplicate_predictions": len(dup_pred_conflict_indices),
+            "two_sided_evidenced_count": two_sided_evidenced_count,
+            "one_sided_conflict_evidence_count": one_sided_conflict_evidence_count,
+            "one_sided_details": one_sided_details,
             "missed_conflicts": missed_conflicts,
+            "match_trace": conflict_match_trace,
         },
         "provenance_traceability": {
             "reference_presence_rate": safe_ratio(
@@ -2832,10 +3463,17 @@ def evaluate(
                 evidence_stats["evaluated_claims"],
                 "No evaluated claims",
             ),
+            "four_tier_ref_breakdown": {
+                "proves_content_refs": evidence_stats["proves_content_refs_total"],
+                "counter_evidence_refs": evidence_stats["counter_evidence_refs_total"],
+                "exists_mismatch_refs": evidence_stats["wrong_content_evidence"],
+                "missing_or_invalid_refs": evidence_stats["untraceable_refs_total"],
+            },
             "manifest_verified_against_gt": evidence_stats["manifest_verified_against_gt"],
             "content_verified_against_gt": evidence_stats["content_verified_against_gt"],
             "valid_evidence_refs": evidence_stats["valid_refs_total"],
             "content_verified_refs": evidence_stats["content_verified_refs_total"],
+            "counter_evidence_details": evidence_stats["counter_evidence_details"],
             "wrong_content_evidence": evidence_stats["wrong_content_evidence"],
             "header_cell_misuse": evidence_stats["header_cell_misuse"],
             "downgraded_claims_count": len(evidence_stats["downgraded_claims"]),
@@ -2857,12 +3495,14 @@ def main() -> int:
     parser.add_argument("--gt", required=True, help="Path to independent ground truth JSON")
     parser.add_argument("--pred", required=True, help="Path to prediction JSON")
     parser.add_argument("--config", help="Optional path to evaluator config JSON")
+    parser.add_argument("--geom-manifest", help="Optional non-destructive extra geometry manifest JSON")
     parser.add_argument("--out", help="Optional path to write scorecard JSON")
     args = parser.parse_args()
 
     gt = json.load(open(args.gt, encoding="utf-8-sig"))
     pred = json.load(open(args.pred, encoding="utf-8-sig"))
     cfg = json.load(open(args.config, encoding="utf-8-sig")) if args.config else None
+    extra_manifest = json.load(open(args.geom_manifest, encoding="utf-8-sig")) if args.geom_manifest else None
 
     file_hashes = {
         "gt_file_sha256": sha256_file(args.gt),
@@ -2870,8 +3510,10 @@ def main() -> int:
     }
     if args.config:
         file_hashes["config_file_sha256"] = sha256_file(args.config)
+    if args.geom_manifest:
+        file_hashes["geom_manifest_file_sha256"] = sha256_file(args.geom_manifest)
 
-    sc = evaluate(gt, pred, config=cfg, file_hashes=file_hashes)
+    sc = evaluate(gt, pred, config=cfg, file_hashes=file_hashes, extra_manifest=extra_manifest)
     text = json.dumps(sc, ensure_ascii=False, indent=2)
     if args.out:
         os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)

@@ -178,6 +178,12 @@ pub struct ExecuteBatchParams {
     pub execution_id: String,
     pub drawing_token: String,
     pub operations: Vec<CadOperation>,
+    /// Stable client/operation idempotency key decoupled from per-attempt wire `request_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
+    /// Canonical SHA-256 content fingerprint binding `(drawing_id, input_drawing_token, operations)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_hash: Option<String>,
 }
 
 /// Raw result returned by the C# Bridge after committing a transaction.
@@ -193,8 +199,64 @@ pub struct ExecuteBatchResult {
     pub created_layers: Vec<String>,
     #[serde(default)]
     pub modified_layers: Vec<String>,
+    #[serde(default)]
+    pub removed_layers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub handle_mappings: Vec<crate::cad::HandleLineageMapping>,
     pub transaction_committed: bool,
     pub rollback_available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_hash: Option<String>,
+    /// True when this result was returned from an existing committed receipt rather than re-executing.
+    #[serde(default)]
+    pub idempotent_replay: bool,
+    /// True once the AutoCAD database transaction committed inside the live CAD session.
+    #[serde(default)]
+    pub committed_in_cad_session: bool,
+    /// False until the drawing is actually written and verified on disk via `save_drawing`.
+    #[serde(default)]
+    pub persisted_to_disk: bool,
+}
+
+/// Read-only reconciliation query sent to the C# Bridge after a lost response or timeout.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct GetExecutionReceiptParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drawing_id: Option<String>,
+}
+
+/// Result of read-only `get_execution_receipt` lookup across Bridge memory, disk journal, and in-DWG NOD/Xrecord stamps.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ExecutionReceiptLookupResult {
+    pub found: bool,
+    #[serde(default)]
+    pub in_flight: bool,
+    #[serde(default)]
+    pub rolled_back: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_drawing_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_drawing_token: Option<String>,
+    #[serde(default)]
+    pub committed_in_cad_session: bool,
+    #[serde(default)]
+    pub persisted_to_disk: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_hash_matched: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_result: Option<ExecuteBatchResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
 }
 
 /// Payload sent to the C# Bridge to rollback a previously committed execution.
@@ -290,9 +352,26 @@ pub struct ViewportInfo {
     pub view_height: f64,
     pub custom_scale: f64,
     pub locked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standard_scale: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_on: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bounds: Option<crate::cad::BoundingBox3D>,
 }
 
-/// Paper Space or Model Space Layout summary.
+/// Plot margins in millimeters around a Paper Space layout sheet.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema)]
+pub struct PlotMarginsMm {
+    pub left: f64,
+    pub bottom: f64,
+    pub right: f64,
+    pub top: f64,
+}
+
+/// Paper Space or Model Space Layout summary including plot/paper/margin metadata.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct LayoutInfo {
     pub name: String,
@@ -302,6 +381,97 @@ pub struct LayoutInfo {
     pub entity_count: u64,
     #[serde(default)]
     pub viewports: Vec<ViewportInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canonical_media_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paper_width_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paper_height_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plot_paper_units: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plot_margins_mm: Option<PlotMarginsMm>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub printable_bounds: Option<crate::cad::BoundingBox3D>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plot_rotation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plot_style_sheet: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plot_scale_numerator: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plot_scale_denominator: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggested_table_zone: Option<crate::cad::BoundingBox3D>,
+    /// Explicitly reports whether automated PaperSpace writes are enabled (false until separately verified).
+    #[serde(default)]
+    pub paper_space_write_enabled: bool,
+}
+
+/// AutoCAD TextStyle summary returned by `list_styles`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct TextStyleInfo {
+    pub name: String,
+    pub font_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub big_font_name: Option<String>,
+    pub text_size: f64,
+    pub width_factor: f64,
+    pub is_annotative: bool,
+    pub is_current: bool,
+}
+
+/// AutoCAD DimStyle summary returned by `list_styles`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct DimStyleInfo {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_style: Option<String>,
+    pub text_height: f64,
+    pub arrow_size: f64,
+    pub dim_scale: f64,
+    pub is_current: bool,
+}
+
+/// AutoCAD TableStyle summary returned by `list_styles`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct TableStyleInfo {
+    pub name: String,
+    pub is_current: bool,
+}
+
+/// AutoCAD Linetype summary returned by `list_styles`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct LinetypeInfo {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    pub pattern_length: f64,
+    pub is_current: bool,
+}
+
+/// Read-only result of `list_styles` enumerating TextStyle, DimStyle, TableStyle, and Linetype tables.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ListStylesResult {
+    pub drawing_token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_text_style: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_dim_style: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_table_style: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_linetype: Option<String>,
+    #[serde(default)]
+    pub text_styles: Vec<TextStyleInfo>,
+    #[serde(default)]
+    pub dim_styles: Vec<DimStyleInfo>,
+    #[serde(default)]
+    pub table_styles: Vec<TableStyleInfo>,
+    #[serde(default)]
+    pub linetypes: Vec<LinetypeInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timings: Option<StageTimings>,
 }
 
 /// Result of `list_layouts`.

@@ -457,15 +457,72 @@ fn collect_geometry_sample_points_mm(ent: &CadEntity, to_mm: f64, pts: &mut Vec<
     }
 }
 
+fn is_hidden_or_defpoints_layer(layer: &str) -> bool {
+    let u = layer.trim().to_ascii_uppercase();
+    u == "DEFPOINTS"
+        || u.contains("DEFPOINTS")
+        || u.contains("NONPLOT")
+        || u.contains("NOPLOT")
+        || u.contains("NO-PLOT")
+        || u.contains("CONSTRUCTION")
+        || u.contains("WIPEOUT")
+}
+
 fn measure_oriented_box(
     children: &[&CadEntity],
     fallback_bb: &BoundingBox3D,
     rotation_rad: f64,
     to_mm: f64,
 ) -> OrientedBox2D {
+    // P1.1: Filter hidden/Defpoints/non-plot children and stray far-away outlier primitives so
+    // invisible/construction points inside a block NEVER bloat its bounding box!
+    let mut visible_children: Vec<&CadEntity> = children
+        .iter()
+        .copied()
+        .filter(|ch| !is_hidden_or_defpoints_layer(&ch.layer))
+        .collect();
+    if visible_children.is_empty() {
+        visible_children = children.to_vec();
+    }
+
+    let mut child_pts: Vec<Vec<(f64, f64)>> = Vec::with_capacity(visible_children.len());
+    let mut child_centers: Vec<(f64, f64)> = Vec::with_capacity(visible_children.len());
+    for ch in &visible_children {
+        let mut p = Vec::new();
+        collect_geometry_sample_points_mm(ch, to_mm, &mut p);
+        if !p.is_empty() {
+            let cx = p.iter().map(|q| q.0).sum::<f64>() / p.len() as f64;
+            let cy = p.iter().map(|q| q.1).sum::<f64>() / p.len() as f64;
+            child_centers.push((cx, cy));
+            child_pts.push(p);
+        }
+    }
+
     let mut pts = Vec::new();
-    for ch in children {
-        collect_geometry_sample_points_mm(ch, to_mm, &mut pts);
+    if child_pts.len() >= 6 {
+        let mut xs: Vec<f64> = child_centers.iter().map(|c| c.0).collect();
+        let mut ys: Vec<f64> = child_centers.iter().map(|c| c.1).collect();
+        xs.sort_by(|a, b| a.total_cmp(b));
+        ys.sort_by(|a, b| a.total_cmp(b));
+        let med_x = xs[xs.len() / 2];
+        let med_y = ys[ys.len() / 2];
+        let mut dists: Vec<f64> = child_centers
+            .iter()
+            .map(|&(cx, cy)| (cx - med_x).hypot(cy - med_y))
+            .collect();
+        dists.sort_by(|a, b| a.total_cmp(b));
+        let mad = dists[dists.len() / 2].max(250.0);
+        let outlier_limit = (mad * 6.0).max(3500.0);
+        for (p, &(cx, cy)) in child_pts.iter().zip(child_centers.iter()) {
+            if (cx - med_x).hypot(cy - med_y) <= outlier_limit {
+                pts.extend_from_slice(p);
+            }
+        }
+    }
+    if pts.len() < 2 {
+        for p in &child_pts {
+            pts.extend_from_slice(p);
+        }
     }
     if pts.len() < 2 {
         let w = fallback_bb.max.x - fallback_bb.min.x;
@@ -500,6 +557,9 @@ fn measure_oriented_box(
     let mut best_seg_len = 0.0_f64;
     let mut best_seg_ang = rotation_rad;
     for ch in children {
+        if is_hidden_or_defpoints_layer(&ch.layer) {
+            continue;
+        }
         match &ch.geometry {
             EntityGeometry::Line { start, end } => {
                 let dx = (end.x - start.x) * to_mm;
@@ -640,6 +700,9 @@ fn detect_staircase_signature(children: &[&CadEntity], to_mm: f64) -> Option<(us
     };
 
     for ch in children {
+        if is_hidden_or_defpoints_layer(&ch.layer) {
+            continue;
+        }
         match &ch.geometry {
             EntityGeometry::Line { start, end } => push_seg(*start, *end),
             EntityGeometry::Polyline {
@@ -725,6 +788,9 @@ fn analyze_block_children(children: &[&CadEntity], to_mm: f64) -> BlockGeoProfil
     };
 
     for ch in children {
+        if is_hidden_or_defpoints_layer(&ch.layer) {
+            continue;
+        }
         match &ch.geometry {
             EntityGeometry::Line { .. } => {
                 prof.line_count += 1;
@@ -741,7 +807,7 @@ fn analyze_block_children(children: &[&CadEntity], to_mm: f64) -> BlockGeoProfil
                 prof.arc_count += 1;
                 let r_mm = *radius * to_mm;
                 let sweep_deg = arc_sweep_angle(*start_angle_rad, *end_angle_rad).to_degrees();
-                if (480.0..=1350.0).contains(&r_mm) && (55.0..=125.0).contains(&sweep_deg) {
+                if (440.0..=1350.0).contains(&r_mm) && (55.0..=125.0).contains(&sweep_deg) {
                     prof.swing_arcs_500_1300.push(r_mm);
                 } else if (90.0..=300.0).contains(&r_mm) {
                     prof.bowl_arcs_or_ellipses_90_300 += 1;
@@ -784,7 +850,7 @@ fn analyze_block_children(children: &[&CadEntity], to_mm: f64) -> BlockGeoProfil
                     if has_bulge && (180.0..=620.0).contains(&max_s) {
                         prof.bowl_arcs_or_ellipses_90_300 += 1;
                     }
-                    if (*closed || vertices.len() >= 4) && min_s >= 80.0 {
+                    if (*closed || vertices.len() >= 4) && min_s >= 25.0 {
                         prof.closed_rect_count += 1;
                         if (220.0..=480.0).contains(&min_s) && (320.0..=760.0).contains(&max_s) {
                             prof.pillow_rect_count += 1;
@@ -809,8 +875,8 @@ fn children_union_bounds_mm(children: &[&CadEntity], to_mm: f64) -> Option<Bound
     let mut max_y = f64::NEG_INFINITY;
     let mut max_z = f64::NEG_INFINITY;
     for ch in children {
-        if is_annotation_geometry(&ch.geometry) {
-            continue; // Physical bounds only — guarantees Pass A and Pass B produce identical physical geometry!
+        if is_annotation_geometry(&ch.geometry) || is_hidden_or_defpoints_layer(&ch.layer) {
+            continue; // Physical visible bounds only — excludes text callouts and hidden/DEFPOINTS outliers!
         }
         if let Some(b) = entity_bounds_mm(ch, to_mm) {
             min_x = min_x.min(b.min.x);
@@ -1354,7 +1420,7 @@ pub fn extract_elements(
                         if let Some(cbb) = children_union_bounds_mm(children, to_mm) {
                             let cw = cbb.max.x - cbb.min.x;
                             let ch = cbb.max.y - cbb.min.y;
-                            if cw >= 250.0 && ch >= 250.0 && cw <= w * 1.05 && ch <= h * 1.05 {
+                            if cw.max(ch) >= 250.0 && cw.min(ch) >= 20.0 && cw <= w * 1.05 && ch <= h * 1.05 {
                                 cbb
                             } else {
                                 bb
@@ -1523,13 +1589,15 @@ pub fn extract_elements(
                         && min_s <= 1450.0
                         && max_s <= 3600.0
                         && prof.swing_arcs_500_1300[0] >= max_s * 0.30;
-                    // Pure-geometry thin multi-panel sliding door / window / fixed glazing on neutral layer
+                    // Pure-geometry thin multi-panel sliding / pocket door / window / fixed glazing on neutral layer
+                    // P1.1: Lower min span from 900 mm -> 620 mm & aspect from 5.5 -> 3.8 when pocket/track geometry
+                    // (closed_rect_count >= 2 or parallel rails) is present so compact drywall pocket doors (e.g. L3) are detected!
                     let valid_thin_slider_geom = !is_furn_or_green
                         && !is_annotation_layer(&ent.layer)
                         && min_s <= 280.0
-                        && (900.0..=4500.0).contains(&max_s)
-                        && (max_s / min_s.max(1.0)) >= 5.5
-                        && prof.closed_rect_count >= 2;
+                        && (620.0..=4500.0).contains(&max_s)
+                        && (max_s / min_s.max(1.0)) >= 3.8
+                        && (prof.closed_rect_count >= 2 || (prof.line_count >= 4 && max_s >= 650.0 && min_s <= 220.0));
                     // P0.5.3: Allow mis-layered opening blocks even when outer BlockReference sits on an annotation/DIM layer
                     // PROVIDED their actual child geometry lives on door/window/glazing layers (`has_door_child_layer`)
                     // and has physical opening dimensions (recovers mis-layered pocket/sliding doors like OP-07 on DIM!).
@@ -2943,7 +3011,34 @@ fn classify_block_fixture(
         ));
     }
 
-    // 8. Bed (Single/Double/Queen/King OR Master Bed + Nightstands ~2200..3350 square-ish footprint — strict Bed-vs-Door separation!)
+    // 8. Dining Table + Chairs Set (checked BEFORE Bed when >= 4 surrounding chair rects or dining cues exist
+    // so a 1600..2200 x 1100..2000 dining table with chairs is NEVER misclassified as a double bed!)
+    if (!anon && (u.contains("BANGHE") || u.contains("BANAN") || u.contains("BAN AN") || u.contains("DINING")))
+        || (is_furniture_or_fixture_layer(layer)
+            && !u.contains("GIUONG")
+            && !u.contains("BED")
+            && (1250.0..=3200.0).contains(&max_s)
+            && (950.0..=2400.0).contains(&min_s)
+            && (prof.chair_rect_count >= 4 || (prof.line_count >= 24 && prof.arc_count <= 4 && prof.chair_rect_count >= 2)))
+    {
+        let basis = if !anon && (u.contains("BANGHE") || u.contains("BANAN") || u.contains("BAN AN") || u.contains("DINING")) {
+            "geometry_plus_name"
+        } else {
+            "geometry_signature"
+        };
+        return Some((
+            FixtureCategory::DiningSet,
+            "Bộ bàn ghế ăn".into(),
+            basis.into(),
+            vec![format!(
+                "Dining table + chairs {:.0}x{:.0} mm (chair_rects={}, lines={}, pillow_rects={})",
+                w, h, prof.chair_rect_count, prof.line_count, prof.pillow_rect_count
+            )],
+            0.90,
+        ));
+    }
+
+    // 9. Bed (Single/Double/Queen/King OR Master Bed + Nightstands ~2200..3350 — strict Bed vs Dining & Door separation!)
     let is_door_named = !anon && (u.contains("CUA") || u.contains("DOOR") || u.contains("SLID") || u.contains("TRUOT"));
     let is_standard_bed_size = (1100.0..=2350.0).contains(&min_s) && (1750.0..=2550.0).contains(&max_s);
     let is_master_bed_unit_size = (1950.0..=3200.0).contains(&min_s)
@@ -2953,6 +3048,7 @@ fn classify_block_fixture(
     if !is_door_named
         && !u.contains("BANAN")
         && !u.contains("BANGHE")
+        && !u.contains("DINING")
         && !u.contains("SOFA")
         && !u.contains("SALOON")
         && !u.starts_with("SF")
@@ -2960,11 +3056,12 @@ fn classify_block_fixture(
             && (prof.pillow_rect_count >= 2
                 || (!anon && (u.contains("GIUONG") || u.contains("BED")))
                 || (is_furniture_or_fixture_layer(layer)
-                    && (prof.closed_rect_count >= 2 || prof.arc_count >= 8)
-                    && prof.chair_rect_count < 4)))
+                    && (prof.pillow_rect_count >= 1 || prof.arc_count >= 8)
+                    && prof.chair_rect_count < 3)))
             || (is_master_bed_unit_size
                 && is_furniture_or_fixture_layer(layer)
-                && (prof.closed_rect_count >= 1 || prof.line_count >= 6 || prof.arc_count >= 4)))
+                && (prof.pillow_rect_count >= 1 || prof.closed_rect_count >= 2 || prof.arc_count >= 4)
+                && prof.chair_rect_count < 3))
     {
         let basis = if !anon && (u.contains("GIUONG") || u.contains("BED")) {
             "geometry_plus_name"
@@ -2976,34 +3073,32 @@ fn classify_block_fixture(
             "Giường ngủ".into(),
             basis.into(),
             vec![format!(
-                "True OBB bed footprint {:.0}x{:.0} mm (pillow_rects={}, closed_rects={}, arcs={})",
-                w, h, prof.pillow_rect_count, prof.closed_rect_count, prof.arc_count
+                "True OBB bed footprint {:.0}x{:.0} mm (pillow_rects={}, chair_rects={}, closed_rects={}, arcs={})",
+                w, h, prof.pillow_rect_count, prof.chair_rect_count, prof.closed_rect_count, prof.arc_count
             )],
             0.91,
         ));
     }
 
-    // 9. Dining Table + Chairs Set (check BEFORE SofaSet so dining tables with curved chairs aren't grabbed by Sofa!)
-    if (!anon && (u.contains("BANGHE") || u.contains("BANAN") || u.contains("BAN AN") || u.contains("DINING")))
-        || (is_furniture_or_fixture_layer(layer)
-            && (1400.0..=3000.0).contains(&max_s)
-            && (1100.0..=2400.0).contains(&min_s)
-            && (prof.chair_rect_count >= 4 || (prof.line_count >= 24 && prof.arc_count <= 4)))
+    // 9b. P1.1 Ambiguous Bed vs Dining footprint (e.g. plain rectangle 1400..2350 x 1100..2200 without pillows or >=4 chairs):
+    // return UnclassifiedFixture with explicit candidates instead of forcing Bed or Dining!
+    if !is_door_named
+        && is_furniture_or_fixture_layer(layer)
+        && (1100.0..=2200.0).contains(&min_s)
+        && (1400.0..=2450.0).contains(&max_s)
+        && prof.pillow_rect_count == 0
+        && prof.chair_rect_count < 4
+        && prof.closed_rect_count >= 1
     {
-        let basis = if !anon && (u.contains("BANGHE") || u.contains("BANAN") || u.contains("DINING")) {
-            "geometry_plus_name"
-        } else {
-            "geometry_signature"
-        };
         return Some((
-            FixtureCategory::DiningSet,
-            "Bộ bàn ghế ăn".into(),
-            basis.into(),
+            FixtureCategory::UnclassifiedFixture,
+            format!("Vật dụng nghi Giường đôi / Bàn ăn ({:.0}x{:.0} mm — cần xác nhận)", w, h),
+            "ambiguous_bed_vs_dining_candidates".into(),
             vec![format!(
-                "Dining table + chairs {:.0}x{:.0} mm (chair_rects={}, lines={})",
-                w, h, prof.chair_rect_count, prof.line_count
+                "Khung {:.0}x{:.0} mm thiếu gối đặc trưng (pillow_rects=0) và thiếu >=4 ghế quanh bàn (chair_rects={}) — ứng viên: [giuong_ngu, ban_an].",
+                w, h, prof.chair_rect_count
             )],
-            0.90,
+            0.52,
         ));
     }
 

@@ -2,14 +2,20 @@
 //! 8-stage workflow enforcement (Inspect -> Analyze -> Recognize -> Plan ->
 //! Preview -> Execute -> Verify -> Report).
 
+use crate::idempotency::{
+    compute_content_hash, compute_operations_hash, extract_drawing_id_from_token,
+    normalize_idempotency_key, DurableOperationJournal, IdempotentOperationRecord, OperationState,
+    ReconciliationStatus,
+};
 use crate::transport::BridgeTransport;
 use geometry_core::{
     analyze_spatial_quality_with_options, check_entity_window_intersection_2d,
     check_point_to_entity_distance_2d, compute_bounds, detect_drawing_clusters, distance_2d,
     distance_3d, entity_area, entity_intersections_2d, entity_length, extend_line_2d,
-    join_connected_lines_to_polylines, normalize_entity_texts, offset_line_2d,
-    offset_polyline_2d_with_side, split_line_at_point, trim_line_2d, DrawingClustersReport,
-    GeometryVerificationAccuracy, OffsetSide, SpatialQualityReport, DEFAULT_EPSILON,
+    fillet_lines_2d, join_connected_lines_to_polylines, normalize_entity_texts, offset_arc_2d,
+    offset_line_2d, offset_polyline_2d_with_side, polyline_has_bulge, split_line_at_point,
+    trim_line_2d, DrawingClustersReport, GeometryVerificationAccuracy, OffsetSide,
+    SpatialQualityReport, DEFAULT_EPSILON,
 };
 use planner::{
     collect_referenced_handles, verify_execution_state, ExecutionReport, OperationPlan, PlanStatus,
@@ -17,11 +23,12 @@ use planner::{
 };
 use project_schema::{
     ArcSpec, AssignPersistentIdsResult, BlockInsertSpec, BlocksResult, BoundingBox3D,
-    BridgeRequest, CadEntity, CadOperation, CaptureViewResult, CircleSpec, DimensionSpec,
-    DrawingInfo, EntityGeometry, EntityModification, EntityQueryFilter, ErrorCode,
-    ExecuteBatchParams, ExecuteBatchResult, HatchSpec, InspectBlockDefinitionResult,
-    InspectEntitiesResult, LayerMutationSpec, LayersResult, LineSpec, ListLayoutsResult,
-    MLeaderSpec, MTextSpec, OpenDrawingsResult, PermissionMode, Point3D, PolylineSpec,
+    BridgeRequest, CadEntity, CadOperation, CaptureViewResult, CircleSpec, CopyEntitySpec,
+    DimensionSpec, DrawingInfo, EntityGeometry, EntityModification, EntityQueryFilter, ErrorCode,
+    ExecuteBatchParams, ExecuteBatchResult, ExecutionReceiptLookupResult,
+    GetExecutionReceiptParams, HatchSpec, InspectBlockDefinitionResult, InspectEntitiesResult,
+    LayerMutationSpec, LayersResult, LineSpec, ListLayoutsResult, ListStylesResult, MLeaderSpec,
+    MTextSpec, MirrorEntitySpec, OpenDrawingsResult, PermissionMode, Point3D, PolylineSpec,
     QueryEntitiesResult, RemoteStatusResult, RollbackParams, RollbackResult, SaveDrawingResult,
     SelectionResult, SplineSpec, StageTimings, StructuredError, TableSpec, TextSpec,
     BRIDGE_PROTOCOL_VERSION,
@@ -203,6 +210,17 @@ pub enum GeometryOperationRequest {
         #[serde(default = "default_tol")]
         tolerance: f64,
     },
+    /// Exact 2D fillet between two non-parallel LINE handles (`radius = 0` creates a sharp corner; `radius > 0` trims/extends both LINEs in-place and adds a tangent ARC).
+    Fillet {
+        handle_a: String,
+        handle_b: String,
+        /// Fillet radius in drawing units (`>= 0.0`).
+        radius: f64,
+        #[serde(default)]
+        pick_point_a: Option<Point3D>,
+        #[serde(default)]
+        pick_point_b: Option<Point3D>,
+    },
 }
 
 fn default_true_flag() -> bool {
@@ -213,7 +231,7 @@ fn default_tol() -> f64 {
     1e-2
 }
 
-/// Output of `compute_geometry_operation` (ready to pass to `plan_operations`).
+/// Output of `compute_geometry_operation` (ready to pass to `plan_operations` or `apply_geometry_operation`).
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct GeometryOperationResult {
     pub drawing_token: String,
@@ -224,6 +242,17 @@ pub struct GeometryOperationResult {
     pub resulting_lines: Vec<LineSpec>,
     #[serde(default)]
     pub resulting_polylines: Vec<PolylineSpec>,
+    #[serde(default)]
+    pub resulting_arcs: Vec<ArcSpec>,
+    /// In-place entity modifications (preserving Handle, XDATA, and KTS_DATA_ID) for Trim/Extend/Fillet.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resulting_modifications: Vec<EntityModification>,
+    /// Ready-to-plan typed `CadOperation` batch produced by this computation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub planned_operations: Vec<CadOperation>,
+    /// Published support matrix declaring exact supported vs unsupported entity types (LINE, ARC, LWPOLYLINE, bulge).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub support_matrix: Option<serde_json::Value>,
 }
 
 /// Unified response for direct write convenience tools (`create_lines`,
@@ -263,6 +292,7 @@ struct FetchedAnalysisEntities {
 pub struct AutoCadMcpService {
     transport: Arc<dyn BridgeTransport>,
     plans: Arc<PlanStore>,
+    journal: Arc<DurableOperationJournal>,
     policy: ValidationPolicy,
     default_timeout_ms: u64,
     snapshot_cache: Arc<RwLock<Option<CachedEntitySnapshot>>>,
@@ -270,13 +300,35 @@ pub struct AutoCadMcpService {
 
 impl AutoCadMcpService {
     pub fn new(transport: Arc<dyn BridgeTransport>, policy: ValidationPolicy) -> Self {
+        let journal = Arc::new(DurableOperationJournal::from_env(transport.is_simulated()));
         Self {
             transport,
             plans: Arc::new(PlanStore::new()),
+            journal,
             policy,
             default_timeout_ms: 15_000,
             snapshot_cache: Arc::new(RwLock::new(None)),
         }
+    }
+
+    pub fn with_journal_dir(
+        transport: Arc<dyn BridgeTransport>,
+        policy: ValidationPolicy,
+        journal_dir: &std::path::Path,
+    ) -> Result<Self, StructuredError> {
+        let journal = Arc::new(DurableOperationJournal::from_dir(journal_dir)?);
+        Ok(Self {
+            transport,
+            plans: Arc::new(PlanStore::new()),
+            journal,
+            policy,
+            default_timeout_ms: 15_000,
+            snapshot_cache: Arc::new(RwLock::new(None)),
+        })
+    }
+
+    pub fn operation_journal(&self) -> &Arc<DurableOperationJournal> {
+        &self.journal
     }
 
     async fn bridge_call_timed<T: serde::de::DeserializeOwned>(
@@ -286,9 +338,29 @@ impl AutoCadMcpService {
         timeout_ms: Option<u64>,
     ) -> Result<(T, StageTimings), StructuredError> {
         let req = BridgeRequest::new(method, params, timeout_ms.unwrap_or(self.default_timeout_ms));
+        let expected_request_id = req.request_id.clone();
         let t_ipc_start = Instant::now();
         let resp = self.transport.call(req).await?;
         let wall_ms = t_ipc_start.elapsed().as_secs_f64() * 1000.0;
+
+        if resp.protocol_version != BRIDGE_PROTOCOL_VERSION {
+            return Err(StructuredError::new(
+                ErrorCode::ProtocolMismatch,
+                format!(
+                    "Bridge protocol version mismatch: server={}, bridge={}.",
+                    BRIDGE_PROTOCOL_VERSION, resp.protocol_version
+                ),
+            ));
+        }
+        if resp.request_id != expected_request_id {
+            return Err(StructuredError::new(
+                ErrorCode::ProtocolMismatch,
+                format!(
+                    "Bridge response request_id mismatch: expected={}, got={}.",
+                    expected_request_id, resp.request_id
+                ),
+            ));
+        }
 
         if !resp.ok {
             return Err(resp.error.unwrap_or_else(|| {
@@ -525,6 +597,52 @@ impl AutoCadMcpService {
             .await
     }
 
+    pub async fn list_styles(&self) -> Result<ListStylesResult, StructuredError> {
+        let (mut res, timings): (ListStylesResult, StageTimings) = self
+            .bridge_call_timed("list_styles", serde_json::json!({}), None)
+            .await?;
+        res.timings = Some(timings);
+        Ok(res)
+    }
+
+    pub async fn copy_entities(
+        &self,
+        drawing_token: Option<String>,
+        copies: Vec<CopyEntitySpec>,
+        dry_run: bool,
+        confirm_high_risk: bool,
+        idempotency_key: Option<String>,
+    ) -> Result<DirectMutationOutcome, StructuredError> {
+        self.run_direct_mutation_idempotent(
+            drawing_token,
+            "Direct copy_entities",
+            CadOperation::CopyEntities { copies },
+            dry_run,
+            confirm_high_risk,
+            idempotency_key,
+        )
+        .await
+    }
+
+    pub async fn mirror_entities(
+        &self,
+        drawing_token: Option<String>,
+        mirrors: Vec<MirrorEntitySpec>,
+        dry_run: bool,
+        confirm_high_risk: bool,
+        idempotency_key: Option<String>,
+    ) -> Result<DirectMutationOutcome, StructuredError> {
+        self.run_direct_mutation_idempotent(
+            drawing_token,
+            "Direct mirror_entities",
+            CadOperation::MirrorEntities { mirrors },
+            dry_run,
+            confirm_high_risk,
+            idempotency_key,
+        )
+        .await
+    }
+
     // -------------------------------------------------------------------------
     // Live Context Inspection Helper (Stages 1-3)
     // -------------------------------------------------------------------------
@@ -615,84 +733,40 @@ impl AutoCadMcpService {
         Ok(plan)
     }
 
-    pub async fn execute_operations(
+    fn is_definitely_pre_commit_error(code: ErrorCode) -> bool {
+        matches!(
+            code,
+            ErrorCode::NoActiveDrawing
+                | ErrorCode::DrawingNotFound
+                | ErrorCode::DrawingTokenMismatch
+                | ErrorCode::LayerLocked
+                | ErrorCode::LayerFrozen
+                | ErrorCode::XrefReadOnly
+                | ErrorCode::HandleNotFound
+                | ErrorCode::InvalidGeometry
+                | ErrorCode::InvalidParameters
+                | ErrorCode::PermissionDenied
+                | ErrorCode::HighRiskConfirmationRequired
+                | ErrorCode::TransactionFailed
+                | ErrorCode::NoSafeTableLocation
+                | ErrorCode::PlacementCollision
+                | ErrorCode::UnsupportedSpace
+                | ErrorCode::IdempotencyConflict
+        )
+    }
+
+    async fn verify_batch_and_build_report(
         &self,
-        plan_id: &str,
-        confirm_high_risk: bool,
+        plan_id: String,
+        batch_res: ExecuteBatchResult,
+        mut timings: Option<StageTimings>,
+        warnings: Vec<String>,
+        idempotency_key: Option<String>,
+        content_hash: Option<String>,
+        idempotent_replay: bool,
+        persisted_to_disk: bool,
+        persisted_path: Option<String>,
     ) -> Result<ExecutionReport, StructuredError> {
-        if self.policy.permission_mode == PermissionMode::ReadOnly {
-            return Err(StructuredError::new(
-                ErrorCode::PermissionDenied,
-                "Server is running in read_only mode.",
-            ));
-        }
-
-        let t_rust_begin = Instant::now();
-        let plan = self.plans.get_plan(plan_id)?;
-        if plan.status == PlanStatus::Executed {
-            return Err(StructuredError::new(
-                ErrorCode::PlanAlreadyExecuted,
-                format!("Plan '{plan_id}' has already been executed."),
-            ));
-        }
-        if !plan.validation.valid {
-            return Err(plan.validation.first_error().unwrap_or_else(|| {
-                StructuredError::new(
-                    ErrorCode::InvalidParameters,
-                    "Plan failed validation and cannot be executed.",
-                )
-            }));
-        }
-
-        if plan.risk.requires_confirmation && !confirm_high_risk {
-            return Err(StructuredError::new(
-                ErrorCode::HighRiskConfirmationRequired,
-                format!(
-                    "Plan '{plan_id}' is classified as HIGH RISK ({}). Re-run execute_operations with confirm_high_risk=true after review.",
-                    plan.risk.reasons.join(" ")
-                ),
-            )
-            .with_details(serde_json::to_value(&plan.risk).unwrap_or_default()));
-        }
-
-        // Re-validate against live drawing right before commit (Stage 6 guard)
-        let (live_token, live_ctx) = self.build_live_validation_context(&plan.operations).await?;
-        if live_token != plan.drawing_token {
-            return Err(StructuredError::new(
-                ErrorCode::DrawingTokenMismatch,
-                format!(
-                    "Drawing state changed since plan '{}' was created (planned='{}', current='{}'). Re-plan before executing.",
-                    plan_id, plan.drawing_token, live_token
-                ),
-            ));
-        }
-        let fresh_validation = validate_operations(&plan.operations, &self.policy, Some(&live_ctx));
-        if !fresh_validation.valid {
-            return Err(fresh_validation.first_error().unwrap_or_else(|| {
-                StructuredError::new(
-                    ErrorCode::InvalidParameters,
-                    "Pre-execution live validation failed.",
-                )
-            }));
-        }
-
-        let execution_id = Uuid::new_v4().to_string();
-        let batch_params = ExecuteBatchParams {
-            execution_id: execution_id.clone(),
-            drawing_token: plan.drawing_token.clone(),
-            operations: plan.operations.clone(),
-        };
-
-        // Stage 6: Execute atomically inside AutoCAD Transaction
-        let (batch_res, mut timings): (ExecuteBatchResult, StageTimings) = self
-            .bridge_call_timed(
-                "execute_batch",
-                serde_json::to_value(&batch_params).unwrap(),
-                Some(30_000),
-            )
-            .await?;
-
-        // Stage 7: Verify actual post-execution state by re-reading all touched handles!
         let mut all_touched: Vec<String> = Vec::new();
         all_touched.extend(batch_res.created_handles.iter().cloned());
         all_touched.extend(batch_res.modified_handles.iter().cloned());
@@ -707,7 +781,8 @@ impl AutoCadMcpService {
         }
 
         let t_verify_rust = Instant::now();
-        let mut verification = verify_execution_state(&batch_res, &verified_entities, &missing_handles);
+        let mut verification =
+            verify_execution_state(&batch_res, &verified_entities, &missing_handles);
         if !batch_res.created_layers.is_empty() || !batch_res.modified_layers.is_empty() {
             let live_layers = self.list_layers().await?;
             let live_names: std::collections::HashSet<String> = live_layers
@@ -728,8 +803,9 @@ impl AutoCadMcpService {
                 }
             }
         }
-        timings.rust_processing_ms += t_verify_rust.elapsed().as_secs_f64() * 1000.0;
-        let _total_elapsed_ms = t_rust_begin.elapsed().as_secs_f64() * 1000.0;
+        if let Some(t) = &mut timings {
+            t.rust_processing_ms += t_verify_rust.elapsed().as_secs_f64() * 1000.0;
+        }
 
         if !verification.verified {
             return Err(StructuredError::new(
@@ -742,19 +818,10 @@ impl AutoCadMcpService {
             .with_details(serde_json::to_value(&verification).unwrap_or_default()));
         }
 
-        self.plans.mark_executed(plan_id, &execution_id)?;
-
-        let warnings: Vec<String> = fresh_validation
-            .diagnostics
-            .into_iter()
-            .filter(|d| d.severity == validation::DiagnosticSeverity::Warning)
-            .map(|d| d.message)
-            .collect();
-
-        // Stage 8: Report
+        let committed_in_cad_session = batch_res.transaction_committed || batch_res.committed_in_cad_session;
         Ok(ExecutionReport {
-            plan_id: plan_id.to_string(),
-            execution_id,
+            plan_id,
+            execution_id: batch_res.execution_id,
             completed_stages: vec![
                 WorkflowStage::Inspect,
                 WorkflowStage::Analyze,
@@ -775,11 +842,806 @@ impl AutoCadMcpService {
             deleted_handles: batch_res.deleted_handles,
             created_layers: batch_res.created_layers,
             modified_layers: batch_res.modified_layers,
+            removed_layers: batch_res.removed_layers,
+            handle_mappings: batch_res.handle_mappings,
             verification,
             verified_entities,
             warnings,
-            timings: Some(timings),
+            timings,
+            idempotency_key: idempotency_key.or(batch_res.idempotency_key),
+            content_hash: content_hash.or(batch_res.content_hash),
+            idempotent_replay: idempotent_replay || batch_res.idempotent_replay,
+            committed_in_cad_session,
+            persisted_to_disk: persisted_to_disk || batch_res.persisted_to_disk,
+            persisted_path,
         })
+    }
+
+    async fn query_bridge_receipt(
+        &self,
+        idempotency_key: Option<String>,
+        execution_id: Option<String>,
+        content_hash: Option<String>,
+        drawing_id: Option<String>,
+    ) -> Result<ExecutionReceiptLookupResult, StructuredError> {
+        let params = GetExecutionReceiptParams {
+            idempotency_key,
+            execution_id,
+            content_hash,
+            drawing_id,
+        };
+        self.bridge_call(
+            "get_execution_receipt",
+            serde_json::to_value(&params).unwrap(),
+            Some(10_000),
+        )
+        .await
+    }
+
+    /// Read-only reconciliation of a previously uncertain write operation against Bridge receipts
+    /// and live AutoCAD entities. NEVER sends a new write command to AutoCAD.
+    pub async fn reconcile_operation(
+        &self,
+        idempotency_key: &str,
+    ) -> Result<ReconciliationStatus, StructuredError> {
+        let key = normalize_idempotency_key(idempotency_key)?;
+        let Some(mut rec) = self.journal.get(&key) else {
+            // Check bridge directly in case server journal was cleaned or moved
+            let lookup = self
+                .query_bridge_receipt(Some(key.clone()), None, None, None)
+                .await?;
+            return Ok(ReconciliationStatus {
+                idempotency_key: key,
+                execution_id: lookup
+                    .batch_result
+                    .as_ref()
+                    .map(|b| b.execution_id.clone())
+                    .unwrap_or_default(),
+                drawing_id: lookup.current_drawing_id.unwrap_or_default(),
+                state: if lookup.found {
+                    if lookup.rolled_back {
+                        OperationState::RolledBack
+                    } else {
+                        OperationState::CommittedInSession
+                    }
+                } else if lookup.in_flight {
+                    OperationState::InFlight
+                } else {
+                    OperationState::FailedPreCommit
+                },
+                committed_in_cad_session: lookup.committed_in_cad_session,
+                persisted_to_disk: lookup.persisted_to_disk,
+                persisted_path: None,
+                scope_locked: lookup.in_flight,
+                receipt_source: lookup.source,
+                message: lookup.notes,
+                batch_result: lookup.batch_result,
+            });
+        };
+
+        let lock = self.journal.drawing_write_mutex(&rec.drawing_id);
+        let _guard = lock.lock().await;
+        if let Some(fresh) = self.journal.get(&key) {
+            rec = fresh;
+        }
+
+        if rec.state == OperationState::CommittedInSession {
+            return Ok(ReconciliationStatus {
+                idempotency_key: rec.idempotency_key,
+                execution_id: rec.execution_id,
+                drawing_id: rec.drawing_id,
+                state: rec.state,
+                committed_in_cad_session: rec.committed_in_cad_session,
+                persisted_to_disk: rec.persisted_to_disk,
+                persisted_path: rec.persisted_path,
+                scope_locked: false,
+                receipt_source: Some("server_journal".into()),
+                message: Some("Already verified committed in CAD session.".into()),
+                batch_result: rec.batch_result,
+            });
+        }
+
+        if rec.state == OperationState::RolledBack || rec.state == OperationState::FailedPreCommit {
+            return Ok(ReconciliationStatus {
+                idempotency_key: rec.idempotency_key,
+                execution_id: rec.execution_id,
+                drawing_id: rec.drawing_id,
+                state: rec.state,
+                committed_in_cad_session: false,
+                persisted_to_disk: false,
+                persisted_path: rec.persisted_path,
+                scope_locked: false,
+                receipt_source: Some("server_journal".into()),
+                message: rec.last_error,
+                batch_result: rec.batch_result,
+            });
+        }
+
+        // UncertainPendingReconciliation / InFlight: query Bridge read-only receipt + verify live entities
+        let lookup = self
+            .query_bridge_receipt(
+                Some(rec.idempotency_key.clone()),
+                Some(rec.execution_id.clone()),
+                Some(rec.content_hash.clone()),
+                Some(rec.drawing_id.clone()),
+            )
+            .await?;
+
+        if lookup.found {
+            if lookup.content_hash_matched == Some(false) {
+                return Err(StructuredError::new(
+                    ErrorCode::IdempotencyConflict,
+                    format!(
+                        "Bridge receipt for key '{}' has mismatched content_hash; manual audit required.",
+                        rec.idempotency_key
+                    ),
+                ));
+            }
+            if lookup.rolled_back {
+                rec.state = OperationState::RolledBack;
+                rec.committed_in_cad_session = false;
+                rec.updated_at = chrono::Utc::now();
+                self.journal.upsert(rec.clone())?;
+                return Ok(ReconciliationStatus {
+                    idempotency_key: rec.idempotency_key,
+                    execution_id: rec.execution_id,
+                    drawing_id: rec.drawing_id,
+                    state: rec.state,
+                    committed_in_cad_session: false,
+                    persisted_to_disk: false,
+                    persisted_path: rec.persisted_path,
+                    scope_locked: false,
+                    receipt_source: lookup.source,
+                    message: Some("Operation had committed and was subsequently rolled back.".into()),
+                    batch_result: lookup.batch_result,
+                });
+            }
+            if let Some(mut br) = lookup.batch_result {
+                // Re-read real AutoCAD entities before declaring committed!
+                let active_info = self.drawing_info().await?;
+                if !active_info.drawing_id.eq_ignore_ascii_case(&rec.drawing_id) {
+                    return Err(StructuredError::new(
+                        ErrorCode::OutcomeUncertainScopeLocked,
+                        format!(
+                            "Cannot verify receipt for key '{}' while active drawing is '{}' instead of '{}'. Switch back to verify.",
+                            rec.idempotency_key, active_info.drawing_id, rec.drawing_id
+                        ),
+                    ));
+                }
+                let mut touched = Vec::new();
+                touched.extend(br.created_handles.iter().cloned());
+                touched.extend(br.modified_handles.iter().cloned());
+                touched.extend(br.deleted_handles.iter().cloned());
+                let mut present = Vec::new();
+                let mut missing = Vec::new();
+                for chunk in touched.chunks(200) {
+                    let insp = self.inspect_entities(chunk.to_vec()).await?;
+                    present.extend(insp.entities);
+                    missing.extend(insp.missing_handles);
+                }
+                let ver = verify_execution_state(&br, &present, &missing);
+                if !ver.verified {
+                    return Ok(ReconciliationStatus {
+                        idempotency_key: rec.idempotency_key,
+                        execution_id: rec.execution_id,
+                        drawing_id: rec.drawing_id,
+                        state: OperationState::UncertainPendingReconciliation,
+                        committed_in_cad_session: false,
+                        persisted_to_disk: false,
+                        persisted_path: None,
+                        scope_locked: true,
+                        receipt_source: lookup.source,
+                        message: Some(format!(
+                            "Bridge receipt found, but live DWG verification had discrepancies: {}",
+                            ver.discrepancies.join("; ")
+                        )),
+                        batch_result: Some(br),
+                    });
+                }
+
+                br.idempotency_key = Some(rec.idempotency_key.clone());
+                br.content_hash = Some(rec.content_hash.clone());
+                br.committed_in_cad_session = true;
+                br.persisted_to_disk = rec.persisted_to_disk || lookup.persisted_to_disk;
+                rec.execution_id = br.execution_id.clone();
+                rec.state = OperationState::CommittedInSession;
+                rec.committed_in_cad_session = true;
+                rec.persisted_to_disk = br.persisted_to_disk;
+                rec.last_error = None;
+                rec.batch_result = Some(br.clone());
+                rec.updated_at = chrono::Utc::now();
+                self.journal.upsert(rec.clone())?;
+                if let Some(pid) = &rec.plan_id {
+                    let _ = self.plans.mark_executed(pid, &rec.execution_id);
+                }
+                return Ok(ReconciliationStatus {
+                    idempotency_key: rec.idempotency_key,
+                    execution_id: rec.execution_id,
+                    drawing_id: rec.drawing_id,
+                    state: rec.state,
+                    committed_in_cad_session: true,
+                    persisted_to_disk: rec.persisted_to_disk,
+                    persisted_path: rec.persisted_path,
+                    scope_locked: false,
+                    receipt_source: lookup.source,
+                    message: Some(
+                        "Reconciled via Bridge receipt and verified against live AutoCAD entities."
+                            .into(),
+                    ),
+                    batch_result: Some(br),
+                });
+            }
+        }
+
+        if lookup.in_flight {
+            return Ok(ReconciliationStatus {
+                idempotency_key: rec.idempotency_key,
+                execution_id: rec.execution_id,
+                drawing_id: rec.drawing_id,
+                state: OperationState::UncertainPendingReconciliation,
+                committed_in_cad_session: false,
+                persisted_to_disk: false,
+                persisted_path: None,
+                scope_locked: true,
+                receipt_source: lookup.source,
+                message: Some("Operation is still in-flight on the AutoCAD Bridge; scope remains locked.".into()),
+                batch_result: None,
+            });
+        }
+
+        // Proven never committed ONLY if Bridge has no receipt, is not in-flight,
+        // AND the drawing token is still strictly identical to input_drawing_token!
+        if lookup.current_drawing_id.as_deref().map_or(false, |d| d.eq_ignore_ascii_case(&rec.drawing_id))
+            && lookup.current_drawing_token.as_deref() == Some(rec.input_drawing_token.as_str())
+        {
+            rec.state = OperationState::FailedPreCommit;
+            rec.committed_in_cad_session = false;
+            rec.last_error = Some(
+                "Reconciled: Bridge confirmed no receipt and drawing_token is unchanged (pre-commit failure)."
+                    .into(),
+            );
+            rec.updated_at = chrono::Utc::now();
+            self.journal.upsert(rec.clone())?;
+            return Ok(ReconciliationStatus {
+                idempotency_key: rec.idempotency_key,
+                execution_id: rec.execution_id,
+                drawing_id: rec.drawing_id,
+                state: rec.state,
+                committed_in_cad_session: false,
+                persisted_to_disk: false,
+                persisted_path: None,
+                scope_locked: false,
+                receipt_source: Some("bridge_unchanged_token_proof".into()),
+                message: rec.last_error,
+                batch_result: None,
+            });
+        }
+
+        // Drawing changed or cannot prove outcome: keep scope locked!
+        Ok(ReconciliationStatus {
+            idempotency_key: rec.idempotency_key,
+            execution_id: rec.execution_id,
+            drawing_id: rec.drawing_id,
+            state: OperationState::UncertainPendingReconciliation,
+            committed_in_cad_session: false,
+            persisted_to_disk: false,
+            persisted_path: None,
+            scope_locked: true,
+            receipt_source: lookup.source,
+            message: Some(format!(
+                "Outcome still unproven: Bridge reported no receipt while drawing_token changed (expected '{}', current '{:?}'). Scope remains locked pending manual inspection.",
+                rec.input_drawing_token, lookup.current_drawing_token
+            )),
+            batch_result: None,
+        })
+    }
+
+    pub async fn execute_operations(
+        &self,
+        plan_id: &str,
+        confirm_high_risk: bool,
+    ) -> Result<ExecutionReport, StructuredError> {
+        self.execute_operations_idempotent(plan_id, confirm_high_risk, None)
+            .await
+    }
+
+    pub async fn execute_operations_idempotent(
+        &self,
+        plan_id: &str,
+        confirm_high_risk: bool,
+        explicit_idempotency_key: Option<String>,
+    ) -> Result<ExecutionReport, StructuredError> {
+        if self.policy.permission_mode == PermissionMode::ReadOnly {
+            return Err(StructuredError::new(
+                ErrorCode::PermissionDenied,
+                "Server is running in read_only mode.",
+            ));
+        }
+
+        let plan = self.plans.get_plan(plan_id)?;
+        let idempotency_key = match explicit_idempotency_key {
+            Some(raw) => normalize_idempotency_key(&raw)?,
+            None => format!("plan:{plan_id}"),
+        };
+
+        let live_info = self.drawing_info().await?;
+        let plan_drawing_id = extract_drawing_id_from_token(&plan.drawing_token)
+            .unwrap_or_else(|| live_info.drawing_id.clone());
+        let ops_hash = compute_operations_hash(&plan.operations);
+
+        // Acquire per-drawing serialization mutex across concurrent clients.
+        let lock = self.journal.drawing_write_mutex(&plan_drawing_id);
+        let _draw_guard = lock.lock().await;
+
+        self.execute_plan_under_lock(
+            &plan,
+            confirm_high_risk,
+            idempotency_key,
+            plan_drawing_id,
+            ops_hash,
+            Some(plan.drawing_token.as_str()),
+            &live_info,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_plan_under_lock(
+        &self,
+        plan: &OperationPlan,
+        confirm_high_risk: bool,
+        idempotency_key: String,
+        target_drawing_id: String,
+        ops_hash: String,
+        explicit_input_token: Option<&str>,
+        live_info: &DrawingInfo,
+    ) -> Result<ExecutionReport, StructuredError> {
+        // 1. Check existing durable journal entry for this idempotency_key FIRST (handles retries after lost response & server restart!)
+        if let Some(existing) = self.journal.get(&idempotency_key) {
+            DurableOperationJournal::validate_same_key_binding(
+                &existing,
+                &live_info.drawing_id,
+                &ops_hash,
+                explicit_input_token,
+            )?;
+
+            match existing.state {
+                OperationState::CommittedInSession => {
+                    if let Some(br) = existing.batch_result.clone() {
+                        return self
+                            .verify_batch_and_build_report(
+                                existing
+                                    .plan_id
+                                    .clone()
+                                    .unwrap_or_else(|| plan.plan_id.clone()),
+                                br,
+                                None,
+                                vec![format!(
+                                    "Idempotent replay of already-committed write '{}' (zero duplicate entities created).",
+                                    idempotency_key
+                                )],
+                                Some(existing.idempotency_key),
+                                Some(existing.content_hash),
+                                true,
+                                existing.persisted_to_disk,
+                                existing.persisted_path,
+                            )
+                            .await;
+                    }
+                }
+                OperationState::RolledBack => {
+                    return Err(StructuredError::new(
+                        ErrorCode::IdempotencyConflict,
+                        format!(
+                            "Idempotency key '{}' was already executed and rolled back. Create a new idempotency_key before re-applying.",
+                            idempotency_key
+                        ),
+                    ));
+                }
+                OperationState::UncertainPendingReconciliation | OperationState::InFlight => {
+                    // Reconcile against Bridge receipt + live AutoCAD entities BEFORE deciding!
+                    let lookup = self
+                        .query_bridge_receipt(
+                            Some(existing.idempotency_key.clone()),
+                            Some(existing.execution_id.clone()),
+                            Some(existing.content_hash.clone()),
+                            Some(existing.drawing_id.clone()),
+                        )
+                        .await?;
+
+                    if lookup.found {
+                        if lookup.content_hash_matched == Some(false) {
+                            return Err(StructuredError::new(
+                                ErrorCode::IdempotencyConflict,
+                                format!(
+                                    "Bridge receipt content_hash mismatch for key '{}'.",
+                                    idempotency_key
+                                ),
+                            ));
+                        }
+                        if lookup.rolled_back {
+                            let mut updated = existing.clone();
+                            updated.state = OperationState::RolledBack;
+                            updated.committed_in_cad_session = false;
+                            updated.updated_at = chrono::Utc::now();
+                            self.journal.upsert(updated)?;
+                            return Err(StructuredError::new(
+                                ErrorCode::IdempotencyConflict,
+                                format!(
+                                    "Idempotency key '{}' committed earlier and was rolled back.",
+                                    idempotency_key
+                                ),
+                            ));
+                        }
+                        if let Some(mut br) = lookup.batch_result {
+                            br.idempotency_key = Some(existing.idempotency_key.clone());
+                            br.content_hash = Some(existing.content_hash.clone());
+                            br.committed_in_cad_session = true;
+                            br.persisted_to_disk =
+                                existing.persisted_to_disk || lookup.persisted_to_disk;
+                            let report = self
+                                .verify_batch_and_build_report(
+                                    existing
+                                        .plan_id
+                                        .clone()
+                                        .unwrap_or_else(|| plan.plan_id.clone()),
+                                    br.clone(),
+                                    None,
+                                    vec![format!(
+                                        "Recovered committed write '{}' via {} without duplicating entities.",
+                                        idempotency_key,
+                                        lookup.source.as_deref().unwrap_or("bridge_receipt")
+                                    )],
+                                    Some(existing.idempotency_key.clone()),
+                                    Some(existing.content_hash.clone()),
+                                    true,
+                                    br.persisted_to_disk,
+                                    existing.persisted_path.clone(),
+                                )
+                                .await?;
+
+                            let mut updated = existing.clone();
+                            updated.execution_id = br.execution_id.clone();
+                            updated.state = OperationState::CommittedInSession;
+                            updated.committed_in_cad_session = true;
+                            updated.persisted_to_disk = br.persisted_to_disk;
+                            updated.last_error = None;
+                            updated.batch_result = Some(br);
+                            updated.updated_at = chrono::Utc::now();
+                            self.journal.upsert(updated)?;
+                            let _ = self.plans.mark_executed(&plan.plan_id, &report.execution_id);
+                            return Ok(report);
+                        }
+                    }
+
+                    if lookup.in_flight {
+                        return Err(StructuredError::new(
+                            ErrorCode::OutcomeUncertainScopeLocked,
+                            format!(
+                                "Write '{}' is still executing on AutoCAD Bridge. Scope remains locked; retry reconciliation after completion.",
+                                idempotency_key
+                            ),
+                        )
+                        .with_details(serde_json::json!({
+                            "idempotency_key": idempotency_key,
+                            "execution_id": existing.execution_id,
+                            "drawing_id": existing.drawing_id,
+                            "state": "uncertain_pending_reconciliation",
+                            "scope_locked": true
+                        })));
+                    }
+
+                    // Proven pre-commit failure ONLY if token is strictly unchanged!
+                    let proven_uncommitted = lookup
+                        .current_drawing_id
+                        .as_deref()
+                        .is_some_and(|d| d.eq_ignore_ascii_case(&existing.drawing_id))
+                        && lookup.current_drawing_token.as_deref()
+                            == Some(existing.input_drawing_token.as_str());
+
+                    if !proven_uncommitted {
+                        return Err(StructuredError::new(
+                            ErrorCode::OutcomeUncertainScopeLocked,
+                            format!(
+                                "Previous write '{}' has uncertain outcome and drawing state changed (expected token '{}', current '{:?}') with no Bridge receipt. Refusing to auto-replay; inspect drawing manually.",
+                                idempotency_key,
+                                existing.input_drawing_token,
+                                lookup.current_drawing_token
+                            ),
+                        )
+                        .with_details(serde_json::json!({
+                            "idempotency_key": idempotency_key,
+                            "execution_id": existing.execution_id,
+                            "drawing_id": existing.drawing_id,
+                            "state": "uncertain_pending_reconciliation",
+                            "scope_locked": true
+                        })));
+                    }
+
+                    // Transition to FailedPreCommit so this explicit client retry can proceed safely once.
+                    let mut updated = existing.clone();
+                    updated.state = OperationState::FailedPreCommit;
+                    updated.updated_at = chrono::Utc::now();
+                    self.journal.upsert(updated)?;
+                }
+                OperationState::FailedPreCommit => {
+                    // Explicit retry after confirmed pre-commit failure: allow fresh attempt below.
+                }
+            }
+        }
+
+        // 2. Scope-lock check: block ANY new write on this drawing while another write on it is uncertain!
+        if let Some(blocker) = self
+            .journal
+            .find_blocking_uncertain_for_drawing(&live_info.drawing_id, Some(&idempotency_key))
+        {
+            return Err(StructuredError::new(
+                ErrorCode::OutcomeUncertainScopeLocked,
+                format!(
+                    "Writes on drawing '{}' are locked because previous operation '{}' (execution '{}') has uncertain outcome. Read tools remain available; reconcile '{}' before issuing new writes.",
+                    live_info.drawing_id,
+                    blocker.idempotency_key,
+                    blocker.execution_id,
+                    blocker.idempotency_key
+                ),
+            )
+            .with_details(serde_json::json!({
+                "blocking_idempotency_key": blocker.idempotency_key,
+                "blocking_execution_id": blocker.execution_id,
+                "drawing_id": blocker.drawing_id,
+                "state": blocker.state,
+                "scope_locked": true
+            })));
+        }
+
+        // 3. Guard against switching to a different drawing between plan and execute!
+        if !live_info.drawing_id.eq_ignore_ascii_case(&target_drawing_id) {
+            return Err(StructuredError::new(
+                ErrorCode::DrawingTokenMismatch,
+                format!(
+                    "Active drawing switched from '{}' to '{}' since plan '{}' was created. Re-plan on the target drawing.",
+                    target_drawing_id, live_info.drawing_id, plan.plan_id
+                ),
+            ));
+        }
+
+        if plan.status == PlanStatus::RolledBack {
+            return Err(StructuredError::new(
+                ErrorCode::PlanAlreadyExecuted,
+                format!("Plan '{}' was already executed and rolled back.", plan.plan_id),
+            ));
+        }
+        if !plan.validation.valid {
+            return Err(plan.validation.first_error().unwrap_or_else(|| {
+                StructuredError::new(
+                    ErrorCode::InvalidParameters,
+                    "Plan failed validation and cannot be executed.",
+                )
+            }));
+        }
+
+        if plan.risk.requires_confirmation && !confirm_high_risk {
+            return Err(StructuredError::new(
+                ErrorCode::HighRiskConfirmationRequired,
+                format!(
+                    "Plan '{}' is classified as HIGH RISK ({}). Re-run execute_operations with confirm_high_risk=true after review.",
+                    plan.plan_id,
+                    plan.risk.reasons.join(" ")
+                ),
+            )
+            .with_details(serde_json::to_value(&plan.risk).unwrap_or_default()));
+        }
+
+        // 4. Re-validate against live drawing right before commit (Stage 6 guard).
+        // If token moved and server had no local journal record, check Bridge receipt once before declaring stale!
+        let (live_token, live_ctx) = self.build_live_validation_context(&plan.operations).await?;
+        let content_hash = compute_content_hash(&live_info.drawing_id, &plan.drawing_token, &ops_hash);
+        if live_token != plan.drawing_token {
+            if let Ok(lookup) = self
+                .query_bridge_receipt(
+                    Some(idempotency_key.clone()),
+                    None,
+                    Some(content_hash.clone()),
+                    Some(live_info.drawing_id.clone()),
+                )
+                .await
+            {
+                if lookup.found {
+                    if lookup.content_hash_matched == Some(false) {
+                        return Err(StructuredError::new(
+                            ErrorCode::IdempotencyConflict,
+                            format!(
+                                "Idempotency key '{}' already committed on Bridge with different content.",
+                                idempotency_key
+                            ),
+                        ));
+                    }
+                    if let Some(mut br) = lookup.batch_result {
+                        br.idempotency_key = Some(idempotency_key.clone());
+                        br.content_hash = Some(content_hash.clone());
+                        br.committed_in_cad_session = true;
+                        let report = self
+                            .verify_batch_and_build_report(
+                                plan.plan_id.clone(),
+                                br.clone(),
+                                None,
+                                vec![format!(
+                                    "Recovered committed write '{}' from Bridge receipt ({}).",
+                                    idempotency_key,
+                                    lookup.source.as_deref().unwrap_or("bridge_receipt")
+                                )],
+                                Some(idempotency_key.clone()),
+                                Some(content_hash.clone()),
+                                true,
+                                br.persisted_to_disk,
+                                None,
+                            )
+                            .await?;
+                        let now = chrono::Utc::now();
+                        self.journal.upsert(IdempotentOperationRecord {
+                            idempotency_key,
+                            execution_id: br.execution_id.clone(),
+                            plan_id: Some(plan.plan_id.clone()),
+                            drawing_id: live_info.drawing_id.clone(),
+                            input_drawing_token: plan.drawing_token.clone(),
+                            operations_hash: ops_hash,
+                            content_hash,
+                            state: OperationState::CommittedInSession,
+                            committed_in_cad_session: true,
+                            persisted_to_disk: br.persisted_to_disk,
+                            persisted_path: None,
+                            last_error: None,
+                            created_at: now,
+                            updated_at: now,
+                            batch_result: Some(br),
+                        })?;
+                        let _ = self.plans.mark_executed(&plan.plan_id, &report.execution_id);
+                        return Ok(report);
+                    }
+                }
+            }
+            return Err(StructuredError::new(
+                ErrorCode::DrawingTokenMismatch,
+                format!(
+                    "Drawing state changed since plan '{}' was created (planned='{}', current='{}'). Re-plan before executing.",
+                    plan.plan_id, plan.drawing_token, live_token
+                ),
+            ));
+        }
+
+        let fresh_validation = validate_operations(&plan.operations, &self.policy, Some(&live_ctx));
+        if !fresh_validation.valid {
+            return Err(fresh_validation.first_error().unwrap_or_else(|| {
+                StructuredError::new(
+                    ErrorCode::InvalidParameters,
+                    "Pre-execution live validation failed.",
+                )
+            }));
+        }
+
+        // 5. Persist durable InFlight record BEFORE transmitting write over IPC!
+        let execution_id = Uuid::new_v4().to_string();
+        let now = chrono::Utc::now();
+        let mut record = IdempotentOperationRecord {
+            idempotency_key: idempotency_key.clone(),
+            execution_id: execution_id.clone(),
+            plan_id: Some(plan.plan_id.clone()),
+            drawing_id: live_info.drawing_id.clone(),
+            input_drawing_token: plan.drawing_token.clone(),
+            operations_hash: ops_hash,
+            content_hash: content_hash.clone(),
+            state: OperationState::InFlight,
+            committed_in_cad_session: false,
+            persisted_to_disk: false,
+            persisted_path: None,
+            last_error: None,
+            created_at: now,
+            updated_at: now,
+            batch_result: None,
+        };
+        self.journal.upsert(record.clone())?;
+
+        let batch_params = ExecuteBatchParams {
+            execution_id: execution_id.clone(),
+            drawing_token: plan.drawing_token.clone(),
+            operations: plan.operations.clone(),
+            idempotency_key: Some(idempotency_key.clone()),
+            content_hash: Some(content_hash.clone()),
+        };
+
+        // 6. Stage 6: Execute atomically inside AutoCAD Transaction (NEVER auto-replay on lost response!)
+        let call_outcome: Result<(ExecuteBatchResult, StageTimings), StructuredError> = self
+            .bridge_call_timed(
+                "execute_batch",
+                serde_json::to_value(&batch_params).unwrap(),
+                Some(30_000),
+            )
+            .await;
+
+        let (mut batch_res, timings) = match call_outcome {
+            Ok(ok) => ok,
+            Err(err) => {
+                record.updated_at = chrono::Utc::now();
+                record.last_error = Some(err.to_string());
+                if Self::is_definitely_pre_commit_error(err.code) {
+                    record.state = OperationState::FailedPreCommit;
+                    let _ = self.journal.upsert(record);
+                    return Err(err);
+                }
+                // Lost response, timeout, wrong request_id, or pipe drop -> UNCERTAIN + SCOPE LOCKED!
+                record.state = OperationState::UncertainPendingReconciliation;
+                let _ = self.journal.upsert(record);
+                return Err(StructuredError {
+                    code: err.code,
+                    message: format!(
+                        "{} Write '{}' outcome is UNCERTAIN; further writes on drawing '{}' are locked until reconciled via Bridge receipt and live entity read (reads remain allowed).",
+                        err.message, idempotency_key, live_info.drawing_id
+                    ),
+                    handle: err.handle,
+                    layer: err.layer,
+                    details: Some(serde_json::json!({
+                        "idempotency_key": idempotency_key,
+                        "execution_id": execution_id,
+                        "drawing_id": live_info.drawing_id,
+                        "state": "uncertain_pending_reconciliation",
+                        "scope_locked": true,
+                        "underlying_error_code": err.code,
+                        "underlying_details": err.details
+                    })),
+                });
+            }
+        };
+
+        batch_res.idempotency_key = Some(idempotency_key.clone());
+        batch_res.content_hash = Some(content_hash.clone());
+        batch_res.committed_in_cad_session = batch_res.transaction_committed;
+
+        let warnings: Vec<String> = fresh_validation
+            .diagnostics
+            .into_iter()
+            .filter(|d| d.severity == validation::DiagnosticSeverity::Warning)
+            .map(|d| d.message)
+            .collect();
+
+        // 7. Stage 7: Verify actual post-execution state by re-reading all touched handles!
+        let report = match self
+            .verify_batch_and_build_report(
+                plan.plan_id.clone(),
+                batch_res.clone(),
+                Some(timings),
+                warnings,
+                Some(idempotency_key.clone()),
+                Some(content_hash.clone()),
+                batch_res.idempotent_replay,
+                batch_res.persisted_to_disk,
+                None,
+            )
+            .await
+        {
+            Ok(rep) => rep,
+            Err(ver_err) => {
+                // Bridge reported commit, but post-read verification failed -> keep uncertain & locked!
+                record.state = OperationState::UncertainPendingReconciliation;
+                record.committed_in_cad_session = batch_res.transaction_committed;
+                record.batch_result = Some(batch_res);
+                record.last_error = Some(ver_err.to_string());
+                record.updated_at = chrono::Utc::now();
+                let _ = self.journal.upsert(record);
+                return Err(ver_err);
+            }
+        };
+
+        record.execution_id = report.execution_id.clone();
+        record.state = OperationState::CommittedInSession;
+        record.committed_in_cad_session = true;
+        record.persisted_to_disk = report.persisted_to_disk;
+        record.batch_result = Some(batch_res);
+        record.last_error = None;
+        record.updated_at = chrono::Utc::now();
+        self.journal.upsert(record)?;
+
+        self.plans.mark_executed(&plan.plan_id, &report.execution_id)?;
+        Ok(report)
     }
 
     pub async fn rollback_operations(
@@ -845,6 +1707,7 @@ impl AutoCadMcpService {
             ));
         }
         self.plans.mark_rolled_back(&execution_id);
+        let _ = self.journal.mark_rolled_back(&execution_id);
         Ok(res)
     }
 
@@ -860,14 +1723,207 @@ impl AutoCadMcpService {
         dry_run: bool,
         confirm_high_risk: bool,
     ) -> Result<DirectMutationOutcome, StructuredError> {
-        let plan = self
-            .plan_operations(drawing_token, Some(description.to_string()), vec![operation])
-            .await?;
-        if dry_run || !plan.validation.valid {
+        self.run_direct_mutation_idempotent(
+            drawing_token,
+            description,
+            operation,
+            dry_run,
+            confirm_high_risk,
+            None,
+        )
+        .await
+    }
+
+    pub async fn run_direct_mutation_idempotent(
+        &self,
+        drawing_token: Option<String>,
+        description: &str,
+        operation: CadOperation,
+        dry_run: bool,
+        confirm_high_risk: bool,
+        idempotency_key: Option<String>,
+    ) -> Result<DirectMutationOutcome, StructuredError> {
+        if dry_run || self.policy.permission_mode == PermissionMode::ReadOnly {
+            let plan = self
+                .plan_operations(drawing_token, Some(description.to_string()), vec![operation])
+                .await?;
             return Ok(DirectMutationOutcome::DryRun { plan });
         }
+
+        let live_info = self.drawing_info().await?;
+        let ops = vec![operation];
+        let ops_hash = compute_operations_hash(&ops);
+        let resolved_key = match idempotency_key {
+            Some(raw) => normalize_idempotency_key(&raw)?,
+            None => format!("direct:{}", Uuid::new_v4()),
+        };
+
+        // Serialize concurrent write clients on the active drawing (or bound drawing).
+        let lock_drawing_id = self
+            .journal
+            .get(&resolved_key)
+            .map(|r| r.drawing_id)
+            .unwrap_or_else(|| live_info.drawing_id.clone());
+        let lock = self.journal.drawing_write_mutex(&lock_drawing_id);
+        let _draw_guard = lock.lock().await;
+
+        // Re-read fresh drawing_info under lock in case a concurrent client just committed!
+        let fresh_info = self.drawing_info().await?;
+
+        // Check existing durable journal record BEFORE plan_operations (so a retry with stale T0 after lost response reconciles instead of failing with DrawingTokenMismatch!)
+        if let Some(existing) = self.journal.get(&resolved_key) {
+            DurableOperationJournal::validate_same_key_binding(
+                &existing,
+                &fresh_info.drawing_id,
+                &ops_hash,
+                drawing_token.as_deref(),
+            )?;
+
+            match existing.state {
+                OperationState::CommittedInSession
+                | OperationState::UncertainPendingReconciliation
+                | OperationState::InFlight
+                | OperationState::RolledBack => {
+                    let stub_plan = OperationPlan {
+                        plan_id: existing
+                            .plan_id
+                            .clone()
+                            .unwrap_or_else(|| format!("direct-replay:{resolved_key}")),
+                        drawing_token: existing.input_drawing_token.clone(),
+                        created_at: existing.created_at,
+                        status: PlanStatus::Planned,
+                        completed_stages: vec![WorkflowStage::Inspect, WorkflowStage::Plan],
+                        description: Some(description.to_string()),
+                        operations: ops.clone(),
+                        preview: planner::build_preview(&ops),
+                        risk: assess_operation_risk(&ops, &self.policy, None),
+                        validation: validate_operations(&ops, &self.policy, None),
+                        execution_id: Some(existing.execution_id.clone()),
+                    };
+                    let report = self
+                        .execute_plan_under_lock(
+                            &stub_plan,
+                            confirm_high_risk,
+                            resolved_key,
+                            existing.drawing_id,
+                            ops_hash,
+                            drawing_token.as_deref(),
+                            &fresh_info,
+                        )
+                        .await?;
+                    return Ok(DirectMutationOutcome::Executed { report });
+                }
+                OperationState::FailedPreCommit => {
+                    // Confirmed pre-commit failure: allow fresh plan+execute below.
+                }
+            }
+        } else if let Some(exp_tok) = drawing_token.as_deref() {
+            // Even if server journal was wiped/empty, check Bridge receipt before rejecting stale token on explicit key!
+            if exp_tok != fresh_info.drawing_token && !resolved_key.starts_with("direct:") {
+                let candidate_hash =
+                    compute_content_hash(&fresh_info.drawing_id, exp_tok, &ops_hash);
+                if let Ok(lookup) = self
+                    .query_bridge_receipt(
+                        Some(resolved_key.clone()),
+                        None,
+                        Some(candidate_hash.clone()),
+                        Some(fresh_info.drawing_id.clone()),
+                    )
+                    .await
+                {
+                    if lookup.found {
+                        if lookup.content_hash_matched == Some(false) {
+                            return Err(StructuredError::new(
+                                ErrorCode::IdempotencyConflict,
+                                format!(
+                                    "Idempotency key '{}' already committed on Bridge with different content.",
+                                    resolved_key
+                                ),
+                            ));
+                        }
+                        if let Some(mut br) = lookup.batch_result {
+                            br.idempotency_key = Some(resolved_key.clone());
+                            br.content_hash = Some(candidate_hash.clone());
+                            br.committed_in_cad_session = true;
+                            let report = self
+                                .verify_batch_and_build_report(
+                                    format!("direct-recovered:{resolved_key}"),
+                                    br.clone(),
+                                    None,
+                                    vec![format!(
+                                        "Recovered committed direct write '{}' via Bridge receipt ({}).",
+                                        resolved_key,
+                                        lookup.source.as_deref().unwrap_or("bridge_receipt")
+                                    )],
+                                    Some(resolved_key.clone()),
+                                    Some(candidate_hash.clone()),
+                                    true,
+                                    br.persisted_to_disk,
+                                    None,
+                                )
+                                .await?;
+                            let now = chrono::Utc::now();
+                            self.journal.upsert(IdempotentOperationRecord {
+                                idempotency_key: resolved_key,
+                                execution_id: br.execution_id.clone(),
+                                plan_id: Some(report.plan_id.clone()),
+                                drawing_id: fresh_info.drawing_id.clone(),
+                                input_drawing_token: exp_tok.to_string(),
+                                operations_hash: ops_hash,
+                                content_hash: candidate_hash,
+                                state: OperationState::CommittedInSession,
+                                committed_in_cad_session: true,
+                                persisted_to_disk: br.persisted_to_disk,
+                                persisted_path: None,
+                                last_error: None,
+                                created_at: now,
+                                updated_at: now,
+                                batch_result: Some(br),
+                            })?;
+                            return Ok(DirectMutationOutcome::Executed { report });
+                        }
+                    }
+                }
+            }
+        }
+
+        // Scope lock check for unrelated uncertain writes on this drawing
+        if let Some(blocker) = self
+            .journal
+            .find_blocking_uncertain_for_drawing(&fresh_info.drawing_id, Some(&resolved_key))
+        {
+            return Err(StructuredError::new(
+                ErrorCode::OutcomeUncertainScopeLocked,
+                format!(
+                    "Writes on drawing '{}' are locked because previous operation '{}' has uncertain outcome. Reconcile before new writes.",
+                    fresh_info.drawing_id, blocker.idempotency_key
+                ),
+            )
+            .with_details(serde_json::json!({
+                "blocking_idempotency_key": blocker.idempotency_key,
+                "blocking_execution_id": blocker.execution_id,
+                "drawing_id": blocker.drawing_id,
+                "scope_locked": true
+            })));
+        }
+
+        let plan = self
+            .plan_operations(drawing_token, Some(description.to_string()), ops)
+            .await?;
+        if !plan.validation.valid {
+            return Ok(DirectMutationOutcome::DryRun { plan });
+        }
+
         let report = self
-            .execute_operations(&plan.plan_id, confirm_high_risk)
+            .execute_plan_under_lock(
+                &plan,
+                confirm_high_risk,
+                resolved_key,
+                fresh_info.drawing_id.clone(),
+                ops_hash,
+                Some(plan.drawing_token.as_str()),
+                &fresh_info,
+            )
             .await?;
         Ok(DirectMutationOutcome::Executed { report })
     }
@@ -1438,10 +2494,83 @@ impl AutoCadMcpService {
         })
     }
 
+    fn geometry_op_support_matrix() -> serde_json::Value {
+        serde_json::json!({
+            "offset": { "LINE": "supported_exact", "ARC": "supported_exact_concentric", "LWPOLYLINE_straight": "supported_exact", "LWPOLYLINE_bulge": "rejected_out_of_scope" },
+            "trim": { "LINE_target": "supported_in_place_preserves_handle_xdata", "LINE_and_straight_LWPOLYLINE_cutters": "supported_exact", "ARC_or_LWPOLYLINE_target": "rejected_out_of_scope" },
+            "extend": { "LINE_target": "supported_in_place_preserves_handle_xdata", "LINE_and_straight_LWPOLYLINE_boundaries": "supported_exact", "ARC_or_LWPOLYLINE_target": "rejected_out_of_scope" },
+            "fillet": { "LINE_LINE_radius_0": "supported_in_place_corner", "LINE_LINE_radius_positive": "supported_in_place_plus_tangent_arc", "ARC_or_LWPOLYLINE_or_bulge": "rejected_out_of_scope" },
+            "split": { "LINE": "supported_2_new_segments_plus_delete" },
+            "join": { "LINE_chain": "supported_new_polyline" }
+        })
+    }
+
+    fn extract_straight_segments(ent: &CadEntity) -> Result<Vec<(Point3D, Point3D)>, StructuredError> {
+        match &ent.geometry {
+            EntityGeometry::Line { start, end } => Ok(vec![(*start, *end)]),
+            EntityGeometry::Polyline {
+                vertices,
+                closed,
+                elevation,
+            } => {
+                if polyline_has_bulge(vertices) {
+                    return Err(StructuredError::new(
+                        ErrorCode::InvalidGeometry,
+                        format!(
+                            "Boundary/cutter polyline '{}' contains arc bulge segments which are out-of-scope for exact straight-edge trim/extend.",
+                            ent.handle
+                        ),
+                    )
+                    .with_handle(ent.handle.clone()));
+                }
+                let mut segs = Vec::new();
+                for w in vertices.windows(2) {
+                    segs.push((
+                        Point3D::new(w[0].x, w[0].y, *elevation),
+                        Point3D::new(w[1].x, w[1].y, *elevation),
+                    ));
+                }
+                if *closed && vertices.len() >= 2 {
+                    let last = vertices.last().unwrap();
+                    let first = vertices.first().unwrap();
+                    segs.push((
+                        Point3D::new(last.x, last.y, *elevation),
+                        Point3D::new(first.x, first.y, *elevation),
+                    ));
+                }
+                Ok(segs)
+            }
+            _ => Ok(vec![]),
+        }
+    }
+
+    fn mk_line_endpoint_mod(handle: String, start: Point3D, end: Point3D) -> EntityModification {
+        EntityModification {
+            handle,
+            layer: None,
+            color_index: None,
+            translate: None,
+            rotate_z_deg: None,
+            pivot: None,
+            scale_factor: None,
+            radius: None,
+            closed: None,
+            text_content: None,
+            attributes: None,
+            move_vertices: None,
+            set_vertices: None,
+            set_start_point: Some(start),
+            set_end_point: Some(end),
+            table_update: None,
+            placement_guard: None,
+        }
+    }
+
     pub async fn compute_geometry_operation(
         &self,
         req: GeometryOperationRequest,
     ) -> Result<GeometryOperationResult, StructuredError> {
+        let matrix = Some(Self::geometry_op_support_matrix());
         match req {
             GeometryOperationRequest::Offset {
                 handle,
@@ -1474,18 +2603,75 @@ impl AutoCadMcpService {
                                 "Cannot offset degenerate line.",
                             )
                         })?;
+                        let line_spec = LineSpec {
+                            start: os,
+                            end: oe,
+                            layer: Some(ent.layer.clone()),
+                            color_index: ent.color_index,
+                        };
                         Ok(GeometryOperationResult {
                             drawing_token: insp.drawing_token,
                             operation: "offset_line".into(),
                             succeeded: true,
                             summary: format!("Computed offset of line {handle} by {signed_d}."),
-                            resulting_lines: vec![LineSpec {
-                                start: os,
-                                end: oe,
-                                layer: Some(ent.layer.clone()),
-                                color_index: ent.color_index,
-                            }],
+                            resulting_lines: vec![line_spec.clone()],
                             resulting_polylines: vec![],
+                            resulting_arcs: vec![],
+                            resulting_modifications: vec![],
+                            planned_operations: vec![CadOperation::CreateLines {
+                                lines: vec![line_spec],
+                            }],
+                            support_matrix: matrix,
+                        })
+                    }
+                    EntityGeometry::Arc {
+                        center,
+                        radius,
+                        start_angle_rad,
+                        end_angle_rad,
+                        normal,
+                    } => {
+                        if normal.x.abs() > 1e-4 || normal.y.abs() > 1e-4 || (normal.z.abs() - 1.0).abs() > 1e-4 {
+                            return Err(StructuredError::new(
+                                ErrorCode::InvalidGeometry,
+                                format!("Offset of tilted/non-planar ARC '{handle}' is out-of-scope."),
+                            ));
+                        }
+                        let signed_d = match side {
+                            Some(OffsetSide::Outward) => distance.abs(),
+                            Some(OffsetSide::Inward) => -distance.abs(),
+                            _ => distance,
+                        };
+                        let (nc, nr, sa, ea) =
+                            offset_arc_2d(*center, *radius, *start_angle_rad, *end_angle_rad, signed_d)
+                                .ok_or_else(|| {
+                                    StructuredError::new(
+                                        ErrorCode::InvalidGeometry,
+                                        format!("Offset distance {signed_d} produces non-positive arc radius (r={radius})."),
+                                    )
+                                })?;
+                        let arc_spec = ArcSpec {
+                            center: nc,
+                            radius: nr,
+                            start_angle_rad: sa,
+                            end_angle_rad: ea,
+                            normal: Some(*normal),
+                            layer: Some(ent.layer.clone()),
+                            color_index: ent.color_index,
+                        };
+                        Ok(GeometryOperationResult {
+                            drawing_token: insp.drawing_token,
+                            operation: "offset_arc".into(),
+                            succeeded: true,
+                            summary: format!("Computed concentric offset of arc {handle} to r={nr:.3}."),
+                            resulting_lines: vec![],
+                            resulting_polylines: vec![],
+                            resulting_arcs: vec![arc_spec.clone()],
+                            resulting_modifications: vec![],
+                            planned_operations: vec![CadOperation::CreateArcs {
+                                arcs: vec![arc_spec],
+                            }],
+                            support_matrix: matrix,
                         })
                     }
                     EntityGeometry::Polyline {
@@ -1493,6 +2679,15 @@ impl AutoCadMcpService {
                         closed,
                         elevation,
                     } => {
+                        if polyline_has_bulge(vertices) {
+                            return Err(StructuredError::new(
+                                ErrorCode::InvalidGeometry,
+                                format!(
+                                    "Polyline '{handle}' contains arc bulge segments; exact bulged polyline offset is out-of-scope and rejected rather than distorted."
+                                ),
+                            )
+                            .with_handle(handle));
+                        }
                         let new_verts =
                             offset_polyline_2d_with_side(vertices, *closed, distance, side)
                                 .ok_or_else(|| {
@@ -1501,24 +2696,31 @@ impl AutoCadMcpService {
                                         "Cannot offset degenerate polyline.",
                                     )
                                 })?;
+                        let poly_spec = PolylineSpec {
+                            vertices: new_verts,
+                            closed: *closed,
+                            elevation: *elevation,
+                            layer: Some(ent.layer.clone()),
+                            color_index: ent.color_index,
+                        };
                         Ok(GeometryOperationResult {
                             drawing_token: insp.drawing_token,
                             operation: "offset_polyline".into(),
                             succeeded: true,
-                            summary: format!("Computed offset of polyline {handle} by {distance}."),
+                            summary: format!("Computed offset of straight polyline {handle} by {distance}."),
                             resulting_lines: vec![],
-                            resulting_polylines: vec![PolylineSpec {
-                                vertices: new_verts,
-                                closed: *closed,
-                                elevation: *elevation,
-                                layer: Some(ent.layer.clone()),
-                                color_index: ent.color_index,
+                            resulting_polylines: vec![poly_spec.clone()],
+                            resulting_arcs: vec![],
+                            resulting_modifications: vec![],
+                            planned_operations: vec![CadOperation::CreatePolylines {
+                                polylines: vec![poly_spec],
                             }],
+                            support_matrix: matrix,
                         })
                     }
                     _ => Err(StructuredError::new(
                         ErrorCode::InvalidGeometry,
-                        "Offset currently supports LINE and POLYLINE entities.",
+                        "Offset supports LINE, planar ARC, and straight-segment LWPOLYLINE entities.",
                     )),
                 }
             }
@@ -1543,7 +2745,7 @@ impl AutoCadMcpService {
                 let EntityGeometry::Line { start, end } = target.geometry else {
                     return Err(StructuredError::new(
                         ErrorCode::InvalidGeometry,
-                        "Trim target must be a LINE entity.",
+                        "Trim target currently supports LINE entities (ARC/LWPOLYLINE targets rejected out-of-scope).",
                     ));
                 };
                 let mut cutters = Vec::new();
@@ -1551,25 +2753,32 @@ impl AutoCadMcpService {
                     if e.handle.eq_ignore_ascii_case(&target_handle) {
                         continue;
                     }
-                    if let EntityGeometry::Line { start: s, end: en } = e.geometry {
-                        cutters.push((s, en));
-                    }
+                    cutters.extend(Self::extract_straight_segments(e)?);
                 }
                 let trimmed = trim_line_2d(start, end, &cutters, keep_point);
                 Ok(match trimmed {
-                    Some((ns, ne)) => GeometryOperationResult {
-                        drawing_token: insp.drawing_token,
-                        operation: "trim_line".into(),
-                        succeeded: true,
-                        summary: format!("Trimmed line {target_handle} against {} cutting edge(s).", cutters.len()),
-                        resulting_lines: vec![LineSpec {
-                            start: ns,
-                            end: ne,
-                            layer: Some(target.layer.clone()),
-                            color_index: target.color_index,
-                        }],
-                        resulting_polylines: vec![],
-                    },
+                    Some((ns, ne)) => {
+                        let modification = Self::mk_line_endpoint_mod(target.handle.clone(), ns, ne);
+                        GeometryOperationResult {
+                            drawing_token: insp.drawing_token,
+                            operation: "trim_line".into(),
+                            succeeded: true,
+                            summary: format!("Trimmed line {target_handle} in-place against {} cutting segment(s).", cutters.len()),
+                            resulting_lines: vec![LineSpec {
+                                start: ns,
+                                end: ne,
+                                layer: Some(target.layer.clone()),
+                                color_index: target.color_index,
+                            }],
+                            resulting_polylines: vec![],
+                            resulting_arcs: vec![],
+                            resulting_modifications: vec![modification.clone()],
+                            planned_operations: vec![CadOperation::ModifyEntities {
+                                modifications: vec![modification],
+                            }],
+                            support_matrix: matrix,
+                        }
+                    }
                     None => GeometryOperationResult {
                         drawing_token: insp.drawing_token,
                         operation: "trim_line".into(),
@@ -1577,6 +2786,10 @@ impl AutoCadMcpService {
                         summary: "No intersection found with cutting edges.".into(),
                         resulting_lines: vec![],
                         resulting_polylines: vec![],
+                        resulting_arcs: vec![],
+                        resulting_modifications: vec![],
+                        planned_operations: vec![],
+                        support_matrix: matrix,
                     },
                 })
             }
@@ -1601,7 +2814,7 @@ impl AutoCadMcpService {
                 let EntityGeometry::Line { start, end } = target.geometry else {
                     return Err(StructuredError::new(
                         ErrorCode::InvalidGeometry,
-                        "Extend target must be a LINE entity.",
+                        "Extend target currently supports LINE entities (ARC/LWPOLYLINE targets rejected out-of-scope).",
                     ));
                 };
                 let mut bounds = Vec::new();
@@ -1609,25 +2822,32 @@ impl AutoCadMcpService {
                     if e.handle.eq_ignore_ascii_case(&target_handle) {
                         continue;
                     }
-                    if let EntityGeometry::Line { start: s, end: en } = e.geometry {
-                        bounds.push((s, en));
-                    }
+                    bounds.extend(Self::extract_straight_segments(e)?);
                 }
                 let extended = extend_line_2d(start, end, &bounds, extend_end);
                 Ok(match extended {
-                    Some((ns, ne)) => GeometryOperationResult {
-                        drawing_token: insp.drawing_token,
-                        operation: "extend_line".into(),
-                        succeeded: true,
-                        summary: format!("Extended line {target_handle} to nearest boundary edge."),
-                        resulting_lines: vec![LineSpec {
-                            start: ns,
-                            end: ne,
-                            layer: Some(target.layer.clone()),
-                            color_index: target.color_index,
-                        }],
-                        resulting_polylines: vec![],
-                    },
+                    Some((ns, ne)) => {
+                        let modification = Self::mk_line_endpoint_mod(target.handle.clone(), ns, ne);
+                        GeometryOperationResult {
+                            drawing_token: insp.drawing_token,
+                            operation: "extend_line".into(),
+                            succeeded: true,
+                            summary: format!("Extended line {target_handle} in-place to nearest boundary edge."),
+                            resulting_lines: vec![LineSpec {
+                                start: ns,
+                                end: ne,
+                                layer: Some(target.layer.clone()),
+                                color_index: target.color_index,
+                            }],
+                            resulting_polylines: vec![],
+                            resulting_arcs: vec![],
+                            resulting_modifications: vec![modification.clone()],
+                            planned_operations: vec![CadOperation::ModifyEntities {
+                                modifications: vec![modification],
+                            }],
+                            support_matrix: matrix,
+                        }
+                    }
                     None => GeometryOperationResult {
                         drawing_token: insp.drawing_token,
                         operation: "extend_line".into(),
@@ -1635,7 +2855,118 @@ impl AutoCadMcpService {
                         summary: "No boundary edge intersected along extension ray.".into(),
                         resulting_lines: vec![],
                         resulting_polylines: vec![],
+                        resulting_arcs: vec![],
+                        resulting_modifications: vec![],
+                        planned_operations: vec![],
+                        support_matrix: matrix,
                     },
+                })
+            }
+            GeometryOperationRequest::Fillet {
+                handle_a,
+                handle_b,
+                radius,
+                pick_point_a,
+                pick_point_b,
+            } => {
+                if !radius.is_finite() || radius < 0.0 {
+                    return Err(StructuredError::new(
+                        ErrorCode::InvalidParameters,
+                        format!("Fillet radius ({radius}) must be finite and >= 0."),
+                    ));
+                }
+                let insp = self.inspect_entities(vec![handle_a.clone(), handle_b.clone()]).await?;
+                let ent_a = insp
+                    .entities
+                    .iter()
+                    .find(|e| e.handle.eq_ignore_ascii_case(&handle_a))
+                    .ok_or_else(|| {
+                        StructuredError::new(
+                            ErrorCode::HandleNotFound,
+                            format!("Fillet handle_a '{handle_a}' not found."),
+                        )
+                    })?;
+                let ent_b = insp
+                    .entities
+                    .iter()
+                    .find(|e| e.handle.eq_ignore_ascii_case(&handle_b))
+                    .ok_or_else(|| {
+                        StructuredError::new(
+                            ErrorCode::HandleNotFound,
+                            format!("Fillet handle_b '{handle_b}' not found."),
+                        )
+                    })?;
+                let (
+                    EntityGeometry::Line { start: a1, end: a2 },
+                    EntityGeometry::Line { start: b1, end: b2 },
+                ) = (ent_a.geometry.clone(), ent_b.geometry.clone())
+                else {
+                    return Err(StructuredError::new(
+                        ErrorCode::InvalidGeometry,
+                        "Fillet currently supports two non-parallel LINE entities (ARC/LWPOLYLINE rejected out-of-scope).",
+                    ));
+                };
+                let fillet = fillet_lines_2d(a1, a2, b1, b2, radius, pick_point_a, pick_point_b)
+                    .ok_or_else(|| {
+                        StructuredError::new(
+                            ErrorCode::InvalidGeometry,
+                            format!(
+                                "Cannot fillet '{handle_a}' and '{handle_b}' with radius={radius} (lines may be parallel/collinear or radius exceeds kept segment lengths)."
+                            ),
+                        )
+                    })?;
+                let mod_a = Self::mk_line_endpoint_mod(ent_a.handle.clone(), fillet.line_a.0, fillet.line_a.1);
+                let mod_b = Self::mk_line_endpoint_mod(ent_b.handle.clone(), fillet.line_b.0, fillet.line_b.1);
+                let mut resulting_arcs = Vec::new();
+                let mut planned_ops = vec![CadOperation::ModifyEntities {
+                    modifications: vec![mod_a.clone(), mod_b.clone()],
+                }];
+                if let Some((center, r, sa, ea)) = fillet.arc {
+                    let arc_spec = ArcSpec {
+                        center,
+                        radius: r,
+                        start_angle_rad: sa,
+                        end_angle_rad: ea,
+                        normal: None,
+                        layer: Some(ent_a.layer.clone()),
+                        color_index: ent_a.color_index,
+                    };
+                    resulting_arcs.push(arc_spec.clone());
+                    planned_ops.push(CadOperation::CreateArcs {
+                        arcs: vec![arc_spec],
+                    });
+                }
+                Ok(GeometryOperationResult {
+                    drawing_token: insp.drawing_token,
+                    operation: if radius <= DEFAULT_EPSILON {
+                        "fillet_lines_corner".into()
+                    } else {
+                        "fillet_lines_arc".into()
+                    },
+                    succeeded: true,
+                    summary: format!(
+                        "Computed fillet (r={radius:.3}) between LINE '{handle_a}' and '{handle_b}' (in-place endpoint updates{}).",
+                        if resulting_arcs.is_empty() { "" } else { " + tangent ARC" }
+                    ),
+                    resulting_lines: vec![
+                        LineSpec {
+                            start: fillet.line_a.0,
+                            end: fillet.line_a.1,
+                            layer: Some(ent_a.layer.clone()),
+                            color_index: ent_a.color_index,
+                        },
+                        LineSpec {
+                            start: fillet.line_b.0,
+                            end: fillet.line_b.1,
+                            layer: Some(ent_b.layer.clone()),
+                            color_index: ent_b.color_index,
+                        },
+                    ],
+                    resulting_polylines: vec![],
+                    resulting_arcs,
+                    resulting_modifications: vec![mod_a, mod_b],
+                    planned_operations: planned_ops,
+                    support_matrix: matrix,
                 })
             }
             GeometryOperationRequest::Split {
@@ -1658,12 +2989,8 @@ impl AutoCadMcpService {
                 };
                 let split = split_line_at_point(start, end, split_point, tolerance.max(1e-4));
                 Ok(match split {
-                    Some(((a1, a2), (b1, b2))) => GeometryOperationResult {
-                        drawing_token: insp.drawing_token,
-                        operation: "split_line".into(),
-                        succeeded: true,
-                        summary: format!("Split line {handle} into 2 segments."),
-                        resulting_lines: vec![
+                    Some(((a1, a2), (b1, b2))) => {
+                        let lines = vec![
                             LineSpec {
                                 start: a1,
                                 end: a2,
@@ -1676,9 +3003,25 @@ impl AutoCadMcpService {
                                 layer: Some(ent.layer.clone()),
                                 color_index: ent.color_index,
                             },
-                        ],
-                        resulting_polylines: vec![],
-                    },
+                        ];
+                        GeometryOperationResult {
+                            drawing_token: insp.drawing_token,
+                            operation: "split_line".into(),
+                            succeeded: true,
+                            summary: format!("Split line {handle} into 2 segments."),
+                            resulting_lines: lines.clone(),
+                            resulting_polylines: vec![],
+                            resulting_arcs: vec![],
+                            resulting_modifications: vec![],
+                            planned_operations: vec![
+                                CadOperation::CreateLines { lines },
+                                CadOperation::DeleteEntities {
+                                    handles: vec![ent.handle.clone()],
+                                },
+                            ],
+                            support_matrix: matrix,
+                        }
+                    }
                     None => GeometryOperationResult {
                         drawing_token: insp.drawing_token,
                         operation: "split_line".into(),
@@ -1686,6 +3029,10 @@ impl AutoCadMcpService {
                         summary: "Split point does not lie strictly on line within tolerance.".into(),
                         resulting_lines: vec![],
                         resulting_polylines: vec![],
+                        resulting_arcs: vec![],
+                        resulting_modifications: vec![],
+                        planned_operations: vec![],
+                        support_matrix: matrix,
                     },
                 })
             }
@@ -1705,6 +3052,13 @@ impl AutoCadMcpService {
                     })
                     .collect();
                 let joined = join_connected_lines_to_polylines(&lines, tolerance.max(1e-4));
+                let planned = if joined.is_empty() {
+                    vec![]
+                } else {
+                    vec![CadOperation::CreatePolylines {
+                        polylines: joined.clone(),
+                    }]
+                };
                 Ok(GeometryOperationResult {
                     drawing_token: insp.drawing_token,
                     operation: "join_lines".into(),
@@ -1716,9 +3070,72 @@ impl AutoCadMcpService {
                     ),
                     resulting_lines: vec![],
                     resulting_polylines: joined,
+                    resulting_arcs: vec![],
+                    resulting_modifications: vec![],
+                    planned_operations: planned,
+                    support_matrix: matrix,
                 })
             }
         }
+    }
+
+    /// Preview-first transactional write-back for `offset`, `trim`, `extend`, `fillet`, `split`, `join`.
+    /// Preserves Handle/XDATA/KTS_DATA_ID on in-place LINE edits (`trim`/`extend`/`fillet`) and routes
+    /// through the full P0.4 idempotent, token-guarded, verified, rollback-capable pipeline.
+    pub async fn apply_geometry_operation(
+        &self,
+        drawing_token: Option<String>,
+        request: GeometryOperationRequest,
+        dry_run: bool,
+        confirm_high_risk: bool,
+        idempotency_key: Option<String>,
+    ) -> Result<DirectMutationOutcome, StructuredError> {
+        let computed = self.compute_geometry_operation(request).await?;
+        if !computed.succeeded || computed.planned_operations.is_empty() {
+            return Err(StructuredError::new(
+                ErrorCode::InvalidGeometry,
+                format!("Geometry operation '{}' produced no executable edit: {}", computed.operation, computed.summary),
+            ));
+        }
+        let target_token = drawing_token.or(Some(computed.drawing_token.clone()));
+        if dry_run || self.policy.permission_mode == PermissionMode::ReadOnly {
+            let plan = self
+                .plan_operations(
+                    target_token,
+                    Some(format!("Geometry {}: {}", computed.operation, computed.summary)),
+                    computed.planned_operations,
+                )
+                .await?;
+            return Ok(DirectMutationOutcome::DryRun { plan });
+        }
+        // Single-op shortcut goes through run_direct_mutation_idempotent; multi-op (e.g. Fillet with ARC)
+        // goes through plan_operations + execute_operations_idempotent!
+        if computed.planned_operations.len() == 1 {
+            return self
+                .run_direct_mutation_idempotent(
+                    target_token,
+                    &format!("Geometry {}", computed.operation),
+                    computed.planned_operations.into_iter().next().unwrap(),
+                    false,
+                    confirm_high_risk,
+                    idempotency_key,
+                )
+                .await;
+        }
+        let plan = self
+            .plan_operations(
+                target_token,
+                Some(format!("Geometry {}: {}", computed.operation, computed.summary)),
+                computed.planned_operations,
+            )
+            .await?;
+        if !plan.validation.valid {
+            return Ok(DirectMutationOutcome::DryRun { plan });
+        }
+        let report = self
+            .execute_operations_idempotent(&plan.plan_id, confirm_high_risk, idempotency_key)
+            .await?;
+        Ok(DirectMutationOutcome::Executed { report })
     }
 
     pub async fn assign_persistent_ids(
@@ -1845,6 +3262,11 @@ impl AutoCadMcpService {
             )
             .await?;
         res.timings = Some(timings);
+        if res.size_bytes > 0 {
+            if let Some(dwg_id) = extract_drawing_id_from_token(&res.drawing_token_after) {
+                let _ = self.journal.mark_drawing_persisted(&dwg_id, &res.saved_path);
+            }
+        }
         Ok(res)
     }
 

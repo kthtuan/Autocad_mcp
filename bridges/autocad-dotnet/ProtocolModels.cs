@@ -7,7 +7,7 @@ public static class ProtocolJson
 {
     public const uint ProtocolVersion = 1;
     public const int MaxFrameBytes = 32 * 1024 * 1024;
-    public const string BridgeVersion = "0.3.0-alpha.12";
+    public const string BridgeVersion = "0.3.0-alpha.13";
 
     public static readonly JsonSerializerOptions Options = new()
     {
@@ -270,6 +270,33 @@ public sealed class ViewportInfoDto
 
     [JsonPropertyName("locked")]
     public bool Locked { get; set; }
+
+    [JsonPropertyName("standard_scale")]
+    public string? StandardScale { get; set; }
+
+    [JsonPropertyName("is_on")]
+    public bool? IsOn { get; set; }
+
+    [JsonPropertyName("layer")]
+    public string? Layer { get; set; }
+
+    [JsonPropertyName("bounds")]
+    public BoundingBox3DDto? Bounds { get; set; }
+}
+
+public sealed class PlotMarginsMmDto
+{
+    [JsonPropertyName("left")]
+    public double Left { get; set; }
+
+    [JsonPropertyName("bottom")]
+    public double Bottom { get; set; }
+
+    [JsonPropertyName("right")]
+    public double Right { get; set; }
+
+    [JsonPropertyName("top")]
+    public double Top { get; set; }
 }
 
 public sealed class LayoutInfoDto
@@ -291,6 +318,156 @@ public sealed class LayoutInfoDto
 
     [JsonPropertyName("viewports")]
     public List<ViewportInfoDto> Viewports { get; set; } = new();
+
+    [JsonPropertyName("canonical_media_name")]
+    public string? CanonicalMediaName { get; set; }
+
+    [JsonPropertyName("paper_width_mm")]
+    public double? PaperWidthMm { get; set; }
+
+    [JsonPropertyName("paper_height_mm")]
+    public double? PaperHeightMm { get; set; }
+
+    [JsonPropertyName("plot_paper_units")]
+    public string? PlotPaperUnits { get; set; }
+
+    [JsonPropertyName("plot_margins_mm")]
+    public PlotMarginsMmDto? PlotMarginsMm { get; set; }
+
+    [JsonPropertyName("printable_bounds")]
+    public BoundingBox3DDto? PrintableBounds { get; set; }
+
+    [JsonPropertyName("plot_rotation")]
+    public string? PlotRotation { get; set; }
+
+    [JsonPropertyName("plot_style_sheet")]
+    public string? PlotStyleSheet { get; set; }
+
+    [JsonPropertyName("plot_scale_numerator")]
+    public double? PlotScaleNumerator { get; set; }
+
+    [JsonPropertyName("plot_scale_denominator")]
+    public double? PlotScaleDenominator { get; set; }
+
+    [JsonPropertyName("suggested_table_zone")]
+    public BoundingBox3DDto? SuggestedTableZone { get; set; }
+
+    [JsonPropertyName("paper_space_write_enabled")]
+    public bool PaperSpaceWriteEnabled { get; set; }
+}
+
+public sealed class TextStyleInfoDto
+{
+    [JsonPropertyName("name")]
+    public string Name { get; set; } = string.Empty;
+
+    [JsonPropertyName("font_name")]
+    public string FontName { get; set; } = string.Empty;
+
+    [JsonPropertyName("big_font_name")]
+    public string? BigFontName { get; set; }
+
+    [JsonPropertyName("text_size")]
+    public double TextSize { get; set; }
+
+    [JsonPropertyName("width_factor")]
+    public double WidthFactor { get; set; }
+
+    [JsonPropertyName("is_annotative")]
+    public bool IsAnnotative { get; set; }
+
+    [JsonPropertyName("is_current")]
+    public bool IsCurrent { get; set; }
+}
+
+public sealed class DimStyleInfoDto
+{
+    [JsonPropertyName("name")]
+    public string Name { get; set; } = string.Empty;
+
+    [JsonPropertyName("text_style")]
+    public string? TextStyle { get; set; }
+
+    [JsonPropertyName("text_height")]
+    public double TextHeight { get; set; }
+
+    [JsonPropertyName("arrow_size")]
+    public double ArrowSize { get; set; }
+
+    [JsonPropertyName("dim_scale")]
+    public double DimScale { get; set; }
+
+    [JsonPropertyName("is_current")]
+    public bool IsCurrent { get; set; }
+}
+
+public sealed class TableStyleInfoDto
+{
+    [JsonPropertyName("name")]
+    public string Name { get; set; } = string.Empty;
+
+    [JsonPropertyName("is_current")]
+    public bool IsCurrent { get; set; }
+}
+
+public sealed class LinetypeInfoDto
+{
+    [JsonPropertyName("name")]
+    public string Name { get; set; } = string.Empty;
+
+    [JsonPropertyName("description")]
+    public string Description { get; set; } = string.Empty;
+
+    [JsonPropertyName("pattern_length")]
+    public double PatternLength { get; set; }
+
+    [JsonPropertyName("is_current")]
+    public bool IsCurrent { get; set; }
+}
+
+public sealed class ListStylesResultDto
+{
+    [JsonPropertyName("drawing_token")]
+    public string DrawingToken { get; set; } = string.Empty;
+
+    [JsonPropertyName("current_text_style")]
+    public string? CurrentTextStyle { get; set; }
+
+    [JsonPropertyName("current_dim_style")]
+    public string? CurrentDimStyle { get; set; }
+
+    [JsonPropertyName("current_table_style")]
+    public string? CurrentTableStyle { get; set; }
+
+    [JsonPropertyName("current_linetype")]
+    public string? CurrentLinetype { get; set; }
+
+    [JsonPropertyName("text_styles")]
+    public List<TextStyleInfoDto> TextStyles { get; set; } = new();
+
+    [JsonPropertyName("dim_styles")]
+    public List<DimStyleInfoDto> DimStyles { get; set; } = new();
+
+    [JsonPropertyName("table_styles")]
+    public List<TableStyleInfoDto> TableStyles { get; set; } = new();
+
+    [JsonPropertyName("linetypes")]
+    public List<LinetypeInfoDto> Linetypes { get; set; } = new();
+}
+
+public sealed class HandleLineageMappingDto
+{
+    [JsonPropertyName("source_handle")]
+    public string SourceHandle { get; set; } = string.Empty;
+
+    [JsonPropertyName("new_handles")]
+    public List<string> NewHandles { get; set; } = new();
+
+    [JsonPropertyName("operation")]
+    public string Operation { get; set; } = string.Empty;
+
+    [JsonPropertyName("kts_id_reminted")]
+    public bool KtsIdReminted { get; set; }
 }
 
 public sealed class SaveDrawingResultDto
@@ -444,6 +621,12 @@ public sealed class ExecuteBatchParamsDto
 
     [JsonPropertyName("operations")]
     public List<JsonElement> Operations { get; set; } = new();
+
+    [JsonPropertyName("idempotency_key")]
+    public string? IdempotencyKey { get; set; }
+
+    [JsonPropertyName("content_hash")]
+    public string? ContentHash { get; set; }
 }
 
 public sealed class ExecuteBatchResultDto
@@ -472,11 +655,83 @@ public sealed class ExecuteBatchResultDto
     [JsonPropertyName("modified_layers")]
     public List<string> ModifiedLayers { get; set; } = new();
 
+    [JsonPropertyName("removed_layers")]
+    public List<string> RemovedLayers { get; set; } = new();
+
+    [JsonPropertyName("handle_mappings")]
+    public List<HandleLineageMappingDto> HandleMappings { get; set; } = new();
+
     [JsonPropertyName("transaction_committed")]
     public bool TransactionCommitted { get; set; }
 
     [JsonPropertyName("rollback_available")]
     public bool RollbackAvailable { get; set; }
+
+    [JsonPropertyName("idempotency_key")]
+    public string? IdempotencyKey { get; set; }
+
+    [JsonPropertyName("content_hash")]
+    public string? ContentHash { get; set; }
+
+    [JsonPropertyName("idempotent_replay")]
+    public bool IdempotentReplay { get; set; }
+
+    [JsonPropertyName("committed_in_cad_session")]
+    public bool CommittedInCadSession { get; set; }
+
+    [JsonPropertyName("persisted_to_disk")]
+    public bool PersistedToDisk { get; set; }
+}
+
+public sealed class GetExecutionReceiptParamsDto
+{
+    [JsonPropertyName("idempotency_key")]
+    public string? IdempotencyKey { get; set; }
+
+    [JsonPropertyName("execution_id")]
+    public string? ExecutionId { get; set; }
+
+    [JsonPropertyName("content_hash")]
+    public string? ContentHash { get; set; }
+
+    [JsonPropertyName("drawing_id")]
+    public string? DrawingId { get; set; }
+}
+
+public sealed class ExecutionReceiptLookupResultDto
+{
+    [JsonPropertyName("found")]
+    public bool Found { get; set; }
+
+    [JsonPropertyName("in_flight")]
+    public bool InFlight { get; set; }
+
+    [JsonPropertyName("rolled_back")]
+    public bool RolledBack { get; set; }
+
+    [JsonPropertyName("source")]
+    public string? Source { get; set; }
+
+    [JsonPropertyName("current_drawing_id")]
+    public string? CurrentDrawingId { get; set; }
+
+    [JsonPropertyName("current_drawing_token")]
+    public string? CurrentDrawingToken { get; set; }
+
+    [JsonPropertyName("committed_in_cad_session")]
+    public bool CommittedInCadSession { get; set; }
+
+    [JsonPropertyName("persisted_to_disk")]
+    public bool PersistedToDisk { get; set; }
+
+    [JsonPropertyName("content_hash_matched")]
+    public bool? ContentHashMatched { get; set; }
+
+    [JsonPropertyName("batch_result")]
+    public ExecuteBatchResultDto? BatchResult { get; set; }
+
+    [JsonPropertyName("notes")]
+    public string? Notes { get; set; }
 }
 
 public sealed class RollbackParamsDto

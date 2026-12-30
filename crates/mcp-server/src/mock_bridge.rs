@@ -8,12 +8,14 @@ use geometry_core::{compute_bounds, distance_2d, rotate_point_z, scale_point};
 use project_schema::{
     AssignPersistentIdsResult, AssignedPersistentId, BlockInfo, BlocksResult, BridgeRequest,
     BridgeResponse, CadEntity, CadOperation, CadUnit, CaptureViewResult, CoordinateSystem,
-    DrawingInfo, DrawingSpace, EntityGeometry, EntityKind, EntityQueryFilter, ErrorCode,
-    ExecuteBatchParams, ExecuteBatchResult, InspectBlockDefinitionResult, InspectEntitiesResult,
-    LayerInfo, LayerMutationAction, LayersResult, LayoutInfo, ListLayoutsResult,
-    OpenDrawingsResult, PermissionMode, Point3D, QueryEntitiesResult, RemoteStatusResult,
-    RollbackParams, RollbackResult, SaveDrawingResult, SelectionResult, StructuredError,
-    BRIDGE_PROTOCOL_VERSION,
+    DimStyleInfo, DrawingInfo, DrawingSpace, EntityGeometry, EntityKind, EntityQueryFilter,
+    ErrorCode, ExecuteBatchParams, ExecuteBatchResult, ExecutionReceiptLookupResult,
+    GetExecutionReceiptParams, HandleLineageMapping, InspectBlockDefinitionResult,
+    InspectEntitiesResult, LayerInfo, LayerMutationAction, LayersResult, LayoutInfo,
+    LinetypeInfo, ListLayoutsResult, ListStylesResult, OpenDrawingsResult, PermissionMode,
+    PlotMarginsMm, Point3D, QueryEntitiesResult, RemoteStatusResult, RollbackParams,
+    RollbackResult, SaveDrawingResult, SelectionResult, StructuredError, TableStyleInfo,
+    TextStyleInfo, BRIDGE_PROTOCOL_VERSION,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::sync::RwLock;
@@ -30,6 +32,21 @@ struct RollbackRecord {
     modified_layer_snapshots: Vec<LayerInfo>,
     /// Pairs of `(old_name, new_name)` for layer renames so rollback restores both layer names and entity references.
     renamed_layers: Vec<(String, String)>,
+    /// Snapshots of merged or purged layers so rollback recreates them cleanly.
+    removed_layer_snapshots: Vec<LayerInfo>,
+    /// Pairs of `(handle, old_layer)` for entities reassigned during layer merge.
+    merged_entity_layers: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone)]
+struct MockReceipt {
+    #[allow(dead_code)]
+    idempotency_key: String,
+    content_hash: Option<String>,
+    drawing_id: String,
+    rolled_back: bool,
+    persisted_to_disk: bool,
+    batch_result: ExecuteBatchResult,
 }
 
 #[derive(Debug, Clone)]
@@ -40,6 +57,8 @@ struct MockDrawing {
     entities: HashMap<String, CadEntity>,
     selection: Vec<String>,
     next_handle: u64,
+    /// Simulates the in-DWG Named Objects Dictionary `KTS_OP_RECEIPTS` committed atomically inside `tr.Commit()`.
+    nod_op_receipts: HashMap<String, MockReceipt>,
 }
 
 impl MockDrawing {
@@ -132,6 +151,7 @@ impl MockDrawing {
             entities: HashMap::new(),
             selection: Vec::new(),
             next_handle: 0x1000,
+            nod_op_receipts: HashMap::new(),
         }
     }
 
@@ -204,6 +224,7 @@ struct MockState {
     drawings: Vec<MockDrawing>,
     active_index: Option<usize>,
     journals: HashMap<String, RollbackRecord>,
+    receipts: HashMap<String, MockReceipt>,
 }
 
 /// Stateful mock AutoCAD bridge used for deterministic testing and `--mock` development.
@@ -291,8 +312,54 @@ impl MockAutoCadBridge {
                 drawings: vec![d1, d2],
                 active_index: Some(0),
                 journals: HashMap::new(),
+                receipts: HashMap::new(),
             }),
         }
+    }
+
+    /// Test helper: simulate a process crash right between `tr.Commit()` and writing the Bridge's
+    /// external receipt map — leaves only the atomic in-DWG `NOD["KTS_OP_RECEIPTS"]` intact!
+    pub fn wipe_bridge_memory_receipts_keep_dwg_nod(&self) {
+        if let Ok(mut st) = self.state.write() {
+            st.receipts.clear();
+        }
+    }
+
+    /// Test helper: simulate an architect externally moving an entity in AutoCAD after MCP execution.
+    pub fn simulate_user_edit_entity(&self, handle: &str, dx: f64, dy: f64) -> bool {
+        if let Ok(mut st) = self.state.write() {
+            if let Some(idx) = st.active_index {
+                if let Some(d) = st.drawings.get_mut(idx) {
+                    let key = handle.to_uppercase();
+                    if let Some(ent) = d.entities.get_mut(&key) {
+                        let m = project_schema::EntityModification {
+                            handle: key.clone(),
+                            layer: None,
+                            color_index: None,
+                            translate: Some(Point3D::xy(dx, dy)),
+                            rotate_z_deg: None,
+                            scale_factor: None,
+                            pivot: None,
+                            radius: None,
+                            closed: None,
+                            text_content: None,
+                            attributes: None,
+                            move_vertices: None,
+                            set_vertices: None,
+                            set_start_point: None,
+                            set_end_point: None,
+                            table_update: None,
+                            placement_guard: None,
+                        };
+                        if Self::apply_modification(ent, &m).is_ok() {
+                            d.bump_revision();
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
     }
 
     pub fn set_online(&self, online: bool) {
@@ -519,6 +586,12 @@ impl MockAutoCadBridge {
             EntityGeometry::Line { start, end } => {
                 *start = transform_pt(*start);
                 *end = transform_pt(*end);
+                if let Some(sp) = m.set_start_point {
+                    *start = sp;
+                }
+                if let Some(ep) = m.set_end_point {
+                    *end = ep;
+                }
             }
             EntityGeometry::Polyline {
                 vertices,
@@ -654,6 +727,129 @@ impl MockAutoCadBridge {
         ent.bounds = compute_bounds(&ent.geometry);
         Ok(())
     }
+
+    fn mirror_point_2d(p: Point3D, a: Point3D, b: Point3D) -> Point3D {
+        let dx = b.x - a.x;
+        let dy = b.y - a.y;
+        let len2 = dx * dx + dy * dy;
+        if len2 <= 1e-18 {
+            return p;
+        }
+        let inv = 1.0 / len2.sqrt();
+        let ux = dx * inv;
+        let uy = dy * inv;
+        let vx = p.x - a.x;
+        let vy = p.y - a.y;
+        let proj = vx * ux + vy * uy;
+        let fx = a.x + proj * ux;
+        let fy = a.y + proj * uy;
+        Point3D::new(2.0 * fx - p.x, 2.0 * fy - p.y, p.z)
+    }
+
+    fn mirror_geometry(geom: &mut EntityGeometry, a: Point3D, b: Point3D, mirrtext: bool) {
+        let axis_ang = (b.y - a.y).atan2(b.x - a.x);
+        match geom {
+            EntityGeometry::Line { start, end } => {
+                *start = Self::mirror_point_2d(*start, a, b);
+                *end = Self::mirror_point_2d(*end, a, b);
+            }
+            EntityGeometry::Polyline {
+                vertices,
+                elevation,
+                ..
+            } => {
+                for v in vertices.iter_mut() {
+                    let mp = Self::mirror_point_2d(Point3D::new(v.x, v.y, *elevation), a, b);
+                    v.x = mp.x;
+                    v.y = mp.y;
+                    v.bulge = -v.bulge;
+                }
+            }
+            EntityGeometry::Circle { center, .. } => {
+                *center = Self::mirror_point_2d(*center, a, b);
+            }
+            EntityGeometry::Arc {
+                center,
+                start_angle_rad,
+                end_angle_rad,
+                ..
+            } => {
+                *center = Self::mirror_point_2d(*center, a, b);
+                let new_start = (2.0 * axis_ang - *end_angle_rad).rem_euclid(std::f64::consts::TAU);
+                let new_end = (2.0 * axis_ang - *start_angle_rad).rem_euclid(std::f64::consts::TAU);
+                *start_angle_rad = new_start;
+                *end_angle_rad = new_end;
+            }
+            EntityGeometry::BlockReference {
+                insertion,
+                rotation_rad,
+                ..
+            } => {
+                *insertion = Self::mirror_point_2d(*insertion, a, b);
+                *rotation_rad = (2.0 * axis_ang - *rotation_rad).rem_euclid(std::f64::consts::TAU);
+            }
+            EntityGeometry::Text {
+                position,
+                rotation_rad,
+                ..
+            } => {
+                *position = Self::mirror_point_2d(*position, a, b);
+                if mirrtext {
+                    *rotation_rad = (2.0 * axis_ang - *rotation_rad).rem_euclid(std::f64::consts::TAU);
+                }
+            }
+            EntityGeometry::Spline {
+                control_points,
+                fit_points,
+                ..
+            } => {
+                for p in control_points.iter_mut() {
+                    *p = Self::mirror_point_2d(*p, a, b);
+                }
+                for p in fit_points.iter_mut() {
+                    *p = Self::mirror_point_2d(*p, a, b);
+                }
+            }
+            EntityGeometry::Ellipse {
+                center, major_axis, ..
+            } => {
+                let tip = Point3D::new(
+                    center.x + major_axis.x,
+                    center.y + major_axis.y,
+                    center.z + major_axis.z,
+                );
+                let mc = Self::mirror_point_2d(*center, a, b);
+                let mt = Self::mirror_point_2d(tip, a, b);
+                *center = mc;
+                *major_axis = Point3D::new(mt.x - mc.x, mt.y - mc.y, mt.z - mc.z);
+            }
+            EntityGeometry::Leader { vertices, .. } | EntityGeometry::Solid { vertices } => {
+                for v in vertices.iter_mut() {
+                    *v = Self::mirror_point_2d(*v, a, b);
+                }
+            }
+            EntityGeometry::MLeader {
+                text_position,
+                leader_lines,
+                ..
+            } => {
+                if let Some(tp) = text_position {
+                    *tp = Self::mirror_point_2d(*tp, a, b);
+                }
+                for seg in leader_lines.iter_mut() {
+                    for p in seg.iter_mut() {
+                        *p = Self::mirror_point_2d(*p, a, b);
+                    }
+                }
+            }
+            EntityGeometry::Table { position, .. } => {
+                *position = Self::mirror_point_2d(*position, a, b);
+            }
+            EntityGeometry::Hatch { .. }
+            | EntityGeometry::Dimension { .. }
+            | EntityGeometry::Generic { .. } => {}
+        }
+    }
 }
 
 #[async_trait]
@@ -677,7 +873,7 @@ impl BridgeTransport for MockAutoCadBridge {
                     .map(|d| d.info.name.clone());
                 let out = RemoteStatusResult {
                     connected: true,
-                    bridge_version: "0.3.0-alpha.12-mock".into(),
+                    bridge_version: "0.3.0-alpha.13-mock".into(),
                     protocol_version: BRIDGE_PROTOCOL_VERSION,
                     autocad_version: "25.1-simulated".into(),
                     autocad_product: "AutoCAD Mock Simulator".into(),
@@ -694,9 +890,11 @@ impl BridgeTransport for MockAutoCadBridge {
                         "query_entities".into(),
                         "list_layers".into(),
                         "list_blocks".into(),
+                        "list_styles".into(),
                         "inspect_block_definition".into(),
                         "list_layouts".into(),
                         "execute_batch".into(),
+                        "get_execution_receipt".into(),
                         "rollback_execution".into(),
                         "assign_persistent_ids".into(),
                         "save_drawing".into(),
@@ -705,11 +903,16 @@ impl BridgeTransport for MockAutoCadBridge {
                     ],
                     capabilities: vec![
                         "manage_layers.rename".into(),
+                        "manage_layers.merge_purge".into(),
                         "modify_entities.attributes".into(),
+                        "copy_mirror_entities".into(),
+                        "geometry_writeback".into(),
+                        "layout_plot_metadata".into(),
                         "placement_guard".into(),
                         "mleader_waypoints".into(),
                         "dossier_multi_floor_stack".into(),
                         "text_style_font_metadata".into(),
+                        "idempotent_write_recovery".into(),
                     ],
                     simulated: true,
                     server_version: None,
@@ -863,6 +1066,64 @@ impl BridgeTransport for MockAutoCadBridge {
                 };
                 Ok(serde_json::to_value(out).unwrap())
             }
+            "list_styles" => {
+                let d = Self::active_drawing(&st)?;
+                let out = ListStylesResult {
+                    drawing_token: d.info.drawing_token.clone(),
+                    current_text_style: Some("Standard".into()),
+                    current_dim_style: Some("ISO-25".into()),
+                    current_table_style: Some("Standard".into()),
+                    current_linetype: Some("ByLayer".into()),
+                    text_styles: vec![
+                        TextStyleInfo {
+                            name: "Standard".into(),
+                            font_name: "arial.ttf".into(),
+                            big_font_name: None,
+                            text_size: 0.0,
+                            width_factor: 1.0,
+                            is_annotative: false,
+                            is_current: true,
+                        },
+                        TextStyleInfo {
+                            name: "ARCH-TEXT".into(),
+                            font_name: "tahoma.ttf".into(),
+                            big_font_name: None,
+                            text_size: 150.0,
+                            width_factor: 0.85,
+                            is_annotative: false,
+                            is_current: false,
+                        },
+                    ],
+                    dim_styles: vec![DimStyleInfo {
+                        name: "ISO-25".into(),
+                        text_style: Some("Standard".into()),
+                        text_height: 2.5,
+                        arrow_size: 2.5,
+                        dim_scale: 100.0,
+                        is_current: true,
+                    }],
+                    table_styles: vec![TableStyleInfo {
+                        name: "Standard".into(),
+                        is_current: true,
+                    }],
+                    linetypes: vec![
+                        LinetypeInfo {
+                            name: "Continuous".into(),
+                            description: "Solid line".into(),
+                            pattern_length: 0.0,
+                            is_current: false,
+                        },
+                        LinetypeInfo {
+                            name: "DASHED".into(),
+                            description: "Dashed __ __ __".into(),
+                            pattern_length: 19.05,
+                            is_current: false,
+                        },
+                    ],
+                    timings: None,
+                };
+                Ok(serde_json::to_value(out).unwrap())
+            }
             "execute_batch" => {
                 let params: ExecuteBatchParams =
                     serde_json::from_value(request.params.clone()).map_err(|e| {
@@ -871,6 +1132,66 @@ impl BridgeTransport for MockAutoCadBridge {
                             format!("Invalid execute_batch params: {e}"),
                         )
                     })?;
+                // P0.4: Check idempotency receipt BEFORE drawing_token check!
+                if let Some(idem_key) = params
+                    .idempotency_key
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let active_dwg_id = Self::active_drawing(&st)?.info.drawing_id.clone();
+                    let found_receipt = st.receipts.get(idem_key).cloned().or_else(|| {
+                        Self::active_drawing(&st)
+                            .ok()
+                            .and_then(|ad| ad.nod_op_receipts.get(idem_key).cloned())
+                    });
+                    if let Some(rec) = found_receipt {
+                        if !rec.drawing_id.eq_ignore_ascii_case(&active_dwg_id) {
+                            return Err(StructuredError::new(
+                                ErrorCode::IdempotencyConflict,
+                                format!(
+                                    "Bridge idempotency_key '{}' belongs to drawing '{}', active is '{}'.",
+                                    idem_key, rec.drawing_id, active_dwg_id
+                                ),
+                            ));
+                        }
+                        if let (Some(expected_h), Some(got_h)) =
+                            (&rec.content_hash, &params.content_hash)
+                        {
+                            if expected_h != got_h {
+                                return Err(StructuredError::new(
+                                    ErrorCode::IdempotencyConflict,
+                                    format!(
+                                        "Bridge idempotency_key '{}' reused with different content_hash.",
+                                        idem_key
+                                    ),
+                                ));
+                            }
+                        }
+                        if rec.rolled_back {
+                            return Err(StructuredError::new(
+                                ErrorCode::IdempotencyConflict,
+                                format!(
+                                    "Bridge idempotency_key '{}' was already rolled back.",
+                                    idem_key
+                                ),
+                            ));
+                        }
+                        let mut replayed = rec.batch_result.clone();
+                        replayed.idempotent_replay = true;
+                        replayed.committed_in_cad_session = true;
+                        replayed.persisted_to_disk = rec.persisted_to_disk;
+                        return Ok(BridgeResponse {
+                            protocol_version: BRIDGE_PROTOCOL_VERSION,
+                            request_id: request.request_id,
+                            ok: true,
+                            result: Some(serde_json::to_value(replayed).unwrap()),
+                            error: None,
+                            duration_ms: 1,
+                            timings: None,
+                        });
+                    }
+                }
                 let d = Self::active_drawing_mut(&mut st)?;
                 if d.info.drawing_token != params.drawing_token {
                     return Err(StructuredError::new(
@@ -890,7 +1211,11 @@ impl BridgeTransport for MockAutoCadBridge {
                 let mut deleted_handles = Vec::new();
                 let mut created_layers = Vec::new();
                 let mut modified_layers = Vec::new();
+                let mut removed_layers = Vec::new();
+                let mut handle_mappings = Vec::new();
                 let mut modified_layer_snapshots = Vec::new();
+                let mut removed_layer_snapshots = Vec::new();
+                let mut merged_entity_layers = Vec::new();
                 let mut renamed_layers = Vec::new();
                 let mut modified_snapshots = Vec::new();
                 let mut deleted_snapshots = Vec::new();
@@ -1547,7 +1872,291 @@ impl BridgeTransport for MockAutoCadBridge {
                                         }
                                         modified_layers.push(new_name);
                                     }
+                                    LayerMutationAction::Merge => {
+                                        let target_name = ls
+                                            .target_layer
+                                            .as_deref()
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                            .ok_or_else(|| {
+                                                StructuredError::new(
+                                                    ErrorCode::InvalidParameters,
+                                                    format!("Layer merge for '{}' requires target_layer.", ls.name),
+                                                )
+                                            })?;
+                                        if key == "0" || key == "defpoints" {
+                                            return Err(StructuredError::new(
+                                                ErrorCode::InvalidParameters,
+                                                format!("Protected layer '{}' cannot be merged/removed.", ls.name),
+                                            ));
+                                        }
+                                        let ex = tx_drawing.layers.get(&key).cloned().ok_or_else(|| {
+                                            StructuredError::new(
+                                                ErrorCode::InvalidParameters,
+                                                format!("Source layer '{}' not found.", ls.name),
+                                            )
+                                        })?;
+                                        if ex.is_xref_dependent {
+                                            return Err(StructuredError::new(
+                                                ErrorCode::XrefReadOnly,
+                                                format!("Source layer '{}' is Xref-dependent.", ex.name),
+                                            ));
+                                        }
+                                        if ex.is_locked {
+                                            return Err(StructuredError::new(
+                                                ErrorCode::LayerLocked,
+                                                format!("Source layer '{}' is locked and cannot be merged.", ex.name),
+                                            ));
+                                        }
+                                        let dst_key = target_name.to_lowercase();
+                                        if dst_key == key {
+                                            return Err(StructuredError::new(
+                                                ErrorCode::InvalidParameters,
+                                                "Merge source and target_layer must be different.",
+                                            ));
+                                        }
+                                        let dst = tx_drawing.layers.get(&dst_key).cloned().ok_or_else(|| {
+                                            StructuredError::new(
+                                                ErrorCode::InvalidParameters,
+                                                format!("Target layer '{}' does not exist.", target_name),
+                                            )
+                                        })?;
+                                        if dst.is_xref_dependent {
+                                            return Err(StructuredError::new(
+                                                ErrorCode::XrefReadOnly,
+                                                format!("Target layer '{}' is Xref-dependent.", dst.name),
+                                            ));
+                                        }
+                                        if dst.is_locked {
+                                            return Err(StructuredError::new(
+                                                ErrorCode::LayerLocked,
+                                                format!("Target layer '{}' is locked.", dst.name),
+                                            ));
+                                        }
+                                        for ent in tx_drawing.entities.values_mut() {
+                                            if ent.layer.eq_ignore_ascii_case(&ex.name) {
+                                                merged_entity_layers.push((ent.handle.clone(), ent.layer.clone()));
+                                                ent.layer = dst.name.clone();
+                                                ent.is_on_locked_layer = false;
+                                            }
+                                        }
+                                        tx_drawing.layers.remove(&key);
+                                        removed_layer_snapshots.push(ex.clone());
+                                        removed_layers.push(ex.name);
+                                        modified_layers.push(dst.name);
+                                    }
+                                    LayerMutationAction::Purge => {
+                                        if key == "0" || key == "defpoints" {
+                                            return Err(StructuredError::new(
+                                                ErrorCode::InvalidParameters,
+                                                format!("Protected layer '{}' cannot be purged.", ls.name),
+                                            ));
+                                        }
+                                        let ex = tx_drawing.layers.get(&key).cloned().ok_or_else(|| {
+                                            StructuredError::new(
+                                                ErrorCode::InvalidParameters,
+                                                format!("Layer '{}' not found.", ls.name),
+                                            )
+                                        })?;
+                                        if ex.is_xref_dependent {
+                                            return Err(StructuredError::new(
+                                                ErrorCode::XrefReadOnly,
+                                                format!("Layer '{}' is Xref-dependent.", ex.name),
+                                            ));
+                                        }
+                                        if ex.is_locked {
+                                            return Err(StructuredError::new(
+                                                ErrorCode::LayerLocked,
+                                                format!("Layer '{}' is locked and cannot be purged.", ex.name),
+                                            ));
+                                        }
+                                        let in_use = tx_drawing
+                                            .entities
+                                            .values()
+                                            .any(|e| e.layer.eq_ignore_ascii_case(&ex.name));
+                                        if in_use {
+                                            return Err(StructuredError::new(
+                                                ErrorCode::InvalidParameters,
+                                                format!(
+                                                    "Layer '{}' still has entities and cannot be purged. Merge or move entities first.",
+                                                    ex.name
+                                                ),
+                                            ));
+                                        }
+                                        tx_drawing.layers.remove(&key);
+                                        removed_layer_snapshots.push(ex.clone());
+                                        removed_layers.push(ex.name);
+                                    }
                                 }
+                            }
+                        }
+                        CadOperation::CopyEntities { copies } => {
+                            for spec in copies {
+                                let src_key = spec.handle.to_uppercase();
+                                let src_ent = tx_drawing.entities.get(&src_key).cloned().ok_or_else(|| {
+                                    StructuredError::new(
+                                        ErrorCode::HandleNotFound,
+                                        format!("Handle '{}' not found.", spec.handle),
+                                    )
+                                    .with_handle(spec.handle.clone())
+                                })?;
+                                if src_ent.is_from_xref {
+                                    return Err(StructuredError::new(
+                                        ErrorCode::XrefReadOnly,
+                                        format!("Handle '{}' belongs to an Xref.", spec.handle),
+                                    )
+                                    .with_handle(spec.handle.clone()));
+                                }
+                                if src_ent.is_on_locked_layer
+                                    || tx_drawing
+                                        .layers
+                                        .get(&src_ent.layer.to_lowercase())
+                                        .is_some_and(|l| l.is_locked)
+                                {
+                                    return Err(StructuredError::new(
+                                        ErrorCode::LayerLocked,
+                                        format!("Handle '{}' is on locked layer '{}'.", spec.handle, src_ent.layer),
+                                    )
+                                    .with_handle(spec.handle.clone())
+                                    .with_layer(src_ent.layer.clone()));
+                                }
+                                let dest_layer = if let Some(tl) = &spec.target_layer {
+                                    tx_drawing.ensure_layer(tl)?
+                                } else {
+                                    tx_drawing.ensure_layer(&src_ent.layer)?
+                                };
+                                let mut new_handles = Vec::new();
+                                let mut kts_reminted = false;
+                                for step in 1..=spec.copy_count {
+                                    let mut cloned = src_ent.clone();
+                                    let h = tx_drawing.alloc_handle();
+                                    cloned.handle = h.clone();
+                                    cloned.layer = dest_layer.clone();
+                                    cloned.is_on_locked_layer = false;
+                                    if let Some(old_kts) = src_ent.kts_object_id.clone() {
+                                        let fresh = uuid::Uuid::new_v4().to_string();
+                                        cloned.kts_object_id = Some(fresh.clone());
+                                        cloned.persistent_id = Some(format!("kts:{fresh}"));
+                                        cloned.metadata.insert(
+                                            "kts_parent_id".into(),
+                                            serde_json::Value::String(old_kts),
+                                        );
+                                        kts_reminted = true;
+                                    } else {
+                                        cloned.persistent_id =
+                                            Some(format!("dwg:{}:{}", tx_drawing.info.drawing_id, h));
+                                    }
+                                    let mult = f64::from(step);
+                                    let shift = project_schema::EntityModification {
+                                        handle: h.clone(),
+                                        layer: None,
+                                        color_index: None,
+                                        translate: Some(Point3D::new(
+                                            spec.displacement.x * mult,
+                                            spec.displacement.y * mult,
+                                            spec.displacement.z * mult,
+                                        )),
+                                        rotate_z_deg: None,
+                                        pivot: None,
+                                        scale_factor: None,
+                                        radius: None,
+                                        closed: None,
+                                        text_content: None,
+                                        attributes: None,
+                                        move_vertices: None,
+                                        set_vertices: None,
+                                        set_start_point: None,
+                                        set_end_point: None,
+                                        table_update: None,
+                                        placement_guard: None,
+                                    };
+                                    Self::apply_modification(&mut cloned, &shift)?;
+                                    tx_drawing.entities.insert(h.clone(), cloned);
+                                    created_handles.push(h.clone());
+                                    new_handles.push(h);
+                                }
+                                handle_mappings.push(HandleLineageMapping {
+                                    source_handle: src_ent.handle,
+                                    new_handles,
+                                    operation: "copy_entities".into(),
+                                    kts_id_reminted: kts_reminted,
+                                });
+                            }
+                        }
+                        CadOperation::MirrorEntities { mirrors } => {
+                            for spec in mirrors {
+                                let src_key = spec.handle.to_uppercase();
+                                let src_ent = tx_drawing.entities.get(&src_key).cloned().ok_or_else(|| {
+                                    StructuredError::new(
+                                        ErrorCode::HandleNotFound,
+                                        format!("Handle '{}' not found.", spec.handle),
+                                    )
+                                    .with_handle(spec.handle.clone())
+                                })?;
+                                if src_ent.is_from_xref {
+                                    return Err(StructuredError::new(
+                                        ErrorCode::XrefReadOnly,
+                                        format!("Handle '{}' belongs to an Xref.", spec.handle),
+                                    )
+                                    .with_handle(spec.handle.clone()));
+                                }
+                                if src_ent.is_on_locked_layer
+                                    || tx_drawing
+                                        .layers
+                                        .get(&src_ent.layer.to_lowercase())
+                                        .is_some_and(|l| l.is_locked)
+                                {
+                                    return Err(StructuredError::new(
+                                        ErrorCode::LayerLocked,
+                                        format!("Handle '{}' is on locked layer '{}'.", spec.handle, src_ent.layer),
+                                    )
+                                    .with_handle(spec.handle.clone())
+                                    .with_layer(src_ent.layer.clone()));
+                                }
+                                let dest_layer = if let Some(tl) = &spec.target_layer {
+                                    tx_drawing.ensure_layer(tl)?
+                                } else {
+                                    tx_drawing.ensure_layer(&src_ent.layer)?
+                                };
+                                let mut mirrored = src_ent.clone();
+                                let h = tx_drawing.alloc_handle();
+                                mirrored.handle = h.clone();
+                                mirrored.layer = dest_layer;
+                                mirrored.is_on_locked_layer = false;
+                                let mut kts_reminted = false;
+                                if let Some(old_kts) = src_ent.kts_object_id.clone() {
+                                    let fresh = uuid::Uuid::new_v4().to_string();
+                                    mirrored.kts_object_id = Some(fresh.clone());
+                                    mirrored.persistent_id = Some(format!("kts:{fresh}"));
+                                    mirrored.metadata.insert(
+                                        "kts_parent_id".into(),
+                                        serde_json::Value::String(old_kts),
+                                    );
+                                    kts_reminted = true;
+                                } else {
+                                    mirrored.persistent_id =
+                                        Some(format!("dwg:{}:{}", tx_drawing.info.drawing_id, h));
+                                }
+                                Self::mirror_geometry(
+                                    &mut mirrored.geometry,
+                                    spec.axis_point1,
+                                    spec.axis_point2,
+                                    spec.mirrtext,
+                                );
+                                mirrored.bounds = compute_bounds(&mirrored.geometry);
+                                tx_drawing.entities.insert(h.clone(), mirrored);
+                                created_handles.push(h.clone());
+                                if spec.erase_source {
+                                    deleted_snapshots.push(src_ent.clone());
+                                    tx_drawing.entities.remove(&src_key);
+                                    deleted_handles.push(src_key);
+                                }
+                                handle_mappings.push(HandleLineageMapping {
+                                    source_handle: src_ent.handle,
+                                    new_handles: vec![h],
+                                    operation: "mirror_entities".into(),
+                                    kts_id_reminted: kts_reminted,
+                                });
                             }
                         }
                         CadOperation::ModifyEntities { modifications } => {
@@ -1679,38 +2288,169 @@ impl BridgeTransport for MockAutoCadBridge {
                     }
                 }
 
-                // Commit simulated transaction
+                // Commit simulated transaction (atomically storing NOD receipt inside tx_drawing!)
                 tx_drawing.bump_revision();
                 let token_after = tx_drawing.info.drawing_token.clone();
                 let drawing_id = tx_drawing.info.drawing_id.clone();
+
+                let out = ExecuteBatchResult {
+                    execution_id: params.execution_id.clone(),
+                    drawing_token_before: token_before,
+                    drawing_token_after: token_after,
+                    created_handles: created_handles.clone(),
+                    modified_handles,
+                    deleted_handles: deleted_handles.clone(),
+                    created_layers: created_layers.clone(),
+                    modified_layers,
+                    removed_layers,
+                    handle_mappings,
+                    transaction_committed: true,
+                    rollback_available: true,
+                    idempotency_key: params.idempotency_key.clone(),
+                    content_hash: params.content_hash.clone(),
+                    idempotent_replay: false,
+                    committed_in_cad_session: true,
+                    persisted_to_disk: false,
+                };
+                if let Some(idem_key) = params
+                    .idempotency_key
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let receipt = MockReceipt {
+                        idempotency_key: idem_key.to_string(),
+                        content_hash: params.content_hash.clone(),
+                        drawing_id: drawing_id.clone(),
+                        rolled_back: false,
+                        persisted_to_disk: false,
+                        batch_result: out.clone(),
+                    };
+                    tx_drawing
+                        .nod_op_receipts
+                        .insert(idem_key.to_string(), receipt);
+                }
                 *d = tx_drawing;
+
+                if let Some(idem_key) = params
+                    .idempotency_key
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    st.receipts.insert(
+                        idem_key.to_string(),
+                        MockReceipt {
+                            idempotency_key: idem_key.to_string(),
+                            content_hash: params.content_hash.clone(),
+                            drawing_id: drawing_id.clone(),
+                            rolled_back: false,
+                            persisted_to_disk: false,
+                            batch_result: out.clone(),
+                        },
+                    );
+                }
 
                 st.journals.insert(
                     params.execution_id.clone(),
                     RollbackRecord {
                         drawing_id,
-                        created_handles: created_handles.clone(),
+                        created_handles,
                         created_post_states,
                         modified_snapshots,
                         modified_post_states,
                         deleted_snapshots,
-                        created_layers: created_layers.clone(),
+                        created_layers,
                         modified_layer_snapshots,
                         renamed_layers,
+                        removed_layer_snapshots,
+                        merged_entity_layers,
                     },
                 );
 
-                let out = ExecuteBatchResult {
-                    execution_id: params.execution_id,
-                    drawing_token_before: token_before,
-                    drawing_token_after: token_after,
-                    created_handles,
-                    modified_handles,
-                    deleted_handles,
-                    created_layers,
-                    modified_layers,
-                    transaction_committed: true,
-                    rollback_available: true,
+                Ok(serde_json::to_value(out).unwrap())
+            }
+            "get_execution_receipt" => {
+                let params: GetExecutionReceiptParams =
+                    serde_json::from_value(request.params.clone()).unwrap_or(
+                        GetExecutionReceiptParams {
+                            idempotency_key: None,
+                            execution_id: None,
+                            content_hash: None,
+                            drawing_id: None,
+                        },
+                    );
+                let active_dwg = Self::active_drawing(&st).ok();
+                let current_drawing_id = active_dwg.map(|d| d.info.drawing_id.clone());
+                let current_drawing_token = active_dwg.map(|d| d.info.drawing_token.clone());
+
+                let mut found: Option<(MockReceipt, &str)> = None;
+                if let Some(k) = params
+                    .idempotency_key
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if let Some(r) = st.receipts.get(k) {
+                        found = Some((r.clone(), "bridge_memory_receipt"));
+                    } else if let Some(ad) = active_dwg {
+                        if let Some(r) = ad.nod_op_receipts.get(k) {
+                            found = Some((r.clone(), "dwg_nod_xrecord_recovery"));
+                        }
+                    }
+                }
+                if found.is_none() {
+                    if let Some(eid) = params.execution_id.as_deref() {
+                        if let Some(r) = st
+                            .receipts
+                            .values()
+                            .find(|r| r.batch_result.execution_id == eid)
+                        {
+                            found = Some((r.clone(), "bridge_memory_receipt"));
+                        } else if let Some(ad) = active_dwg {
+                            if let Some(r) = ad
+                                .nod_op_receipts
+                                .values()
+                                .find(|r| r.batch_result.execution_id == eid)
+                            {
+                                found = Some((r.clone(), "dwg_nod_xrecord_recovery"));
+                            }
+                        }
+                    }
+                }
+
+                let out = if let Some((rec, src)) = found {
+                    let hash_match = match (&params.content_hash, &rec.content_hash) {
+                        (Some(req_h), Some(rec_h)) => Some(req_h == rec_h),
+                        _ => None,
+                    };
+                    ExecutionReceiptLookupResult {
+                        found: true,
+                        in_flight: false,
+                        rolled_back: rec.rolled_back,
+                        source: Some(src.to_string()),
+                        current_drawing_id,
+                        current_drawing_token,
+                        committed_in_cad_session: !rec.rolled_back,
+                        persisted_to_disk: rec.persisted_to_disk,
+                        content_hash_matched: hash_match,
+                        batch_result: Some(rec.batch_result),
+                        notes: None,
+                    }
+                } else {
+                    ExecutionReceiptLookupResult {
+                        found: false,
+                        in_flight: false,
+                        rolled_back: false,
+                        source: None,
+                        current_drawing_id,
+                        current_drawing_token,
+                        committed_in_cad_session: false,
+                        persisted_to_disk: false,
+                        content_hash_matched: None,
+                        batch_result: None,
+                        notes: Some("No receipt found in Bridge memory or active DWG NOD.".into()),
+                    }
                 };
                 Ok(serde_json::to_value(out).unwrap())
             }
@@ -1813,6 +2553,15 @@ impl BridgeTransport for MockAutoCadBridge {
                     restored_layers.push(lsnap.name.clone());
                     d.layers.insert(lsnap.name.to_lowercase(), lsnap);
                 }
+                for rsnap in record.removed_layer_snapshots.into_iter().rev() {
+                    restored_layers.push(rsnap.name.clone());
+                    d.layers.insert(rsnap.name.to_lowercase(), rsnap);
+                }
+                for (eh, old_layer) in record.merged_entity_layers.into_iter().rev() {
+                    if let Some(ent) = d.entities.get_mut(&eh.to_uppercase()) {
+                        ent.layer = old_layer;
+                    }
+                }
                 let mut removed_created_layers = Vec::new();
                 for lname in record.created_layers {
                     if d.layers.remove(&lname.to_lowercase()).is_some() {
@@ -1820,6 +2569,17 @@ impl BridgeTransport for MockAutoCadBridge {
                     }
                 }
                 d.bump_revision();
+                let token_after = d.info.drawing_token.clone();
+                for rec in d.nod_op_receipts.values_mut() {
+                    if rec.batch_result.execution_id == params.execution_id {
+                        rec.rolled_back = true;
+                    }
+                }
+                for rec in st.receipts.values_mut() {
+                    if rec.batch_result.execution_id == params.execution_id {
+                        rec.rolled_back = true;
+                    }
+                }
 
                 let out = RollbackResult {
                     execution_id: params.execution_id,
@@ -1830,7 +2590,7 @@ impl BridgeTransport for MockAutoCadBridge {
                     restored_layers,
                     removed_created_layers,
                     conflicts_overridden: conflicts,
-                    drawing_token_after: d.info.drawing_token.clone(),
+                    drawing_token_after: token_after,
                     verified: true,
                     timings: None,
                 };
@@ -1914,6 +2674,18 @@ impl BridgeTransport for MockAutoCadBridge {
                             tab_order: 0,
                             entity_count: d.entities.len() as u64,
                             viewports: vec![],
+                            canonical_media_name: None,
+                            paper_width_mm: None,
+                            paper_height_mm: None,
+                            plot_paper_units: Some("millimeters".into()),
+                            plot_margins_mm: None,
+                            printable_bounds: None,
+                            plot_rotation: Some("degrees_000".into()),
+                            plot_style_sheet: Some("monochrome.ctb".into()),
+                            plot_scale_numerator: Some(1.0),
+                            plot_scale_denominator: Some(100.0),
+                            suggested_table_zone: None,
+                            paper_space_write_enabled: false,
                         },
                         LayoutInfo {
                             name: "Layout1".into(),
@@ -1922,6 +2694,29 @@ impl BridgeTransport for MockAutoCadBridge {
                             tab_order: 1,
                             entity_count: 1,
                             viewports: vec![],
+                            canonical_media_name: Some("ISO_A3_(420.00_x_297.00_MM)".into()),
+                            paper_width_mm: Some(420.0),
+                            paper_height_mm: Some(297.0),
+                            plot_paper_units: Some("millimeters".into()),
+                            plot_margins_mm: Some(PlotMarginsMm {
+                                left: 10.0,
+                                bottom: 10.0,
+                                right: 10.0,
+                                top: 10.0,
+                            }),
+                            printable_bounds: Some(project_schema::BoundingBox3D {
+                                min: Point3D::xy(10.0, 10.0),
+                                max: Point3D::xy(410.0, 287.0),
+                            }),
+                            plot_rotation: Some("degrees_000".into()),
+                            plot_style_sheet: Some("monochrome.ctb".into()),
+                            plot_scale_numerator: Some(1.0),
+                            plot_scale_denominator: Some(1.0),
+                            suggested_table_zone: Some(project_schema::BoundingBox3D {
+                                min: Point3D::xy(290.0, 20.0),
+                                max: Point3D::xy(405.0, 277.0),
+                            }),
+                            paper_space_write_enabled: false,
                         },
                     ],
                     timings: None,
@@ -2033,7 +2828,6 @@ impl BridgeTransport for MockAutoCadBridge {
                 Ok(serde_json::to_value(out).unwrap())
             }
             "save_drawing" => {
-                let d = Self::active_drawing(&st)?;
                 let save_as_path = request
                     .params
                     .get("save_as_path")
@@ -2045,12 +2839,28 @@ impl BridgeTransport for MockAutoCadBridge {
                         )
                     })?
                     .to_string();
+                let (dwg_id, token_after) = {
+                    let d = Self::active_drawing_mut(&mut st)?;
+                    for rec in d.nod_op_receipts.values_mut() {
+                        if !rec.rolled_back {
+                            rec.persisted_to_disk = true;
+                            rec.batch_result.persisted_to_disk = true;
+                        }
+                    }
+                    (d.info.drawing_id.clone(), d.info.drawing_token.clone())
+                };
+                for rec in st.receipts.values_mut() {
+                    if rec.drawing_id.eq_ignore_ascii_case(&dwg_id) && !rec.rolled_back {
+                        rec.persisted_to_disk = true;
+                        rec.batch_result.persisted_to_disk = true;
+                    }
+                }
                 let out = SaveDrawingResult {
                     saved_path: save_as_path,
                     saved_as_copy: true,
                     dwg_version: "AC1032".into(),
                     size_bytes: 4096,
-                    drawing_token_after: d.info.drawing_token.clone(),
+                    drawing_token_after: token_after,
                     timings: None,
                 };
                 Ok(serde_json::to_value(out).unwrap())

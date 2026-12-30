@@ -134,6 +134,7 @@ public sealed class PipeServer : IDisposable
         {
             var swTotal = Stopwatch.StartNew();
             var requestId = string.Empty;
+            var requestMethod = string.Empty;
             var timings = new StageTimingsDto();
             BridgeResponse response;
 
@@ -143,6 +144,7 @@ public sealed class PipeServer : IDisposable
                 var request = await ReadFrameAsync<BridgeRequest>(pipe, serverCt).ConfigureAwait(false);
                 swRead.Stop();
                 requestId = request.RequestId ?? string.Empty;
+                requestMethod = request.Method ?? string.Empty;
 
                 if (request.ProtocolVersion != ProtocolJson.ProtocolVersion)
                 {
@@ -212,6 +214,18 @@ public sealed class PipeServer : IDisposable
                     DurationMs = (ulong)swTotal.ElapsedMilliseconds,
                     Timings = timings
                 };
+            }
+
+            // Strictly env-gated test-only fault hook: simulates a post-commit lost response / pipe drop
+            // ONLY when AUTOCAD_MCP_TEST_DROP_RESPONSE_ONCE points to an existing marker file on disk.
+            if (response.Ok && string.Equals(requestMethod, "execute_batch", StringComparison.Ordinal))
+            {
+                var dropMarker = Environment.GetEnvironmentVariable("AUTOCAD_MCP_TEST_DROP_RESPONSE_ONCE");
+                if (!string.IsNullOrWhiteSpace(dropMarker) && File.Exists(dropMarker))
+                {
+                    try { File.Delete(dropMarker); } catch { }
+                    return; // Close pipe immediately without sending response frame!
+                }
             }
 
             try

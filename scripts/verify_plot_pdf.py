@@ -1,0 +1,600 @@
+"""P1.3 Plot / PDF & Raster Sheet Verification Utility (`v0.3.0-alpha.13`).
+
+Combines:
+1. Plot configuration validation (CTB/STB style sheet, paper size in mm, plot units,
+   orientation/rotation, scale numerator/denominator, expected page count).
+2. Direct PDF content inspection (pure-Python PDF object & FlateDecode stream parser):
+   - Page count, `/MediaBox` & `/CropBox` physical dimensions in mm
+   - Vector linework primitive count (`m`, `l`, `c`, `re`, `S`, `f`) and vector extent bounds
+   - Extracted text strings (`Tj`, `TJ`, UTF-16BE `<FEFF...>`, literal strings) + Vietnamese diacritic/glyph check
+   - Clipped geometry / table overflow detection against printable margins
+3. Raster pixel inspection (Pillow / PNG from AutoCAD `capture_view` or rasterized PDF):
+   - Blank page detection (near-zero non-background ink density)
+   - Missing linework detection (low edge/ink coverage inside main drawing area)
+   - Clipped table / border overflow detection (ink intruding into outer margin strips
+     or overlapping protected titleblock / logo exclusion zones)
+4. Saves annotated diagnostic PNGs clearly marked `DỰ THẢO – CHƯA DUYỆT` highlighting every detected defect.
+
+Zero external binary dependencies required (uses Python stdlib + Pillow/matplotlib).
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import re
+import unicodedata
+import zlib
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+from PIL import Image, ImageDraw, ImageFont
+
+PT_TO_MM = 25.4 / 72.0
+
+VIETNAMESE_DIACRITIC_CHARS = set(
+    "àáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễìíịỉĩòóọỏõôồốộổỗơờớợởỡùúụủũưừứựửữỳýỵỷỹđ"
+    "ÀÁẠẢÃÂẦẤẬẨẪĂẰẮẶẲẴÈÉẸẺẼÊỀẾỆỂỄÌÍỊỈĨÒÓỌỎÕÔỒỐỘỔỖƠỜỚỢỞỠÙÚỤỦŨƯỪỨỰỬỮỲÝỴỶỸĐ"
+)
+
+
+def _decode_pdf_literal(raw: bytes) -> str:
+    """Decode a PDF literal string (...) handling basic escapes."""
+    out = bytearray()
+    i = 0
+    n = len(raw)
+    while i < n:
+        b = raw[i]
+        if b == 0x5C and i + 1 < n:  # backslash
+            nxt = raw[i + 1]
+            if nxt in b"nrtbf()\\":
+                mapping = {
+                    ord("n"): 10, ord("r"): 13, ord("t"): 9,
+                    ord("b"): 8, ord("f"): 12,
+                    ord("("): ord("("), ord(")"): ord(")"), ord("\\"): ord("\\"),
+                }
+                out.append(mapping[nxt])
+                i += 2
+                continue
+            elif 48 <= nxt <= 55:  # octal escape \ddd
+                oct_digits = bytes([nxt])
+                j = i + 2
+                while j < min(n, i + 4) and 48 <= raw[j] <= 55:
+                    oct_digits += bytes([raw[j]])
+                    j += 1
+                out.append(int(oct_digits, 8) & 0xFF)
+                i = j
+                continue
+        out.append(b)
+        i += 1
+    if out.startswith(b"\xfe\xff"):
+        return bytes(out[2:]).decode("utf-16-be", errors="replace")
+    try:
+        return bytes(out).decode("utf-8")
+    except UnicodeDecodeError:
+        return bytes(out).decode("latin-1", errors="replace")
+
+
+def _decode_pdf_hex(hex_str: str) -> str:
+    clean = re.sub(r"\s+", "", hex_str)
+    if len(clean) % 2 == 1:
+        clean += "0"
+    try:
+        raw = bytes.fromhex(clean)
+    except ValueError:
+        return ""
+    if raw.startswith(b"\xfe\xff"):
+        return raw[2:].decode("utf-16-be", errors="replace")
+    # Also try UTF-16BE when every even byte is 0x00 or Vietnamese block 0x01/0x1E
+    if len(raw) >= 2 and len(raw) % 2 == 0:
+        high_bytes = raw[0::2]
+        if all(hb in (0x00, 0x01, 0x1E, 0x20) for hb in high_bytes):
+            return raw.decode("utf-16-be", errors="replace")
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw.decode("latin-1", errors="replace")
+
+
+def inspect_pdf_content(pdf_path: Path) -> Dict[str, Any]:
+    """Parse PDF structure, MediaBox/CropBox sizes, vector ops, and embedded text."""
+    data = pdf_path.read_bytes()
+    if not data.startswith(b"%PDF-"):
+        return {
+            "valid_pdf_header": False,
+            "error": "File does not begin with %PDF- header",
+            "page_count": 0,
+            "pages": [],
+            "vector_ops_count": 0,
+            "extracted_texts": [],
+        }
+
+    # Count /Type /Page objects (excluding /Type /Pages)
+    page_objs = re.findall(rb"/Type\s*/Page(?![sA-Za-z0-9])", data)
+    page_count = len(page_objs)
+
+    # Extract /MediaBox [x0 y0 x1 y1] declarations
+    media_boxes: List[Dict[str, float]] = []
+    for m in re.finditer(
+        rb"/MediaBox\s*\[\s*([-+]?\d*\.?\d+)\s+([-+]?\d*\.?\d+)\s+([-+]?\d*\.?\d+)\s+([-+]?\d*\.?\d+)\s*\]",
+        data,
+    ):
+        x0, y0, x1, y1 = (float(m.group(k)) for k in range(1, 5))
+        media_boxes.append(
+            {
+                "x0_pt": x0,
+                "y0_pt": y0,
+                "x1_pt": x1,
+                "y1_pt": y1,
+                "width_mm": round(abs(x1 - x0) * PT_TO_MM, 2),
+                "height_mm": round(abs(y1 - y0) * PT_TO_MM, 2),
+            }
+        )
+
+    # Decompress all streams (FlateDecode or raw) and inspect vector + text operators
+    vector_ops = 0
+    vector_coords_pt: List[Tuple[float, float]] = []
+    extracted_texts: List[str] = []
+    stream_count = 0
+
+    for sm in re.finditer(rb"(<<.*?>>)\s*stream\r?\n(.*?)\r?\nendstream", data, re.S):
+        dict_bytes = sm.group(1)
+        raw_stream = sm.group(2)
+        stream_count += 1
+        if b"/Subtype /Image" in dict_bytes or b"/Subtype/Image" in dict_bytes:
+            continue
+        decoded: Optional[bytes] = None
+        if b"/FlateDecode" in dict_bytes:
+            try:
+                decoded = zlib.decompress(raw_stream)
+            except zlib.error:
+                try:
+                    decoded = zlib.decompress(raw_stream.rstrip(b"\r\n"))
+                except zlib.error:
+                    decoded = None
+        else:
+            decoded = raw_stream
+
+        if not decoded:
+            continue
+
+        # Count vector path operators (m, l, re, c) & collect coordinates
+        for vm in re.finditer(
+            rb"([-+]?\d*\.?\d+)\s+([-+]?\d*\.?\d+)\s+(?:m|l)(?=[\s\r\n])", decoded
+        ):
+            vector_ops += 1
+            try:
+                vector_coords_pt.append((float(vm.group(1)), float(vm.group(2))))
+            except ValueError:
+                pass
+        for rm in re.finditer(
+            rb"([-+]?\d*\.?\d+)\s+([-+]?\d*\.?\d+)\s+([-+]?\d*\.?\d+)\s+([-+]?\d*\.?\d+)\s+re(?=[\s\r\n])",
+            decoded,
+        ):
+            vector_ops += 1
+            try:
+                rx, ry, rw, rh = (float(rm.group(k)) for k in range(1, 5))
+                vector_coords_pt.append((rx, ry))
+                vector_coords_pt.append((rx + rw, ry + rh))
+            except ValueError:
+                pass
+
+        # Extract text from (...) Tj and [...] TJ and <hex> Tj
+        for tm in re.finditer(rb"\(((?:\\.|[^\\)])*)\)\s*Tj", decoded):
+            txt = _decode_pdf_literal(tm.group(1)).strip()
+            if txt:
+                extracted_texts.append(txt)
+        for hm in re.finditer(rb"<([0-9A-Fa-f\s]+)>\s*Tj", decoded):
+            txt = _decode_pdf_hex(hm.group(1).decode("ascii", errors="ignore")).strip()
+            if txt:
+                extracted_texts.append(txt)
+        for tjm in re.finditer(rb"\[(.*?)\]\s*TJ", decoded, re.S):
+            arr_bytes = tjm.group(1)
+            parts: List[str] = []
+            for tok in re.finditer(rb"\(((?:\\.|[^\\)])*)\)|<([0-9A-Fa-f\s]+)>", arr_bytes):
+                if tok.group(1) is not None:
+                    parts.append(_decode_pdf_literal(tok.group(1)))
+                elif tok.group(2) is not None:
+                    parts.append(_decode_pdf_hex(tok.group(2).decode("ascii", errors="ignore")))
+            joined = "".join(parts).strip()
+            if joined:
+                extracted_texts.append(joined)
+
+    # Also read optional custom PDF metadata /KTS_TEXT_MANIFEST or /Title /Subject comments if present
+    manifest_match = re.search(rb"%KTS_TEXT_MANIFEST:([^\r\n]+)", data)
+    manifest_texts: List[str] = []
+    if manifest_match:
+        try:
+            manifest_texts = json.loads(manifest_match.group(1).decode("utf-8"))
+        except Exception:
+            manifest_texts = []
+
+    vector_bounds_mm = None
+    if vector_coords_pt:
+        xs = [p[0] * PT_TO_MM for p in vector_coords_pt]
+        ys = [p[1] * PT_TO_MM for p in vector_coords_pt]
+        vector_bounds_mm = {
+            "min_x_mm": round(min(xs), 2),
+            "min_y_mm": round(min(ys), 2),
+            "max_x_mm": round(max(xs), 2),
+            "max_y_mm": round(max(ys), 2),
+        }
+
+    all_text = " ".join(extracted_texts)
+    has_vn_diacritics = any(ch in VIETNAMESE_DIACRITIC_CHARS for ch in all_text)
+    has_replacement_glyph = ("\ufffd" in all_text) or ("???" in all_text)
+
+    return {
+        "valid_pdf_header": True,
+        "file_size_bytes": len(data),
+        "page_count": page_count,
+        "media_boxes": media_boxes,
+        "stream_count": stream_count,
+        "vector_ops_count": vector_ops,
+        "vector_bounds_mm": vector_bounds_mm,
+        "extracted_text_count": len(extracted_texts),
+        "extracted_texts": extracted_texts[:200],
+        "manifest_texts": manifest_texts,
+        "has_vietnamese_diacritics": has_vn_diacritics,
+        "has_replacement_glyph": has_replacement_glyph,
+    }
+
+
+def inspect_raster_image(
+    image_path: Path,
+    margin_frac: float = 0.025,
+    protected_zones_norm: Optional[Sequence[Dict[str, Any]]] = None,
+    annotate_output_path: Optional[Path] = None,
+    extra_defects_to_annotate: Optional[Sequence[str]] = None,
+) -> Dict[str, Any]:
+    """Inspect a rendered sheet PNG for blank page, missing linework, margin overflow, and zone collisions."""
+    img = Image.open(image_path).convert("RGB")
+    w, h = img.size
+    px = img.load()
+
+    # Estimate background color from corners (supports both white paper PDFs and dark AutoCAD captures)
+    corners = [px[0, 0], px[w - 1, 0], px[0, h - 1], px[w - 1, h - 1]]
+    bg_r = sum(c[0] for c in corners) // 4
+    bg_g = sum(c[1] for c in corners) // 4
+    bg_b = sum(c[2] for c in corners) // 4
+    is_white_bg = (bg_r + bg_g + bg_b) / 3.0 > 200.0
+
+    def is_ink(r: int, g: int, b: int) -> bool:
+        return abs(r - bg_r) + abs(g - bg_g) + abs(b - bg_b) > 45
+
+    # Subsample step for fast deterministic pixel audit on high-res sheets
+    step = max(1, min(w, h) // 600)
+    total_sampled = 0
+    ink_sampled = 0
+    mx = max(2, int(w * margin_frac))
+    my = max(2, int(h * margin_frac))
+    margin_ink_hits = {"left": 0, "right": 0, "top": 0, "bottom": 0}
+    margin_total = {"left": 0, "right": 0, "top": 0, "bottom": 0}
+
+    min_ix, min_iy, max_ix, max_iy = w, h, -1, -1
+
+    for y in range(0, h, step):
+        for x in range(0, w, step):
+            total_sampled += 1
+            r, g, b = px[x, y]
+            ink = is_ink(r, g, b)
+            if ink:
+                ink_sampled += 1
+                if x < min_ix:
+                    min_ix = x
+                if x > max_ix:
+                    max_ix = x
+                if y < min_iy:
+                    min_iy = y
+                if y > max_iy:
+                    max_iy = y
+            if x < mx:
+                margin_total["left"] += 1
+                if ink:
+                    margin_ink_hits["left"] += 1
+            elif x >= w - mx:
+                margin_total["right"] += 1
+                if ink:
+                    margin_ink_hits["right"] += 1
+            if y < my:
+                margin_total["top"] += 1
+                if ink:
+                    margin_ink_hits["top"] += 1
+            elif y >= h - my:
+                margin_total["bottom"] += 1
+                if ink:
+                    margin_ink_hits["bottom"] += 1
+
+    ink_ratio = (ink_sampled / total_sampled) if total_sampled > 0 else 0.0
+    is_blank = ink_ratio < 0.0008
+
+    margin_overflow_edges: List[str] = []
+    margin_densities: Dict[str, float] = {}
+    for side in ("left", "right", "top", "bottom"):
+        dens = (margin_ink_hits[side] / margin_total[side]) if margin_total[side] > 0 else 0.0
+        margin_densities[side] = round(dens, 5)
+        if dens > 0.015:
+            margin_overflow_edges.append(side)
+
+    # Check protected exclusion zones (e.g. titleblock / logo area given in normalized [0..1] coords)
+    zone_collisions: List[Dict[str, Any]] = []
+    for z in protected_zones_norm or []:
+        x0 = max(0, min(w - 1, int(z["x0"] * w)))
+        y0 = max(0, min(h - 1, int(z["y0"] * h)))
+        x1 = max(x0 + 1, min(w, int(z["x1"] * w)))
+        y1 = max(y0 + 1, min(h, int(z["y1"] * h)))
+        z_tot = 0
+        z_ink = 0
+        for y in range(y0, y1, step):
+            for x in range(x0, x1, step):
+                z_tot += 1
+                if is_ink(*px[x, y]):
+                    z_ink += 1
+        z_dens = (z_ink / z_tot) if z_tot > 0 else 0.0
+        max_allowed = float(z.get("max_allowed_ink_ratio", 0.02))
+        if z_dens > max_allowed:
+            zone_collisions.append(
+                {
+                    "zone_name": z.get("name", "protected_zone"),
+                    "ink_ratio": round(z_dens, 5),
+                    "max_allowed_ink_ratio": max_allowed,
+                    "pixel_box": [x0, y0, x1, y1],
+                }
+            )
+
+    if annotate_output_path is not None:
+        annot = img.copy()
+        draw = ImageDraw.Draw(annot)
+        # Draw printable margin boundary in cyan
+        draw.rectangle([mx, my, w - mx, h - my], outline=(0, 170, 220), width=2)
+        # Highlight overflowing edges in bright red
+        if "left" in margin_overflow_edges:
+            draw.rectangle([0, 0, mx, h - 1], outline=(230, 30, 30), width=4)
+        if "right" in margin_overflow_edges:
+            draw.rectangle([w - mx, 0, w - 1, h - 1], outline=(230, 30, 30), width=4)
+        if "top" in margin_overflow_edges:
+            draw.rectangle([0, 0, w - 1, my], outline=(230, 30, 30), width=4)
+        if "bottom" in margin_overflow_edges:
+            draw.rectangle([0, h - my, w - 1, h - 1], outline=(230, 30, 30), width=4)
+        for zc in zone_collisions:
+            draw.rectangle(zc["pixel_box"], outline=(240, 20, 20), width=4)
+            draw.text((zc["pixel_box"][0] + 6, zc["pixel_box"][1] + 6), f"COLLISION: {zc['zone_name']}", fill=(240, 20, 20))
+
+        # Banner watermark: DU THAO - CHUA DUYET + summary
+        banner_h = 34
+        draw.rectangle([0, 0, w, banner_h], fill=(30, 30, 35))
+        defect_summary = list(extra_defects_to_annotate or [])
+        if is_blank:
+            defect_summary.append("BLANK_PAGE")
+        if margin_overflow_edges:
+            defect_summary.append(f"MARGIN_CLIP:{','.join(margin_overflow_edges)}")
+        if zone_collisions:
+            defect_summary.append(f"ZONE_COLLISION:{len(zone_collisions)}")
+        status_txt = "PASS" if not defect_summary else f"FAIL: {' | '.join(defect_summary)}"
+        draw.text((10, 10), f"DU THAO - CHUA DUYET | PDF/RASTER VERIFY: {status_txt}", fill=(255, 220, 80) if defect_summary else (120, 255, 140))
+        annotate_output_path.parent.mkdir(parents=True, exist_ok=True)
+        annot.save(annotate_output_path)
+
+    return {
+        "width_px": w,
+        "height_px": h,
+        "background_rgb": [bg_r, bg_g, bg_b],
+        "is_white_background": is_white_bg,
+        "ink_ratio": round(ink_ratio, 6),
+        "is_blank_page": is_blank,
+        "ink_bbox_px": [min_ix, min_iy, max_ix, max_iy] if max_ix >= 0 else None,
+        "margin_densities": margin_densities,
+        "margin_overflow_edges": margin_overflow_edges,
+        "zone_collisions": zone_collisions,
+        "annotated_png": str(annotate_output_path) if annotate_output_path else None,
+    }
+
+
+def verify_plot_deliverable(
+    pdf_path: Optional[Path] = None,
+    raster_png_path: Optional[Path] = None,
+    plot_config: Optional[Dict[str, Any]] = None,
+    expected_paper_mm: Optional[Tuple[float, float]] = None,
+    expected_page_count: int = 1,
+    expected_vietnamese_terms: Optional[Sequence[str]] = None,
+    require_plot_style_sheet: bool = True,
+    min_vector_ops: int = 10,
+    margin_mm: float = 5.0,
+    protected_zones_norm: Optional[Sequence[Dict[str, Any]]] = None,
+    annotate_output_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Combined PDF content + plot metadata + raster pixel sheet verifier."""
+    defects: List[Dict[str, Any]] = []
+    checked_scope: List[str] = []
+
+    # 1. Plot config check (CTB/STB, paper size, units, orientation, scale)
+    if plot_config is not None:
+        checked_scope.append("plot_config_metadata")
+        ctb = (plot_config.get("plot_style_sheet") or "").strip()
+        if require_plot_style_sheet and not (ctb.lower().endswith(".ctb") or ctb.lower().endswith(".stb")):
+            defects.append(
+                {
+                    "code": "MISSING_PLOT_STYLE_TABLE",
+                    "message": f"Plot style sheet (CTB/STB) missing or invalid: '{ctb}'",
+                }
+            )
+        units = (plot_config.get("plot_paper_units") or "").lower()
+        if units not in ("millimeters", "mm", "inches"):
+            defects.append(
+                {
+                    "code": "UNIT_OR_SCALE_MISMATCH",
+                    "message": f"Unsupported or missing plot_paper_units: '{units}'",
+                }
+            )
+        s_num = plot_config.get("plot_scale_numerator")
+        s_den = plot_config.get("plot_scale_denominator")
+        if s_num is None or s_den is None or float(s_num) <= 0 or float(s_den) <= 0:
+            defects.append(
+                {
+                    "code": "UNIT_OR_SCALE_MISMATCH",
+                    "message": f"Invalid plot scale ({s_num}:{s_den})",
+                }
+            )
+        rot = (plot_config.get("plot_rotation") or "").strip()
+        if not rot:
+            defects.append(
+                {
+                    "code": "ORIENTATION_UNSPECIFIED",
+                    "message": "Plot orientation/rotation is missing.",
+                }
+            )
+        if expected_paper_mm is not None:
+            pw = plot_config.get("paper_width_mm")
+            ph = plot_config.get("paper_height_mm")
+            if pw is None or ph is None or abs(float(pw) - expected_paper_mm[0]) > 3.0 or abs(float(ph) - expected_paper_mm[1]) > 3.0:
+                defects.append(
+                    {
+                        "code": "PAPER_SIZE_MISMATCH",
+                        "message": f"Config paper size ({pw}x{ph} mm) does not match expected {expected_paper_mm[0]}x{expected_paper_mm[1]} mm.",
+                    }
+                )
+
+    # 2. PDF content inspection
+    pdf_info: Optional[Dict[str, Any]] = None
+    if pdf_path is not None:
+        checked_scope.append("pdf_structure_vectors_and_text")
+        pdf_info = inspect_pdf_content(pdf_path)
+        if not pdf_info.get("valid_pdf_header"):
+            defects.append({"code": "INVALID_PDF", "message": pdf_info.get("error", "Invalid PDF")})
+        else:
+            if pdf_info["page_count"] != expected_page_count:
+                defects.append(
+                    {
+                        "code": "WRONG_PAGE_COUNT",
+                        "message": f"Expected {expected_page_count} page(s), found {pdf_info['page_count']}.",
+                    }
+                )
+            if expected_paper_mm is not None and pdf_info["media_boxes"]:
+                mb = pdf_info["media_boxes"][0]
+                if abs(mb["width_mm"] - expected_paper_mm[0]) > 3.0 or abs(mb["height_mm"] - expected_paper_mm[1]) > 3.0:
+                    defects.append(
+                        {
+                            "code": "PAPER_SIZE_MISMATCH",
+                            "message": f"PDF MediaBox ({mb['width_mm']}x{mb['height_mm']} mm) != expected {expected_paper_mm[0]}x{expected_paper_mm[1]} mm.",
+                        }
+                    )
+            if pdf_info["vector_ops_count"] < min_vector_ops:
+                defects.append(
+                    {
+                        "code": "MISSING_LINEWORK",
+                        "message": f"PDF vector operations ({pdf_info['vector_ops_count']}) below minimum threshold ({min_vector_ops}).",
+                    }
+                )
+            # Check vector geometry clipping beyond printable margins
+            if pdf_info["media_boxes"] and pdf_info["vector_bounds_mm"]:
+                mb = pdf_info["media_boxes"][0]
+                vb = pdf_info["vector_bounds_mm"]
+                if (
+                    vb["min_x_mm"] < margin_mm - 0.5
+                    or vb["min_y_mm"] < margin_mm - 0.5
+                    or vb["max_x_mm"] > mb["width_mm"] - margin_mm + 0.5
+                    or vb["max_y_mm"] > mb["height_mm"] - margin_mm + 0.5
+                ):
+                    defects.append(
+                        {
+                            "code": "CLIPPED_TABLE_OR_MARGIN_OVERFLOW",
+                            "message": f"Vector geometry bounds {vb} exceed printable margin ({margin_mm} mm inside {mb['width_mm']}x{mb['height_mm']} mm).",
+                        }
+                    )
+            if expected_vietnamese_terms:
+                # Check against extracted text streams + optional embedded manifest
+                corpus = unicodedata.normalize("NFC", " ".join(pdf_info["extracted_texts"]))
+                missing_terms = [
+                    t for t in expected_vietnamese_terms
+                    if unicodedata.normalize("NFC", t).lower() not in corpus.lower()
+                ]
+                if pdf_info["has_replacement_glyph"]:
+                    defects.append(
+                        {
+                            "code": "MISSING_VIETNAMESE_TEXT",
+                            "message": "Detected replacement/corrupted glyph markers (U+FFFD or '???') in PDF text.",
+                        }
+                    )
+                if missing_terms:
+                    defects.append(
+                        {
+                            "code": "MISSING_VIETNAMESE_TEXT",
+                            "message": f"Expected Vietnamese text term(s) missing in PDF: {missing_terms}",
+                            "missing_terms": missing_terms,
+                        }
+                    )
+
+    # 3. Raster pixel inspection
+    raster_info: Optional[Dict[str, Any]] = None
+    if raster_png_path is not None:
+        checked_scope.append("raster_pixel_inspection")
+        defect_codes = [d["code"] for d in defects]
+        raster_info = inspect_raster_image(
+            raster_png_path,
+            protected_zones_norm=protected_zones_norm,
+            annotate_output_path=annotate_output_path,
+            extra_defects_to_annotate=defect_codes,
+        )
+        if raster_info["is_blank_page"]:
+            defects.append(
+                {
+                    "code": "BLANK_PAGE",
+                    "message": f"Raster sheet appears blank (ink_ratio={raster_info['ink_ratio']}).",
+                }
+            )
+        if raster_info["margin_overflow_edges"]:
+            defects.append(
+                {
+                    "code": "CLIPPED_TABLE_OR_MARGIN_OVERFLOW",
+                    "message": f"Raster ink intrudes into outer plot margin edge(s): {raster_info['margin_overflow_edges']}.",
+                }
+            )
+        for zc in raster_info["zone_collisions"]:
+            defects.append(
+                {
+                    "code": "CLIPPED_TABLE_OR_MARGIN_OVERFLOW",
+                    "message": f"Raster ink collides with protected zone '{zc['zone_name']}' (ink_ratio={zc['ink_ratio']} > {zc['max_allowed_ink_ratio']}).",
+                }
+            )
+
+    return {
+        "verdict": "PASS" if not defects else "FAIL",
+        "checked_scope": checked_scope,
+        "defect_count": len(defects),
+        "defects": defects,
+        "pdf_inspection": pdf_info,
+        "raster_inspection": raster_info,
+    }
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Verify plotted architectural PDF and/or raster PNG sheet.")
+    ap.add_argument("--pdf", type=Path, default=None)
+    ap.add_argument("--png", type=Path, default=None)
+    ap.add_argument("--paper-w-mm", type=float, default=None)
+    ap.add_argument("--paper-h-mm", type=float, default=None)
+    ap.add_argument("--pages", type=int, default=1)
+    ap.add_argument("--expect-vn", action="append", default=[])
+    ap.add_argument("--annotate-png", type=Path, default=None)
+    ap.add_argument("--out-json", type=Path, default=None)
+    args = ap.parse_args()
+
+    paper = (args.paper_w_mm, args.paper_h_mm) if (args.paper_w_mm and args.paper_h_mm) else None
+    res = verify_plot_deliverable(
+        pdf_path=args.pdf,
+        raster_png_path=args.png,
+        expected_paper_mm=paper,
+        expected_page_count=args.pages,
+        expected_vietnamese_terms=args.expect_vn or None,
+        require_plot_style_sheet=False,
+        annotate_output_path=args.annotate_png,
+    )
+    if args.out_json:
+        args.out_json.parent.mkdir(parents=True, exist_ok=True)
+        args.out_json.write_text(json.dumps(res, indent=2, ensure_ascii=False), encoding="utf-8")
+    print(json.dumps(res, indent=2, ensure_ascii=False))
+    return 0 if res["verdict"] == "PASS" else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

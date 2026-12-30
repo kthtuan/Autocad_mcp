@@ -377,7 +377,7 @@ def format_wall_segments(w: dict) -> str:
             if tok not in seen:
                 seen.add(tok)
                 parts.append(tok)
-        return ", ".join(parts[:8]) + (f" (+{len(parts)-8})" if len(parts) > 8 else "")
+        return ", ".join(parts)
     prov = w.get("provenance") or {}
     h1 = prov.get("handle", "")
     h2 = prov.get("source_entity_handle")
@@ -555,11 +555,14 @@ def build_takeoff_sheets(payload: dict, meta: dict):
         src_full = f'{", ".join(sp.get("source_handles") or [])} [{dwg_name}]'
 
         sbk_p06 = sp.get("space_boundary_kind") or ""
-        prov_sum_p03 = sp.get("provenance_summary") or "; ".join(
-            f"{e.get('sheet_id') or ''}:{e.get('handle') or ''}".strip(":")
+        # Always write full lossless source_evidence list (never truncated)
+        prov_sum_p03 = "; ".join(
+            (
+                f"{e.get('sheet_id') or ''}:{(e.get('instance_path') + '/') if (e.get('instance_path') and e.get('instance_path') not in str(e.get('handle') or '')) else ''}{e.get('handle') or ''}"
+            ).strip(":")
             for e in (sp.get("source_evidence") or [])
             if isinstance(e, dict) and (e.get("handle") or e.get("sheet_id"))
-        )
+        ) or (sp.get("provenance_summary") or "")
         phong_rows.append([
             Cell.text(floor_label, 0),
             Cell.text(option_label, 0),
@@ -755,11 +758,13 @@ def build_takeoff_sheets(payload: dict, meta: dict):
         if da.get("spec_consistency_issues"):
             da_parts.append("CẢNH_BÁO=" + ";".join(da["spec_consistency_issues"][:2]))
         da_str = " | ".join(da_parts)
-        op_prov_p03 = op.get("provenance_summary") or "; ".join(
-            f"{e.get('sheet_id') or ''}:{e.get('handle') or ''}".strip(":")
+        op_prov_p03 = "; ".join(
+            (
+                f"{e.get('sheet_id') or ''}:{(e.get('instance_path') + '/') if (e.get('instance_path') and e.get('instance_path') not in str(e.get('handle') or '')) else ''}{e.get('handle') or ''}"
+            ).strip(":")
             for e in (op.get("source_evidence") or [])
             if isinstance(e, dict) and (e.get("handle") or e.get("sheet_id"))
-        )
+        ) or (op.get("provenance_summary") or "")
 
         cua_rows.append([
             Cell.text(floor_label, 0),

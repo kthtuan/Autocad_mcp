@@ -104,10 +104,11 @@ pub fn extract_and_infer_spaces(
         }
     };
 
-    // Alpha.12 P1: Locally heal disconnected rough-draft wall endpoints (gap <= 120 mm, strictly < 600 mm doorway!)
-    // on a local working copy before flood-fill rasterization, leaving `elems.wall_segments` untouched for exact
-    // micro-gap reporting (L01) and exact wall-face snapping!
-    let (healed_wall_segs, healed_cnt) = heal_disconnected_wall_endpoints(&elems.wall_segments, 120.0);
+    // Alpha.12/13 P1.1: Locally heal disconnected rough-draft wall endpoints (gap <= 120 mm, strictly < 600 mm doorway!)
+    // on a local working copy BEFORE flood-fill rasterization, EXCLUDING any gap that crosses a detected opening or
+    // intentional doorway break, and leaving `elems.wall_segments` untouched for exact micro-gap reporting (L01)!
+    let (healed_wall_segs, healed_cnt) =
+        heal_disconnected_wall_endpoints_excluding_openings(&elems.wall_segments, &elems.openings, 120.0);
     elems.healed_wall_gaps_count = healed_cnt;
 
     // Rasterize all wall/glazing segments as 4-connected 1-cell (25 mm) razor-sharp leak-proof barriers
@@ -1097,6 +1098,12 @@ pub fn extract_and_infer_spaces(
             .collect();
     }
 
+    // P1.1 Contextual Lavabo vs KitchenSink disambiguation by fixture co-occurrence within the same space:
+    // - Basin co-located with Toilet/Shower (and no Cooktop) -> Lavabo (even for 720..1050 mm double vanity!)
+    // - Basin co-located with Cooktop/KitchenCounter/Refrigerator (and no Toilet) -> KitchenSink (even compact 580..720 mm!)
+    // - Isolated basin (580..880 mm) with neither sanitary nor kitchen peers -> flag `needs_confirmation=true` with candidates!
+    disambiguate_lavabo_vs_kitchen_sink(&mut elems.fixtures);
+
     // Run evidence-based function inference + conflicting-evidence merge guard + SpaceCategory taxonomy
     let env_min_x = env.min.x;
     let env_max_x = env.max.x;
@@ -1215,6 +1222,100 @@ pub fn extract_and_infer_spaces(
     }
 
     kept_spaces
+}
+
+/// P1.1: Contextual disambiguation between bathroom `Lavabo` and `KitchenSink` based on
+/// same-space co-occurrence with sanitary fixtures (`Toilet`/`ShowerOrBathtub`) vs kitchen
+/// appliances (`Cooktop`/`KitchenCounter`/`Refrigerator`), avoiding naive single-size cutoffs.
+pub fn disambiguate_lavabo_vs_kitchen_sink(fixtures: &mut [RecognizedFixture]) {
+    let mut space_has_sanitary = std::collections::HashSet::<String>::new();
+    let mut space_has_kitchen = std::collections::HashSet::<String>::new();
+    for f in fixtures.iter() {
+        let Some(sid) = &f.space_id else { continue };
+        match f.category {
+            FixtureCategory::Toilet
+            | FixtureCategory::SanitarySet
+            | FixtureCategory::ShowerOrBathtub => {
+                space_has_sanitary.insert(sid.clone());
+            }
+            FixtureCategory::Cooktop
+            | FixtureCategory::KitchenCounter
+            | FixtureCategory::Refrigerator => {
+                space_has_kitchen.insert(sid.clone());
+            }
+            _ => {}
+        }
+    }
+    for f in fixtures.iter_mut() {
+        if !matches!(f.category, FixtureCategory::Lavabo | FixtureCategory::KitchenSink) {
+            continue;
+        }
+        let Some(sid) = f.space_id.clone() else { continue };
+        let has_san = space_has_sanitary.contains(&sid);
+        let has_kit = space_has_kitchen.contains(&sid);
+        if has_san && !has_kit {
+            if f.category != FixtureCategory::Lavabo {
+                f.category = FixtureCategory::Lavabo;
+                f.label = "Lavabo rửa mặt (phân định theo tổ hợp WC)".into();
+                f.evidence.push(format!(
+                    "P1.1: Chậu rửa ({:.0}x{:.0} mm) nằm cùng phòng {sid} với Bàn cầu/Tắm và không có Bếp nấu -> xác định Lavabo.",
+                    f.width_mm, f.depth_mm
+                ));
+            }
+            f.needs_confirmation = false;
+        } else if has_kit && !has_san {
+            if f.category != FixtureCategory::KitchenSink {
+                f.category = FixtureCategory::KitchenSink;
+                f.label = "Chậu rửa bếp (phân định theo tổ hợp Bếp)".into();
+                f.evidence.push(format!(
+                    "P1.1: Chậu rửa ({:.0}x{:.0} mm) nằm cùng phòng {sid} với Bếp nấu/Quầy bếp -> xác định Chậu rửa bếp.",
+                    f.width_mm, f.depth_mm
+                ));
+            }
+            f.needs_confirmation = false;
+        } else if !has_san && !has_kit {
+            let max_s = f.width_mm.max(f.depth_mm);
+            if (550.0..=920.0).contains(&max_s) && f.detection_basis != "geometry_plus_name" {
+                f.needs_confirmation = true;
+                f.confidence = f.confidence.min(0.60);
+                f.evidence.push(format!(
+                    "P1.1: Chậu rửa đơn lẻ ({:.0}x{:.0} mm) thiếu thiết bị WC và bếp lân cận — ứng viên: [lavabo, chau_rua_bep], cần KTS xác nhận.",
+                    f.width_mm, f.depth_mm
+                ));
+            }
+        }
+    }
+}
+
+/// P1.1: Safe endpoint healing around the 120 mm threshold that NEVER bridges across a detected
+/// door/window/glazing opening or intentional doorway break.
+pub fn heal_disconnected_wall_endpoints_excluding_openings(
+    segments: &[(Point3D, Point3D)],
+    openings: &[crate::model::RecognizedOpening],
+    max_gap_mm: f64,
+) -> (Vec<(Point3D, Point3D)>, usize) {
+    let (raw_out, raw_healed) = heal_disconnected_wall_endpoints(segments, max_gap_mm);
+    if raw_healed == 0 || openings.is_empty() {
+        return (raw_out, raw_healed);
+    }
+    let orig_len = segments.len();
+    let mut kept = segments.to_vec();
+    let mut kept_healed = 0usize;
+    for &(a, b) in &raw_out[orig_len..] {
+        let mid = Point3D::xy(0.5 * (a.x + b.x), 0.5 * (a.y + b.y));
+        let hits_opening = openings.iter().any(|o| {
+            let pad = 60.0;
+            mid.x >= o.bounds.min.x - pad
+                && mid.x <= o.bounds.max.x + pad
+                && mid.y >= o.bounds.min.y - pad
+                && mid.y <= o.bounds.max.y + pad
+        });
+        if !hits_opening {
+            kept.push((a, b));
+            kept_healed += 1;
+        }
+    }
+    (kept, kept_healed)
 }
 
 /// Alpha.12 P1: Heal disconnected rough-plan wall endpoints (collinear or corner shortfall <= `max_gap_mm`,
@@ -1779,7 +1880,8 @@ fn infer_space_function(
         && !has_cooktop
         && !has_sink
         && !has_wash
-        && (1.5..=6.5).contains(&sp.area_m2)
+        && (1.5..=7.5).contains(&sp.area_m2)
+        && (max_dim / min_dim.max(1.0)) < 2.2
         && my_openings.len() >= 2
     {
         scores.push((
@@ -1788,8 +1890,37 @@ fn infer_space_function(
             SpaceCategory::FunctionalZone,
             0.78,
             vec![format!(
-                "Vùng giao thông gọn ({:.2} m²) không chứa bậc thang bên trong nhưng tiếp giáp trực tiếp cầu thang và kết nối {} cửa phòng",
+                "Vùng giao thông gọn ({:.2} m², tỷ lệ cạnh {:.2}) tiếp giáp trực tiếp cầu thang và kết nối {} cửa phòng",
                 sp.area_m2,
+                max_dim / min_dim.max(1.0),
+                my_openings.len()
+            )],
+        ));
+    } else if !has_stair
+        && !has_bed
+        && !has_sofa
+        && !has_toilet
+        && !has_shower
+        && !has_cooktop
+        && !has_sink
+        && !has_dining
+        && !has_wash
+        && (850.0..=1850.0).contains(&min_dim)
+        && (max_dim / min_dim.max(1.0)) >= 2.1
+        && my_openings.len() >= 2
+        && !at_any_outer_edge
+    {
+        // P1.1: Distinguish horizontal corridor (`hanh_lang`) from stair hall (`sanh_thang`)!
+        scores.push((
+            "hanh_lang",
+            "Hành lang / Giao thông ngang",
+            SpaceCategory::FunctionalZone,
+            0.74,
+            vec![format!(
+                "Dải giao thông nội bộ kéo dài ({:.0}x{:.0} mm, tỷ lệ {:.2}) kết nối {} cửa phòng, không đồng nhất với sảnh thang",
+                max_dim,
+                min_dim,
+                max_dim / min_dim.max(1.0),
                 my_openings.len()
             )],
         ));
@@ -1928,6 +2059,8 @@ fn infer_space_function(
                 Some(("phong_ngu", "Phòng Ngủ", SpaceCategory::Room))
             } else if eu.contains("GARAGE") {
                 Some(("garage", "Garage / Sân để xe", SpaceCategory::FunctionalZone))
+            } else if eu.contains("HÀNH LANG") || eu.contains("HANH LANG") || eu.contains("CORRIDOR") {
+                Some(("hanh_lang", "Hành lang", SpaceCategory::FunctionalZone))
             } else if eu.contains("SẢNH THANG") || eu.contains("SẢNH") {
                 Some(("sanh_thang", "Sảnh tầng / Giao thông thang", SpaceCategory::FunctionalZone))
             } else if eu.contains("GIẾNG TRỜI") || eu.contains("GIENG TROI") || eu.contains("Ô LẤY SÁNG") {
@@ -2471,6 +2604,243 @@ pub fn audit_space_topology(
                         "{} + {} ({reason})",
                         a.space_id, b.space_id
                     ));
+                }
+            }
+        }
+    }
+
+    audit
+}
+
+/// P1.1 Summary returned by `rebuild_spatial_topology` after wall move, hole edit, or room split/merge.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub struct TopologyRebuildAudit {
+    pub spaces_recomputed: usize,
+    pub invalidated_space_ids: Vec<String>,
+    pub stale_links_cleared: usize,
+    pub orphan_opening_ids: Vec<String>,
+    pub exterior_single_room_opening_ids: Vec<String>,
+    pub out_of_space_fixture_ids: Vec<String>,
+    pub duplicate_opening_links_prevented: usize,
+    pub duplicate_fixture_links_prevented: usize,
+}
+
+fn point_in_space_with_holes(pt: Point3D, sp: &RecognizedSpace) -> bool {
+    if sp.boundary_polygon.len() < 3 || !point_in_polygon_2d(pt, &sp.boundary_polygon) {
+        return false;
+    }
+    !sp.boundary_holes
+        .iter()
+        .any(|h| h.len() >= 3 && point_in_polygon_2d(pt, h))
+}
+
+fn point_to_ring_dist_mm(pt: Point3D, ring: &[Point3D]) -> f64 {
+    let n = ring.len();
+    if n < 2 {
+        return f64::INFINITY;
+    }
+    let mut best = f64::INFINITY;
+    for i in 0..n {
+        let a = ring[i];
+        let b = ring[(i + 1) % n];
+        let dx = b.x - a.x;
+        let dy = b.y - a.y;
+        let l2 = dx * dx + dy * dy;
+        let d = if l2 <= 1e-12 {
+            (pt.x - a.x).hypot(pt.y - a.y)
+        } else {
+            let t = (((pt.x - a.x) * dx + (pt.y - a.y) * dy) / l2).clamp(0.0, 1.0);
+            (pt.x - (a.x + t * dx)).hypot(pt.y - (a.y + t * dy))
+        };
+        if d < best {
+            best = d;
+        }
+    }
+    best
+}
+
+/// P1.1 First-class Rust spatial topology rebuild:
+/// When a wall moves, a hole/notch is edited, or a room is split/merged:
+/// - Recomputes every space's exact shoelace `area_m2`, `polygon_area_m2`, `perimeter_m`, `bounds`,
+///   `boundary_hash`, and `space_boundary_kind`.
+/// - Detects changed polygons (`old_hash != new_hash`), invalidates stale `stable_target_id`s,
+///   and purges ALL stale room/wall/opening/fixture links before rebuilding from scratch!
+/// - Ensures each fixture belongs to AT MOST ONE space (zero duplicate fixture counting!),
+///   each opening links cleanly to 1 room (exterior door) or 2 rooms (interior door) with zero
+///   duplicate links, and rebuilds `autocad_tables` so room & door schedules stay 100% in sync!
+pub fn rebuild_spatial_topology(report: &mut crate::model::RecognitionReport) -> TopologyRebuildAudit {
+    let mut audit = TopologyRebuildAudit::default();
+
+    // 1. Recompute areas, perimeters, bounds, hashes & detect invalidated spaces
+    for sp in &mut report.spaces {
+        audit.spaces_recomputed += 1;
+        audit.stale_links_cleared += sp.contained_fixture_ids.len()
+            + sp.adjacent_opening_ids.len()
+            + sp.adjacent_space_ids.len();
+        sp.contained_fixture_ids.clear();
+        sp.adjacent_opening_ids.clear();
+        sp.adjacent_space_ids.clear();
+
+        if sp.boundary_polygon.len() >= 3 {
+            let mut net_area = polygon_signed_area_m2(&sp.boundary_polygon).abs();
+            let mut perim = polygon_perimeter_m(&sp.boundary_polygon);
+            for hole in &sp.boundary_holes {
+                if hole.len() >= 3 {
+                    net_area = (net_area - polygon_signed_area_m2(hole).abs()).max(0.0);
+                    perim += polygon_perimeter_m(hole);
+                }
+            }
+            if let Some(bb) = BoundingBox3D::from_points(&sp.boundary_polygon) {
+                sp.bounds = bb;
+            }
+            sp.polygon_area_m2 = (net_area * 10000.0).round() / 10000.0;
+            sp.area_m2 = (net_area * 100.0).round() / 100.0;
+            sp.perimeter_m = (perim * 100.0).round() / 100.0;
+
+            let new_hash = compute_boundary_hash(&sp.boundary_polygon, &sp.boundary_holes);
+            if !sp.boundary_hash.is_empty() && sp.boundary_hash != new_hash {
+                audit.invalidated_space_ids.push(sp.space_id.clone());
+                // Do NOT retain a stale StableTargetId bound to the pre-edit boundary_hash!
+                sp.stable_target_id = None;
+                sp.needs_confirmation = true;
+                sp.confirmation_status = "chờ_xác_nhận".into();
+            }
+            sp.boundary_hash = new_hash;
+        }
+        sp.space_boundary_kind = classify_space_boundary_kind(sp);
+    }
+
+    // 2. Rebuild fixture -> single space ownership (strictly inside polygon minus holes; ZERO duplicates!)
+    for fix in &mut report.fixtures {
+        fix.space_id = None;
+        let mut assigned_idx: Option<usize> = None;
+        for (i, sp) in report.spaces.iter().enumerate() {
+            if point_in_space_with_holes(fix.center, sp) {
+                if assigned_idx.is_none() {
+                    assigned_idx = Some(i);
+                } else {
+                    audit.duplicate_fixture_links_prevented += 1;
+                }
+            }
+        }
+        if let Some(idx) = assigned_idx {
+            let sid = report.spaces[idx].space_id.clone();
+            fix.space_id = Some(sid);
+            report.spaces[idx]
+                .contained_fixture_ids
+                .push(fix.fixture_id.clone());
+        } else {
+            audit.out_of_space_fixture_ids.push(fix.fixture_id.clone());
+        }
+    }
+
+    // Re-run lavabo vs kitchen sink contextual disambiguation on the rebuilt fixture ownership
+    disambiguate_lavabo_vs_kitchen_sink(&mut report.fixtures);
+
+    // 3. Rebuild opening <-> space links (supports exterior doors touching 1 space AND interior doors touching 2!)
+    for op in &mut report.openings {
+        op.adjacent_space_ids.clear();
+        let mut matched: Vec<usize> = Vec::new();
+        for (i, sp) in report.spaces.iter().enumerate() {
+            if sp.boundary_polygon.len() < 3 {
+                continue;
+            }
+            let d_outer = point_to_ring_dist_mm(op.center, &sp.boundary_polygon);
+            let d_holes = sp
+                .boundary_holes
+                .iter()
+                .map(|h| point_to_ring_dist_mm(op.center, h))
+                .fold(f64::INFINITY, f64::min);
+            let near_edge = d_outer.min(d_holes) <= 450.0;
+            let inside = point_in_space_with_holes(op.center, sp);
+            if near_edge || inside {
+                matched.push(i);
+            }
+        }
+        matched.sort_unstable();
+        matched.dedup();
+        if matched.is_empty() {
+            audit.orphan_opening_ids.push(op.opening_id.clone());
+        } else {
+            if matched.len() == 1 {
+                audit
+                    .exterior_single_room_opening_ids
+                    .push(op.opening_id.clone());
+            }
+            for &si in &matched {
+                let sid = report.spaces[si].space_id.clone();
+                if !op.adjacent_space_ids.contains(&sid) {
+                    op.adjacent_space_ids.push(sid);
+                } else {
+                    audit.duplicate_opening_links_prevented += 1;
+                }
+                if !report.spaces[si]
+                    .adjacent_opening_ids
+                    .contains(&op.opening_id)
+                {
+                    report.spaces[si]
+                        .adjacent_opening_ids
+                        .push(op.opening_id.clone());
+                }
+            }
+            for a_i in 0..matched.len() {
+                for b_i in (a_i + 1)..matched.len() {
+                    let sa = matched[a_i];
+                    let sb = matched[b_i];
+                    let id_b = report.spaces[sb].space_id.clone();
+                    let id_a = report.spaces[sa].space_id.clone();
+                    if !report.spaces[sa].adjacent_space_ids.contains(&id_b) {
+                        report.spaces[sa].adjacent_space_ids.push(id_b);
+                    }
+                    if !report.spaces[sb].adjacent_space_ids.contains(&id_a) {
+                        report.spaces[sb].adjacent_space_ids.push(id_a);
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Rebuild space-to-space adjacency across shared walls (within 350 mm)
+    let n_sp = report.spaces.len();
+    for i in 0..n_sp {
+        for j in (i + 1)..n_sp {
+            if box_expanded_intersects(&report.spaces[i].bounds, &report.spaces[j].bounds, 350.0) {
+                let id_j = report.spaces[j].space_id.clone();
+                let id_i = report.spaces[i].space_id.clone();
+                if !report.spaces[i].adjacent_space_ids.contains(&id_j) {
+                    report.spaces[i].adjacent_space_ids.push(id_j);
+                }
+                if !report.spaces[j].adjacent_space_ids.contains(&id_i) {
+                    report.spaces[j].adjacent_space_ids.push(id_i);
+                }
+            }
+        }
+    }
+
+    // 5. Re-synchronize room & door schedule tables (`autocad_tables`) with rebuilt areas & room links!
+    for tbl in &mut report.autocad_tables {
+        let tu = tbl.title.to_uppercase();
+        if tu.contains("PHÒNG") || tu.contains("PHONG") {
+            tbl.rows = report
+                .spaces
+                .iter()
+                .map(|s| {
+                    vec![
+                        s.space_id.clone(),
+                        s.existing_name.clone().unwrap_or_else(|| "–".into()),
+                        s.proposed_function.clone(),
+                        format!("{:.2}", s.area_m2),
+                        format!("{:.2}", s.perimeter_m),
+                        s.confirmation_status.replace('_', " "),
+                    ]
+                })
+                .collect();
+        } else if tu.contains("CỬA") || tu.contains("CUA") {
+            for (r_idx, op) in report.openings.iter().enumerate() {
+                if let Some(row) = tbl.rows.get_mut(r_idx) {
+                    if row.len() >= 9 {
+                        row[8] = op.adjacent_space_ids.join(", ");
+                    }
                 }
             }
         }

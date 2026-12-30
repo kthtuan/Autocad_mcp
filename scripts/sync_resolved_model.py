@@ -479,6 +479,9 @@ def _rebuild_autocad_tables(report: Dict[str, Any]) -> List[Dict[str, Any]]:
         for sp in spaces
     }
 
+    dwg_id = str(report.get("drawing_id") or report.get("source_drawing_name") or "")
+    snap_rev = str(report.get("snapshot_revision") or "")
+
     room_tbl = {
         "title": f"BẢNG THỐNG KÊ PHÒNG [{layer}] - {floor} ({opt})",
         "headers": ["Mã vùng", "Mã phòng", "Tên phòng", "Công năng", "DT (m²)", "Chu vi (m)", "Trạng thái"],
@@ -494,9 +497,19 @@ def _rebuild_autocad_tables(report: Dict[str, Any]) -> List[Dict[str, Any]]:
             ]
             for sp in spaces
         ],
+        "row_provenance": [
+            {
+                "entity_id": sp.get("space_id", ""),
+                "drawing_id": dwg_id,
+                "revision": snap_rev,
+                "source_evidence": copy.deepcopy(sp.get("source_evidence") or []),
+            }
+            for sp in spaces
+        ],
     }
 
     door_rows = []
+    door_row_prov = []
     for op in openings:
         dm = op.get("door_metrics") or {}
         mark_disp, _ = format_door_mark_display(op)
@@ -518,13 +531,21 @@ def _rebuild_autocad_tables(report: Dict[str, Any]) -> List[Dict[str, Any]]:
             handle,
             linked,
         ])
+        door_row_prov.append({
+            "entity_id": op.get("opening_id", ""),
+            "drawing_id": dwg_id,
+            "revision": snap_rev,
+            "source_evidence": copy.deepcopy(op.get("source_evidence") or []),
+        })
     door_tbl = {
         "title": f"BẢNG THỐNG KÊ CỬA [{layer}] - {floor} ({opt})",
         "headers": ["Mã cửa gốc", "Loại cửa", "Rộng ô mở (mm)", "Dày khung (mm)", "Trạng thái mã", "Persistent ID", "Handle", "Phòng liên quan"],
         "rows": door_rows,
+        "row_provenance": door_row_prov,
     }
 
     l25_rows = []
+    l25_row_prov = []
     for el in layered:
         _enrich_layered_element_2d_projection(el)
         zmin = el.get("z_min_mm")
@@ -541,10 +562,17 @@ def _rebuild_autocad_tables(report: Dict[str, Any]) -> List[Dict[str, Any]]:
             "unknown" if zmax is None else f"{float(zmax):.0f}",
             el.get("verification_status", "unknown"),
         ])
+        l25_row_prov.append({
+            "entity_id": el.get("element_id", ""),
+            "drawing_id": dwg_id,
+            "revision": snap_rev,
+            "source_evidence": copy.deepcopy(el.get("source_evidence") or []),
+        })
     l25_tbl = {
         "title": f"BẢNG CẤU KIỆN 2.5D [{layer}] - {floor} ({opt})",
         "headers": ["Mã 2.5D", "Loại", "Mô tả", "DT hình chiếu (m²)", "z_min (mm)", "z_max (mm)", "Xác minh"],
         "rows": l25_rows,
+        "row_provenance": l25_row_prov,
     }
     return [room_tbl, door_tbl, l25_tbl]
 
@@ -2348,6 +2376,7 @@ def verify_pipeline_sync_integrity(
         res_rep,
         overlay_data=overlay_data,
         excel_provenance_by_sheet=xl_prov_by_sheet,
+        cad_tables=res_rep.get("autocad_tables"),
     )
 
     all_issues = zero_obj_issues + space_issues + opening_issues + l25_issues + list(prov_audit.get("issues") or [])

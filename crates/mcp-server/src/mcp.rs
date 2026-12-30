@@ -9,11 +9,12 @@ use crate::service::{
 use planner::{ExecutionReport, OperationPlan};
 use project_schema::{
     ArcSpec, AssignPersistentIdsResult, BlockInsertSpec, BlocksResult, BoundingBox3D, CadOperation,
-    CaptureViewResult, CircleSpec, DimensionSpec, DrawingInfo, EntityModification,
+    CaptureViewResult, CircleSpec, CopyEntitySpec, DimensionSpec, DrawingInfo, EntityModification,
     EntityQueryFilter, HatchSpec, InspectBlockDefinitionResult, InspectEntitiesResult,
-    LayerMutationSpec, LayersResult, LineSpec, ListLayoutsResult, MTextSpec, OpenDrawingsResult,
-    Point3D, PolylineSpec, QueryEntitiesResult, RemoteStatusResult, RollbackResult,
-    SaveDrawingResult, SelectionResult, SplineSpec, StructuredError, TableSpec, TextSpec,
+    LayerMutationSpec, LayersResult, LineSpec, ListLayoutsResult, ListStylesResult, MTextSpec,
+    MirrorEntitySpec, OpenDrawingsResult, Point3D, PolylineSpec, QueryEntitiesResult,
+    RemoteStatusResult, RollbackResult, SaveDrawingResult, SelectionResult, SplineSpec,
+    StructuredError, TableSpec, TextSpec,
 };
 use rmcp::{
     handler::server::{
@@ -58,6 +59,9 @@ pub struct CreateLinesArgs {
     /// Required true when the batch exceeds the high-risk entity threshold.
     #[serde(default)]
     pub confirm_high_risk: bool,
+    /// Optional stable client idempotency key preventing duplicate entities on retry after timeout/lost response.
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -70,6 +74,8 @@ pub struct CreatePolylinesArgs {
     pub dry_run: bool,
     #[serde(default)]
     pub confirm_high_risk: bool,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -82,6 +88,8 @@ pub struct CreateCirclesArgs {
     pub dry_run: bool,
     #[serde(default)]
     pub confirm_high_risk: bool,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -94,6 +102,8 @@ pub struct ModifyEntitiesArgs {
     pub dry_run: bool,
     #[serde(default)]
     pub confirm_high_risk: bool,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -107,6 +117,8 @@ pub struct DeleteEntitiesArgs {
     /// Required true when deleting more than 5 entities or across >= 3 layers.
     #[serde(default)]
     pub confirm_high_risk: bool,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -145,6 +157,9 @@ pub struct ExecuteOperationsArgs {
     /// Set true to confirm execution of a plan classified as HIGH RISK.
     #[serde(default)]
     pub confirm_high_risk: bool,
+    /// Optional stable idempotency key (defaults to `plan:<plan_id>`). Reusing a key with different content is rejected.
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -168,6 +183,8 @@ pub struct CreateArcsArgs {
     pub dry_run: bool,
     #[serde(default)]
     pub confirm_high_risk: bool,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -180,6 +197,8 @@ pub struct CreateSplinesArgs {
     pub dry_run: bool,
     #[serde(default)]
     pub confirm_high_risk: bool,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -348,6 +367,8 @@ pub struct CreateMLeadersArgs {
     pub dry_run: bool,
     #[serde(default)]
     pub confirm_high_risk: bool,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -397,6 +418,8 @@ pub struct CreateTextsArgs {
     pub dry_run: bool,
     #[serde(default)]
     pub confirm_high_risk: bool,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -409,6 +432,8 @@ pub struct CreateMTextsArgs {
     pub dry_run: bool,
     #[serde(default)]
     pub confirm_high_risk: bool,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -421,6 +446,8 @@ pub struct CreateHatchesArgs {
     pub dry_run: bool,
     #[serde(default)]
     pub confirm_high_risk: bool,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -433,6 +460,8 @@ pub struct CreateDimensionsArgs {
     pub dry_run: bool,
     #[serde(default)]
     pub confirm_high_risk: bool,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -445,6 +474,8 @@ pub struct InsertBlocksArgs {
     pub dry_run: bool,
     #[serde(default)]
     pub confirm_high_risk: bool,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -457,6 +488,8 @@ pub struct ManageLayersArgs {
     pub dry_run: bool,
     #[serde(default)]
     pub confirm_high_risk: bool,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -495,6 +528,8 @@ pub struct CreateTablesArgs {
     pub dry_run: bool,
     #[serde(default)]
     pub confirm_high_risk: bool,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -572,9 +607,53 @@ fn default_recognition_max_entities() -> usize {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ComputeGeometryOpArgs {
-    /// Deterministic CAD geometry calculation (offset, trim, extend, split, join).
+    /// Deterministic CAD geometry calculation (offset, trim, extend, fillet, split, join).
     #[serde(flatten)]
     pub request: GeometryOperationRequest,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ApplyGeometryOpArgs {
+    #[serde(default)]
+    pub drawing_token: Option<String>,
+    /// Deterministic CAD geometry operation to compute & apply (offset, trim, extend, fillet, split, join).
+    #[serde(flatten)]
+    pub request: GeometryOperationRequest,
+    /// Preview-first default (`true`): returns OperationPlan preview without mutating DWG unless explicitly set `false`.
+    #[serde(default = "default_true")]
+    pub dry_run: bool,
+    #[serde(default)]
+    pub confirm_high_risk: bool,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct CopyEntitiesArgs {
+    #[serde(default)]
+    pub drawing_token: Option<String>,
+    /// 1..=500 entity copy specs (preserves originals, remints KTS_DATA_ID on every clone, reports source-to-new handle mapping).
+    pub copies: Vec<CopyEntitySpec>,
+    #[serde(default = "default_true")]
+    pub dry_run: bool,
+    #[serde(default)]
+    pub confirm_high_risk: bool,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct MirrorEntitiesArgs {
+    #[serde(default)]
+    pub drawing_token: Option<String>,
+    /// 1..=500 entity mirror specs (preserves originals by default, keeps text readable when mirrtext=false, remints KTS_DATA_ID).
+    pub mirrors: Vec<MirrorEntitySpec>,
+    #[serde(default = "default_true")]
+    pub dry_run: bool,
+    #[serde(default)]
+    pub confirm_high_risk: bool,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -608,6 +687,14 @@ impl AutoCadMcpServer {
 
     pub fn service(&self) -> &AutoCadMcpService {
         &self.service
+    }
+
+    pub fn list_tool_names(&self) -> Vec<String> {
+        self.tool_router
+            .list_all()
+            .into_iter()
+            .map(|t| t.name.into_owned())
+            .collect()
     }
 
     #[tool(
@@ -713,19 +800,96 @@ impl AutoCadMcpServer {
     }
 
     #[tool(
+        name = "list_styles",
+        description = "Read-only enumeration of active drawing TextStyles, DimStyles, TableStyles, and Linetypes including current active style flags."
+    )]
+    async fn list_styles(&self) -> Result<Json<ListStylesResult>, ErrorData> {
+        self.service
+            .list_styles()
+            .await
+            .map(Json)
+            .map_err(to_mcp_error)
+    }
+
+    #[tool(
+        name = "copy_entities",
+        description = "Copy existing entities by DWG handle with displacement and optional target layer via the idempotent transactional pipeline (defaults to dry_run=true preview; preserves originals, remints KTS_DATA_ID to avoid duplicate IDs, reports source->new handle mapping, supports rollback)."
+    )]
+    async fn copy_entities(
+        &self,
+        Parameters(args): Parameters<CopyEntitiesArgs>,
+    ) -> Result<Json<DirectMutationOutcome>, ErrorData> {
+        self.service
+            .copy_entities(
+                args.drawing_token,
+                args.copies,
+                args.dry_run,
+                args.confirm_high_risk,
+                args.idempotency_key,
+            )
+            .await
+            .map(Json)
+            .map_err(to_mcp_error)
+    }
+
+    #[tool(
+        name = "mirror_entities",
+        description = "Mirror existing entities across a 2D WCS axis via the idempotent transactional pipeline (defaults to dry_run=true preview, erase_source=false preserving originals, mirrtext=false keeping text readable, remints KTS_DATA_ID, reports handle mapping, supports rollback)."
+    )]
+    async fn mirror_entities(
+        &self,
+        Parameters(args): Parameters<MirrorEntitiesArgs>,
+    ) -> Result<Json<DirectMutationOutcome>, ErrorData> {
+        self.service
+            .mirror_entities(
+                args.drawing_token,
+                args.mirrors,
+                args.dry_run,
+                args.confirm_high_risk,
+                args.idempotency_key,
+            )
+            .await
+            .map(Json)
+            .map_err(to_mcp_error)
+    }
+
+    #[tool(
+        name = "apply_geometry_operation",
+        description = "Preview-first transactional CAD geometry write-back reusing compute_geometry_operation for Offset (LINE/ARC/straight LWPOLYLINE), Trim (LINE in-place), Extend (LINE in-place), and Fillet (LINE+LINE radius>=0 in-place + optional tangent ARC). Preserves Handle/XDATA/KTS_DATA_ID on in-place edits, rejects out-of-scope bulge/ambiguous cases, and supports idempotent retry and rollback."
+    )]
+    async fn apply_geometry_operation(
+        &self,
+        Parameters(args): Parameters<ApplyGeometryOpArgs>,
+    ) -> Result<Json<DirectMutationOutcome>, ErrorData> {
+        self.service
+            .apply_geometry_operation(
+                args.drawing_token,
+                args.request,
+                args.dry_run,
+                args.confirm_high_risk,
+                args.idempotency_key,
+            )
+            .await
+            .map(Json)
+            .map_err(to_mcp_error)
+    }
+
+    #[tool(
         name = "create_lines",
-        description = "Create 1..=500 LINE entities via the validated transactional pipeline (supports dry_run preview and rollback)."
+        description = "Create 1..=500 LINE entities via the validated transactional pipeline (supports dry_run preview, idempotency_key retry safety, and rollback)."
     )]
     async fn create_lines(
         &self,
         Parameters(args): Parameters<CreateLinesArgs>,
     ) -> Result<Json<DirectMutationOutcome>, ErrorData> {
         self.service
-            .create_lines(
+            .run_direct_mutation_idempotent(
                 args.drawing_token,
-                args.lines,
+                "Direct create_lines",
+                CadOperation::CreateLines { lines: args.lines },
                 args.dry_run,
                 args.confirm_high_risk,
+                args.idempotency_key,
             )
             .await
             .map(Json)
@@ -741,11 +905,15 @@ impl AutoCadMcpServer {
         Parameters(args): Parameters<CreatePolylinesArgs>,
     ) -> Result<Json<DirectMutationOutcome>, ErrorData> {
         self.service
-            .create_polylines(
+            .run_direct_mutation_idempotent(
                 args.drawing_token,
-                args.polylines,
+                "Direct create_polylines",
+                CadOperation::CreatePolylines {
+                    polylines: args.polylines,
+                },
                 args.dry_run,
                 args.confirm_high_risk,
+                args.idempotency_key,
             )
             .await
             .map(Json)
@@ -761,11 +929,15 @@ impl AutoCadMcpServer {
         Parameters(args): Parameters<CreateCirclesArgs>,
     ) -> Result<Json<DirectMutationOutcome>, ErrorData> {
         self.service
-            .create_circles(
+            .run_direct_mutation_idempotent(
                 args.drawing_token,
-                args.circles,
+                "Direct create_circles",
+                CadOperation::CreateCircles {
+                    circles: args.circles,
+                },
                 args.dry_run,
                 args.confirm_high_risk,
+                args.idempotency_key,
             )
             .await
             .map(Json)
@@ -781,11 +953,15 @@ impl AutoCadMcpServer {
         Parameters(args): Parameters<ModifyEntitiesArgs>,
     ) -> Result<Json<DirectMutationOutcome>, ErrorData> {
         self.service
-            .modify_entities(
+            .run_direct_mutation_idempotent(
                 args.drawing_token,
-                args.modifications,
+                "Direct modify_entities",
+                CadOperation::ModifyEntities {
+                    modifications: args.modifications,
+                },
                 args.dry_run,
                 args.confirm_high_risk,
+                args.idempotency_key,
             )
             .await
             .map(Json)
@@ -801,11 +977,15 @@ impl AutoCadMcpServer {
         Parameters(args): Parameters<DeleteEntitiesArgs>,
     ) -> Result<Json<DirectMutationOutcome>, ErrorData> {
         self.service
-            .delete_entities(
+            .run_direct_mutation_idempotent(
                 args.drawing_token,
-                args.handles,
+                "Direct delete_entities",
+                CadOperation::DeleteEntities {
+                    handles: args.handles,
+                },
                 args.dry_run,
                 args.confirm_high_risk,
+                args.idempotency_key,
             )
             .await
             .map(Json)
@@ -844,14 +1024,18 @@ impl AutoCadMcpServer {
 
     #[tool(
         name = "execute_operations",
-        description = "Stage 6-8: Atomically execute a validated plan_id inside an AutoCAD Transaction, re-read affected handles to verify actual state, and return a rollback-capable report."
+        description = "Stage 6-8: Atomically execute a validated plan_id inside an AutoCAD Transaction, re-read affected handles to verify actual state, and return an idempotent, rollback-capable report."
     )]
     async fn execute_operations(
         &self,
         Parameters(args): Parameters<ExecuteOperationsArgs>,
     ) -> Result<Json<ExecutionReport>, ErrorData> {
         self.service
-            .execute_operations(&args.plan_id, args.confirm_high_risk)
+            .execute_operations_idempotent(
+                &args.plan_id,
+                args.confirm_high_risk,
+                args.idempotency_key,
+            )
             .await
             .map(Json)
             .map_err(to_mcp_error)
@@ -881,11 +1065,13 @@ impl AutoCadMcpServer {
         Parameters(args): Parameters<CreateArcsArgs>,
     ) -> Result<Json<DirectMutationOutcome>, ErrorData> {
         self.service
-            .create_arcs(
+            .run_direct_mutation_idempotent(
                 args.drawing_token,
-                args.arcs,
+                "Direct create_arcs",
+                CadOperation::CreateArcs { arcs: args.arcs },
                 args.dry_run,
                 args.confirm_high_risk,
+                args.idempotency_key,
             )
             .await
             .map(Json)
@@ -901,11 +1087,15 @@ impl AutoCadMcpServer {
         Parameters(args): Parameters<CreateSplinesArgs>,
     ) -> Result<Json<DirectMutationOutcome>, ErrorData> {
         self.service
-            .create_splines(
+            .run_direct_mutation_idempotent(
                 args.drawing_token,
-                args.splines,
+                "Direct create_splines",
+                CadOperation::CreateSplines {
+                    splines: args.splines,
+                },
                 args.dry_run,
                 args.confirm_high_risk,
+                args.idempotency_key,
             )
             .await
             .map(Json)
@@ -1088,11 +1278,13 @@ impl AutoCadMcpServer {
         Parameters(args): Parameters<CreateTextsArgs>,
     ) -> Result<Json<DirectMutationOutcome>, ErrorData> {
         self.service
-            .create_texts(
+            .run_direct_mutation_idempotent(
                 args.drawing_token,
-                args.texts,
+                "Direct create_texts",
+                CadOperation::CreateTexts { texts: args.texts },
                 args.dry_run,
                 args.confirm_high_risk,
+                args.idempotency_key,
             )
             .await
             .map(Json)
@@ -1108,11 +1300,15 @@ impl AutoCadMcpServer {
         Parameters(args): Parameters<CreateMTextsArgs>,
     ) -> Result<Json<DirectMutationOutcome>, ErrorData> {
         self.service
-            .create_mtexts(
+            .run_direct_mutation_idempotent(
                 args.drawing_token,
-                args.mtexts,
+                "Direct create_mtexts",
+                CadOperation::CreateMTexts {
+                    mtexts: args.mtexts,
+                },
                 args.dry_run,
                 args.confirm_high_risk,
+                args.idempotency_key,
             )
             .await
             .map(Json)
@@ -1128,11 +1324,15 @@ impl AutoCadMcpServer {
         Parameters(args): Parameters<CreateHatchesArgs>,
     ) -> Result<Json<DirectMutationOutcome>, ErrorData> {
         self.service
-            .create_hatches(
+            .run_direct_mutation_idempotent(
                 args.drawing_token,
-                args.hatches,
+                "Direct create_hatches",
+                CadOperation::CreateHatches {
+                    hatches: args.hatches,
+                },
                 args.dry_run,
                 args.confirm_high_risk,
+                args.idempotency_key,
             )
             .await
             .map(Json)
@@ -1148,11 +1348,15 @@ impl AutoCadMcpServer {
         Parameters(args): Parameters<CreateDimensionsArgs>,
     ) -> Result<Json<DirectMutationOutcome>, ErrorData> {
         self.service
-            .create_dimensions(
+            .run_direct_mutation_idempotent(
                 args.drawing_token,
-                args.dimensions,
+                "Direct create_dimensions",
+                CadOperation::CreateDimensions {
+                    dimensions: args.dimensions,
+                },
                 args.dry_run,
                 args.confirm_high_risk,
+                args.idempotency_key,
             )
             .await
             .map(Json)
@@ -1161,18 +1365,22 @@ impl AutoCadMcpServer {
 
     #[tool(
         name = "insert_blocks",
-        description = "Insert 1..=500 BlockReference instances from existing block definitions with insertion point, scale, rotation, attributes, and layer."
+        description = "Insert 1..=500 BlockReference instances from existing block definitions with insertion point, scale, rotation, attributes, layer, and idempotent retry safety."
     )]
     async fn insert_blocks(
         &self,
         Parameters(args): Parameters<InsertBlocksArgs>,
     ) -> Result<Json<DirectMutationOutcome>, ErrorData> {
         self.service
-            .insert_blocks(
+            .run_direct_mutation_idempotent(
                 args.drawing_token,
-                args.blocks,
+                "Direct insert_blocks",
+                CadOperation::InsertBlocks {
+                    blocks: args.blocks,
+                },
                 args.dry_run,
                 args.confirm_high_risk,
+                args.idempotency_key,
             )
             .await
             .map(Json)
@@ -1188,11 +1396,15 @@ impl AutoCadMcpServer {
         Parameters(args): Parameters<ManageLayersArgs>,
     ) -> Result<Json<DirectMutationOutcome>, ErrorData> {
         self.service
-            .manage_layers(
+            .run_direct_mutation_idempotent(
                 args.drawing_token,
-                args.layers,
+                "Direct manage_layers",
+                CadOperation::ManageLayers {
+                    layers: args.layers,
+                },
                 args.dry_run,
                 args.confirm_high_risk,
+                args.idempotency_key,
             )
             .await
             .map(Json)
@@ -1257,11 +1469,15 @@ impl AutoCadMcpServer {
         Parameters(args): Parameters<CreateTablesArgs>,
     ) -> Result<Json<DirectMutationOutcome>, ErrorData> {
         self.service
-            .create_tables(
+            .run_direct_mutation_idempotent(
                 args.drawing_token,
-                args.tables,
+                "Direct create_tables",
+                CadOperation::CreateTables {
+                    tables: args.tables,
+                },
                 args.dry_run,
                 args.confirm_high_risk,
+                args.idempotency_key,
             )
             .await
             .map(Json)
@@ -1332,11 +1548,15 @@ impl AutoCadMcpServer {
         Parameters(args): Parameters<CreateMLeadersArgs>,
     ) -> Result<Json<DirectMutationOutcome>, ErrorData> {
         self.service
-            .create_mleaders(
+            .run_direct_mutation_idempotent(
                 args.drawing_token,
-                args.mleaders,
+                "Direct create_mleaders",
+                CadOperation::CreateMLeaders {
+                    mleaders: args.mleaders,
+                },
                 args.dry_run,
                 args.confirm_high_risk,
+                args.idempotency_key,
             )
             .await
             .map(Json)

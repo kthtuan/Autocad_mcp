@@ -31,6 +31,8 @@ pub enum ErrorCode {
     NoSafeTableLocation,
     PlacementCollision,
     UnsupportedSpace,
+    IdempotencyConflict,
+    OutcomeUncertainScopeLocked,
     InternalError,
 }
 

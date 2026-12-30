@@ -760,28 +760,98 @@ def standardize_door_assembly_spec(
 # P0.3 — LOSSLESS PROVENANCE & EVIDENCE PRESERVATION ACROSS 5 STAGES
 # =============================================================================
 
-def normalize_provenance_refs(item: Dict[str, Any], *, default_sheet: str = "") -> List[Dict[str, Any]]:
+def _canonical_prov_ref_tuple(
+    ref: Any,
+    *,
+    default_drawing: str = "",
+    default_revision: str = "",
+    default_sheet: str = "",
+) -> Optional[Tuple[str, str, str, str, str]]:
+    """
+    Canonical 5-tuple provenance key:
+      (drawing_id, revision, sheet_id, instance_path, handle)
+    Normalized uppercase/trimmed so exact reference sets can be compared across all 5 pipeline stages.
+    """
+    if isinstance(ref, dict):
+        dwg = str(ref.get("drawing_id") or ref.get("drawing") or default_drawing or "").strip().upper()
+        rev = str(ref.get("revision") or default_revision or "").strip().upper()
+        sh = str(ref.get("sheet_id") or ref.get("sheet") or default_sheet or "").strip().upper()
+        ipath_raw = ref.get("instance_path") or ref.get("block_instance_path") or ""
+        if isinstance(ipath_raw, list):
+            ipath = "/".join(str(x).strip().upper() for x in ipath_raw if str(x).strip())
+        else:
+            ipath = str(ipath_raw).strip().upper()
+        h = str(ref.get("handle") or ref.get("source_handle") or "").strip().upper()
+        if not h and not sh:
+            return None
+        return (dwg, rev, sh, ipath, h)
+    if isinstance(ref, str):
+        tok = ref.strip()
+        if not tok:
+            return None
+        if ":" in tok and " " not in tok.split(":", 1)[0]:
+            sh, h = tok.split(":", 1)
+            return (default_drawing.upper(), default_revision.upper(), sh.strip().upper(), "", h.strip().upper())
+        return (default_drawing.upper(), default_revision.upper(), default_sheet.upper(), "", tok.upper())
+    return None
+
+
+def format_provenance_token(ref: Dict[str, Any]) -> str:
+    """Lossless compact provenance token preserving sheet_id, instance_path, and handle."""
+    sh = str(ref.get("sheet_id") or "").strip().upper()
+    ipath = str(ref.get("instance_path") or "").strip().upper()
+    h = str(ref.get("handle") or "").strip().upper()
+    core = f"{ipath}/{h}" if (ipath and h and ipath not in h) else h
+    if sh and core:
+        return f"{sh}:{core}"
+    return core or sh
+
+
+def normalize_provenance_refs(
+    item: Dict[str, Any],
+    *,
+    default_sheet: str = "",
+    default_drawing: str = "",
+    default_revision: str = "",
+) -> List[Dict[str, Any]]:
     """
     Collect and deduplicate ALL evidence references on an entity (`source_evidence`,
     `evidence`, `provenance`, `source_handles`) into a canonical structured list:
-      `[{"sheet_id": "...", "handle": "...", "claim": "...", "verification_status": "..."}]`
-    and store it back on `item["source_evidence"]` + compact string `item["provenance_summary"]`
-    so zero provenance is ever lost across JSON / CAD Table / Excel / Overlay / SketchUp!
+      `[{"drawing_id": ..., "revision": ..., "sheet_id": ..., "instance_path": ..., "handle": ..., "claim": ..., "verification_status": ...}]`
+    and store it back on `item["source_evidence"]` + LOSSLESS `item["provenance_summary"]`
+    (NO `[:8]` truncation!) so zero provenance is ever lost across JSON / CAD Table / Excel / Overlay / SketchUp!
     """
     refs: List[Dict[str, Any]] = []
     seen: set = set()
     v_st = str(item.get("verification_status") or item.get("mark_status") or "observed")
 
-    def _add(sheet_id: str, handle: str, claim: str = "", status: str = "") -> None:
+    def _add(
+        sheet_id: str,
+        handle: str,
+        claim: str = "",
+        status: str = "",
+        drawing_id: str = "",
+        revision: str = "",
+        instance_path: str = "",
+    ) -> None:
+        dwg = str(drawing_id or default_drawing or "").strip()
+        rev = str(revision or default_revision or "").strip()
         sh = str(sheet_id or default_sheet or "").strip().upper()
         h = str(handle or "").strip().upper()
+        ip = str(instance_path or "").strip().upper()
         if not h and not sh:
             return
-        key = (sh, h)
+        key = (dwg.upper(), rev.upper(), sh, ip, h)
         if key in seen:
             return
         seen.add(key)
         entry: Dict[str, Any] = {"sheet_id": sh, "handle": h}
+        if dwg:
+            entry["drawing_id"] = dwg
+        if rev:
+            entry["revision"] = rev
+        if ip:
+            entry["instance_path"] = ip
         if claim:
             entry["claim"] = str(claim).strip()[:160]
         if status or v_st:
@@ -798,8 +868,12 @@ def normalize_provenance_refs(item: Dict[str, Any], *, default_sheet: str = "") 
                     h = e.get("handle") or e.get("source_handle") or ""
                     cl = e.get("claim") or e.get("raw_text") or e.get("text") or ""
                     st = e.get("verification_status") or ""
+                    dwg = e.get("drawing_id") or e.get("drawing") or default_drawing
+                    rev = e.get("revision") or default_revision
+                    ip_raw = e.get("instance_path") or e.get("block_instance_path") or ""
+                    ip = "/".join(str(x).strip() for x in ip_raw if str(x).strip()) if isinstance(ip_raw, list) else str(ip_raw)
                     if h or sh:
-                        _add(sh, h, cl, st)
+                        _add(sh, h, cl, st, dwg, rev, ip)
                 elif isinstance(e, str) and ":" in e:
                     p0, p1 = e.split(":", 1)
                     if len(p0) <= 24 and len(p1) <= 32 and " " not in p0:
@@ -807,20 +881,26 @@ def normalize_provenance_refs(item: Dict[str, Any], *, default_sheet: str = "") 
 
     # 2. Provenance block & source_handles fallback (never drops handle traceability!)
     prov = item.get("provenance") if isinstance(item.get("provenance"), dict) else {}
+    prov_ip_raw = prov.get("block_instance_path") or prov.get("instance_path") or ""
+    prov_ip = "/".join(str(x).strip() for x in prov_ip_raw if str(x).strip()) if isinstance(prov_ip_raw, list) else str(prov_ip_raw)
     if prov.get("handle"):
-        _add(prov.get("sheet_id") or prov.get("layer") or default_sheet, prov["handle"])
+        _add(
+            prov.get("sheet_id") or prov.get("layer") or default_sheet,
+            prov["handle"],
+            drawing_id=prov.get("drawing_id") or default_drawing,
+            revision=prov.get("revision") or default_revision,
+            instance_path=prov_ip,
+        )
     if item.get("source_handle"):
-        _add(default_sheet, item["source_handle"])
-    for sh in (item.get("source_handles") or []):
-        if isinstance(sh, str) and sh.strip():
-            _add(default_sheet, sh)
+        _add(default_sheet, item["source_handle"], instance_path=prov_ip)
+    for sh_h in (item.get("source_handles") or []):
+        if isinstance(sh_h, str) and sh_h.strip():
+            _add(default_sheet, sh_h)
 
     if refs:
         item["source_evidence"] = refs
-        item["provenance_summary"] = "; ".join(
-            f"{r['sheet_id']}:{r['handle']}" if r["sheet_id"] else r["handle"]
-            for r in refs[:8]
-        ) + (f" (+{len(refs) - 8})" if len(refs) > 8 else "")
+        # LOSSLESS: emit EVERY reference without any [:8] slicing!
+        item["provenance_summary"] = "; ".join(format_provenance_token(r) for r in refs)
     else:
         item.setdefault("source_evidence", [])
         item["provenance_summary"] = ""
@@ -833,36 +913,105 @@ def audit_provenance_preservation(
     *,
     overlay_data: Optional[Dict[str, Any]] = None,
     excel_provenance_by_sheet: Optional[Dict[str, Dict[str, str]]] = None,
+    cad_tables: Optional[Sequence[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """
-    P0.3 End-to-End Provenance Preservation Audit:
-    Verifies that every structured `(sheet_id, handle)` reference present in `prediction_payload`
-    is preserved verbatim inside `resolved_model`, `sketchup_intermediate`, `overlay_data`, and Excel!
+    P0.1 / P0.3 Strict Lossless End-to-End Provenance Preservation Audit:
+    Verifies exact per-entity reference set equality across ALL 5 stages:
+      1) Resolved JSON
+      2) CAD Table (`row_provenance` / rows)
+      3) Excel (`Phong`, `Cua`, `CauKien_25D`)
+      4) Overlay Data
+      5) SketchUp Intermediate
+    NEVER masks partial handle drops as loss=0! Reports itemized missing references per stage.
     """
-    def _ref_set(item: Dict[str, Any]) -> set:
-        out = set()
+    def _ref_tuples(item: Dict[str, Any]) -> List[Tuple[str, str, str, str, str]]:
+        seen = set()
+        out = []
         for src_key in ("source_evidence", "evidence", "provenance_refs"):
             raw = item.get(src_key)
             if isinstance(raw, list):
                 for e in raw:
-                    if isinstance(e, dict):
-                        h = str(e.get("handle") or e.get("source_handle") or "").strip().upper()
-                        sh = str(e.get("sheet_id") or e.get("sheet") or "").strip().upper()
-                        if h:
-                            out.add((sh, h))
+                    tup = _canonical_prov_ref_tuple(e)
+                    if tup and tup[4] and tup not in seen:
+                        seen.add(tup)
+                        out.append(tup)
         return out
 
-    def _handles_only(refs: set) -> set:
-        return {h for (_sh, h) in refs if h}
+    def _pair_key(tup: Tuple[str, str, str, str, str]) -> Tuple[str, str]:
+        return (tup[2], tup[4])  # (sheet_id, handle)
+
+    def _fmt_tup(tup: Tuple[str, str, str, str, str]) -> str:
+        dwg, rev, sh, ip, h = tup
+        tok = f"{sh}:{ip}/{h}" if (sh and ip and ip not in h) else (f"{sh}:{h}" if sh else h)
+        if dwg or rev:
+            return f"{dwg}@{rev}|{tok}"
+        return tok
+
+    def _ref_present_in_set(ref_tup: Tuple[str, str, str, str, str], target_tups: List[Tuple[str, str, str, str, str]]) -> bool:
+        sh, ip, h = ref_tup[2], ref_tup[3], ref_tup[4]
+        for td, tr, tsh, tip, th in target_tups:
+            if th != h:
+                continue
+            if sh and tsh and tsh != sh:
+                continue
+            if ip and tip and tip != ip:
+                continue
+            return True
+        return False
+
+    def _ref_present_in_text(ref_tup: Tuple[str, str, str, str, str], blob_upper: str) -> bool:
+        sh, ip, h = ref_tup[2], ref_tup[3], ref_tup[4]
+        if sh:
+            cand_full = f"{sh}:{ip}/{h}" if (ip and ip not in h) else f"{sh}:{h}"
+            if cand_full in blob_upper or f"{sh}:{h}" in blob_upper:
+                return True
+        return bool(re.search(rf"(?<![A-Z0-9]){re.escape(h)}(?![A-Z0-9])", blob_upper))
 
     issues: List[str] = []
+    missing_references: List[Dict[str, Any]] = []
     checked_entities = 0
     preserved_entities = 0
     upstream_refs_total = 0
     resolved_refs_preserved = 0
+    cad_table_refs_preserved = 0
     sketchup_refs_preserved = 0
     overlay_refs_preserved = 0
     excel_refs_preserved = 0
+
+    cad_checked = cad_tables is not None and len(list(cad_tables)) > 0
+    cad_by_cat: Dict[str, Dict[str, List[Tuple[str, str, str, str, str]]]] = {
+        "spaces": {},
+        "openings": {},
+        "layered_elements": {},
+    }
+    cad_row_text_by_cat: Dict[str, Dict[str, str]] = {"spaces": {}, "openings": {}, "layered_elements": {}}
+    if cad_checked:
+        for tbl in cad_tables or []:
+            ttl = str(tbl.get("title") or "").upper()
+            cat = "spaces" if "PHÒNG" in ttl or "PHONG" in ttl else (
+                "openings" if "CỬA" in ttl or "CUA" in ttl else (
+                    "layered_elements" if "2.5D" in ttl else ""
+                )
+            )
+            if not cat:
+                continue
+            for rp in (tbl.get("row_provenance") or []):
+                eid_rp = str(rp.get("entity_id") or "").strip()
+                if eid_rp:
+                    cad_by_cat[cat][eid_rp] = _ref_tuples(rp)
+            for row in (tbl.get("rows") or []):
+                if not isinstance(row, list) or not row:
+                    continue
+                row_txt = " | ".join(str(c) for c in row).upper()
+                eid_r = str(row[0]).strip()
+                if cat == "openings" and len(row) >= 6:
+                    # Extract OP-xx from Persistent ID column or handle
+                    m_op = re.search(r"\b(OP-\d+)\b", row_txt)
+                    if m_op:
+                        eid_r = m_op.group(1)
+                if eid_r:
+                    cad_row_text_by_cat[cat][eid_r] = row_txt
 
     su_by_id = {
         str(o.get("display_id") or ""): o
@@ -889,76 +1038,144 @@ def audit_provenance_preservation(
 
         for pi, pit in enumerate(p_items):
             eid = str(pit.get(id_key) or pit.get("id") or f"{list_key[:2].upper()}-{pi + 1:02d}")
-            p_refs = _ref_set(pit)
+            p_refs = _ref_tuples(pit)
             if not p_refs:
                 continue
             checked_entities += 1
-            p_hdls = _handles_only(p_refs)
-            upstream_refs_total += len(p_hdls)
+            # Deduplicate by (sheet_id, handle) for clear upstream count parity
+            dedup_refs: List[Tuple[str, str, str, str, str]] = []
+            seen_pk = set()
+            for rt in p_refs:
+                pk = _pair_key(rt)
+                if pk not in seen_pk:
+                    seen_pk.add(pk)
+                    dedup_refs.append(rt)
+            upstream_refs_total += len(dedup_refs)
+            ent_ok = True
 
+            # Stage 1: Resolved JSON
             rit = r_by_id.get(eid)
             if rit is None:
+                ent_ok = False
                 issues.append(f"PROVENANCE_ENTITY_MISSING_IN_RESOLVED ({list_key}:{eid})")
+                for rt in dedup_refs:
+                    missing_references.append({"stage": "resolved_json", "category": list_key, "entity_id": eid, "ref": _fmt_tup(rt)})
                 continue
-            r_hdls = _handles_only(_ref_set(rit))
-            missing_r = sorted(p_hdls - r_hdls)
-            resolved_refs_preserved += len(p_hdls & r_hdls)
-            ent_ok = len(missing_r) == 0
-            if missing_r:
-                issues.append(f"PROVENANCE_DROPPED_IN_RESOLVED ({list_key}:{eid}): lost={missing_r[:4]}")
+            r_refs = _ref_tuples(rit)
+            miss_r = [rt for rt in dedup_refs if not _ref_present_in_set(rt, r_refs)]
+            resolved_refs_preserved += len(dedup_refs) - len(miss_r)
+            if miss_r:
+                ent_ok = False
+                issues.append(f"PROVENANCE_DROPPED_IN_RESOLVED ({list_key}:{eid}): lost={[ _fmt_tup(x) for x in miss_r[:4] ]}")
+                for rt in miss_r:
+                    missing_references.append({"stage": "resolved_json", "category": list_key, "entity_id": eid, "ref": _fmt_tup(rt)})
 
-            # Check SketchUp intermediate
+            # Stage 2: CAD Table (when supplied)
+            if cad_checked:
+                c_refs = cad_by_cat[list_key].get(eid)
+                if c_refs is not None:
+                    miss_c = [rt for rt in dedup_refs if not _ref_present_in_set(rt, c_refs)]
+                    cad_table_refs_preserved += len(dedup_refs) - len(miss_c)
+                    if miss_c:
+                        ent_ok = False
+                        issues.append(f"PROVENANCE_DROPPED_IN_CAD_TABLE ({list_key}:{eid}): lost={[ _fmt_tup(x) for x in miss_c[:4] ]}")
+                        for rt in miss_c:
+                            missing_references.append({"stage": "cad_table", "category": list_key, "entity_id": eid, "ref": _fmt_tup(rt)})
+                else:
+                    c_txt = cad_row_text_by_cat[list_key].get(eid, "")
+                    miss_c = [rt for rt in dedup_refs if not _ref_present_in_text(rt, c_txt)]
+                    cad_table_refs_preserved += len(dedup_refs) - len(miss_c)
+                    if miss_c:
+                        ent_ok = False
+                        issues.append(f"PROVENANCE_DROPPED_IN_CAD_TABLE ({list_key}:{eid}): lost={[ _fmt_tup(x) for x in miss_c[:4] ]}")
+                        for rt in miss_c:
+                            missing_references.append({"stage": "cad_table", "category": list_key, "entity_id": eid, "ref": _fmt_tup(rt)})
+
+            # Stage 3: SketchUp intermediate
             su_obj = su_by_id.get(eid)
             if su_obj is not None:
-                su_hdls = _handles_only(_ref_set(su_obj))
-                # Also allow primary provenance_handle match if list absent
+                su_refs = _ref_tuples(su_obj)
                 if su_obj.get("provenance_handle"):
-                    su_hdls.add(str(su_obj["provenance_handle"]).strip().upper())
-                missing_su = sorted(p_hdls - su_hdls)
-                sketchup_refs_preserved += len(p_hdls & su_hdls)
-                if missing_su:
+                    su_refs.append(("", "", "", "", str(su_obj["provenance_handle"]).strip().upper()))
+                miss_su = [rt for rt in dedup_refs if not _ref_present_in_set(rt, su_refs)]
+                sketchup_refs_preserved += len(dedup_refs) - len(miss_su)
+                if miss_su:
                     ent_ok = False
-                    issues.append(f"PROVENANCE_DROPPED_IN_SKETCHUP ({list_key}:{eid}): lost={missing_su[:4]}")
+                    issues.append(f"PROVENANCE_DROPPED_IN_SKETCHUP ({list_key}:{eid}): lost={[ _fmt_tup(x) for x in miss_su[:4] ]}")
+                    for rt in miss_su:
+                        missing_references.append({"stage": "sketchup", "category": list_key, "entity_id": eid, "ref": _fmt_tup(rt)})
+            elif su_by_id:
+                ent_ok = False
+                issues.append(f"PROVENANCE_ENTITY_MISSING_IN_SKETCHUP ({list_key}:{eid})")
+                for rt in dedup_refs:
+                    missing_references.append({"stage": "sketchup", "category": list_key, "entity_id": eid, "ref": _fmt_tup(rt)})
 
-            # Check Overlay data (when supplied)
+            # Stage 4: Overlay data (when supplied)
             if overlay_data is not None:
                 ov_obj = ov_by_cat[list_key].get(eid)
                 if ov_obj is not None:
-                    ov_hdls = _handles_only(_ref_set(ov_obj))
-                    if ov_hdls:
-                        missing_ov = sorted(p_hdls - ov_hdls)
-                        overlay_refs_preserved += len(p_hdls & ov_hdls)
-                        if missing_ov:
-                            ent_ok = False
-                            issues.append(f"PROVENANCE_DROPPED_IN_OVERLAY ({list_key}:{eid}): lost={missing_ov[:4]}")
+                    ov_refs = _ref_tuples(ov_obj)
+                    miss_ov = [rt for rt in dedup_refs if not _ref_present_in_set(rt, ov_refs)]
+                    overlay_refs_preserved += len(dedup_refs) - len(miss_ov)
+                    if miss_ov:
+                        ent_ok = False
+                        issues.append(f"PROVENANCE_DROPPED_IN_OVERLAY ({list_key}:{eid}): lost={[ _fmt_tup(x) for x in miss_ov[:4] ]}")
+                        for rt in miss_ov:
+                            missing_references.append({"stage": "overlay", "category": list_key, "entity_id": eid, "ref": _fmt_tup(rt)})
+                else:
+                    ent_ok = False
+                    issues.append(f"PROVENANCE_ENTITY_MISSING_IN_OVERLAY ({list_key}:{eid})")
+                    for rt in dedup_refs:
+                        missing_references.append({"stage": "overlay", "category": list_key, "entity_id": eid, "ref": _fmt_tup(rt)})
 
-            # Check Excel sheet provenance column (when supplied)
+            # Stage 5: Excel sheet provenance column (STRICT: EVERY handle must appear — NO silent truncation!)
             if excel_provenance_by_sheet is not None and xl_map:
                 xl_txt = str(xl_map.get(eid) or "").upper()
                 if not xl_txt:
                     ent_ok = False
                     issues.append(f"PROVENANCE_BLANK_IN_EXCEL ({xl_sheet}:{eid})")
+                    for rt in dedup_refs:
+                        missing_references.append({"stage": f"excel:{xl_sheet}", "category": list_key, "entity_id": eid, "ref": _fmt_tup(rt)})
                 else:
-                    hit_cnt = sum(1 for h in p_hdls if h in xl_txt)
-                    excel_refs_preserved += hit_cnt
-                    if hit_cnt == 0:
+                    miss_xl = [rt for rt in dedup_refs if not _ref_present_in_text(rt, xl_txt)]
+                    excel_refs_preserved += len(dedup_refs) - len(miss_xl)
+                    if miss_xl:
                         ent_ok = False
-                        issues.append(f"PROVENANCE_NOT_FOUND_IN_EXCEL ({xl_sheet}:{eid}): none of {sorted(p_hdls)[:3]} in '{xl_txt[:60]}'")
+                        issues.append(
+                            f"PROVENANCE_DROPPED_IN_EXCEL ({xl_sheet}:{eid}): lost={len(miss_xl)}/{len(dedup_refs)} ({[ _fmt_tup(x) for x in miss_xl[:4] ]})"
+                        )
+                        for rt in miss_xl:
+                            missing_references.append({"stage": f"excel:{xl_sheet}", "category": list_key, "entity_id": eid, "ref": _fmt_tup(rt)})
 
             if ent_ok:
                 preserved_entities += 1
 
-    loss_count = max(0, upstream_refs_total - resolved_refs_preserved)
+    stage_losses: Dict[str, int] = {
+        "resolved_json": max(0, upstream_refs_total - resolved_refs_preserved),
+    }
+    if cad_checked:
+        stage_losses["cad_table"] = max(0, upstream_refs_total - cad_table_refs_preserved)
+    if su_by_id:
+        stage_losses["sketchup"] = max(0, upstream_refs_total - sketchup_refs_preserved)
+    if overlay_data is not None:
+        stage_losses["overlay"] = max(0, upstream_refs_total - overlay_refs_preserved)
+    if excel_provenance_by_sheet is not None:
+        stage_losses["excel"] = max(0, upstream_refs_total - excel_refs_preserved)
+
+    loss_count = sum(stage_losses.values())
     return {
         "provenance_preservation_pass": len(issues) == 0 and loss_count == 0,
         "entities_with_upstream_evidence": checked_entities,
         "entities_fully_preserved": preserved_entities,
         "upstream_evidence_handles": upstream_refs_total,
         "resolved_handles_preserved": resolved_refs_preserved,
+        "cad_table_handles_preserved": cad_table_refs_preserved if cad_checked else None,
         "sketchup_handles_preserved": sketchup_refs_preserved,
-        "overlay_handles_preserved": overlay_refs_preserved,
-        "excel_handles_preserved": excel_refs_preserved,
+        "overlay_handles_preserved": overlay_refs_preserved if overlay_data is not None else None,
+        "excel_handles_preserved": excel_refs_preserved if excel_provenance_by_sheet is not None else None,
+        "stage_loss_breakdown": stage_losses,
         "provenance_loss_count": loss_count,
+        "missing_references": missing_references,
         "issues": issues,
     }
 

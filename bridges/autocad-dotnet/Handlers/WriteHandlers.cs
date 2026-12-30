@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -16,6 +17,298 @@ namespace KtsData.AutoCadMcp.Bridge.Handlers;
 
 public static class WriteHandlers
 {
+    public const string KtsOpReceiptsDictKey = "KTS_OP_RECEIPTS";
+    public const string KtsOpKeyXrecord = "KTS_OP_KEY";
+
+    private sealed class NodReceiptPayload
+    {
+        [System.Text.Json.Serialization.JsonPropertyName("idempotency_key")]
+        public string IdempotencyKey { get; set; } = string.Empty;
+
+        [System.Text.Json.Serialization.JsonPropertyName("execution_id")]
+        public string ExecutionId { get; set; } = string.Empty;
+
+        [System.Text.Json.Serialization.JsonPropertyName("content_hash")]
+        public string? ContentHash { get; set; }
+
+        [System.Text.Json.Serialization.JsonPropertyName("drawing_id")]
+        public string DrawingId { get; set; } = string.Empty;
+
+        [System.Text.Json.Serialization.JsonPropertyName("drawing_token_before")]
+        public string DrawingTokenBefore { get; set; } = string.Empty;
+
+        [System.Text.Json.Serialization.JsonPropertyName("created_handles")]
+        public List<string> CreatedHandles { get; set; } = new();
+
+        [System.Text.Json.Serialization.JsonPropertyName("modified_handles")]
+        public List<string> ModifiedHandles { get; set; } = new();
+
+        [System.Text.Json.Serialization.JsonPropertyName("deleted_handles")]
+        public List<string> DeletedHandles { get; set; } = new();
+
+        [System.Text.Json.Serialization.JsonPropertyName("created_layers")]
+        public List<string> CreatedLayers { get; set; } = new();
+
+        [System.Text.Json.Serialization.JsonPropertyName("modified_layers")]
+        public List<string> ModifiedLayers { get; set; } = new();
+
+        [System.Text.Json.Serialization.JsonPropertyName("removed_layers")]
+        public List<string> RemovedLayers { get; set; } = new();
+
+        [System.Text.Json.Serialization.JsonPropertyName("handle_mappings")]
+        public List<HandleLineageMappingDto> HandleMappings { get; set; } = new();
+
+        [System.Text.Json.Serialization.JsonPropertyName("rolled_back")]
+        public bool RolledBack { get; set; }
+    }
+
+    private static string ComputeNodReceiptKey(string idempotencyKey)
+    {
+        var bytes = SHA256.HashData(Encoding.UTF8.GetBytes(idempotencyKey.Trim()));
+        return "OP_" + Convert.ToHexString(bytes)[..32];
+    }
+
+    private static void WriteChunkedXrecord(DBDictionary dict, Transaction tr, string entryKey, string fullValue)
+    {
+        const int ChunkSize = 200; // safely below AutoCAD DXF 255-char string ceiling
+        var tvs = new List<TypedValue>();
+        if (string.IsNullOrEmpty(fullValue))
+        {
+            tvs.Add(new TypedValue((int)DxfCode.Text, string.Empty));
+        }
+        else
+        {
+            for (int offset = 0; offset < fullValue.Length; offset += ChunkSize)
+            {
+                int len = Math.Min(ChunkSize, fullValue.Length - offset);
+                tvs.Add(new TypedValue((int)DxfCode.Text, fullValue.Substring(offset, len)));
+            }
+        }
+        var rb = new ResultBuffer(tvs.ToArray());
+        if (dict.Contains(entryKey))
+        {
+            var rec = (Xrecord)tr.GetObject(dict.GetAt(entryKey), OpenMode.ForWrite);
+            rec.Data = rb;
+        }
+        else
+        {
+            var xrec = new Xrecord { Data = rb };
+            dict.SetAt(entryKey, xrec);
+            tr.AddNewlyCreatedDBObject(xrec, true);
+        }
+    }
+
+    private static string? ReadChunkedXrecord(DBDictionary dict, Transaction tr, string entryKey)
+    {
+        if (!dict.Contains(entryKey)) return null;
+        if (tr.GetObject(dict.GetAt(entryKey), OpenMode.ForRead, false) is not Xrecord xrec || xrec.Data is null)
+            return null;
+        var sb = new StringBuilder();
+        foreach (TypedValue tv in xrec.Data)
+        {
+            if (tv.Value is string s) sb.Append(s);
+        }
+        return sb.Length > 0 ? sb.ToString() : null;
+    }
+
+    private static NodReceiptPayload? TryReadNodReceiptInTransaction(Database db, Transaction tr, string? idempotencyKey, string? executionId)
+    {
+        var nod = (DBDictionary)tr.GetObject(db.NamedObjectsDictionaryId, OpenMode.ForRead);
+        if (!nod.Contains(KtsOpReceiptsDictKey)) return null;
+        if (tr.GetObject(nod.GetAt(KtsOpReceiptsDictKey), OpenMode.ForRead, false) is not DBDictionary opDict)
+            return null;
+
+        if (!string.IsNullOrWhiteSpace(idempotencyKey))
+        {
+            var dictKey = ComputeNodReceiptKey(idempotencyKey);
+            var raw = ReadChunkedXrecord(opDict, tr, dictKey);
+            if (!string.IsNullOrWhiteSpace(raw))
+            {
+                try
+                {
+                    var parsed = JsonSerializer.Deserialize<NodReceiptPayload>(raw, ProtocolJson.Options);
+                    if (parsed is not null && string.Equals(parsed.IdempotencyKey, idempotencyKey.Trim(), StringComparison.Ordinal))
+                        return parsed;
+                }
+                catch { }
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(executionId))
+        {
+            foreach (DBDictionaryEntry entry in opDict)
+            {
+                var raw = ReadChunkedXrecord(opDict, tr, entry.Key);
+                if (string.IsNullOrWhiteSpace(raw)) continue;
+                try
+                {
+                    var parsed = JsonSerializer.Deserialize<NodReceiptPayload>(raw, ProtocolJson.Options);
+                    if (parsed is not null && string.Equals(parsed.ExecutionId, executionId.Trim(), StringComparison.Ordinal))
+                        return parsed;
+                }
+                catch { }
+            }
+        }
+        return null;
+    }
+
+    private static void WriteNodReceiptInTransaction(Database db, Transaction tr, NodReceiptPayload payload)
+    {
+        var nod = (DBDictionary)tr.GetObject(db.NamedObjectsDictionaryId, OpenMode.ForRead);
+        DBDictionary opDict;
+        if (nod.Contains(KtsOpReceiptsDictKey))
+        {
+            opDict = (DBDictionary)tr.GetObject(nod.GetAt(KtsOpReceiptsDictKey), OpenMode.ForWrite);
+        }
+        else
+        {
+            nod.UpgradeOpen();
+            opDict = new DBDictionary();
+            nod.SetAt(KtsOpReceiptsDictKey, opDict);
+            tr.AddNewlyCreatedDBObject(opDict, true);
+        }
+        var dictKey = ComputeNodReceiptKey(payload.IdempotencyKey);
+        var json = JsonSerializer.Serialize(payload, ProtocolJson.Options);
+        WriteChunkedXrecord(opDict, tr, dictKey, json);
+    }
+
+    private static ExecuteBatchResultDto BuildReplayFromNod(NodReceiptPayload nod, string currentToken) =>
+        new()
+        {
+            ExecutionId = nod.ExecutionId,
+            DrawingTokenBefore = nod.DrawingTokenBefore,
+            DrawingTokenAfter = currentToken,
+            CreatedHandles = nod.CreatedHandles,
+            ModifiedHandles = nod.ModifiedHandles,
+            DeletedHandles = nod.DeletedHandles,
+            CreatedLayers = nod.CreatedLayers,
+            ModifiedLayers = nod.ModifiedLayers,
+            RemovedLayers = nod.RemovedLayers,
+            HandleMappings = nod.HandleMappings,
+            TransactionCommitted = !nod.RolledBack,
+            RollbackAvailable = false,
+            IdempotencyKey = nod.IdempotencyKey,
+            ContentHash = nod.ContentHash,
+            IdempotentReplay = true,
+            CommittedInCadSession = !nod.RolledBack,
+            PersistedToDisk = false
+        };
+
+    public static ExecutionReceiptLookupResultDto GetExecutionReceipt(
+        DocumentRouter router,
+        JsonElement paramsElem,
+        RequestExecutionContext ctx)
+    {
+        ctx.ThrowIfCancelledOrExpired();
+        var sw = Stopwatch.StartNew();
+        var req = JsonSerializer.Deserialize<GetExecutionReceiptParamsDto>(paramsElem.GetRawText(), ProtocolJson.Options)
+            ?? new GetExecutionReceiptParamsDto();
+
+        var key = string.IsNullOrWhiteSpace(req.IdempotencyKey) ? null : req.IdempotencyKey.Trim();
+        var execId = string.IsNullOrWhiteSpace(req.ExecutionId) ? null : req.ExecutionId.Trim();
+
+        string? curDrawingId = null;
+        string? curToken = null;
+        var activeDoc = AcadApp.DocumentManager.MdiActiveDocument;
+        if (activeDoc is not null)
+        {
+            router.HookDatabaseEvents(activeDoc.Database);
+            curDrawingId = router.GetRevisionState(activeDoc.Database).DrawingId;
+            curToken = router.GetDrawingToken(activeDoc.Database);
+        }
+
+        if (key is not null && router.IsKeyInFlight(key))
+        {
+            sw.Stop();
+            ctx.Timings.AutocadReadMs = sw.Elapsed.TotalMilliseconds;
+            return new ExecutionReceiptLookupResultDto
+            {
+                Found = false,
+                InFlight = true,
+                CurrentDrawingId = curDrawingId,
+                CurrentDrawingToken = curToken,
+                Source = "bridge_in_flight",
+                Notes = $"Operation '{key}' is currently executing inside AutoCAD."
+            };
+        }
+
+        BridgeExecutionReceipt? mem = null;
+        if (key is not null) router.TryGetReceiptByKey(key, out mem);
+        if (mem is null && execId is not null) router.TryGetReceiptByExecutionId(execId, out mem);
+
+        if (mem is not null)
+        {
+            bool? hashMatched = (!string.IsNullOrWhiteSpace(req.ContentHash) && !string.IsNullOrWhiteSpace(mem.ContentHash))
+                ? string.Equals(req.ContentHash.Trim(), mem.ContentHash.Trim(), StringComparison.OrdinalIgnoreCase)
+                : null;
+            sw.Stop();
+            ctx.Timings.AutocadReadMs = sw.Elapsed.TotalMilliseconds;
+            return new ExecutionReceiptLookupResultDto
+            {
+                Found = true,
+                InFlight = false,
+                RolledBack = mem.RolledBack,
+                Source = "bridge_memory_receipt",
+                CurrentDrawingId = curDrawingId,
+                CurrentDrawingToken = curToken,
+                CommittedInCadSession = !mem.RolledBack,
+                PersistedToDisk = mem.PersistedToDisk,
+                ContentHashMatched = hashMatched,
+                BatchResult = mem.BatchResult,
+                Notes = "Recovered from Bridge in-memory receipt cache."
+            };
+        }
+
+        // Crash-between-commit-and-receipt fallback: inspect active DWG NamedObjectsDictionary (committed atomically inside tr.Commit()!)
+        if (activeDoc is not null && (key is not null || execId is not null))
+        {
+            var db = activeDoc.Database;
+            using (activeDoc.LockDocument())
+            using (var tr = db.TransactionManager.StartTransaction())
+            {
+                var nodRec = TryReadNodReceiptInTransaction(db, tr, key, execId);
+                tr.Commit();
+                if (nodRec is not null)
+                {
+                    bool? hashMatched = (!string.IsNullOrWhiteSpace(req.ContentHash) && !string.IsNullOrWhiteSpace(nodRec.ContentHash))
+                        ? string.Equals(req.ContentHash.Trim(), nodRec.ContentHash.Trim(), StringComparison.OrdinalIgnoreCase)
+                        : null;
+                    var batchDto = BuildReplayFromNod(nodRec, curToken ?? string.Empty);
+                    sw.Stop();
+                    ctx.Timings.AutocadReadMs = sw.Elapsed.TotalMilliseconds;
+                    return new ExecutionReceiptLookupResultDto
+                    {
+                        Found = true,
+                        InFlight = false,
+                        RolledBack = nodRec.RolledBack,
+                        Source = "dwg_nod_xrecord_recovery",
+                        CurrentDrawingId = curDrawingId,
+                        CurrentDrawingToken = curToken,
+                        CommittedInCadSession = !nodRec.RolledBack,
+                        PersistedToDisk = false,
+                        ContentHashMatched = hashMatched,
+                        BatchResult = batchDto,
+                        Notes = "Recovered directly from atomic in-DWG NamedObjectsDictionary KTS_OP_RECEIPTS."
+                    };
+                }
+            }
+        }
+
+        sw.Stop();
+        ctx.Timings.AutocadReadMs = sw.Elapsed.TotalMilliseconds;
+        return new ExecutionReceiptLookupResultDto
+        {
+            Found = false,
+            InFlight = false,
+            RolledBack = false,
+            CurrentDrawingId = curDrawingId,
+            CurrentDrawingToken = curToken,
+            CommittedInCadSession = false,
+            PersistedToDisk = false,
+            Notes = "No receipt found in Bridge memory or active DWG NamedObjectsDictionary."
+        };
+    }
+
     public static ExecuteBatchResultDto ExecuteBatch(
         DocumentRouter router,
         JsonElement paramsElem,
@@ -39,7 +332,87 @@ public static class WriteHandlers
         }
 
         var db = doc.Database;
+        var currentDrawingId = router.GetRevisionState(db).DrawingId;
         var currentToken = router.GetDrawingToken(db);
+        var idempotencyKey = string.IsNullOrWhiteSpace(batch.IdempotencyKey) ? null : batch.IdempotencyKey.Trim();
+        var contentHash = string.IsNullOrWhiteSpace(batch.ContentHash) ? null : batch.ContentHash.Trim();
+
+        // P0.4: Check existing Bridge receipt & in-DWG atomic NOD receipt BEFORE drawing_token rejection!
+        if (idempotencyKey is not null)
+        {
+            if (router.TryGetReceiptByKey(idempotencyKey, out var existingMem) && existingMem is not null)
+            {
+                if (!string.Equals(existingMem.DrawingId, currentDrawingId, StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new BridgeException(
+                        "IDEMPOTENCY_CONFLICT",
+                        $"Idempotency key '{idempotencyKey}' belongs to drawing '{existingMem.DrawingId}', not active drawing '{currentDrawingId}'.");
+                }
+                if (contentHash is not null && existingMem.ContentHash is not null &&
+                    !string.Equals(contentHash, existingMem.ContentHash, StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new BridgeException(
+                        "IDEMPOTENCY_CONFLICT",
+                        $"Idempotency key '{idempotencyKey}' was already used with different operation content.");
+                }
+                if (existingMem.RolledBack)
+                {
+                    throw new BridgeException(
+                        "IDEMPOTENCY_CONFLICT",
+                        $"Idempotency key '{idempotencyKey}' was already executed and rolled back.");
+                }
+                sw.Stop();
+                ctx.Timings.AutocadExecuteMs = sw.Elapsed.TotalMilliseconds;
+                return new ExecuteBatchResultDto
+                {
+                    ExecutionId = existingMem.BatchResult.ExecutionId,
+                    DrawingTokenBefore = existingMem.BatchResult.DrawingTokenBefore,
+                    DrawingTokenAfter = existingMem.BatchResult.DrawingTokenAfter,
+                    CreatedHandles = existingMem.BatchResult.CreatedHandles,
+                    ModifiedHandles = existingMem.BatchResult.ModifiedHandles,
+                    DeletedHandles = existingMem.BatchResult.DeletedHandles,
+                    CreatedLayers = existingMem.BatchResult.CreatedLayers,
+                    ModifiedLayers = existingMem.BatchResult.ModifiedLayers,
+                    RemovedLayers = existingMem.BatchResult.RemovedLayers,
+                    HandleMappings = existingMem.BatchResult.HandleMappings,
+                    TransactionCommitted = existingMem.BatchResult.TransactionCommitted,
+                    RollbackAvailable = existingMem.BatchResult.RollbackAvailable,
+                    IdempotencyKey = idempotencyKey,
+                    ContentHash = existingMem.ContentHash,
+                    IdempotentReplay = true,
+                    CommittedInCadSession = true,
+                    PersistedToDisk = existingMem.PersistedToDisk
+                };
+            }
+
+            // Fallback check against in-DWG NOD (covers Bridge reload or crash-between-commit-and-receipt!)
+            using (doc.LockDocument())
+            using (var checkTr = db.TransactionManager.StartTransaction())
+            {
+                var nodRec = TryReadNodReceiptInTransaction(db, checkTr, idempotencyKey, null);
+                checkTr.Commit();
+                if (nodRec is not null)
+                {
+                    if (contentHash is not null && nodRec.ContentHash is not null &&
+                        !string.Equals(contentHash, nodRec.ContentHash, StringComparison.OrdinalIgnoreCase))
+                    {
+                        throw new BridgeException(
+                            "IDEMPOTENCY_CONFLICT",
+                            $"In-DWG receipt for key '{idempotencyKey}' has different content_hash.");
+                    }
+                    if (nodRec.RolledBack)
+                    {
+                        throw new BridgeException(
+                            "IDEMPOTENCY_CONFLICT",
+                            $"In-DWG receipt for key '{idempotencyKey}' was already rolled back.");
+                    }
+                    sw.Stop();
+                    ctx.Timings.AutocadExecuteMs = sw.Elapsed.TotalMilliseconds;
+                    return BuildReplayFromNod(nodRec, currentToken);
+                }
+            }
+        }
+
         if (!string.Equals(currentToken, batch.DrawingToken, StringComparison.Ordinal))
         {
             throw new BridgeException(
@@ -52,119 +425,211 @@ public static class WriteHandlers
         var deletedHandles = new List<string>();
         var createdLayers = new List<string>();
         var modifiedLayers = new List<string>();
+        var removedLayers = new List<string>();
+        var handleMappings = new List<HandleLineageMappingDto>();
         var modifiedLayerSnapshots = new List<LayerSnapshot>();
+        var removedLayerSnapshots = new List<LayerSnapshot>();
+        var mergedEntityLayerSnapshots = new List<(ObjectId EntityId, string OldLayer)>();
         var modifiedSnapshots = new List<EntitySnapshot>();
         var postFingerprints = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
-        using (doc.LockDocument())
-        using (var tr = db.TransactionManager.StartTransaction())
+        router.EnterInFlightKey(idempotencyKey);
+        try
         {
-            // Preserve native AutoCAD UNDO recording so operator can always Ctrl+Z
-            if (!db.UndoRecording)
+            using (doc.LockDocument())
+            using (var tr = db.TransactionManager.StartTransaction())
             {
-                db.DisableUndoRecording(false);
-            }
+                // Preserve native AutoCAD UNDO recording so operator can always Ctrl+Z
+                if (!db.UndoRecording)
+                {
+                    db.DisableUndoRecording(false);
+                }
 
-            var bt = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
-            var ms = (BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForWrite);
+                var bt = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
+                var ms = (BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForWrite);
 
-            foreach (var opElem in batch.Operations)
-            {
+                foreach (var opElem in batch.Operations)
+                {
+                    ctx.ThrowIfCancelledOrExpired();
+                    if (!opElem.TryGetProperty("op", out var opProp) || opProp.GetString() is not { } opName)
+                    {
+                        throw new BridgeException("INVALID_PARAMETERS", "Operation missing 'op' discriminator.");
+                    }
+
+                    switch (opName)
+                    {
+                        case "create_lines":
+                            HandleCreateLines(db, tr, ms, opElem, createdHandles, postFingerprints, ctx);
+                            break;
+                        case "create_polylines":
+                            HandleCreatePolylines(db, tr, ms, opElem, createdHandles, postFingerprints, ctx);
+                            break;
+                        case "create_circles":
+                            HandleCreateCircles(db, tr, ms, opElem, createdHandles, postFingerprints, ctx);
+                            break;
+                        case "create_arcs":
+                            HandleCreateArcs(db, tr, ms, opElem, createdHandles, postFingerprints, ctx);
+                            break;
+                        case "create_splines":
+                            HandleCreateSplines(db, tr, ms, opElem, createdHandles, postFingerprints, ctx);
+                            break;
+                        case "create_texts":
+                            HandleCreateTexts(db, tr, ms, opElem, createdHandles, postFingerprints, ctx);
+                            break;
+                        case "create_mtexts":
+                        case "create_m_texts":
+                            HandleCreateMTexts(db, tr, ms, opElem, createdHandles, postFingerprints, ctx);
+                            break;
+                        case "create_mleaders":
+                        case "create_m_leaders":
+                            HandleCreateMLeaders(db, tr, ms, opElem, createdHandles, postFingerprints, ctx);
+                            break;
+                        case "create_hatches":
+                            HandleCreateHatches(db, tr, ms, opElem, createdHandles, postFingerprints, ctx);
+                            break;
+                        case "create_dimensions":
+                            HandleCreateDimensions(db, tr, ms, opElem, createdHandles, postFingerprints, ctx);
+                            break;
+                        case "create_tables":
+                            HandleCreateTables(db, tr, ms, opElem, createdHandles, postFingerprints, ctx);
+                            break;
+                        case "insert_blocks":
+                            HandleInsertBlocks(db, tr, ms, opElem, createdHandles, postFingerprints, ctx);
+                            break;
+                        case "manage_layers":
+                            HandleManageLayers(
+                                db, tr, opElem,
+                                createdLayers, modifiedLayers, removedLayers,
+                                modifiedLayerSnapshots, removedLayerSnapshots, mergedEntityLayerSnapshots, ctx);
+                            break;
+                        case "copy_entities":
+                            HandleCopyEntities(db, tr, ms, opElem, createdHandles, handleMappings, postFingerprints, ctx);
+                            break;
+                        case "mirror_entities":
+                            HandleMirrorEntities(db, tr, ms, opElem, createdHandles, deletedHandles, handleMappings, postFingerprints, ctx);
+                            break;
+                        case "modify_entities":
+                            HandleModifyEntities(db, tr, opElem, modifiedHandles, modifiedSnapshots, postFingerprints, ctx);
+                            break;
+                        case "delete_entities":
+                            HandleDeleteEntities(db, tr, opElem, deletedHandles, postFingerprints, ctx);
+                            break;
+                        default:
+                            throw new BridgeException("INVALID_PARAMETERS", $"Unsupported CAD operation '{opName}'.");
+                    }
+                }
+
+                // Atomic P0.4 in-DWG receipt & entity Xrecord stamp committed inside the SAME Transaction!
+                if (idempotencyKey is not null)
+                {
+                    var stampVal = $"{idempotencyKey}|{batch.ExecutionId}";
+                    if (stampVal.Length > 240) stampVal = stampVal[..240];
+                    foreach (var ch in createdHandles)
+                    {
+                        if (ReadHandlers.TryParseHandle(ch, out var hv) && db.TryGetObjectId(hv, out var oid) && !oid.IsNull && !oid.IsErased)
+                        {
+                            if (tr.GetObject(oid, OpenMode.ForWrite, false) is Entity createdEnt)
+                            {
+                                WriteXrecordString(createdEnt, tr, KtsOpKeyXrecord, stampVal);
+                            }
+                        }
+                    }
+
+                    WriteNodReceiptInTransaction(db, tr, new NodReceiptPayload
+                    {
+                        IdempotencyKey = idempotencyKey,
+                        ExecutionId = batch.ExecutionId,
+                        ContentHash = contentHash,
+                        DrawingId = currentDrawingId,
+                        DrawingTokenBefore = currentToken,
+                        CreatedHandles = createdHandles,
+                        ModifiedHandles = modifiedHandles,
+                        DeletedHandles = deletedHandles,
+                        CreatedLayers = createdLayers,
+                        ModifiedLayers = modifiedLayers,
+                        RemovedLayers = removedLayers,
+                        HandleMappings = handleMappings,
+                        RolledBack = false
+                    });
+                }
+
+                // Final atomic gate right before committing to DWG: prevents late commit after timeout/cancel!
                 ctx.ThrowIfCancelledOrExpired();
-                if (!opElem.TryGetProperty("op", out var opProp) || opProp.GetString() is not { } opName)
-                {
-                    throw new BridgeException("INVALID_PARAMETERS", "Operation missing 'op' discriminator.");
-                }
+                tr.Commit();
+            }
 
-                switch (opName)
+            doc.Editor.Regen();
+            var tokenAfter = router.BumpDrawingRevision(db);
+            sw.Stop();
+            ctx.Timings.AutocadExecuteMs = sw.Elapsed.TotalMilliseconds;
+
+            router.StoreJournal(new ExecutionJournal
+            {
+                ExecutionId = batch.ExecutionId,
+                IdempotencyKey = idempotencyKey,
+                DrawingId = currentDrawingId,
+                CreatedHandles = createdHandles,
+                ModifiedSnapshots = modifiedSnapshots,
+                DeletedHandles = deletedHandles,
+                CreatedLayers = createdLayers,
+                ModifiedLayerSnapshots = modifiedLayerSnapshots,
+                RemovedLayerSnapshots = removedLayerSnapshots,
+                MergedEntityLayerSnapshots = mergedEntityLayerSnapshots,
+                PostExecutionFingerprints = postFingerprints
+            });
+
+            var resultDto = new ExecuteBatchResultDto
+            {
+                ExecutionId = batch.ExecutionId,
+                DrawingTokenBefore = currentToken,
+                DrawingTokenAfter = tokenAfter,
+                CreatedHandles = createdHandles,
+                ModifiedHandles = modifiedHandles,
+                DeletedHandles = deletedHandles,
+                CreatedLayers = createdLayers,
+                ModifiedLayers = modifiedLayers,
+                RemovedLayers = removedLayers,
+                HandleMappings = handleMappings,
+                TransactionCommitted = true,
+                RollbackAvailable = true,
+                IdempotencyKey = idempotencyKey,
+                ContentHash = contentHash,
+                IdempotentReplay = false,
+                CommittedInCadSession = true,
+                PersistedToDisk = false
+            };
+
+            if (idempotencyKey is not null)
+            {
+                // Strictly env-gated test hook simulating crash between tr.Commit() and Bridge memory receipt storage
+                var skipMemMarker = Environment.GetEnvironmentVariable("AUTOCAD_MCP_TEST_SKIP_MEMORY_RECEIPT_ONCE");
+                bool skipMem = false;
+                if (!string.IsNullOrWhiteSpace(skipMemMarker) && File.Exists(skipMemMarker))
                 {
-                    case "create_lines":
-                        HandleCreateLines(db, tr, ms, opElem, createdHandles, postFingerprints, ctx);
-                        break;
-                    case "create_polylines":
-                        HandleCreatePolylines(db, tr, ms, opElem, createdHandles, postFingerprints, ctx);
-                        break;
-                    case "create_circles":
-                        HandleCreateCircles(db, tr, ms, opElem, createdHandles, postFingerprints, ctx);
-                        break;
-                    case "create_arcs":
-                        HandleCreateArcs(db, tr, ms, opElem, createdHandles, postFingerprints, ctx);
-                        break;
-                    case "create_splines":
-                        HandleCreateSplines(db, tr, ms, opElem, createdHandles, postFingerprints, ctx);
-                        break;
-                    case "create_texts":
-                        HandleCreateTexts(db, tr, ms, opElem, createdHandles, postFingerprints, ctx);
-                        break;
-                    case "create_mtexts":
-                    case "create_m_texts":
-                        HandleCreateMTexts(db, tr, ms, opElem, createdHandles, postFingerprints, ctx);
-                        break;
-                    case "create_mleaders":
-                    case "create_m_leaders":
-                        HandleCreateMLeaders(db, tr, ms, opElem, createdHandles, postFingerprints, ctx);
-                        break;
-                    case "create_hatches":
-                        HandleCreateHatches(db, tr, ms, opElem, createdHandles, postFingerprints, ctx);
-                        break;
-                    case "create_dimensions":
-                        HandleCreateDimensions(db, tr, ms, opElem, createdHandles, postFingerprints, ctx);
-                        break;
-                    case "create_tables":
-                        HandleCreateTables(db, tr, ms, opElem, createdHandles, postFingerprints, ctx);
-                        break;
-                    case "insert_blocks":
-                        HandleInsertBlocks(db, tr, ms, opElem, createdHandles, postFingerprints, ctx);
-                        break;
-                    case "manage_layers":
-                        HandleManageLayers(db, tr, opElem, createdLayers, modifiedLayers, modifiedLayerSnapshots, ctx);
-                        break;
-                    case "modify_entities":
-                        HandleModifyEntities(db, tr, opElem, modifiedHandles, modifiedSnapshots, postFingerprints, ctx);
-                        break;
-                    case "delete_entities":
-                        HandleDeleteEntities(db, tr, opElem, deletedHandles, postFingerprints, ctx);
-                        break;
-                    default:
-                        throw new BridgeException("INVALID_PARAMETERS", $"Unsupported CAD operation '{opName}'.");
+                    try { File.Delete(skipMemMarker); } catch { }
+                    skipMem = true;
+                }
+                if (!skipMem)
+                {
+                    router.StoreReceipt(new BridgeExecutionReceipt
+                    {
+                        IdempotencyKey = idempotencyKey,
+                        ExecutionId = batch.ExecutionId,
+                        ContentHash = contentHash,
+                        DrawingId = currentDrawingId,
+                        RolledBack = false,
+                        PersistedToDisk = false,
+                        BatchResult = resultDto
+                    });
                 }
             }
 
-            // Final atomic gate right before committing to DWG: prevents late commit after timeout/cancel!
-            ctx.ThrowIfCancelledOrExpired();
-            tr.Commit();
+            return resultDto;
         }
-
-        doc.Editor.Regen();
-        var tokenAfter = router.BumpDrawingRevision(db);
-        sw.Stop();
-        ctx.Timings.AutocadExecuteMs = sw.Elapsed.TotalMilliseconds;
-
-        router.StoreJournal(new ExecutionJournal
+        finally
         {
-            ExecutionId = batch.ExecutionId,
-            DrawingId = router.GetRevisionState(db).DrawingId,
-            CreatedHandles = createdHandles,
-            ModifiedSnapshots = modifiedSnapshots,
-            DeletedHandles = deletedHandles,
-            CreatedLayers = createdLayers,
-            ModifiedLayerSnapshots = modifiedLayerSnapshots,
-            PostExecutionFingerprints = postFingerprints
-        });
-
-        return new ExecuteBatchResultDto
-        {
-            ExecutionId = batch.ExecutionId,
-            DrawingTokenBefore = currentToken,
-            DrawingTokenAfter = tokenAfter,
-            CreatedHandles = createdHandles,
-            ModifiedHandles = modifiedHandles,
-            DeletedHandles = deletedHandles,
-            CreatedLayers = createdLayers,
-            ModifiedLayers = modifiedLayers,
-            TransactionCommitted = true,
-            RollbackAvailable = true
-        };
+            router.ExitInFlightKey(idempotencyKey);
+        }
     }
 
     public static RollbackResultDto RollbackExecution(
@@ -281,10 +746,40 @@ public static class WriteHandlers
                 }
             }
 
-            // Restore modified layers and erase newly created layers (if unused)
-            if (journal.ModifiedLayerSnapshots.Count > 0 || journal.CreatedLayers.Count > 0)
+            // Restore removed (merged/purged), modified, and created layers
+            if (journal.RemovedLayerSnapshots.Count > 0 ||
+                journal.MergedEntityLayerSnapshots.Count > 0 ||
+                journal.ModifiedLayerSnapshots.Count > 0 ||
+                journal.CreatedLayers.Count > 0)
             {
                 var lt = (LayerTable)tr.GetObject(db.LayerTableId, OpenMode.ForRead);
+                for (int i = journal.RemovedLayerSnapshots.Count - 1; i >= 0; i--)
+                {
+                    var rs = journal.RemovedLayerSnapshots[i];
+                    if (!rs.LayerId.IsNull &&
+                        tr.GetObject(rs.LayerId, OpenMode.ForWrite, openErased: true) is LayerTableRecord rltr)
+                    {
+                        if (rltr.IsErased) rltr.Erase(false);
+                        rltr.Color = AcadColor.FromColorIndex(ColorMethod.ByAci, rs.ColorIndex);
+                        if (!rs.LinetypeObjectId.IsNull && !rs.LinetypeObjectId.IsErased)
+                            rltr.LinetypeObjectId = rs.LinetypeObjectId;
+                        rltr.LineWeight = rs.LineWeight;
+                        rltr.IsOff = rs.IsOff;
+                        if (rltr.ObjectId != db.Clayer) rltr.IsFrozen = rs.IsFrozen;
+                        rltr.IsLocked = rs.IsLocked;
+                        rltr.IsPlottable = rs.IsPlottable;
+                        restoredLayers.Add(rs.Name);
+                    }
+                }
+                for (int i = journal.MergedEntityLayerSnapshots.Count - 1; i >= 0; i--)
+                {
+                    var (eid, oldLayer) = journal.MergedEntityLayerSnapshots[i];
+                    if (!eid.IsNull && !eid.IsErased &&
+                        tr.GetObject(eid, OpenMode.ForWrite, false) is Entity ment && !ment.IsErased)
+                    {
+                        ment.Layer = oldLayer;
+                    }
+                }
                 for (int i = journal.ModifiedLayerSnapshots.Count - 1; i >= 0; i--)
                 {
                     var ls = journal.ModifiedLayerSnapshots[i];
@@ -332,12 +827,23 @@ public static class WriteHandlers
                 }
             }
 
+            if (!string.IsNullOrWhiteSpace(journal.IdempotencyKey))
+            {
+                var existingNod = TryReadNodReceiptInTransaction(db, tr, journal.IdempotencyKey, req.ExecutionId);
+                if (existingNod is not null)
+                {
+                    existingNod.RolledBack = true;
+                    WriteNodReceiptInTransaction(db, tr, existingNod);
+                }
+            }
+
             ctx.ThrowIfCancelledOrExpired();
             tr.Commit();
         }
 
         // Consume journal only after successful commit
         router.RemoveJournal(req.ExecutionId);
+        router.MarkReceiptRolledBack(req.ExecutionId);
         doc.Editor.Regen();
         var tokenAfter = router.BumpDrawingRevision(db);
         sw.Stop();
@@ -1912,7 +2418,10 @@ public static class WriteHandlers
         JsonElement opElem,
         List<string> createdLayers,
         List<string> modifiedLayers,
+        List<string> removedLayers,
         List<LayerSnapshot> modifiedSnapshots,
+        List<LayerSnapshot> removedLayerSnapshots,
+        List<(ObjectId EntityId, string OldLayer)> mergedEntityLayerSnapshots,
         RequestExecutionContext ctx)
     {
         if (!opElem.TryGetProperty("layers", out var arr) || arr.ValueKind != JsonValueKind.Array)
@@ -1928,6 +2437,122 @@ public static class WriteHandlers
             var name = (item.GetProperty("name").GetString() ?? string.Empty).Trim();
             if (string.IsNullOrWhiteSpace(name) || name.Contains('|'))
                 throw new BridgeException("XREF_READ_ONLY", $"Layer name '{name}' is invalid or Xref-dependent.", layer: name);
+
+            if (action == "merge" || action == "purge")
+            {
+                if (string.Equals(name, "0", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(name, "Defpoints", StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new BridgeException("INVALID_PARAMETERS", $"Reserved AutoCAD layer '{name}' cannot be {action}d.", layer: name);
+                }
+                if (!lt.Has(name))
+                    throw new BridgeException("INVALID_PARAMETERS", $"Layer '{name}' does not exist.", layer: name);
+
+                var srcLtr = (LayerTableRecord)tr.GetObject(lt[name], OpenMode.ForRead);
+                if (srcLtr.IsDependent)
+                    throw new BridgeException("XREF_READ_ONLY", $"Layer '{srcLtr.Name}' is Xref-dependent.", layer: srcLtr.Name);
+                if (srcLtr.IsLocked)
+                    throw new BridgeException("LAYER_LOCKED", $"Layer '{srcLtr.Name}' is locked and cannot be {action}d.", layer: srcLtr.Name);
+                if (srcLtr.ObjectId == db.Clayer)
+                    throw new BridgeException("INVALID_PARAMETERS", $"Layer '{srcLtr.Name}' is the current active layer (CLAYER) and cannot be {action}d.", layer: srcLtr.Name);
+
+                var snap = new LayerSnapshot
+                {
+                    LayerId = srcLtr.ObjectId,
+                    Name = srcLtr.Name,
+                    ColorIndex = srcLtr.Color.ColorIndex,
+                    LinetypeObjectId = srcLtr.LinetypeObjectId,
+                    LineWeight = srcLtr.LineWeight,
+                    IsOff = srcLtr.IsOff,
+                    IsFrozen = srcLtr.IsFrozen,
+                    IsLocked = srcLtr.IsLocked,
+                    IsPlottable = srcLtr.IsPlottable
+                };
+
+                if (action == "merge")
+                {
+                    var targetName = (ReadOptionalString(item, "target_layer") ?? string.Empty).Trim();
+                    if (string.IsNullOrWhiteSpace(targetName) || targetName.Contains('|'))
+                        throw new BridgeException("INVALID_PARAMETERS", $"Layer merge for '{srcLtr.Name}' requires a valid non-Xref 'target_layer'.", layer: targetName);
+                    if (string.Equals(srcLtr.Name, targetName, StringComparison.OrdinalIgnoreCase))
+                        throw new BridgeException("INVALID_PARAMETERS", $"Merge source and target_layer cannot be the same ('{srcLtr.Name}').", layer: srcLtr.Name);
+                    if (!lt.Has(targetName))
+                        throw new BridgeException("INVALID_PARAMETERS", $"Target layer '{targetName}' does not exist.", layer: targetName);
+
+                    var dstLtr = (LayerTableRecord)tr.GetObject(lt[targetName], OpenMode.ForRead);
+                    if (dstLtr.IsDependent)
+                        throw new BridgeException("XREF_READ_ONLY", $"Target layer '{dstLtr.Name}' is Xref-dependent.", layer: dstLtr.Name);
+                    if (dstLtr.IsLocked)
+                        throw new BridgeException("LAYER_LOCKED", $"Target layer '{dstLtr.Name}' is locked.", layer: dstLtr.Name);
+
+                    var bt = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
+                    foreach (ObjectId btrId in bt)
+                    {
+                        if (btrId.IsErased) continue;
+                        var btr = (BlockTableRecord)tr.GetObject(btrId, OpenMode.ForRead);
+                        if (btr.IsFromExternalReference || btr.IsFromOverlayReference) continue;
+                        foreach (ObjectId eid in btr)
+                        {
+                            ctx.ThrowIfCancelledOrExpired();
+                            if (eid.IsErased) continue;
+                            if (tr.GetObject(eid, OpenMode.ForRead, false) is not Entity ent || ent.IsErased) continue;
+                            if (string.Equals(ent.Layer, srcLtr.Name, StringComparison.OrdinalIgnoreCase))
+                            {
+                                ent.UpgradeOpen();
+                                mergedEntityLayerSnapshots.Add((ent.ObjectId, ent.Layer));
+                                ent.Layer = dstLtr.Name;
+                            }
+                            if (ent is BlockReference br && br.AttributeCollection.Count > 0)
+                            {
+                                foreach (ObjectId attId in br.AttributeCollection)
+                                {
+                                    if (attId.IsNull || attId.IsErased) continue;
+                                    if (tr.GetObject(attId, OpenMode.ForRead, false) is AttributeReference att &&
+                                        string.Equals(att.Layer, srcLtr.Name, StringComparison.OrdinalIgnoreCase))
+                                    {
+                                        att.UpgradeOpen();
+                                        mergedEntityLayerSnapshots.Add((att.ObjectId, att.Layer));
+                                        att.Layer = dstLtr.Name;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    var purgeCheck = new ObjectIdCollection { srcLtr.ObjectId };
+                    db.Purge(purgeCheck);
+                    if (!purgeCheck.Contains(srcLtr.ObjectId))
+                    {
+                        throw new BridgeException(
+                            "INVALID_PARAMETERS",
+                            $"Layer '{srcLtr.Name}' still has non-entity references after moving entities and could not be removed.",
+                            layer: srcLtr.Name);
+                    }
+                    srcLtr.UpgradeOpen();
+                    srcLtr.Erase(true);
+                    removedLayerSnapshots.Add(snap);
+                    removedLayers.Add(srcLtr.Name);
+                    modifiedLayers.Add(dstLtr.Name);
+                    continue;
+                }
+                else // action == "purge"
+                {
+                    var purgeCheck = new ObjectIdCollection { srcLtr.ObjectId };
+                    db.Purge(purgeCheck);
+                    if (!purgeCheck.Contains(srcLtr.ObjectId))
+                    {
+                        throw new BridgeException(
+                            "INVALID_PARAMETERS",
+                            $"Layer '{srcLtr.Name}' is still referenced and cannot be purged. Merge or move its entities first.",
+                            layer: srcLtr.Name);
+                    }
+                    srcLtr.UpgradeOpen();
+                    srcLtr.Erase(true);
+                    removedLayerSnapshots.Add(snap);
+                    removedLayers.Add(srcLtr.Name);
+                    continue;
+                }
+            }
 
             LayerTableRecord ltr;
             bool isNew = false;
@@ -2222,6 +2847,184 @@ public static class WriteHandlers
         }
     }
 
+    private static Entity CloneEntityIntoModelSpace(
+        Entity srcEnt,
+        BlockTableRecord ms,
+        Transaction tr,
+        Matrix3d transform,
+        string? destLayer,
+        bool preserveReadableText,
+        out bool ktsIdReminted)
+    {
+        var clone = srcEnt.Clone() as Entity
+            ?? throw new BridgeException("TRANSACTION_FAILED", $"Entity '{srcEnt.Handle}' does not support Clone().", handle: srcEnt.Handle.ToString());
+
+        clone.TransformBy(transform);
+        if (!string.IsNullOrWhiteSpace(destLayer))
+            clone.Layer = destLayer;
+
+        if (preserveReadableText && clone is DBText dbt)
+        {
+            dbt.IsMirroredInX = false;
+            dbt.IsMirroredInY = false;
+            double rot = dbt.Rotation % (2.0 * Math.PI);
+            if (rot < 0) rot += 2.0 * Math.PI;
+            if (rot > Math.PI * 0.5 && rot < Math.PI * 1.5)
+                dbt.Rotation = (rot + Math.PI) % (2.0 * Math.PI);
+            if (dbt.HorizontalMode != TextHorizontalMode.TextLeft || dbt.VerticalMode != TextVerticalMode.TextBase)
+            {
+                try { dbt.AdjustAlignment(srcEnt.Database); } catch { }
+            }
+        }
+
+        ms.AppendEntity(clone);
+        tr.AddNewlyCreatedDBObject(clone, true);
+
+        // Preserve BlockReference attributes on cloned/mirrored blocks cleanly
+        if (srcEnt is BlockReference srcBr && clone is BlockReference dstBr && srcBr.AttributeCollection.Count > 0)
+        {
+            foreach (ObjectId attId in srcBr.AttributeCollection)
+            {
+                if (attId.IsNull || attId.IsErased) continue;
+                if (tr.GetObject(attId, OpenMode.ForRead, false) is not AttributeReference srcAtt) continue;
+                if (srcAtt.Clone() is not AttributeReference dstAtt) continue;
+                dstAtt.TransformBy(transform);
+                if (!string.IsNullOrWhiteSpace(destLayer))
+                    dstAtt.Layer = destLayer;
+                if (preserveReadableText)
+                {
+                    dstAtt.IsMirroredInX = false;
+                    dstAtt.IsMirroredInY = false;
+                    double arot = dstAtt.Rotation % (2.0 * Math.PI);
+                    if (arot < 0) arot += 2.0 * Math.PI;
+                    if (arot > Math.PI * 0.5 && arot < Math.PI * 1.5)
+                        dstAtt.Rotation = (arot + Math.PI) % (2.0 * Math.PI);
+                }
+                dstBr.AttributeCollection.AppendAttribute(dstAtt);
+                tr.AddNewlyCreatedDBObject(dstAtt, true);
+            }
+        }
+
+        // Prevent duplicate KTS_DATA_ID on every copied/mirrored entity!
+        var existingKts = ReadHandlers.TryReadKtsObjectId(srcEnt, tr);
+        if (!string.IsNullOrWhiteSpace(existingKts))
+        {
+            var freshUuid = Guid.NewGuid().ToString("D");
+            WriteXrecordString(clone, tr, ReadHandlers.KtsDataIdKey, freshUuid);
+            WriteXrecordString(clone, tr, KtsParentIdKey, existingKts);
+            ktsIdReminted = true;
+        }
+        else
+        {
+            ktsIdReminted = false;
+        }
+        return clone;
+    }
+
+    private static void HandleCopyEntities(
+        Database db,
+        Transaction tr,
+        BlockTableRecord ms,
+        JsonElement opElem,
+        List<string> createdHandles,
+        List<HandleLineageMappingDto> handleMappings,
+        Dictionary<string, string> postFingerprints,
+        RequestExecutionContext ctx)
+    {
+        if (!opElem.TryGetProperty("copies", out var arr) || arr.ValueKind != JsonValueKind.Array)
+            throw new BridgeException("INVALID_PARAMETERS", "copy_entities missing 'copies' array.");
+
+        foreach (var item in arr.EnumerateArray())
+        {
+            ctx.ThrowIfCancelledOrExpired();
+            var rawHandle = item.GetProperty("handle").GetString()
+                ?? throw new BridgeException("INVALID_PARAMETERS", "copy_entities item missing handle.");
+            var disp = ReadPoint(item, "displacement");
+            int copyCount = ReadOptionalInt(item, "copy_count") ?? 1;
+            if (copyCount < 1 || copyCount > 20)
+                throw new BridgeException("INVALID_PARAMETERS", $"copy_count must be 1..=20 (got {copyCount}).", handle: rawHandle);
+
+            var srcEnt = ResolveMutableEntity(db, tr, rawHandle);
+            var destLayer = EnsureWritableLayer(db, tr, ReadOptionalString(item, "target_layer")) ?? srcEnt.Layer;
+
+            var newHandles = new List<string>(copyCount);
+            bool anyReminted = false;
+            for (int step = 1; step <= copyCount; step++)
+            {
+                ctx.ThrowIfCancelledOrExpired();
+                var mat = Matrix3d.Displacement(new Vector3d(disp.X * step, disp.Y * step, disp.Z * step));
+                var clone = CloneEntityIntoModelSpace(srcEnt, ms, tr, mat, destLayer, preserveReadableText: false, out bool reminted);
+                if (reminted) anyReminted = true;
+                var h = clone.Handle.ToString();
+                createdHandles.Add(h);
+                newHandles.Add(h);
+                postFingerprints[h] = ComputeEntityFingerprint(clone, tr);
+            }
+
+            handleMappings.Add(new HandleLineageMappingDto
+            {
+                SourceHandle = srcEnt.Handle.ToString(),
+                NewHandles = newHandles,
+                Operation = "copy_entities",
+                KtsIdReminted = anyReminted
+            });
+        }
+    }
+
+    private static void HandleMirrorEntities(
+        Database db,
+        Transaction tr,
+        BlockTableRecord ms,
+        JsonElement opElem,
+        List<string> createdHandles,
+        List<string> deletedHandles,
+        List<HandleLineageMappingDto> handleMappings,
+        Dictionary<string, string> postFingerprints,
+        RequestExecutionContext ctx)
+    {
+        if (!opElem.TryGetProperty("mirrors", out var arr) || arr.ValueKind != JsonValueKind.Array)
+            throw new BridgeException("INVALID_PARAMETERS", "mirror_entities missing 'mirrors' array.");
+
+        foreach (var item in arr.EnumerateArray())
+        {
+            ctx.ThrowIfCancelledOrExpired();
+            var rawHandle = item.GetProperty("handle").GetString()
+                ?? throw new BridgeException("INVALID_PARAMETERS", "mirror_entities item missing handle.");
+            var p1 = ReadPoint(item, "axis_point1");
+            var p2 = ReadPoint(item, "axis_point2");
+            if (p1.DistanceTo(p2) <= 1e-6)
+                throw new BridgeException("INVALID_GEOMETRY", "Mirror axis points must be distinct.", handle: rawHandle);
+
+            bool eraseSource = item.TryGetProperty("erase_source", out var es) && es.ValueKind == JsonValueKind.True;
+            bool mirrtext = item.TryGetProperty("mirrtext", out var mt) && mt.ValueKind == JsonValueKind.True;
+
+            var srcEnt = ResolveMutableEntity(db, tr, rawHandle);
+            var destLayer = EnsureWritableLayer(db, tr, ReadOptionalString(item, "target_layer")) ?? srcEnt.Layer;
+
+            var mirrorMat = Matrix3d.Mirroring(new Line3d(p1, p2));
+            var clone = CloneEntityIntoModelSpace(srcEnt, ms, tr, mirrorMat, destLayer, preserveReadableText: !mirrtext, out bool reminted);
+            var newH = clone.Handle.ToString();
+            createdHandles.Add(newH);
+            postFingerprints[newH] = ComputeEntityFingerprint(clone, tr);
+
+            if (eraseSource)
+            {
+                var srcH = srcEnt.Handle.ToString();
+                srcEnt.Erase(true);
+                deletedHandles.Add(srcH);
+                postFingerprints[srcH] = "ERASED";
+            }
+
+            handleMappings.Add(new HandleLineageMappingDto
+            {
+                SourceHandle = srcEnt.Handle.ToString(),
+                NewHandles = new List<string> { newH },
+                Operation = "mirror_entities",
+                KtsIdReminted = reminted
+            });
+        }
+    }
+
     private static void HandleModifyEntities(
         Database db,
         Transaction tr,
@@ -2304,6 +3107,19 @@ public static class WriteHandlers
             if (item.TryGetProperty("radius", out var radProp) && radProp.ValueKind == JsonValueKind.Number && ent is Circle c)
             {
                 c.Radius = radProp.GetDouble();
+            }
+
+            if (item.TryGetProperty("set_start_point", out var spProp) && spProp.ValueKind == JsonValueKind.Object)
+            {
+                if (ent is not Line modLine)
+                    throw new BridgeException("INVALID_PARAMETERS", $"Handle '{rawHandle}' is not a Line (set_start_point requires LINE).", handle: rawHandle);
+                modLine.StartPoint = ReadPointValue(spProp);
+            }
+            if (item.TryGetProperty("set_end_point", out var epProp) && epProp.ValueKind == JsonValueKind.Object)
+            {
+                if (ent is not Line modLine)
+                    throw new BridgeException("INVALID_PARAMETERS", $"Handle '{rawHandle}' is not a Line (set_end_point requires LINE).", handle: rawHandle);
+                modLine.EndPoint = ReadPointValue(epProp);
             }
 
             if (item.TryGetProperty("set_vertices", out var setVertsProp) && setVertsProp.ValueKind == JsonValueKind.Array)
@@ -2965,6 +3781,10 @@ public static class WriteHandlers
 
         long sizeBytes = 0;
         try { if (File.Exists(targetPath)) sizeBytes = new FileInfo(targetPath).Length; } catch { }
+        if (sizeBytes > 0)
+        {
+            router.MarkDrawingPersistedToDisk(router.GetRevisionState(db).DrawingId);
+        }
         sw.Stop();
         ctx.Timings.AutocadExecuteMs = sw.Elapsed.TotalMilliseconds;
 
