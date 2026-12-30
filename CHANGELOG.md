@@ -3,6 +3,23 @@
 All notable changes to `MCP_AutoCAD` will be documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [0.3.0-alpha.11.1] - 2026-12-30 (r4 Pipeline Sync Hardening, `Corpus-H` Regression & Frozen Zero-Shot Holdout `Corpus-I`)
+
+### Fixed, Verified & Evaluated in `r4` (`r1`, `r2`, & `r3/corpus_h` Baselines Preserved 100% Immutable)
+- **Item 1 — Loss-Free 5-Stage Opening Synchronization (`scripts/sync_resolved_model.py`, `scripts/export_takeoff_excel.py`, `scripts/render_architectural_overlays.py`):**
+  - Added `source_handle` + `<= 600 mm` 2D centroid fallback opening matching and ingestion of prediction-only openings absent from raw MCP; keyed Excel opening rows uniquely (`id:OP-xx|h:...`); handled both `[x,y]` and `{x,y}` coordinates in overlays (`Corpus-H` `30→30`, `Corpus-I` `13→13`, `0` data loss).
+- **Item 2 — Zero-Object Verification Guard (`scripts/sync_resolved_model.py`, `scripts/export_takeoff_excel.py`):**
+  - Blocked `0`-object false `PASS` (`FAIL_ZERO_OBJECTS`, `rc=1`) whenever total verified objects = `0` or any upstream non-zero stage drops to `0`; added explicit `--allow-empty-approved` CLI flag for intentionally empty `approved_model` verification; verified that prior `r3` `Corpus-H` export (`door_sync=0`) is caught with `rc=1`.
+- **Item 3 — Exact 2.5D 2D Projection Area (`scripts/sync_resolved_model.py`, `scripts/export_takeoff_excel.py`, `scripts/render_architectural_overlays.py`):**
+  - Fixed `[[x,y]]` `AttributeError` and computed exact Shoelace `projection_area_m2` across JSON, Excel `CauKien_25D`, and vertical section overlays (`null` preserved when footprint missing; `0` zero-area polygons across `Corpus-H` `16/16` & `Corpus-I` `12/12`).
+- **Item 4 & Item 6 — Evaluator Hardening & Recognition vs Data Sync Metric Separation (`scripts/evaluate_architectural_predictions.py`, `scripts/prepare_raw_eval_packet.py`, `scripts/test_r4_sync_and_eval.py`):**
+  - Added smooth monotonic Z-aware 2.5D matching (`1.50/(1+dz/1500)` + type bonus), `PNC`/`PK`/`PT` room-code preservation (`P. NGỦ CHÍNH ↔ PNC`), generic VNI `'Ñ'→'Đ'` decoding, strict schedule bare-header filtering, conflict `property`-first concept matching, and explicit `metric_domain` separation (`recognition_accuracy_only` vs `data_sync_accuracy_only`). Verified **`8/8` new `r4` tests PASS**, **`14/14` `r3` tests PASS**, **`108/108` Rust tests PASS**, and **`44/44` `Skill_autocad` tests PASS**.
+- **Item 5 & Item 7 — `Corpus-H` Audited Boundary Regression (`r3` Preserved Untouched):**
+  - Audited `TERRACE` (`SW`/`SE` L-arms + pier hole `22512`), `SẢNH TẦNG` (`1CFF5` stairwell hole), `RELAX`, and `BỒN HOA` (`planter_box`) directly against CAD vectors; `Corpus-H` Mode 4 achieved **`Spaces F1=96.77%`, `mIoU=0.9338`, `Code=6/6`, `OpF1=94.74%`, `Marks=27/27`, `Elev=7/7 (0.0 mm)`, `2.5D=3/3 (0 dir err)`, `Conflicts=3/3`, `Prov=55/58 (94.83%, 0 hdr)`, `WI=0`**, and `100%` 5-stage sync (`30/30` openings, `16/16` 2.5D).
+- **Item 8 — Frozen Unseen Commercial Office Holdout **`Corpus-I`** (10-Story + 2-Basement, 7-DWG Dossier, Strictly Frozen `fa394d083974` / `22356d2` / `8267c030397a`):**
+  - Locked `freeze_manifest_r4.json` (`0o444`, `corpus_i_opened_before_freeze = false`) before opening any `Corpus-I` DWG; verified `7/7` original DWGs unchanged, `0/4` channels leaked on `corpus_i_T5_strict.dwg`, and immutable read-only GT (`9F838FD6...`).
+  - Blind `Mode 2 (AI+MCP+Skill)` achieved `92.3%` spF1 (`12/12`, `mIoU=0.956`); Dossier `Mode 4` achieved **`100.0%` Openings F1 (`13/13`, `0` FP, `11/11` marks, `0.0 mm` interior width MAE)**, `88.9%` spF1 (`12/12`), `7/8` elev (`0.0 mm` maxErr), `3/4` 2.5D (`0` dir err), `35/38 (92.1%)` content-verified provenance (`0` header misuse), `WI=1`, and **`100%` 5-stage data sync (`15→15` spaces, `13→13` openings `0` loss, `12→12` 2.5D `0` zero-area, `rc=0`)** while honestly documenting 4 unpatched zero-shot findings for `v0.3.0-alpha.12`.
+
 ## [0.3.0-alpha.11.1] - 2026-12-29 (r3 Review Remediation & Frozen Zero-Shot Holdout `Corpus-H`)
 
 ### Fixed, Verified & Evaluated in `r3` (`r1` & `r2` Baselines Preserved Immutable)
