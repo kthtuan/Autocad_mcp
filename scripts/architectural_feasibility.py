@@ -812,13 +812,586 @@ def scan_parallel_feasible_band(scenario: Dict[str, Any], step_mm: float = 50.0)
     }
 
 
-def evaluate_partition_feasibility(scenario: Dict[str, Any]) -> Dict[str, Any]:
-    """Master pre-write architectural feasibility evaluator (zero hardcoded handles/coordinates)."""
+def _clip_poly_halfplane(poly: Sequence[Pt], origin: Pt, normal: Pt) -> List[Pt]:
+    """Clip polygon to half-plane {p : dot(p - origin, normal) >= 0}. 100% rotation/mirror invariant."""
+    if len(poly) < 3:
+        return []
+    out: List[Pt] = []
+    n_pts = len(poly)
+    for i in range(n_pts):
+        s = poly[i]
+        e = poly[(i + 1) % n_pts]
+        ds = _dot(_sub(s, origin), normal)
+        de = _dot(_sub(e, origin), normal)
+        s_in = ds >= -1e-6
+        e_in = de >= -1e-6
+        if s_in:
+            out.append(s)
+        if s_in != e_in and abs(ds - de) > 1e-12:
+            t = ds / (ds - de)
+            out.append((s[0] + t * (e[0] - s[0]), s[1] + t * (e[1] - s[1])))
+    return out
+
+
+def _subspace_spans(poly: Sequence[Pt], u: Pt, n: Pt) -> Tuple[float, float, float]:
+    """Return (area_m2, min_span_mm, max_span_mm) along orthonormal basis (u, n)."""
+    if len(poly) < 3:
+        return (0.0, 0.0, 0.0)
+    area_m2 = round(_poly_area(poly) / 1e6, 4)
+    us = [_dot(p, u) for p in poly]
+    ns = [_dot(p, n) for p in poly]
+    du = max(us) - min(us)
+    dn = max(ns) - min(ns)
+    return (area_m2, round(min(du, dn), 1), round(max(du, dn), 1))
+
+
+def _is_daylight_or_view_opening(op: Dict[str, Any]) -> bool:
+    if op.get("provides_daylight") or op.get("provides_ventilation") or op.get("provides_view"):
+        return True
+    k = str(op.get("kind") or "").lower()
+    r = str(op.get("role") or "").lower()
+    tokens = ("window", "glaz", "slid", "balcony", "courtyard", "void", "skylight", "daylight", "terrace", "loggia", "curtain")
+    return any(tok in k or tok in r for tok in tokens)
+
+
+def _segment_length_inside_subspace(oa: Pt, ob: Pt, sub_poly: Sequence[Pt], tol_mm: float = 60.0) -> float:
+    """Measure exact length (mm) of opening segment (oa, ob) bordering or inside sub_poly."""
+    if len(sub_poly) < 3:
+        return 0.0
+    seg_len = _norm(_sub(ob, oa))
+    if seg_len < 1e-3:
+        return 0.0
+    # Sample along opening at 25 mm steps (symmetric endpoints -> 100% transform invariant!)
+    n_steps = max(4, int(round(seg_len / 25.0)))
+    hit_steps = 0
+    edges = _poly_edges(sub_poly)
+    for i in range(n_steps):
+        t = (i + 0.5) / n_steps
+        p = _add(oa, _scale(_sub(ob, oa), t))
+        if _point_in_poly(p, sub_poly) or any(_dist_pt_seg(p, e[0], e[1]) <= tol_mm for e in edges):
+            hit_steps += 1
+    return round(seg_len * (hit_steps / n_steps), 1)
+
+
+def _check_functional_area(
+    room_poly: Sequence[Pt],
+    wall_axis: Tuple[Pt, Pt],
+    thickness_mm: float,
+    split_geom: Dict[str, Any],
+    prop: Dict[str, Any],
+    furniture: Sequence[Dict[str, Any]],
+    existing_fn: str,
+    secondary_fn: str,
+) -> Dict[str, Any]:
+    """Capability 3 (Functional Area): Pure geometric net usable area, wall/door-swing loss & minimum sub-room spans."""
+    p0, p1 = wall_axis
+    u = _unit(_sub(p1, p0))
+    n = _perp(u)
+    ht = thickness_mm * 0.5
+
+    parent_area_m2 = round(_poly_area(room_poly) / 1e6, 4)
+    wall_masonry_m2 = round(sum(float(ws.get("area_m2") or 0.0) for ws in split_geom["wall_segments"]), 4)
+    thresh_m2 = round(float((split_geom.get("door_threshold") or {}).get("area_m2") or 0.0), 4)
+    wall_footprint_loss_m2 = round(wall_masonry_m2 + thresh_m2, 4)
+
+    ds = prop.get("door_spec") or {}
+    if split_geom.get("door_threshold"):
+        swing_r = float(ds.get("swing_radius_mm") or ds.get("leaf_width_mm") or split_geom["door_threshold"]["width_mm"])
+        # Exact quarter-circle door swing clearance zone (m^2) unavailable for furniture placement
+        door_swing_loss_m2 = round(0.25 * math.pi * (swing_r / 1000.0) ** 2, 4)
+    else:
+        door_swing_loss_m2 = 0.0
+
+    total_loss_m2 = round(wall_footprint_loss_m2 + door_swing_loss_m2, 4)
+    loss_ratio_pct = round(100.0 * total_loss_m2 / max(parent_area_m2, 0.01), 2)
+
+    poly_pos = _clip_poly_halfplane(room_poly, _add(p0, _scale(n, ht)), n)
+    poly_neg = _clip_poly_halfplane(room_poly, _add(p0, _scale(n, -ht)), (-n[0], -n[1]))
+    area_pos, min_pos, max_pos = _subspace_spans(poly_pos, u, n)
+    area_neg, min_neg, max_neg = _subspace_spans(poly_neg, u, n)
+
+    # Geometrically assign primary vs secondary subspace (primary = side containing bed/main fixture, else larger)
+    beds = [fx for fx in furniture if "bed" in str(fx.get("kind") or "").lower()]
+    pos_is_primary = area_pos >= area_neg
+    if beds:
+        bp = _pt(beds[0].get("center") or _poly_centroid([_pt(p) for p in beds[0]["visible_polygons"][0]]))
+        pos_is_primary = _dot(_sub(bp, p0), n) >= 0.0
+
+    if pos_is_primary:
+        primary = {"role": "primary", "function": existing_fn, "polygon": poly_pos, "area_m2": area_pos, "min_span_mm": min_pos, "max_span_mm": max_pos}
+        secondary = {"role": "secondary", "function": secondary_fn, "polygon": poly_neg, "area_m2": area_neg, "min_span_mm": min_neg, "max_span_mm": max_neg}
+    else:
+        primary = {"role": "primary", "function": existing_fn, "polygon": poly_neg, "area_m2": area_neg, "min_span_mm": min_neg, "max_span_mm": max_neg}
+        secondary = {"role": "secondary", "function": secondary_fn, "polygon": poly_pos, "area_m2": area_pos, "min_span_mm": min_pos, "max_span_mm": max_pos}
+
+    # Architectural minimum usable thresholds (configurable per project standard)
+    defaults = {
+        "bedroom": (8.5, 2400.0),
+        "workspace": (5.0, 1600.0),
+        "study": (5.0, 1600.0),
+        "office": (5.0, 1600.0),
+        "living": (10.0, 2600.0),
+    }
+    max_loss_pct = float(prop.get("max_functional_loss_ratio_pct", 12.0))
+    issues: List[Dict[str, Any]] = []
+
+    for sub in (primary, secondary):
+        fn_k = str(sub["function"] or "").lower()
+        min_a, min_s = defaults.get(fn_k, (4.5, 1500.0))
+        if sub["area_m2"] < min_a or sub["min_span_mm"] < min_s:
+            issues.append({
+                "code": "SUBSPACE_BELOW_MIN_FUNCTIONAL_DIMENSIONS",
+                "severity": "blocking",
+                "subspace_role": sub["role"],
+                "function": sub["function"],
+                "measured_area_m2": sub["area_m2"],
+                "required_min_area_m2": min_a,
+                "measured_min_span_mm": sub["min_span_mm"],
+                "required_min_span_mm": min_s,
+                "details": (
+                    f"Proposed {sub['role']} subspace ({sub['function']}) measures {sub['area_m2']} m² "
+                    f"(min span {sub['min_span_mm']} mm), below minimum usable threshold ({min_a} m², {min_s} mm)."
+                ),
+            })
+
+    if loss_ratio_pct > max_loss_pct:
+        issues.append({
+            "code": "EXCESSIVE_FUNCTIONAL_AREA_LOSS",
+            "severity": "blocking",
+            "total_functional_loss_m2": total_loss_m2,
+            "functional_loss_ratio_pct": loss_ratio_pct,
+            "max_allowed_loss_ratio_pct": max_loss_pct,
+            "details": (
+                f"Partition masonry ({wall_footprint_loss_m2} m²) + door swing clearance ({door_swing_loss_m2} m²) "
+                f"consumes {total_loss_m2} m² ({loss_ratio_pct}% of {parent_area_m2} m²), exceeding {max_loss_pct}% limit."
+            ),
+        })
+
+    return {
+        "pass": len(issues) == 0,
+        "parent_net_area_m2": parent_area_m2,
+        "wall_masonry_area_m2": wall_masonry_m2,
+        "door_threshold_area_m2": thresh_m2,
+        "wall_footprint_loss_m2": wall_footprint_loss_m2,
+        "door_swing_and_buffer_loss_m2": door_swing_loss_m2,
+        "total_functional_loss_m2": total_loss_m2,
+        "functional_loss_ratio_pct": loss_ratio_pct,
+        "primary_subspace": {k: v for k, v in primary.items() if k != "polygon"},
+        "secondary_subspace": {k: v for k, v in secondary.items() if k != "polygon"},
+        "_primary_polygon": primary["polygon"],
+        "_secondary_polygon": secondary["polygon"],
+        "issues": issues,
+    }
+
+
+def _check_environmental_and_design_intent(
+    room_poly: Sequence[Pt],
+    wall_axis: Tuple[Pt, Pt],
+    host_openings: Sequence[Dict[str, Any]],
+    env_features: Sequence[Dict[str, Any]],
+    furniture: Sequence[Dict[str, Any]],
+    func_audit: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Capabilities 2 & 4 (Design Intent & Environmental Analysis):
+    Pure geometric measurement of natural daylight, ventilation, exterior/balcony/courtyard/void views,
+    and whether an opaque partition isolates a sub-room in the dark or degrades primary glazing/view intent."""
+    p0, p1 = wall_axis
+    dl_ops = [op for op in host_openings if op.get("segment") and _is_daylight_or_view_opening(op)]
+    parent_dl_mm = round(sum(_norm(_sub(_pt(op["segment"][1]), _pt(op["segment"][0]))) for op in dl_ops), 1)
+
+    void_lower_floors = any(
+        bool(ef.get("serves_lower_floors_ventilation")) or "void" in str(ef.get("kind") or "").lower() or "atrium" in str(ef.get("kind") or "").lower()
+        for ef in (env_features or [])
+    )
+    balcony_or_courtyard = [
+        str(ef.get("id") or ef.get("kind"))
+        for ef in (env_features or [])
+        if any(tok in str(ef.get("kind") or "").lower() for tok in ("balcony", "courtyard", "void", "atrium", "garden", "skylight", "loggia"))
+    ]
+
+    prim_poly = func_audit.get("_primary_polygon") or []
+    sec_poly = func_audit.get("_secondary_polygon") or []
+    prim_dl_mm = round(sum(_segment_length_inside_subspace(_pt(op["segment"][0]), _pt(op["segment"][1]), prim_poly) for op in dl_ops), 1)
+    sec_dl_mm = round(sum(_segment_length_inside_subspace(_pt(op["segment"][0]), _pt(op["segment"][1]), sec_poly) for op in dl_ops), 1)
+
+    issues: List[Dict[str, Any]] = []
+
+    # 1. Natural light & ventilation continuity per enclosed sub-space (when parent room has natural openings)
+    if parent_dl_mm >= 100.0:
+        for role_lbl, dl_len in (("primary", prim_dl_mm), ("secondary", sec_dl_mm)):
+            if dl_len < 100.0:
+                issues.append({
+                    "code": "SUBSPACE_LACKS_NATURAL_LIGHT_OR_VENTILATION",
+                    "severity": "blocking",
+                    "subspace_role": role_lbl,
+                    "daylight_opening_length_mm": dl_len,
+                    "details": (
+                        f"Splitting isolates the {role_lbl} enclosed subspace with {dl_len} mm of natural daylight/ventilation opening "
+                        f"(parent room had {parent_dl_mm} mm across {len(dl_ops)} opening(s))."
+                    ),
+                })
+
+    # 2. Design intent preservation: does the partition bisect a continuous glazing/balcony/view opening
+    #    or cut direct view rays from primary sleeping/living furniture to glazing/balcony/courtyard/void?
+    bisected_openings: List[str] = []
+    view_rays_blocked = 0
+    view_rays_total = 0
+
+    for op in dl_ops:
+        oa, ob = _pt(op["segment"][0]), _pt(op["segment"][1])
+        # Check if wall axis cuts into the interior of the glazing/window opening (distance <= 40mm & strictly between endpoints)
+        op_u = _unit(_sub(ob, oa))
+        op_len = _norm(_sub(ob, oa))
+        if op_len > 200.0:
+            for ep in (p0, p1):
+                if _dist_pt_seg(ep, oa, ob) <= 40.0:
+                    proj = _dot(_sub(ep, oa), op_u)
+                    if 80.0 < proj < op_len - 80.0:
+                        bisected_openings.append(str(op.get("id") or "GLAZING"))
+            if _segs_intersect(p0, p1, oa, ob):
+                if str(op.get("id") or "GLAZING") not in bisected_openings:
+                    bisected_openings.append(str(op.get("id") or "GLAZING"))
+
+    # Check view corridor from primary bed/sofa to glazing/view openings and exterior features
+    primary_fx = [fx for fx in furniture if any(k in str(fx.get("kind") or "").lower() for k in ("bed", "sofa"))]
+    if primary_fx and dl_ops:
+        fp = _pt(primary_fx[0].get("center") or _poly_centroid([_pt(p) for p in primary_fx[0]["visible_polygons"][0]]))
+        for op in dl_ops:
+            oa, ob = _pt(op["segment"][0]), _pt(op["segment"][1])
+            # Only test openings that originally belong to or span across the primary side (not a separate window strictly on another room's far wall)
+            op_in_prim = _segment_length_inside_subspace(oa, ob, prim_poly)
+            if op_in_prim < 100.0 and str(op.get("id") or "") not in bisected_openings:
+                continue
+            for frac in (0.25, 0.5, 0.75):
+                target = _add(oa, _scale(_sub(ob, oa), frac))
+                view_rays_total += 1
+                if _segs_intersect(fp, target, p0, p1):
+                    view_rays_blocked += 1
+
+    if bisected_openings or (view_rays_total > 0 and view_rays_blocked > 0):
+        issues.append({
+            "code": "DESIGN_INTENT_VIEW_AND_DAYLIGHT_DEGRADED",
+            "severity": "blocking",
+            "bisected_openings": sorted(set(bisected_openings)),
+            "view_rays_blocked": view_rays_blocked,
+            "view_rays_total": view_rays_total,
+            "adjacent_environmental_features": balcony_or_courtyard,
+            "void_serves_lower_floors_detected": void_lower_floors,
+            "details": (
+                f"Opaque partition degrades existing architectural design intent: bisects glazing/view opening(s) "
+                f"{sorted(set(bisected_openings))} and blocks {view_rays_blocked}/{view_rays_total} view rays to exterior/balcony/void."
+            ),
+        })
+
+    return {
+        "pass": len(issues) == 0,
+        "parent_daylight_opening_mm": parent_dl_mm,
+        "primary_subspace_daylight_mm": prim_dl_mm,
+        "secondary_subspace_daylight_mm": sec_dl_mm,
+        "bisected_openings": sorted(set(bisected_openings)),
+        "view_rays_blocked": view_rays_blocked,
+        "view_rays_total": view_rays_total,
+        "adjacent_environmental_features": balcony_or_courtyard,
+        "void_serves_lower_floors_detected": void_lower_floors,
+        "issues": issues,
+    }
+
+
+def evaluate_non_invasive_furniture_zones(
+    scenario: Dict[str, Any],
+    *,
+    target_size_mm: Tuple[float, float] = (1050.0, 550.0),
+    chair_clearance_mm: float = 750.0,
+    step_mm: float = 50.0,
+) -> Dict[str, Any]:
+    """Capabilities 5 & 6 (Furniture Planning & Minimal Intervention):
+    Purely geometric, 100% rotation/translation/mirror-invariant scanner for non-invasive secondary
+    furniture (e.g. study desk) placement inside an existing room with ZERO partition walls.
+
+    NEVER hardcodes compass directions (East/West/North/South), handles, or room coordinates!
+    Evaluates every solid host wall segment symmetrically from both ends, rejects door-swing/entry
+    traffic conflicts, furniture clashes, wardrobe door clearance obstructions, glazing blockages,
+    and TV-bed sightline cuts, then scores surviving zones by:
+      - Daylight & View proximity + side-lit orientation perpendicular to glazing/window (0..50)
+      - Quiet zone distance from room entrance(s) (0..30)
+      - Inline furniture wall continuity e.g. beside TV/console (0..15)
+      - Ergonomic open clearance around chair zone (0..5)
+    """
     room_poly = [_pt(p) for p in scenario["room_polygon"]]
     host_walls = scenario.get("host_solid_walls") or []
     host_ops = scenario.get("host_openings") or []
+    env_feats = scenario.get("environmental_features") or []
+    furn = scenario.get("furniture") or []
+
+    w_desk, d_desk = float(target_size_mm[0]), float(target_size_mm[1])
+    c_clr = float(chair_clearance_mm)
+
+    # Room diagonal (Euclidean invariant scale for normalized scoring)
+    room_diag = max(
+        (_norm(_sub(room_poly[i], room_poly[j])) for i in range(len(room_poly)) for j in range(i + 1, len(room_poly))),
+        default=5000.0,
+    )
+
+    # Build entrance door swing polygons & midpoints
+    entrance_swings: List[Tuple[str, List[Pt], Pt]] = []
+    glazing_ops: List[Tuple[str, Pt, Pt, Pt]] = []  # (id, oa, ob, unit_dir)
+    for op in host_ops:
+        seg = op.get("segment")
+        if not seg:
+            continue
+        oa, ob = _pt(seg[0]), _pt(seg[1])
+        ou = _unit(_sub(ob, oa))
+        omid = _scale(_add(oa, ob), 0.5)
+        if str(op.get("role") or "").lower() == "room_entrance":
+            if op.get("swing_polygon") and len(op["swing_polygon"]) >= 3:
+                swp = [_pt(p) for p in op["swing_polygon"]]
+            else:
+                on = _perp(ou)
+                if not _point_in_poly(_add(omid, _scale(on, 100.0)), room_poly):
+                    on = (-on[0], -on[1])
+                ow = _norm(_sub(ob, oa))
+                swp = [oa, ob, _add(ob, _scale(on, ow)), _add(oa, _scale(on, ow))]
+            entrance_swings.append((str(op.get("id") or "ENTRY"), swp, omid))
+        if _is_daylight_or_view_opening(op):
+            glazing_ops.append((str(op.get("id") or "DAYLIGHT"), oa, ob, ou))
+
+    # Furniture polygons, wardrobe front clearances, media/console walls, and bed-TV sightline
+    furn_polys: List[Tuple[str, List[Pt]]] = []
+    front_clearances: List[Tuple[str, List[Pt]]] = []
+    media_units: List[Tuple[str, List[Pt], Pt]] = []
+    bed_center: Optional[Pt] = None
+    tv_center: Optional[Pt] = None
+
+    for fx in furn:
+        fid = str(fx.get("id") or "FX")
+        fk = str(fx.get("kind") or "").lower()
+        vps = [[_pt(p) for p in poly] for poly in (fx.get("visible_polygons") or []) if len(poly) >= 3]
+        for vp in vps:
+            furn_polys.append((fid, vp))
+        if fx.get("front_clearance_polygon") and len(fx["front_clearance_polygon"]) >= 3:
+            front_clearances.append((fid, [_pt(p) for p in fx["front_clearance_polygon"]]))
+        fc = _pt(fx["center"]) if fx.get("center") else (_poly_centroid(vps[0]) if vps else None)
+        if fc is not None:
+            if "bed" in fk and bed_center is None:
+                bed_center = fc
+            if any(tok in fk for tok in ("tv", "console", "media", "shelf")):
+                if tv_center is None and "tv" in fk:
+                    tv_center = fc
+                media_units.append((fid, vps[0] if vps else [], fc))
+
+    valid_candidates: List[Dict[str, Any]] = []
+    rejected_door_zone: List[Dict[str, Any]] = []
+    total_tested = 0
+
+    for sw in host_walls:
+        seg = sw.get("segment")
+        if not seg:
+            continue
+        wa, wb = _pt(seg[0]), _pt(seg[1])
+        L = _norm(_sub(wb, wa))
+        if L + 1e-3 < w_desk:
+            continue
+        u = _unit(_sub(wb, wa))
+        n_in = _perp(u)
+        wmid = _scale(_add(wa, wb), 0.5)
+        if not _point_in_poly(_add(wmid, _scale(n_in, 50.0)), room_poly):
+            n_in = (-n_in[0], -n_in[1])
+
+        # Symmetric endpoint-exact sampling -> 0.00 mm mirror/rotation drift!
+        slack = max(0.0, L - w_desk)
+        if slack <= 1.0:
+            ts = [0.0]
+        else:
+            k = max(1, int(round(slack / max(step_mm, 10.0))))
+            ts = [slack * i / k for i in range(k + 1)]
+
+        for t in ts:
+            total_tested += 1
+            p0 = _add(wa, _scale(u, t))
+            p1 = _add(p0, _scale(u, w_desk))
+            p2 = _add(p1, _scale(n_in, d_desk))
+            p3 = _add(p0, _scale(n_in, d_desk))
+            desk_poly = [p0, p1, p2, p3]
+            desk_center = _poly_centroid(desk_poly)
+
+            c0, c1 = p3, p2
+            c2 = _add(c1, _scale(n_in, c_clr))
+            c3 = _add(c0, _scale(n_in, c_clr))
+            chair_poly = [c0, c1, c2, c3]
+
+            # 1. Room containment (desk & chair footprint inside room)
+            if not all(_point_in_poly(p, room_poly) for p in desk_poly + chair_poly):
+                continue
+
+            # 2. Existing furniture & front-operation clearance check
+            if any(_poly_overlap_area(desk_poly, fp) > 100.0 or _poly_overlap_area(chair_poly, fp) > 500.0 for _, fp in furn_polys):
+                continue
+            if any(_poly_overlap_area(desk_poly, fcp) > 100.0 for _, fcp in front_clearances):
+                continue
+
+            # 3. Entrance door swing & active entry zone exclusion (rejects cramped door-side placements!)
+            door_conflict = False
+            for eid, swp, emid in entrance_swings:
+                ov_d = _poly_overlap_area(desk_poly, swp)
+                ov_c = _poly_overlap_area(chair_poly, swp)
+                if ov_d > 100.0 or ov_c > 100.0:
+                    door_conflict = True
+                    rejected_door_zone.append({
+                        "wall_id": sw.get("id"),
+                        "desk_center": [round(desk_center[0], 1), round(desk_center[1], 1)],
+                        "reason": "DOOR_SWING_OR_ENTRY_ZONE_CONFLICT",
+                        "entrance_id": eid,
+                        "overlap_mm2": round(ov_d + ov_c, 1),
+                    })
+                    break
+            if door_conflict:
+                continue
+
+            # 4. Do not physically block operable glazing/sliding opening front strip
+            blocks_glazing = False
+            for gid, oa, ob, ou in glazing_ops:
+                olen = _norm(_sub(ob, oa))
+                if olen < 100.0:
+                    continue
+                on = _perp(ou)
+                omid = _scale(_add(oa, ob), 0.5)
+                if not _point_in_poly(_add(omid, _scale(on, 50.0)), room_poly):
+                    on = (-on[0], -on[1])
+                # Recessed interior operating strip (inset 20mm from opening ends, 250mm into room)
+                g0 = _add(oa, _scale(ou, 20.0))
+                g1 = _add(ob, _scale(ou, -20.0))
+                g_strip = [g0, g1, _add(g1, _scale(on, 250.0)), _add(g0, _scale(on, 250.0))]
+                if _poly_overlap_area(desk_poly, g_strip) > 200.0:
+                    blocks_glazing = True
+                    break
+            if blocks_glazing:
+                continue
+
+            # 5. Do not cut TV-to-bed sightline
+            if bed_center is not None and tv_center is not None and _seg_intersects_poly(bed_center, tv_center, desk_poly):
+                continue
+
+            # 6. Purely geometric, Euclidean-invariant scoring (0..100)
+            # A) Daylight & View proximity + side-lit orientation (0..50)
+            if glazing_ops:
+                best_dl_dist = 1e9
+                best_side_bonus = 0.0
+                for _, oa, ob, ou in glazing_ops:
+                    d_dl = _dist_pt_seg(desk_center, oa, ob)
+                    if d_dl < best_dl_dist:
+                        best_dl_dist = d_dl
+                        # Side-lit bonus when desk wall is nearly perpendicular to daylight opening (|dot| < 0.35)
+                        ortho = 1.0 - min(1.0, abs(_dot(u, ou)) / 0.35) if abs(_dot(u, ou)) < 0.35 else 0.0
+                        best_side_bonus = 10.0 * ortho * max(0.0, 1.0 - d_dl / 2500.0)
+                score_daylight = 40.0 * max(0.0, 1.0 - best_dl_dist / max(room_diag, 1.0)) + best_side_bonus
+            else:
+                best_dl_dist = None
+                score_daylight = 20.0  # Neutral when room has no daylight openings specified
+
+            # B) Quiet zone distance from active room entrance(s) (0..30)
+            if entrance_swings:
+                min_entry_dist = min(_norm(_sub(desk_center, emid)) for _, _, emid in entrance_swings)
+                score_quiet = 30.0 * min(1.0, min_entry_dist / max(room_diag * 0.75, 1.0))
+            else:
+                min_entry_dist = None
+                score_quiet = 15.0
+
+            # C) Inline wall continuity with existing TV / media console / shelving (0..15)
+            score_continuity = 0.0
+            for _, mp, mc in media_units:
+                if _dist_pt_seg(mc, wa, wb) <= 450.0:
+                    gap = min((_norm(_sub(p, q)) for p in desk_poly for q in (mp or [mc])), default=2000.0)
+                    score_continuity = max(score_continuity, 15.0 * max(0.0, 1.0 - gap / 1500.0))
+
+            # D) Ergonomic chair clearance margin from nearest furniture (0..5)
+            if furn_polys:
+                min_fx_d = min(
+                    (_dist_seg_seg(ce[0], ce[1], fe[0], fe[1]) for ce in _poly_edges(chair_poly) for _, fp in furn_polys for fe in _poly_edges(fp)),
+                    default=500.0,
+                )
+                score_ergo = 5.0 * min(1.0, min_fx_d / 400.0)
+            else:
+                score_ergo = 5.0
+
+            total_score = round(score_daylight + score_quiet + score_continuity + score_ergo, 2)
+            valid_candidates.append({
+                "wall_id": sw.get("id"),
+                "desk_polygon": [[round(p[0], 1), round(p[1], 1)] for p in desk_poly],
+                "chair_clearance_polygon": [[round(p[0], 1), round(p[1], 1)] for p in chair_poly],
+                "desk_center": [round(desk_center[0], 1), round(desk_center[1], 1)],
+                "wall_area_loss_m2": 0.0,
+                "intervention_level": 1,
+                "daylight_distance_mm": round(best_dl_dist, 1) if best_dl_dist is not None else None,
+                "entrance_distance_mm": round(min_entry_dist, 1) if min_entry_dist is not None else None,
+                "score_breakdown": {
+                    "daylight_and_view": round(score_daylight, 2),
+                    "quiet_zone": round(score_quiet, 2),
+                    "furniture_continuity": round(score_continuity, 2),
+                    "ergonomic_clearance": round(score_ergo, 2),
+                },
+                "total_score": total_score,
+            })
+
+    # Deterministic Euclidean-invariant ranking (never uses raw X/Y tie-breakers!)
+    valid_candidates.sort(
+        key=lambda c: (
+            -c["total_score"],
+            -c["score_breakdown"]["daylight_and_view"],
+            -c["score_breakdown"]["quiet_zone"],
+            -c["score_breakdown"]["furniture_continuity"],
+        )
+    )
+
+    # Detect optional Level-2 light movable furniture rearrangement opportunity (e.g. bed very close to glazing/balcony)
+    rearrangement_notes: List[Dict[str, Any]] = []
+    for fx in furn:
+        if fx.get("movable") is True and "bed" in str(fx.get("kind") or "").lower() and glazing_ops:
+            vps = [[_pt(p) for p in poly] for poly in (fx.get("visible_polygons") or []) if len(poly) >= 3]
+            if vps:
+                min_g = min(_dist_seg_seg(e[0], e[1], oa, ob) for e in _poly_edges(vps[0]) for _, oa, ob, _ in glazing_ops)
+                if min_g < 450.0:
+                    rearrangement_notes.append({
+                        "furniture_id": fx.get("id"),
+                        "intervention_level": 2,
+                        "measured_glazing_gap_mm": round(min_g, 1),
+                        "observation": (
+                            f"Movable {fx.get('id')} sits {round(min_g, 1)} mm from glazing/balcony opening; "
+                            "light lateral shift (Level 2, 0 m² wall loss) can widen balcony access corridor while preserving fixed wardrobe and glazing view."
+                        ),
+                    })
+
+    return {
+        "feasible_non_invasive_exists": len(valid_candidates) > 0,
+        "candidates_tested": total_tested,
+        "valid_candidate_count": len(valid_candidates),
+        "best_candidate": valid_candidates[0] if valid_candidates else None,
+        "top_candidates": valid_candidates[:3],
+        "rejected_or_penalized_door_zone_candidates": rejected_door_zone[:10],
+        "light_rearrangement_observations": rearrangement_notes,
+        "wall_area_loss_m2": 0.0,
+    }
+
+
+def evaluate_partition_feasibility(scenario: Dict[str, Any]) -> Dict[str, Any]:
+    """Master MCP-layer pre-write geometric & architectural feasibility verifier.
+
+    Responsibility boundary:
+      - MCP layer (this module): geometry extraction, pure quantitative measurements,
+        hard geometric/environmental/functional/circulation verification, and candidate scoring.
+      - Skill layer (`Skill_autocad`): architectural intent interpretation, option selection,
+        minimal-intervention decision making, and workflow gating.
+    Zero hardcoded handles, coordinates, or compass directions.
+    """
+    room_poly = [_pt(p) for p in scenario["room_polygon"]]
+    host_walls = scenario.get("host_solid_walls") or []
+    host_ops = scenario.get("host_openings") or []
+    env_feats = scenario.get("environmental_features") or []
     furn = scenario.get("furniture") or []
     prop = scenario["proposal"]
+    user_intent = str(scenario.get("user_intent") or "split_enclosed_rooms").strip().lower()
+    existing_fn = str(scenario.get("existing_room_function") or "room").strip().lower()
+    secondary_fn = str(prop.get("secondary_space_function") or "workspace").strip().lower()
+
     wall_axis = (_pt(prop["wall_axis_segment"][0]), _pt(prop["wall_axis_segment"][1]))
     thickness = float(prop.get("wall_thickness_mm", 200.0))
     door_seg = (_pt(prop["door_opening_segment"][0]), _pt(prop["door_opening_segment"][1])) if prop.get("door_opening_segment") else None
@@ -850,24 +1423,107 @@ def evaluate_partition_feasibility(scenario: Dict[str, Any]) -> Dict[str, Any]:
         furn,
         pass_through_privacy_confirmed=bool(prop.get("pass_through_privacy_confirmed", False)),
     )
+    func_audit = _check_functional_area(
+        room_poly, wall_axis, thickness, split_geom, prop, furn, existing_fn, secondary_fn
+    )
+    env_audit = _check_environmental_and_design_intent(
+        room_poly, wall_axis, host_ops, env_feats, furn, func_audit
+    )
+    non_inv_plan = evaluate_non_invasive_furniture_zones(scenario)
     band_scan = scan_parallel_feasible_band(scenario)
 
+    # Capability 1 (User Intent) & Capability 6 (Minimal Intervention) hard gates
+    intent_issues: List[Dict[str, Any]] = []
+    min_int_issues: List[Dict[str, Any]] = []
+    if user_intent in ("read_audit_only", "fix_cad_error"):
+        intent_issues.append({
+            "code": "USER_INTENT_FORBIDS_DESIGN_CHANGE",
+            "severity": "blocking",
+            "user_intent": user_intent,
+            "details": f"User intent '{user_intent}' permits inspection or bounded CAD error repair only; inventing a partition or new room is strictly forbidden.",
+        })
+        recommended_level = 0
+    elif user_intent == "add_secondary_function_same_room":
+        if non_inv_plan["feasible_non_invasive_exists"]:
+            recommended_level = 1
+            min_int_issues.append({
+                "code": "MINIMAL_INTERVENTION_PREFERS_NON_INVASIVE_LAYOUT",
+                "severity": "blocking",
+                "recommended_intervention_level": 1,
+                "avoided_wall_and_door_loss_m2": func_audit["total_functional_loss_m2"],
+                "best_non_invasive_desk_center": non_inv_plan["best_candidate"]["desk_center"],
+                "details": (
+                    f"User intent '{user_intent}' can be satisfied via Level-1 non-invasive furniture placement "
+                    f"(0 m² wall loss, score={non_inv_plan['best_candidate']['total_score']}); constructing an enclosed partition "
+                    f"would waste {func_audit['total_functional_loss_m2']} m² ({func_audit['functional_loss_ratio_pct']}%) of functional area."
+                ),
+            })
+        else:
+            recommended_level = 2 if non_inv_plan["light_rearrangement_observations"] else 3
+    else:
+        recommended_level = 4
+
+    user_intent_audit = {
+        "pass": len(intent_issues) == 0,
+        "user_intent": user_intent,
+        "design_mutation_requested": user_intent in ("split_enclosed_rooms", "full_redesign"),
+        "issues": intent_issues,
+    }
+    minimal_intervention_audit = {
+        "pass": len(min_int_issues) == 0,
+        "intervention_ladder": [
+            "Level 0: Keep existing drawing unchanged (read/audit only)",
+            "Level 1: Add compact furniture with zero relocation and 0 m² wall loss",
+            "Level 2: Light rearrangement of movable furniture (0 m² wall loss)",
+            "Level 3: Reversible open shelving / light visual screen preserving daylight & view",
+            "Level 4: Enclosed partition wall (only if explicitly requested and all 6 gates pass)",
+        ],
+        "recommended_level": recommended_level,
+        "non_invasive_furniture_evaluation": non_inv_plan,
+        "issues": min_int_issues,
+    }
+
+    # Remove internal underscore polygon helpers from public functional_area_audit payload
+    func_audit_pub = {k: v for k, v in func_audit.items() if not k.startswith("_")}
+
     rejection_reasons: List[Dict[str, Any]] = []
+    rejection_reasons.extend(intent_issues)
+    rejection_reasons.extend(min_int_issues)
     rejection_reasons.extend(wall_ends_audit["issues"])
     rejection_reasons.extend(furn_audit["clashes"])
     rejection_reasons.extend(door_audit["issues"])
     rejection_reasons.extend(circ_audit["issues"])
     rejection_reasons.extend(usab_audit["issues"])
+    rejection_reasons.extend(func_audit_pub["issues"])
+    rejection_reasons.extend(env_audit["issues"])
 
     feasible = len(rejection_reasons) == 0
-    non_invasive_alternative = (
-        "Evaluate placing a compact study desk inside the existing room without constructing an invasive full-height partition or deleting the original room label."
-        if not feasible
-        else None
-    )
+    best_ni = non_inv_plan.get("best_candidate")
+    if not feasible:
+        if best_ni:
+            non_invasive_alternative = (
+                f"Minimal-intervention Level 1 alternative verified (0 m² wall loss, score={best_ni['total_score']}): "
+                f"place compact furniture along wall '{best_ni['wall_id']}' (center={best_ni['desk_center']}, "
+                f"daylight_dist={best_ni['daylight_distance_mm']} mm, entry_dist={best_ni['entrance_distance_mm']} mm) "
+                "keeping existing room, glazing view, and original room label intact."
+            )
+        else:
+            non_invasive_alternative = (
+                "Keep existing room state unmodified and evaluate light movable furniture rearrangement (Level 2) "
+                "with the architect before proposing any partition wall."
+            )
+    else:
+        non_invasive_alternative = None
 
     collision_ok = wall_ends_audit["pass"] and furn_audit["pass"] and door_audit["pass"]
-    usability_ok = circ_audit["all_paths_clear"] and usab_audit["pass"]
+    usability_ok = (
+        circ_audit["all_paths_clear"]
+        and usab_audit["pass"]
+        and func_audit_pub["pass"]
+        and env_audit["pass"]
+        and user_intent_audit["pass"]
+        and minimal_intervention_audit["pass"]
+    )
 
     return {
         "feasible": feasible,
@@ -876,6 +1532,28 @@ def evaluate_partition_feasibility(scenario: Dict[str, Any]) -> Dict[str, Any]:
         "non_invasive_alternative": non_invasive_alternative,
         "rejection_count": len(rejection_reasons),
         "rejection_reasons": rejection_reasons,
+        "responsibility_boundary": {
+            "layer": "mcp_geometry_measurement_and_verification",
+            "mcp_owns": [
+                "cad_data_extraction",
+                "visible_block_geometry_expansion",
+                "geometry_measurement",
+                "collision_and_clearance_verification",
+                "quantitative_environmental_and_area_metrics",
+                "transactional_cad_execution_and_rollback",
+            ],
+            "skill_owns": [
+                "user_intent_classification",
+                "architectural_reasoning_and_option_selection",
+                "design_intent_preservation",
+                "minimal_intervention_strategy_selection",
+                "architect_confirmation_gating",
+            ],
+        },
+        "user_intent_audit": user_intent_audit,
+        "functional_area_audit": func_audit_pub,
+        "environmental_and_design_intent_audit": env_audit,
+        "minimal_intervention_audit": minimal_intervention_audit,
         "split_geometry": split_geom,
         "wall_ends_audit": wall_ends_audit,
         "furniture_visible_geometry_audit": furn_audit,
