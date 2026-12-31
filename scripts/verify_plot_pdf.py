@@ -390,6 +390,226 @@ def inspect_raster_image(
     }
 
 
+def _point_in_sector(px: float, py: float, cx: float, cy: float, radius: float, start_deg: float, end_deg: float) -> bool:
+    dx = px - cx
+    dy = py - cy
+    dist = math.hypot(dx, dy)
+    if dist > radius + 1e-6:
+        return False
+    if dist < 1e-6:
+        return True
+    ang = math.degrees(math.atan2(dy, dx)) % 360.0
+    a0 = start_deg % 360.0
+    sweep = (end_deg - start_deg) % 360.0
+    if sweep <= 1e-6:
+        sweep = 360.0
+    rel = (ang - a0) % 360.0
+    return rel <= sweep + 1e-6
+
+
+def audit_label_vs_door_swing_collisions(
+    labels: Sequence[Dict[str, Any]],
+    door_swings: Sequence[Dict[str, Any]],
+    clearance_mm: float = 50.0,
+) -> Dict[str, Any]:
+    """Check whether any room/annotation label bbox intersects any door swing arc sector (+ clearance)."""
+    collisions: List[Dict[str, Any]] = []
+    for lbl in labels or []:
+        bbox = lbl.get("bbox") or []
+        if len(bbox) != 4:
+            continue
+        x0, y0, x1, y1 = float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3])
+        if x0 > x1:
+            x0, x1 = x1, x0
+        if y0 > y1:
+            y0, y1 = y1, y0
+        ex0, ey0, ex1, ey1 = x0 - clearance_mm, y0 - clearance_mm, x1 + clearance_mm, y1 + clearance_mm
+
+        for ds in door_swings or []:
+            center = ds.get("center") or []
+            if len(center) < 2:
+                continue
+            cx, cy = float(center[0]), float(center[1])
+            r = float(ds.get("radius") or 0.0)
+            if r <= 0.0:
+                continue
+            a0 = float(ds.get("start_deg", 0.0))
+            a1 = float(ds.get("end_deg", 90.0))
+            sweep = (a1 - a0) % 360.0
+            if sweep <= 1e-6:
+                sweep = 360.0
+
+            hit = False
+            hit_reason = ""
+            # 1) Check sector boundary points (center, both radial rays, arc curve) against expanded label box
+            if ex0 <= cx <= ex1 and ey0 <= cy <= ey1:
+                hit = True
+                hit_reason = "door_hinge_inside_label_clearance"
+            if not hit:
+                steps_arc = max(18, int(math.ceil(sweep / 2.0)))
+                for i in range(steps_arc + 1):
+                    ang_rad = math.radians(a0 + sweep * (i / steps_arc))
+                    ax = cx + r * math.cos(ang_rad)
+                    ay = cy + r * math.sin(ang_rad)
+                    if ex0 <= ax <= ex1 and ey0 <= ay <= ey1:
+                        hit = True
+                        hit_reason = f"door_swing_arc_intersects_label_at_deg_{round(a0 + sweep * (i / steps_arc), 1)}"
+                        break
+            if not hit:
+                for ray_deg in (a0, a0 + sweep):
+                    rad = math.radians(ray_deg)
+                    for k in range(1, 21):
+                        frac = k / 20.0
+                        rx = cx + r * frac * math.cos(rad)
+                        ry = cy + r * frac * math.sin(rad)
+                        if ex0 <= rx <= ex1 and ey0 <= ry <= ey1:
+                            hit = True
+                            hit_reason = f"door_leaf_ray_intersects_label_at_deg_{round(ray_deg, 1)}"
+                            break
+                    if hit:
+                        break
+            # 2) Check dense sample grid over label bbox against door swing sector (+ clearance)
+            if not hit:
+                nx, ny = 9, 9
+                for ix in range(nx):
+                    px = x0 + (x1 - x0) * (ix / (nx - 1))
+                    for iy in range(ny):
+                        py = y0 + (y1 - y0) * (iy / (ny - 1))
+                        if _point_in_sector(px, py, cx, cy, r + clearance_mm, a0, a1):
+                            hit = True
+                            hit_reason = "label_interior_overlaps_door_swing_sector"
+                            break
+                    if hit:
+                        break
+
+            if hit:
+                collisions.append(
+                    {
+                        "label_id": lbl.get("id"),
+                        "label_text": lbl.get("text"),
+                        "label_bbox": [x0, y0, x1, y1],
+                        "door_id": ds.get("id"),
+                        "door_center": [cx, cy],
+                        "door_radius_mm": r,
+                        "door_sweep_deg": [a0, a1],
+                        "reason": hit_reason,
+                    }
+                )
+
+    return {
+        "pass": len(collisions) == 0,
+        "labels_checked": len(labels or []),
+        "door_swings_checked": len(door_swings or []),
+        "clearance_mm": clearance_mm,
+        "collision_count": len(collisions),
+        "collisions": collisions,
+    }
+
+
+def audit_room_split_area_balance(
+    *,
+    gross_parent_room_m2: float,
+    child_room_areas_m2: Sequence[float],
+    measured_wall_segment_areas_m2: Sequence[float],
+    measured_door_threshold_area_m2: float,
+    table_reported_wall_net_m2: Optional[float],
+    table_reported_threshold_m2: Optional[float],
+    table_reported_gross_strip_m2: Optional[float] = None,
+    tol_m2: float = 0.02,
+) -> Dict[str, Any]:
+    """Verify net partition masonry wall area vs door threshold area reconciliation without hardcoded strip totals."""
+    issues: List[str] = []
+    child_sum = round(sum(float(a) for a in child_room_areas_m2), 4)
+    measured_wall_net = round(sum(float(a) for a in measured_wall_segment_areas_m2), 4)
+    measured_thresh = round(float(measured_door_threshold_area_m2), 4)
+    measured_gross_strip = round(measured_wall_net + measured_thresh, 4)
+    reconciled_total = round(child_sum + measured_wall_net + measured_thresh, 4)
+    delta_parent = round(reconciled_total - float(gross_parent_room_m2), 4)
+
+    if abs(delta_parent) > tol_m2:
+        issues.append(
+            f"AREA_CONSERVATION_MISMATCH: child({child_sum}) + wall_net({measured_wall_net}) + threshold({measured_thresh}) = {reconciled_total} != parent({gross_parent_room_m2})"
+        )
+    if table_reported_wall_net_m2 is None:
+        issues.append("MISSING_TABLE_WALL_NET_AREA")
+    elif abs(float(table_reported_wall_net_m2) - measured_wall_net) > tol_m2:
+        issues.append(
+            f"TABLE_WALL_NET_MISMATCH: table={table_reported_wall_net_m2} != measured_net_masonry={measured_wall_net} (gross_strip={measured_gross_strip})"
+        )
+    if measured_thresh > tol_m2:
+        if table_reported_threshold_m2 is None:
+            issues.append(
+                f"MISSING_DOOR_THRESHOLD_SEPARATION: measured threshold={measured_thresh} m² was omitted from table"
+            )
+        elif abs(float(table_reported_threshold_m2) - measured_thresh) > tol_m2:
+            issues.append(
+                f"TABLE_DOOR_THRESHOLD_MISMATCH: table={table_reported_threshold_m2} != measured={measured_thresh}"
+            )
+    if table_reported_gross_strip_m2 is not None and abs(float(table_reported_gross_strip_m2) - measured_gross_strip) > tol_m2:
+        issues.append(
+            f"TABLE_GROSS_STRIP_MISMATCH: table={table_reported_gross_strip_m2} != measured={measured_gross_strip}"
+        )
+
+    return {
+        "pass": len(issues) == 0,
+        "gross_parent_room_m2": round(float(gross_parent_room_m2), 4),
+        "child_rooms_sum_m2": child_sum,
+        "measured_wall_net_m2": measured_wall_net,
+        "measured_door_threshold_area_m2": measured_thresh,
+        "measured_gross_strip_m2": measured_gross_strip,
+        "reconciled_total_m2": reconciled_total,
+        "delta_vs_parent_m2": delta_parent,
+        "table_reported_wall_net_m2": table_reported_wall_net_m2,
+        "table_reported_threshold_m2": table_reported_threshold_m2,
+        "table_reported_gross_strip_m2": table_reported_gross_strip_m2,
+        "issues": issues,
+    }
+
+
+def verify_logo_collision_test_evidence(
+    *,
+    requested_valid: bool,
+    requested_status: str,
+    requested_collisions: Sequence[Dict[str, Any]],
+    expected_logo_handle: str,
+    clean_zone_proposed_position: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Validate that a logo/titleblock collision check truly collided INSIDE an approved zone (never OUTSIDE_ZONE)."""
+    issues: List[str] = []
+    status_u = str(requested_status or "").strip().upper()
+    if requested_valid:
+        issues.append("LOGO_OVERLAP_WAS_ACCEPTED: requested_valid=True despite target overlap on logo")
+    if status_u != "COLLISION":
+        issues.append(
+            f"VACUOUS_NON_COLLISION_REJECTION: requested_status='{status_u}' (expected 'COLLISION' inside approved zone, not '{status_u}')"
+        )
+    colls = list(requested_collisions or [])
+    if not colls:
+        issues.append("EMPTY_COLLISION_LIST: requested_collisions is empty")
+    target_h = str(expected_logo_handle or "").strip().upper()
+    matched_handles: List[str] = []
+    for c in colls:
+        ch = str(c.get("handle") or c.get("entity_handle") or c.get("id") or "").strip().upper()
+        parts = [p.strip() for p in ch.split(":") if p.strip()]
+        if target_h and (ch == target_h or target_h in parts):
+            matched_handles.append(ch)
+    if target_h and not matched_handles:
+        issues.append(
+            f"TARGET_LOGO_HANDLE_NOT_IN_COLLISIONS: expected handle '{target_h}' not found in {[c.get('handle') for c in colls]}"
+        )
+    if clean_zone_proposed_position is None:
+        issues.append("MISSING_CLEAN_ZONE_CONTROL_SHIFT: must also verify clean-zone placement control")
+    return {
+        "pass": len(issues) == 0,
+        "requested_valid": requested_valid,
+        "requested_status": status_u,
+        "collision_count": len(colls),
+        "matched_target_handles": matched_handles,
+        "clean_zone_control_verified": clean_zone_proposed_position is not None,
+        "issues": issues,
+    }
+
+
 def verify_plot_deliverable(
     pdf_path: Optional[Path] = None,
     raster_png_path: Optional[Path] = None,
@@ -398,6 +618,7 @@ def verify_plot_deliverable(
     expected_page_count: int = 1,
     expected_vietnamese_terms: Optional[Sequence[str]] = None,
     require_plot_style_sheet: bool = True,
+    require_pdf: bool = False,
     min_vector_ops: int = 10,
     margin_mm: float = 5.0,
     protected_zones_norm: Optional[Sequence[Dict[str, Any]]] = None,
@@ -406,6 +627,21 @@ def verify_plot_deliverable(
     """Combined PDF content + plot metadata + raster pixel sheet verifier."""
     defects: List[Dict[str, Any]] = []
     checked_scope: List[str] = []
+
+    if require_pdf and (pdf_path is None or not Path(pdf_path).exists()):
+        defects.append(
+            {
+                "code": "MISSING_PDF_DELIVERABLE",
+                "message": f"require_pdf=True but no real plotted PDF file was provided or found (pdf_path={pdf_path}).",
+            }
+        )
+    if require_pdf and require_plot_style_sheet and plot_config is None:
+        defects.append(
+            {
+                "code": "MISSING_PLOT_STYLE_TABLE",
+                "message": "require_pdf=True and require_plot_style_sheet=True require plot_config metadata with CTB/STB plot style sheet.",
+            }
+        )
 
     # 1. Plot config check (CTB/STB, paper size, units, orientation, scale)
     if plot_config is not None:

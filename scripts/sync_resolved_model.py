@@ -750,8 +750,9 @@ def _rebuild_sketchup_intermediate(report: Dict[str, Any]) -> Dict[str, Any]:
     for sp in spaces:
         pid = sp.get("persistent_id") or sp.get("space_id")
         cat = str(sp.get("space_category") or "room")
-        fn = str(sp.get("proposed_function") or "")
-        is_void = cat in VOID_OBJECT_TYPES or fn in VOID_OBJECT_TYPES
+        fn = str(sp.get("proposed_function") or sp.get("inferred_function") or "")
+        sbk = str(sp.get("space_boundary_kind") or _sem.classify_space_boundary_kind(sp) or "").strip().lower()
+        is_void = cat in VOID_OBJECT_TYPES or fn in VOID_OBJECT_TYPES or sbk == "vertical_void_shaft"
         z_fl = sp.get("floor_level_m")
         z_min = round(float(z_fl) * 1000.0, 1) if z_fl is not None else None
         z_max = round(float(sp["ceiling_level_m"]) * 1000.0, 1) if sp.get("ceiling_level_m") is not None else None
@@ -1470,9 +1471,21 @@ def apply_prediction_to_raw(
             ).hexdigest()[:16]
             fl_mm = sp.get("floor_level_mm")
             fl_m = round(float(fl_mm) / 1000.0, 4) if fl_mm is not None else None
-            fn_code = sp.get("function_code") or sp.get("proposed_function")
-            sp_cat = sp.get("space_category") or cat_map.get(str(fn_code or "").lower(), "room")
-            is_void_sp = sp_cat in VOID_OBJECT_TYPES or str(fn_code or "").lower() in VOID_OBJECT_TYPES
+            fn_code = (
+                sp.get("function_code")
+                or sp.get("proposed_function")
+                or sp.get("proposed_function_code")
+                or sp.get("inferred_function")
+            )
+            sbk_norm = str(sp.get("space_boundary_kind") or "").strip().lower()
+            sp_cat = sp.get("space_category") or (
+                "void" if sbk_norm == "vertical_void_shaft" else cat_map.get(str(fn_code or "").lower(), "room")
+            )
+            is_void_sp = (
+                sp_cat in VOID_OBJECT_TYPES
+                or str(fn_code or "").lower() in VOID_OBJECT_TYPES
+                or sbk_norm == "vertical_void_shaft"
+            )
 
             meas_kind = (
                 "bbox_fallback_estimate"
@@ -1651,17 +1664,55 @@ def apply_prediction_to_raw(
             op["opening_id"] = op_id
             op["display_id"] = op_id
             op["sync_origin"] = "raw_matched" if matched_raw else "prediction_reconciled"
-            op["project_mark"] = po.get("project_mark") or po.get("mark") or po.get("door_mark")
-            op["mark_status"] = po.get("mark_status") or po.get("verification_status") or "unverified"
-            op["verification_status"] = po.get("verification_status") or op["mark_status"]
+            raw_pm = po.get("project_mark") or po.get("official_mark") or po.get("mark") or po.get("door_mark")
+            pm_clean = str(raw_pm).strip() if raw_pm is not None and str(raw_pm).strip() else None
+            op["project_mark"] = pm_clean
+            da_pred = po.get("door_assembly") if isinstance(po.get("door_assembly"), dict) else {}
+            has_contradictions = bool(da_pred.get("contradictions")) or str(po.get("verification_status") or "").strip().lower() == "conflict"
+            raw_ver = str(po.get("verification_status") or po.get("mark_status") or "unverified").strip().lower()
+            if has_contradictions:
+                op["verification_status"] = "conflict"
+                op["mark_status"] = "conflict" if pm_clean else "untagged"
+            elif pm_clean is None:
+                op["verification_status"] = raw_ver or "observed"
+                ms_cand = str(po.get("mark_status") or "").strip().lower()
+                # Untagged opening MUST NEVER claim mark_status='dossier_verified'!
+                if ms_cand in ("", "matched", "verified", "dossier_verified", "architect_confirmed"):
+                    op["mark_status"] = "untagged"
+                else:
+                    op["mark_status"] = ms_cand
+            else:
+                op["verification_status"] = raw_ver or "unverified"
+                op["mark_status"] = str(po.get("mark_status") or raw_ver or "unverified").strip().lower()
             op["architect_approved"] = bool(po.get("architect_approved", False))
             if po.get("opening_scope"):
                 op["opening_scope"] = po.get("opening_scope")
 
-            otype = str(po.get("opening_type") or po.get("opening_role") or op.get("opening_role") or "opening").lower()
+            otype = str(po.get("opening_type") or po.get("opening_role") or op.get("opening_role") or "opening").strip().lower()
             op["opening_role"] = otype
-            if po.get("opening_kind"):
-                op["opening_kind"] = po.get("opening_kind")
+            pred_okind = po.get("opening_kind") or po.get("opening_type")
+            if pred_okind:
+                ok_l = str(pred_okind).strip().lower()
+                if ok_l == "door":
+                    op["opening_kind"] = "single_swing_door"
+                elif ok_l in ("sliding_door", "folding_door", "sliding_or_folding_door"):
+                    op["opening_kind"] = "sliding_or_folding_door"
+                elif ok_l in ("window", "single_swing_door", "double_swing_door", "glazing_partition", "cased_opening", "unclassified_opening"):
+                    op["opening_kind"] = ok_l
+                elif "window" in ok_l:
+                    op["opening_kind"] = "window"
+                elif "glazing" in ok_l or "partition" in ok_l:
+                    op["opening_kind"] = "glazing_partition"
+                elif "sliding" in ok_l or "fold" in ok_l:
+                    op["opening_kind"] = "sliding_or_folding_door"
+                elif "double" in ok_l and "door" in ok_l:
+                    op["opening_kind"] = "double_swing_door"
+                elif "cased" in ok_l:
+                    op["opening_kind"] = "cased_opening"
+                elif "door" in ok_l:
+                    op["opening_kind"] = "single_swing_door"
+                else:
+                    op["opening_kind"] = ok_l
             elif not op.get("opening_kind"):
                 if otype == "door":
                     op["opening_kind"] = "single_swing_door"
@@ -2150,7 +2201,9 @@ def verify_pipeline_sync_integrity(
 
     xl_checked = bool(excel_path and os.path.exists(excel_path))
     xl_phong_cnt = None
+    xl_phong_by_sid: Dict[str, Dict[str, str]] = {}
     xl_cua_rows: Dict[str, Dict[str, str]] = {}
+    xl_cua_by_oid: Dict[str, Dict[str, str]] = {}
     xl_cua_cnt = None
     xl_l25_rows: Dict[str, Dict[str, str]] = {}
     xl_l25_cnt = None
@@ -2164,8 +2217,15 @@ def verify_pipeline_sync_integrity(
             ca = str(p_cells.get((r, "A"), "")).strip()
             if ca.startswith("TỔNG ") or ca.startswith("PHÂN TÁCH "):
                 break
-            if str(p_cells.get((r, "C"), "")).strip():
+            sid_c = str(p_cells.get((r, "C"), "")).strip()
+            if sid_c:
                 xl_phong_cnt += 1
+                xl_phong_by_sid[sid_c] = {
+                    "row": str(r),
+                    "existing_name": str(p_cells.get((r, "D"), "")).strip(),
+                    "proposed_function": str(p_cells.get((r, "E"), "")).strip(),
+                    "area": str(p_cells.get((r, "H"), "")).strip(),
+                }
 
         c_cells = exporter._read_xlsx_sheet_cells(excel_path, "Cua")
         c_max = max((r for (r, _c) in c_cells.keys()), default=2)
@@ -2179,12 +2239,18 @@ def verify_pipeline_sync_integrity(
             if not cc and not cs:
                 continue
             xl_cua_cnt += 1
-            xl_cua_rows[f"ROW_{xl_cua_cnt}"] = {
+            oid_k = exporter._extract_id_from_stable(cs) if hasattr(exporter, "_extract_id_from_stable") else ""
+            row_rec = {
                 "row": str(r),
                 "mark": cc,
+                "opening_kind_vi": str(c_cells.get((r, "D"), "")).strip(),
                 "width": str(c_cells.get((r, "G"), "")).strip(),
+                "adjacent": str(c_cells.get((r, "O"), "")).strip(),
                 "stable": cs,
             }
+            xl_cua_rows[f"ROW_{xl_cua_cnt}"] = row_rec
+            if oid_k:
+                xl_cua_by_oid[oid_k] = row_rec
 
         l_cells = exporter._read_xlsx_sheet_cells(excel_path, "CauKien_25D")
         l_max = max((r for (r, _c) in l_cells.keys()), default=2)
@@ -2201,13 +2267,14 @@ def verify_pipeline_sync_integrity(
                 "z_max": str(l_cells.get((r, "I"), "")).strip(),
             }
 
-    # --- 1. Spaces stage counts & issues ---
+    # --- 1. Spaces stage counts, functions & void geometry_role parity (Group A!) ---
     space_issues: List[str] = []
     if len(pred_spaces) > 0 and len(res_spaces) == 0:
         space_issues.append(f"ZERO_OBJECT_SPACE_SYNC_FAILURE: pred={len(pred_spaces)} -> resolved=0")
     elif len(pred_spaces) != len(res_spaces):
         space_issues.append(f"SPACE_COUNT_DRIFT: pred={len(pred_spaces)} != resolved={len(res_spaces)}")
-    cad_sp_cnt = len((room_cad_tbl or {}).get("rows") or [])
+    cad_sp_rows = list((room_cad_tbl or {}).get("rows") or [])
+    cad_sp_cnt = len(cad_sp_rows)
     if cad_sp_cnt != len(res_spaces):
         space_issues.append(f"SPACE_CAD_TABLE_COUNT_MISMATCH: cad={cad_sp_cnt} != resolved={len(res_spaces)}")
     if xl_checked and xl_phong_cnt != len(res_spaces):
@@ -2215,7 +2282,38 @@ def verify_pipeline_sync_integrity(
     if ov_spaces is not None and len(ov_spaces) != len(res_spaces):
         space_issues.append(f"SPACE_OVERLAY_COUNT_MISMATCH: overlay={len(ov_spaces)} != resolved={len(res_spaces)}")
 
-    # --- 2. Openings stage counts, marks & widths (Item 1 & Item 2!) ---
+    res_sp_by_id = {str(s.get("space_id") or s.get("id") or ""): s for s in res_spaces}
+    cad_sp_by_id = {str(r[0]): r for r in cad_sp_rows if len(r) >= 3}
+    su_sp_by_id = {str(o.get("display_id") or ""): o for o in su_spaces}
+    for idx_s, ps in enumerate(pred_spaces):
+        sid = str(ps.get("space_id") or ps.get("id") or f"SP-{idx_s + 1:02d}")
+        rs = res_sp_by_id.get(sid)
+        if rs is None:
+            space_issues.append(f"MISSING_SPACE_IN_RESOLVED: '{sid}'")
+            continue
+        p_fn = ps.get("function_code") or ps.get("proposed_function") or ps.get("proposed_function_code") or ps.get("inferred_function")
+        r_fn = rs.get("proposed_function") or rs.get("proposed_function_code")
+        if p_fn and (not r_fn or str(r_fn).strip() in ("", "None")):
+            space_issues.append(f"SPACE_FUNCTION_LOST_IN_RESOLVED ({sid}): pred='{p_fn}' -> resolved='{r_fn}'")
+        if p_fn and sid in cad_sp_by_id:
+            cad_fn = str(cad_sp_by_id[sid][2] or "").strip()
+            if not cad_fn or cad_fn == "None":
+                space_issues.append(f"SPACE_FUNCTION_LOST_IN_CAD_TABLE ({sid}): pred='{p_fn}' -> cad='{cad_fn}'")
+        if p_fn and xl_checked and sid in xl_phong_by_sid:
+            xl_fn = xl_phong_by_sid[sid]["proposed_function"]
+            if not xl_fn or xl_fn == "None":
+                space_issues.append(f"SPACE_FUNCTION_LOST_IN_EXCEL ({sid}): pred='{p_fn}' -> Phong!E='{xl_fn}'")
+        p_sbk = str(ps.get("space_boundary_kind") or rs.get("space_boundary_kind") or "").strip().lower()
+        su_sp = su_sp_by_id.get(sid)
+        if p_sbk == "vertical_void_shaft" and su_sp is not None:
+            if su_sp.get("geometry_role") != "void_opening_cutout":
+                space_issues.append(
+                    f"VOID_SHAFT_WRONG_SKETCHUP_ROLE ({sid}): vertical_void_shaft exported as '{su_sp.get('geometry_role')}' instead of 'void_opening_cutout'"
+                )
+            if su_sp.get("ready_for_3d_extrusion") is not False:
+                space_issues.append(f"VOID_SHAFT_MARKED_FOR_EXTRUSION ({sid})")
+
+    # --- 2. Openings stage counts, marks, types, status & widths (Item 1, Item 2 & Group A!) ---
     opening_issues: List[str] = []
     cad_op_rows = list((door_cad_tbl or {}).get("rows") or [])
     cad_op_cnt = len(cad_op_rows)
@@ -2232,29 +2330,65 @@ def verify_pipeline_sync_integrity(
     if len(su_openings) != len(res_openings):
         opening_issues.append(f"OPENING_SKETCHUP_COUNT_MISMATCH: sketchup={len(su_openings)} != resolved={len(res_openings)}")
 
-    # Check per-opening mark & opening_width_mm parity when counts match
+    def _norm_opening_kind_cmp(raw_k: Any) -> str:
+        s = str(raw_k or "").strip().lower()
+        if s in ("sliding_door", "folding_door", "sliding_or_folding_door"):
+            return "sliding_or_folding_door"
+        if s == "door":
+            return "single_swing_door"
+        return s
+
+    # Check per-opening mark, opening_kind, status, Excel cells, Overlay & SketchUp parity!
     op_by_id = {str(o.get("opening_id") or o.get("display_id") or ""): o for o in res_openings}
     ov_op_by_pid = {str(o.get("persistent_id") or o.get("display_id") or ""): o for o in (ov_openings or [])}
+    ov_op_by_did = {str(o.get("display_id") or ""): o for o in (ov_openings or [])}
+    su_op_by_did = {str(o.get("display_id") or ""): o for o in su_openings}
     for idx_p, po in enumerate(pred_openings):
         oid = str(po.get("opening_id") or po.get("id") or f"OP-{idx_p + 1:02d}")
         ro = op_by_id.get(oid)
         if ro is None:
             opening_issues.append(f"MISSING_OPENING_IN_RESOLVED: '{oid}' present in prediction but missing in resolved_model")
             continue
-        p_mark = po.get("project_mark") or po.get("mark") or po.get("door_mark")
+        p_mark_raw = po.get("project_mark") or po.get("official_mark") or po.get("mark") or po.get("door_mark")
+        p_mark = str(p_mark_raw).strip() if p_mark_raw is not None and str(p_mark_raw).strip() else None
         r_mark = ro.get("project_mark")
         if p_mark and r_mark != p_mark:
             opening_issues.append(f"OPENING_MARK_DRIFT ({oid}): pred='{p_mark}' != resolved='{r_mark}'")
+        if not r_mark and str(ro.get("mark_status") or "").strip().lower() in ("matched", "verified", "dossier_verified", "architect_confirmed"):
+            opening_issues.append(f"OPENING_UNTAGGED_CLAIMS_VERIFIED ({oid}): project_mark=None but mark_status='{ro.get('mark_status')}'")
+        p_kind = po.get("opening_kind") or po.get("opening_type")
+        if p_kind:
+            if _norm_opening_kind_cmp(ro.get("opening_kind")) != _norm_opening_kind_cmp(p_kind):
+                opening_issues.append(
+                    f"OPENING_TYPE_DRIFT ({oid}): pred='{p_kind}' != resolved='{ro.get('opening_kind')}'"
+                )
         p_w = po.get("rough_opening_width_mm") if po.get("rough_opening_width_mm") is not None else po.get("opening_width_mm")
         r_w = (ro.get("door_metrics") or {}).get("opening_width_mm", ro.get("width_mm"))
         if p_w is not None and r_w is not None and abs(float(p_w) - float(r_w)) > tol_width_mm:
             opening_issues.append(f"OPENING_WIDTH_DRIFT ({oid}): pred={float(p_w):.1f} != resolved={float(r_w):.1f}")
         if ov_openings is not None:
-            ovo = ov_op_by_pid.get(str(ro.get("persistent_id") or "")) or ov_op_by_pid.get(oid)
+            ovo = ov_op_by_pid.get(str(ro.get("persistent_id") or "")) or ov_op_by_did.get(oid)
             if ovo is None:
                 opening_issues.append(f"MISSING_OPENING_IN_OVERLAY: '{oid}'")
-            elif ovo.get("center") is None and ro.get("center") is not None:
-                opening_issues.append(f"OPENING_MISSING_CENTER_IN_OVERLAY: '{oid}'")
+            else:
+                if ovo.get("center") is None and ro.get("center") is not None:
+                    opening_issues.append(f"OPENING_MISSING_CENTER_IN_OVERLAY: '{oid}'")
+                if p_mark and ovo.get("project_mark") != p_mark:
+                    opening_issues.append(f"OPENING_MARK_LOST_IN_OVERLAY ({oid}): pred='{p_mark}' != overlay='{ovo.get('project_mark')}'")
+        su_o = su_op_by_did.get(oid)
+        if su_o is not None and p_mark and su_o.get("project_mark") != p_mark:
+            opening_issues.append(f"OPENING_MARK_LOST_IN_SKETCHUP ({oid}): pred='{p_mark}' != sketchup='{su_o.get('project_mark')}'")
+        if xl_checked:
+            xrec = xl_cua_by_oid.get(oid) or xl_cua_rows.get(f"ROW_{idx_p + 1}")
+            if xrec is not None:
+                exp_disp, exp_verified = format_door_mark_display(ro)
+                if xrec["mark"] != exp_disp:
+                    opening_issues.append(f"OPENING_MARK_DRIFT_IN_EXCEL ({oid}): excel='{xrec['mark']}' != expected='{exp_disp}'")
+                ms_l = str(ro.get("mark_status") or "").strip().lower()
+                if p_mark and (exp_verified or ms_l == "conflict") and p_mark not in xrec["mark"]:
+                    opening_issues.append(f"OPENING_MARK_MISSING_IN_EXCEL ({oid}): pred='{p_mark}' absent from Cua!C='{xrec['mark']}'")
+                if "(None)" in xrec.get("adjacent", ""):
+                    opening_issues.append(f"OPENING_NONE_SPACE_LINK_IN_EXCEL ({oid}): Cua!O='{xrec['adjacent']}'")
 
     # --- 3. 2.5D Layered Elements & Projection Area Parity (Item 3!) ---
     l25_issues: List[str] = []

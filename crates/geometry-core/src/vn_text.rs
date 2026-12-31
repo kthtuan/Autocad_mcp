@@ -114,8 +114,8 @@ fn vni_windows_score(s: &str) -> i32 {
         "VÒ", "vò", "CHÒ", "chò", "BÒ", "bò", "THÒ", "thò", "TÒ", "tò",
         "VÆ", "væ", "TÆ", "tæ", "CHÆ", "chæ", "MÓ", "mó", "VÓ", "vó", "KÓ", "kó",
     ];
-    for syl in vni_i_syllables {
-        if s.contains(syl) {
+    for word in s.split(|c: char| !c.is_alphabetic()) {
+        if vni_i_syllables.contains(&word) {
             score += 3;
         }
     }
@@ -207,6 +207,24 @@ fn tcvn3_score(s: &str) -> i32 {
         '¡', '¢', '£', '¤', '¥', '¦', 'ß', 'Þ', 'þ', '÷', '×', '\u{00AD}',
     ];
     let secondary_tcvn = ['Ç', 'È', 'É', 'Ê', 'Ë', 'Ì', 'Î', 'Ï', 'Ð', 'Ò', 'Ó', 'Õ', 'Ø', 'Ü', 'Ý', 'å', 'æ', 'ç', 'è', 'é', 'ê', 'ë', 'î', 'ï', 'ñ', 'ø'];
+    let has_exclusive = s.chars().any(|ch| exclusive_tcvn.contains(&ch));
+    // Valid ALL-CAPS Unicode Vietnamese strings containing ONLY Latin-1 uppercase accented vowels
+    // (e.g., `"PHÒNG 02"`, `"TÒA NHÀ"`, `"KẾT"`, `"MÁI KÍNH"`, `"HÀNH LANG"`) have ZERO exclusive
+    // TCVN3 markers and NO lowercase ASCII consonants; NEVER misclassify them as lowercase TCVN3!
+    if !has_exclusive {
+        let unicode_latin1_upper_vn = [
+            'À', 'Á', 'Â', 'Ã', 'È', 'É', 'Ê', 'Ì', 'Í', 'Ò', 'Ó', 'Ô', 'Õ', 'Ù', 'Ú', 'Ý',
+        ];
+        let has_ascii_upper = s.chars().any(|c| c.is_ascii_uppercase());
+        let has_ascii_lower = s.chars().any(|c| c.is_ascii_lowercase());
+        let all_non_ascii_are_vn_upper = s
+            .chars()
+            .filter(|c| !c.is_ascii())
+            .all(|c| unicode_latin1_upper_vn.contains(&c) || matches!(c, '±' | '²' | '³' | '°' | '×' | 'Ø'));
+        if has_ascii_upper && !has_ascii_lower && all_non_ascii_are_vn_upper {
+            return 0;
+        }
+    }
     let mut score = 0;
     for ch in s.chars() {
         if exclusive_tcvn.contains(&ch) {
@@ -450,5 +468,19 @@ mod tests {
         assert_eq!(norm3.detected_encoding, "tcvn3");
         assert!(norm3.plain_text.to_lowercase().contains("mặt bằng bố trí"));
         assert!(norm3.plain_text.to_lowercase().contains("lầu 1"));
+    }
+
+    #[test]
+    fn preserves_uppercase_unicode_vietnamese_latin1_vowels() {
+        // Alpha.13.1 regression: "PHÒNG 02" must stay "PHÒNG 02" (NEVER misdecoded as TCVN3 "PHềNG 02"!)
+        for sample in ["PHÒNG 02", "PHÒNG KHO", "TÒA NHÀ", "MÁI KÍNH", "HÀNH LANG", "KẾT", "MÓNG", "VÒM"] {
+            let res = normalize_cad_text(sample);
+            assert_eq!(res.plain_text, sample, "Must preserve uppercase Unicode '{sample}'");
+            assert_eq!(res.detected_encoding, "unicode", "sample={sample}");
+        }
+        // Mixed-case TCVN3 like "bÕp" (lowercase ASCII + uppercase TCVN3 codepoint) must still decode!
+        let tcvn_bep = normalize_cad_text("bÕp");
+        assert_eq!(tcvn_bep.detected_encoding, "tcvn3");
+        assert_eq!(tcvn_bep.plain_text, "bếp");
     }
 }

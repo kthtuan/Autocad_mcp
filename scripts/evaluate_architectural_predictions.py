@@ -1883,7 +1883,7 @@ def evaluate(
         # Exact mark by matched position (EV-01 & EV-13!)
         gt_raw_m, gt_norm_m, norm_rule = normalize_door_mark(g.get("official_mark") or g.get("project_mark"))
         pr_raw_m, pr_norm_m, _ = normalize_door_mark(
-            p.get("project_mark") or p.get("mark") or p.get("type_code") or p.get("door_mark")
+            p.get("project_mark") or p.get("official_mark") or p.get("mark") or p.get("type_code") or p.get("door_mark")
         )
         pr_m_st = p.get("mark_status")
         mark_requires_dossier = bool(g.get("mark_requires_dossier", False))
@@ -2242,8 +2242,11 @@ def evaluate(
             if g_fl and p_fl:
                 if g_fl == p_fl:
                     z_bonus += 0.30
-                elif gz_int is None or pz_int is None:
-                    z_bonus -= 0.25
+                else:
+                    # Distinct named floors (e.g. roof vs ground) MUST NOT match by XY alone!
+                    if gz_int is not None and pz_int is not None and _z_interval_distance_mm(gz_int, pz_int) > 1200.0:
+                        continue
+                    z_bonus -= 0.45
             if g_axes and p_axes and (g_axes & p_axes):
                 z_bonus += 0.20
 
@@ -2284,17 +2287,27 @@ def evaluate(
                 cat = "matched_gt_correct"
                 note = f"Matched {gid_e} ({g.get('element_type')}) cleanly"
         else:
-            # Check if this unmatched prediction is a split/duplicate of a matched GT element (same XY + same family + adjacent/overlapping Z)
+            # Check Z & floor BEFORE XY: distinct floors or |dz| > 500 mm are NEVER splits/duplicates of a GT slab!
             split_of = None
+            p_fl_u = _el_floor_key(p)
+            pz_u = pr_25d_z[pi]
             for gi_m, _pi_m in el_matches:
                 g = gt_25d[gi_m]
-                if _el_type_family(g.get("element_type")) == p_fam and gt_25d_polys[gi_m] and pr_25d_polys[pi]:
+                if _el_type_family(g.get("element_type")) != p_fam:
+                    continue
+                g_fl_m = _el_floor_key(g)
+                gz_m = gt_25d_z[gi_m]
+                if g_fl_m and p_fl_u and g_fl_m != p_fl_u:
+                    continue
+                if gz_m is not None and pz_u is not None and _z_interval_distance_mm(gz_m, pz_u) > 500.0:
+                    continue
+                if (gz_m is None or pz_u is None) and (g_fl_m != p_fl_u):
+                    continue
+                if gt_25d_polys[gi_m] and pr_25d_polys[pi]:
                     bm_s = exact_boolean_metrics_mm2([gt_25d_polys[gi_m]], [pr_25d_polys[pi]])
                     if bm_s["iou"] >= 0.40:
-                        gz_m, pz_u = gt_25d_z[gi_m], pr_25d_z[pi]
-                        if gz_m is None or pz_u is None or _z_interval_distance_mm(gz_m, pz_u) <= 500.0:
-                            split_of = str(g.get("element_id") or g.get("id"))
-                            break
+                        split_of = str(g.get("element_id") or g.get("id"))
+                        break
             if split_of:
                 cat = "split_or_duplicate_of_gt"
                 note = f"Split/sub-component overlapping GT {split_of} ({p.get('element_type')}, {p.get('reference_level')})"
@@ -3197,7 +3210,12 @@ def evaluate(
                 da_leaf_ok += 1
         if g_da.get("operation_type"):
             da_op_den += 1
-            if str(p_da.get("operation_type") or "").lower() == str(g_da["operation_type"]).lower():
+            g_op_t = str(g_da["operation_type"]).strip().lower()
+            p_op_t = str(p_da.get("operation_type") or "").strip().lower()
+            is_win_op = str(g.get("opening_type") or g_da.get("assembly_kind") or "").strip().lower() == "window"
+            if is_win_op and g_op_t in ("casement", "swing") and p_op_t in ("casement", "swing"):
+                da_op_ok += 1
+            elif p_op_t == g_op_t:
                 da_op_ok += 1
         if g_da.get("has_fixed_glazing") is not None:
             da_fix_den += 1
@@ -3277,7 +3295,7 @@ def evaluate(
         }
 
     scorecard = {
-        "evaluator_version": "v0.3.0-alpha.13",
+        "evaluator_version": "v0.3.0-alpha.13.1",
         "metric_domain": "recognition_accuracy_only",
         "recognition_vs_sync_separation": {
             "this_report_domain": "architectural_recognition_accuracy_against_ground_truth",

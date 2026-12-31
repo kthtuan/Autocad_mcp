@@ -311,6 +311,21 @@ impl AutoCadMcpService {
         }
     }
 
+    pub fn with_journal(
+        transport: Arc<dyn BridgeTransport>,
+        policy: ValidationPolicy,
+        journal: DurableOperationJournal,
+    ) -> Self {
+        Self {
+            transport,
+            plans: Arc::new(PlanStore::new()),
+            journal: Arc::new(journal),
+            policy,
+            default_timeout_ms: 15_000,
+            snapshot_cache: Arc::new(RwLock::new(None)),
+        }
+    }
+
     pub fn with_journal_dir(
         transport: Arc<dyn BridgeTransport>,
         policy: ValidationPolicy,
@@ -885,6 +900,12 @@ impl AutoCadMcpService {
         idempotency_key: &str,
     ) -> Result<ReconciliationStatus, StructuredError> {
         let key = normalize_idempotency_key(idempotency_key)?;
+        // Refresh from shared disk journal when healthy so a second server process can reconcile cleanly
+        if !self.journal.is_write_blocked() {
+            if let Ok(_xp_guard) = self.journal.acquire_cross_process_lock().await {
+                let _ = self.journal.reload_from_disk();
+            }
+        }
         let Some(mut rec) = self.journal.get(&key) else {
             // Check bridge directly in case server journal was cleaned or moved
             let lookup = self
@@ -1164,14 +1185,19 @@ impl AutoCadMcpService {
             None => format!("plan:{plan_id}"),
         };
 
+        // Fail-closed if persistent journal is unavailable/corrupt before any write lock or mutation
+        self.journal.ensure_writable()?;
+
         let live_info = self.drawing_info().await?;
         let plan_drawing_id = extract_drawing_id_from_token(&plan.drawing_token)
             .unwrap_or_else(|| live_info.drawing_id.clone());
         let ops_hash = compute_operations_hash(&plan.operations);
 
-        // Acquire per-drawing serialization mutex across concurrent clients.
+        // Acquire in-process per-drawing mutex + cross-process OS lock, then reload disk journal!
         let lock = self.journal.drawing_write_mutex(&plan_drawing_id);
         let _draw_guard = lock.lock().await;
+        let _xp_guard = self.journal.acquire_cross_process_lock().await?;
+        self.journal.reload_from_disk()?;
 
         self.execute_plan_under_lock(
             &plan,
@@ -1750,6 +1776,9 @@ impl AutoCadMcpService {
             return Ok(DirectMutationOutcome::DryRun { plan });
         }
 
+        // Fail-closed if persistent write journal is unavailable/corrupt (reads & dry_run stay active!)
+        self.journal.ensure_writable()?;
+
         let live_info = self.drawing_info().await?;
         let ops = vec![operation];
         let ops_hash = compute_operations_hash(&ops);
@@ -1758,7 +1787,7 @@ impl AutoCadMcpService {
             None => format!("direct:{}", Uuid::new_v4()),
         };
 
-        // Serialize concurrent write clients on the active drawing (or bound drawing).
+        // Serialize concurrent write clients in-process AND across separate MCP server processes!
         let lock_drawing_id = self
             .journal
             .get(&resolved_key)
@@ -1766,8 +1795,10 @@ impl AutoCadMcpService {
             .unwrap_or_else(|| live_info.drawing_id.clone());
         let lock = self.journal.drawing_write_mutex(&lock_drawing_id);
         let _draw_guard = lock.lock().await;
+        let _xp_guard = self.journal.acquire_cross_process_lock().await?;
+        self.journal.reload_from_disk()?;
 
-        // Re-read fresh drawing_info under lock in case a concurrent client just committed!
+        // Re-read fresh drawing_info under lock in case a concurrent client/process just committed!
         let fresh_info = self.drawing_info().await?;
 
         // Check existing durable journal record BEFORE plan_operations (so a retry with stale T0 after lost response reconciles instead of failing with DrawingTokenMismatch!)

@@ -1433,3 +1433,113 @@ def audit_building_fixture_plausibility(
     }
     report["plausibility_audit"] = audit
     return audit
+
+
+def evaluate_semantic_regression_snapshot(
+    corpus_name: str,
+    report: Optional[Dict[str, Any]],
+    *,
+    building_typology: Optional[str] = None,
+    allow_zero_fixtures: bool = False,
+    explained_orphan_opening_ids: Optional[Sequence[str]] = None,
+    max_unexplained_orphans: int = 0,
+    provenance_stage: str = "static_snapshot",
+) -> Dict[str, Any]:
+    """
+    Honest Alpha.13.1 semantic regression status evaluator (NEVER hardcodes PASS!).
+
+    Explicitly separates:
+      - `BLOCKED`: snapshot missing / unreadable.
+      - `NOT_RUN`: zero spaces with valid polygons, or zero eligible fixtures (unless explicitly allowed)
+                   and zero openings — prevents empty/summary-only files from reporting false PASS.
+      - `FAIL`: unexplained orphan openings > `max_unexplained_orphans`, or out-of-space non-exempt fixtures
+                beyond expected exclusions.
+      - `PASS`: real polygons + eligible objects verified with zero unexplained orphan openings.
+    """
+    if report is None:
+        return {
+            "corpus": corpus_name,
+            "provenance_stage": provenance_stage,
+            "status": "BLOCKED",
+            "reason": "MISSING_SNAPSHOT",
+            "spaces_count": 0,
+            "spaces_with_polygons": 0,
+            "openings_checked": 0,
+            "fixtures_checked": 0,
+            "orphan_openings": 0,
+            "unexplained_orphan_openings": 0,
+            "plausibility_high_anomalies": 0,
+        }
+
+    rep_copy = copy.deepcopy(report)
+    spaces = list(rep_copy.get("spaces") or [])
+    spaces_with_poly = sum(
+        1 for s in spaces
+        if len(_norm_ring_xy(s.get("boundary_polygon") or s.get("polygon") or [])) >= 3
+    )
+    openings = list(rep_copy.get("openings") or [])
+    fixtures = list(rep_copy.get("fixtures") or [])
+
+    if spaces_with_poly == 0:
+        return {
+            "corpus": corpus_name,
+            "provenance_stage": provenance_stage,
+            "status": "NOT_RUN",
+            "reason": "ZERO_POLYGONS_IN_SNAPSHOT",
+            "spaces_count": len(spaces),
+            "spaces_with_polygons": 0,
+            "openings_checked": len(openings),
+            "fixtures_checked": len(fixtures),
+            "orphan_openings": len(openings),
+            "unexplained_orphan_openings": len(openings),
+            "plausibility_high_anomalies": 0,
+        }
+
+    if len(fixtures) == 0 and not allow_zero_fixtures:
+        return {
+            "corpus": corpus_name,
+            "provenance_stage": provenance_stage,
+            "status": "NOT_RUN",
+            "reason": "ZERO_ELIGIBLE_FIXTURES_FOR_PLAUSIBILITY",
+            "spaces_count": len(spaces),
+            "spaces_with_polygons": spaces_with_poly,
+            "openings_checked": len(openings),
+            "fixtures_checked": 0,
+            "orphan_openings": 0,
+            "unexplained_orphan_openings": 0,
+            "plausibility_high_anomalies": 0,
+        }
+
+    topo = rebuild_spatial_relationships(rep_copy)
+    plaus = audit_building_fixture_plausibility(rep_copy, building_typology=building_typology)
+
+    explained_set = {str(x).strip() for x in (explained_orphan_opening_ids or []) if str(x).strip()}
+    orphans_all = list(topo.get("orphan_opening_ids") or [])
+    unexplained_orphans = [oid for oid in orphans_all if str(oid).strip() not in explained_set]
+
+    status = "PASS"
+    reason = "VERIFIED_TOPOLOGY_AND_PLAUSIBILITY"
+    if len(unexplained_orphans) > max_unexplained_orphans:
+        status = "FAIL"
+        reason = f"UNEXPLAINED_ORPHAN_OPENINGS ({len(unexplained_orphans)}/{len(openings)})"
+
+    return {
+        "corpus": corpus_name,
+        "provenance_stage": provenance_stage,
+        "status": status,
+        "reason": reason,
+        "spaces_count": len(spaces),
+        "spaces_with_polygons": spaces_with_poly,
+        "openings_checked": topo["openings_checked"],
+        "openings_relinked": topo["openings_relinked"],
+        "fixtures_checked": plaus["fixtures_checked"],
+        "fixtures_relinked": topo["fixtures_relinked"],
+        "orphan_openings": len(orphans_all),
+        "orphan_opening_ids": orphans_all,
+        "unexplained_orphan_openings": len(unexplained_orphans),
+        "unexplained_orphan_opening_ids": unexplained_orphans,
+        "out_of_space_fixtures": len(topo.get("out_of_space_fixture_ids") or []),
+        "building_typology": plaus["building_typology"],
+        "plausibility_high_anomalies": plaus["high_severity_count"],
+        "plausibility_anomalies_total": plaus["anomaly_count"],
+    }

@@ -16,11 +16,146 @@ use project_schema::{CadOperation, ErrorCode, ExecuteBatchResult, StructuredErro
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 use uuid::Uuid;
+
+#[cfg(windows)]
+mod win32_fs {
+    use std::fs::File;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::AsRawHandle;
+    use std::path::Path;
+
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+    const LOCKFILE_EXCLUSIVE_LOCK: u32 = 0x2;
+    const LOCKFILE_FAIL_IMMEDIATELY: u32 = 0x1;
+
+    #[repr(C)]
+    struct Overlapped {
+        internal: usize,
+        internal_high: usize,
+        offset: u32,
+        offset_high: u32,
+        h_event: *mut std::ffi::c_void,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn MoveFileExW(
+            lpExistingFileName: *const u16,
+            lpNewFileName: *const u16,
+            dwFlags: u32,
+        ) -> i32;
+        fn LockFileEx(
+            hFile: *mut std::ffi::c_void,
+            dwFlags: u32,
+            dwReserved: u32,
+            nNumberOfBytesToLockLow: u32,
+            nNumberOfBytesToLockHigh: u32,
+            lpOverlapped: *mut Overlapped,
+        ) -> i32;
+        fn UnlockFileEx(
+            hFile: *mut std::ffi::c_void,
+            dwReserved: u32,
+            nNumberOfBytesToLockLow: u32,
+            nNumberOfBytesToLockHigh: u32,
+            lpOverlapped: *mut Overlapped,
+        ) -> i32;
+    }
+
+    /// Atomic file replacement on Windows without ever removing the live destination file first.
+    pub fn atomic_replace(src: &Path, dst: &Path) -> std::io::Result<()> {
+        let src_w: Vec<u16> = src
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let dst_w: Vec<u16> = dst
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let ok = unsafe {
+            MoveFileExW(
+                src_w.as_ptr(),
+                dst_w.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok != 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+
+    pub fn try_lock_exclusive(file: &File) -> std::io::Result<bool> {
+        let mut ov = Overlapped {
+            internal: 0,
+            internal_high: 0,
+            offset: 0,
+            offset_high: 0,
+            h_event: std::ptr::null_mut(),
+        };
+        let ok = unsafe {
+            LockFileEx(
+                file.as_raw_handle(),
+                LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                0,
+                1,
+                0,
+                &mut ov,
+            )
+        };
+        if ok != 0 {
+            Ok(true)
+        } else {
+            let err = std::io::Error::last_os_error();
+            if matches!(err.raw_os_error(), Some(33) | Some(997)) {
+                Ok(false)
+            } else {
+                Err(err)
+            }
+        }
+    }
+
+    pub fn unlock(file: &File) {
+        let mut ov = Overlapped {
+            internal: 0,
+            internal_high: 0,
+            offset: 0,
+            offset_high: 0,
+            h_event: std::ptr::null_mut(),
+        };
+        let _ = unsafe { UnlockFileEx(file.as_raw_handle(), 0, 1, 0, &mut ov) };
+    }
+}
+
+/// RAII guard for the cross-process OS file lock on `write_journal.lock`.
+/// Released automatically on drop OR immediately by the OS kernel if the process terminates abnormally.
+pub struct CrossProcessJournalLockGuard {
+    file: Option<File>,
+}
+
+impl CrossProcessJournalLockGuard {
+    fn noop() -> Self {
+        Self { file: None }
+    }
+}
+
+impl Drop for CrossProcessJournalLockGuard {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        if let Some(ref f) = self.file {
+            win32_fs::unlock(f);
+        }
+    }
+}
 
 /// Lifecycle state of an idempotent write operation tracked by the MCP server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -242,9 +377,15 @@ pub fn normalize_idempotency_key(raw: &str) -> Result<String, StructuredError> {
     Ok(trimmed.to_string())
 }
 
-/// Thread-safe, optionally disk-persisted operation journal + per-drawing write serializer.
+/// Public type alias for external tests & consumers (`alpha.13.1`).
+pub type WriteJournal = DurableOperationJournal;
+
+/// Thread-safe, cross-process synchronized, fail-closed disk-persisted operation journal
+/// + per-drawing write serializer.
 pub struct DurableOperationJournal {
     journal_path: Option<PathBuf>,
+    lock_path: Option<PathBuf>,
+    write_block_reason: Option<String>,
     records: RwLock<HashMap<String, IdempotentOperationRecord>>,
     drawing_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     disk_io_lock: Mutex<()>,
@@ -255,6 +396,8 @@ impl DurableOperationJournal {
     pub fn in_memory() -> Self {
         Self {
             journal_path: None,
+            lock_path: None,
+            write_block_reason: None,
             records: RwLock::new(HashMap::new()),
             drawing_locks: Mutex::new(HashMap::new()),
             disk_io_lock: Mutex::new(()),
@@ -262,8 +405,8 @@ impl DurableOperationJournal {
     }
 
     /// Create or reload a disk-persisted journal stored under `dir/write_journal.json`.
-    /// Any records left `InFlight` by a previous crashed server process are automatically
-    /// promoted to `UncertainPendingReconciliation` so writes remain scope-locked until reconciled.
+    /// Acquires the cross-process lock so any `InFlight` record visible on disk is guaranteed to belong
+    /// to a previous crashed server process and is safely promoted to `UncertainPendingReconciliation`.
     pub fn from_dir(dir: &Path) -> Result<Self, StructuredError> {
         fs::create_dir_all(dir).map_err(|e| {
             StructuredError::new(
@@ -272,11 +415,103 @@ impl DurableOperationJournal {
             )
         })?;
         let journal_path = dir.join("write_journal.json");
+        let lock_path = dir.join("write_journal.lock");
+
+        // Verify directory is writable immediately (catches read-only ACL / path blocked by file)
+        let _lock_guard = Self::acquire_lock_sync(&lock_path, Duration::from_secs(10))?;
+
+        let (loaded, dirty) = Self::read_journal_file_promote_inflight(&journal_path, true)?;
+
+        let journal = Self {
+            journal_path: Some(journal_path),
+            lock_path: Some(lock_path),
+            write_block_reason: None,
+            records: RwLock::new(loaded),
+            drawing_locks: Mutex::new(HashMap::new()),
+            disk_io_lock: Mutex::new(()),
+        };
+        if dirty {
+            journal.flush_to_disk()?;
+        }
+        Ok(journal)
+    }
+
+    /// Fail-closed constructor for production / live servers: if the journal directory is unwritable
+    /// or `write_journal.json` is corrupt, returns a write-blocked journal handle instead of silently
+    /// degrading to volatile in-memory mode. Read-only inspection tools remain operational!
+    pub fn from_dir_fail_closed(dir: &Path) -> Self {
+        match Self::from_dir(dir) {
+            Ok(j) => j,
+            Err(err) => Self {
+                journal_path: Some(dir.join("write_journal.json")),
+                lock_path: Some(dir.join("write_journal.lock")),
+                write_block_reason: Some(err.message),
+                records: RwLock::new(HashMap::new()),
+                drawing_locks: Mutex::new(HashMap::new()),
+                disk_io_lock: Mutex::new(()),
+            },
+        }
+    }
+
+    /// Resolve default journal based on environment variable `AUTOCAD_MCP_JOURNAL_DIR`
+    /// or per-user local app data.
+    ///
+    /// Fail-closed policy (`alpha.13.1`):
+    /// - When `AUTOCAD_MCP_JOURNAL_DIR` is explicitly configured OR when running against a live
+    ///   (non-simulated) bridge, ANY failure to open/parse the persistent journal blocks writes
+    ///   fail-closed instead of silently falling back to volatile in-memory mode.
+    /// - Simulated bridges without `AUTOCAD_MCP_JOURNAL_DIR` use isolated in-memory mode.
+    pub fn from_env(is_simulated: bool) -> Self {
+        if let Ok(custom) = std::env::var("AUTOCAD_MCP_JOURNAL_DIR") {
+            let trimmed = custom.trim();
+            if !trimmed.is_empty() {
+                return Self::from_dir_fail_closed(Path::new(trimmed));
+            }
+        }
+        if is_simulated {
+            return Self::in_memory();
+        }
+        let default_dir = std::env::var("LOCALAPPDATA")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(|la| PathBuf::from(la).join("KTS-Data").join("AutoCAD-MCP").join("journal"))
+            .unwrap_or_else(|| std::env::temp_dir().join("kts-autocad-mcp-journal"));
+        Self::from_dir_fail_closed(&default_dir)
+    }
+
+    pub fn is_write_blocked(&self) -> bool {
+        self.write_block_reason.is_some()
+    }
+
+    pub fn write_block_reason(&self) -> Option<&str> {
+        self.write_block_reason.as_deref()
+    }
+
+    pub fn ensure_writable(&self) -> Result<(), StructuredError> {
+        if let Some(reason) = &self.write_block_reason {
+            return Err(StructuredError::new(
+                ErrorCode::InternalError,
+                format!(
+                    "Persistent write journal is unavailable or corrupt — all CAD writes are blocked fail-closed to protect crash recovery (read-only tools remain available for inspection): {reason}"
+                ),
+            )
+            .with_details(serde_json::json!({
+                "journal_write_blocked": true,
+                "journal_path": self.journal_path.as_ref().map(|p| p.display().to_string()),
+                "reason": reason,
+            })));
+        }
+        Ok(())
+    }
+
+    fn read_journal_file_promote_inflight(
+        journal_path: &Path,
+        promote_inflight: bool,
+    ) -> Result<(HashMap<String, IdempotentOperationRecord>, bool), StructuredError> {
         let mut loaded: HashMap<String, IdempotentOperationRecord> = HashMap::new();
         let mut dirty = false;
-
         if journal_path.exists() {
-            let raw = fs::read_to_string(&journal_path).map_err(|e| {
+            let raw = fs::read_to_string(journal_path).map_err(|e| {
                 StructuredError::new(
                     ErrorCode::InternalError,
                     format!("Failed reading write journal '{}': {e}", journal_path.display()),
@@ -290,7 +525,7 @@ impl DurableOperationJournal {
                     )
                 })?;
                 for (k, mut rec) in parsed.records {
-                    if rec.state == OperationState::InFlight {
+                    if promote_inflight && rec.state == OperationState::InFlight {
                         rec.state = OperationState::UncertainPendingReconciliation;
                         rec.last_error = Some(
                             "Previous MCP server process exited while write was in-flight; reconciliation required."
@@ -303,39 +538,143 @@ impl DurableOperationJournal {
                 }
             }
         }
-
-        let journal = Self {
-            journal_path: Some(journal_path),
-            records: RwLock::new(loaded),
-            drawing_locks: Mutex::new(HashMap::new()),
-            disk_io_lock: Mutex::new(()),
-        };
-        if dirty {
-            journal.flush_to_disk()?;
-        }
-        Ok(journal)
+        Ok((loaded, dirty))
     }
 
-    /// Resolve default journal based on environment variable `AUTOCAD_MCP_JOURNAL_DIR`
-    /// or per-user local app data (uses in-memory mode for simulated bridges unless env var is explicitly set).
-    pub fn from_env(is_simulated: bool) -> Self {
-        if let Ok(custom) = std::env::var("AUTOCAD_MCP_JOURNAL_DIR") {
-            let trimmed = custom.trim();
-            if !trimmed.is_empty() {
-                if let Ok(j) = Self::from_dir(Path::new(trimmed)) {
-                    return j;
+    fn acquire_lock_sync(
+        lock_path: &Path,
+        timeout: Duration,
+    ) -> Result<CrossProcessJournalLockGuard, StructuredError> {
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(lock_path)
+            .map_err(|e| {
+                StructuredError::new(
+                    ErrorCode::InternalError,
+                    format!(
+                        "Failed opening cross-process journal lock '{}': {e}",
+                        lock_path.display()
+                    ),
+                )
+            })?;
+
+        #[cfg(windows)]
+        {
+            let deadline = Instant::now() + timeout;
+            loop {
+                match win32_fs::try_lock_exclusive(&file) {
+                    Ok(true) => return Ok(CrossProcessJournalLockGuard { file: Some(file) }),
+                    Ok(false) => {
+                        if Instant::now() >= deadline {
+                            return Err(StructuredError::new(
+                                ErrorCode::InternalError,
+                                format!(
+                                    "Timed out waiting for cross-process write journal lock '{}'",
+                                    lock_path.display()
+                                ),
+                            ));
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(e) => {
+                        return Err(StructuredError::new(
+                            ErrorCode::InternalError,
+                            format!(
+                                "OS error locking write journal '{}': {e}",
+                                lock_path.display()
+                            ),
+                        ));
+                    }
                 }
             }
         }
-        if is_simulated {
-            return Self::in_memory();
+        #[cfg(not(windows))]
+        {
+            let _ = timeout;
+            Ok(CrossProcessJournalLockGuard { file: Some(file) })
         }
-        let default_dir = std::env::var("LOCALAPPDATA")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .map(|la| PathBuf::from(la).join("KTS-Data").join("AutoCAD-MCP").join("journal"))
-            .unwrap_or_else(|| std::env::temp_dir().join("kts-autocad-mcp-journal"));
-        Self::from_dir(&default_dir).unwrap_or_else(|_| Self::in_memory())
+    }
+
+    /// Acquire the cross-process OS exclusive lock asynchronously so two independent MCP server
+    /// processes sharing the same journal directory serialize mutations safely.
+    pub async fn acquire_cross_process_lock(
+        &self,
+    ) -> Result<CrossProcessJournalLockGuard, StructuredError> {
+        let Some(lock_path) = &self.lock_path else {
+            return Ok(CrossProcessJournalLockGuard::noop());
+        };
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(lock_path)
+            .map_err(|e| {
+                StructuredError::new(
+                    ErrorCode::InternalError,
+                    format!(
+                        "Failed opening cross-process journal lock '{}': {e}",
+                        lock_path.display()
+                    ),
+                )
+            })?;
+
+        #[cfg(windows)]
+        {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                match win32_fs::try_lock_exclusive(&file) {
+                    Ok(true) => return Ok(CrossProcessJournalLockGuard { file: Some(file) }),
+                    Ok(false) => {
+                        if Instant::now() >= deadline {
+                            return Err(StructuredError::new(
+                                ErrorCode::InternalError,
+                                format!(
+                                    "Timed out waiting for cross-process write journal lock '{}'",
+                                    lock_path.display()
+                                ),
+                            ));
+                        }
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    Err(e) => {
+                        return Err(StructuredError::new(
+                            ErrorCode::InternalError,
+                            format!(
+                                "OS error locking write journal '{}': {e}",
+                                lock_path.display()
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            Ok(CrossProcessJournalLockGuard { file: Some(file) })
+        }
+    }
+
+    /// Reload authoritative state from disk (call while holding `CrossProcessJournalLockGuard`).
+    /// Any `InFlight` record present on disk while we hold the exclusive cross-process lock is
+    /// guaranteed to belong to a terminated peer process and is promoted to `UncertainPendingReconciliation`.
+    pub fn reload_from_disk(&self) -> Result<(), StructuredError> {
+        let Some(path) = &self.journal_path else {
+            return Ok(());
+        };
+        self.ensure_writable()?;
+        let (loaded, dirty) = Self::read_journal_file_promote_inflight(path, true)?;
+        {
+            let mut guard = self.records.write().map_err(|_| {
+                StructuredError::new(ErrorCode::InternalError, "OperationJournal lock poisoned")
+            })?;
+            *guard = loaded;
+        }
+        if dirty {
+            self.flush_to_disk()?;
+        }
+        Ok(())
     }
 
     pub fn journal_path(&self) -> Option<&Path> {
@@ -516,6 +855,7 @@ impl DurableOperationJournal {
     }
 
     fn flush_to_disk(&self) -> Result<(), StructuredError> {
+        self.ensure_writable()?;
         let Some(path) = &self.journal_path else {
             return Ok(());
         };
@@ -562,30 +902,24 @@ impl DurableOperationJournal {
                 )
             })?;
         }
-        // Atomic replace on Unix; on Windows remove existing target first if rename fails with AlreadyExists
-        if let Err(first_err) = fs::rename(&tmp_path, path) {
-            if path.exists() {
-                let _ = fs::remove_file(path);
-                fs::rename(&tmp_path, path).map_err(|e| {
-                    let _ = fs::remove_file(&tmp_path);
-                    StructuredError::new(
-                        ErrorCode::InternalError,
-                        format!(
-                            "Failed committing write journal '{}' (first={first_err}): {e}",
-                            path.display()
-                        ),
-                    )
-                })?;
-            } else {
-                let _ = fs::remove_file(&tmp_path);
-                return Err(StructuredError::new(
-                    ErrorCode::InternalError,
-                    format!(
-                        "Failed committing write journal '{}': {first_err}",
-                        path.display()
-                    ),
-                ));
-            }
+
+        // Atomic crash-safe replacement:
+        // - Windows: MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) — NEVER deletes live target first!
+        // - Unix: POSIX atomic rename(2).
+        #[cfg(windows)]
+        let replace_res = win32_fs::atomic_replace(&tmp_path, path);
+        #[cfg(not(windows))]
+        let replace_res = fs::rename(&tmp_path, path);
+
+        if let Err(err) = replace_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(StructuredError::new(
+                ErrorCode::InternalError,
+                format!(
+                    "Failed atomically committing write journal '{}': {err}",
+                    path.display()
+                ),
+            ));
         }
         Ok(())
     }

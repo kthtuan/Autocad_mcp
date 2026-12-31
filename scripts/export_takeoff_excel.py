@@ -327,9 +327,11 @@ def opening_kind_vi(ok: str) -> str:
     return {
         "single_swing_door": "Cửa đi mở quay 1 cánh",
         "double_swing_door": "Cửa đi mở quay 2 cánh",
+        "sliding_door": "Cửa đi lùa / xếp trượt",
         "sliding_or_folding_door": "Cửa đi lùa / xếp trượt",
         "glazing_partition": "Vách kính cố định",
         "window": "Cửa sổ",
+        "cased_opening": "Ô thông tường / Cased opening",
         "unclassified_opening": "Ô mở chưa xác định",
     }.get(ok, ok or "Ô mở chưa xác định")
 
@@ -413,7 +415,10 @@ def build_takeoff_sheets(payload: dict, meta: dict):
     columns = report.get("columns") or []
     needs_conf = report.get("needs_confirmation") or []
 
-    space_name_map = {sp["space_id"]: f'{sp["space_id"]} ({sp["proposed_function"]})' for sp in spaces}
+    space_name_map = {
+        sp["space_id"]: f'{sp["space_id"]} ({sp.get("proposed_function") or sp.get("existing_name") or "Chưa xác định"})'
+        for sp in spaces
+    }
 
     # -------------------------------------------------------------------------
     # Sheet 1: Phong (22 columns A..V)
@@ -1555,6 +1560,7 @@ def verify_takeoff_excel_against_source(
             expected_prefix = "DIR" if (mk == "direct_measurement" and bk == "wall_enclosed") else "EST"
             expected_lock = f"{expected_prefix}|{bhash}"
 
+        e_val = str(cells.get((r, "E"), "")).strip()
         g_val = cells.get((r, "G"), "")
         h_val = cells.get((r, "H"), "")
         j_val = cells.get((r, "J"), "")
@@ -1562,6 +1568,9 @@ def verify_takeoff_excel_against_source(
         s_val = cells.get((r, "S"), "")
 
         row_issues = []
+        exp_fn = str(sp.get("proposed_function") or sp.get("inferred_function") or "").strip()
+        if exp_fn and (not e_val or e_val == "None"):
+            row_issues.append(f"MISSING_FUNCTION_E: expected '{exp_fn}', found '{e_val}'")
         if g_val != expected_mk_vi:
             row_issues.append(f"TAMPER_READONLY_G: expected '{expected_mk_vi}', found '{g_val}'")
         if j_val != expected_lock:
@@ -1657,10 +1666,17 @@ def verify_takeoff_excel_against_source(
         used_xl_rows.add(r)
 
         xl_mark = cua_cells.get((r, "C"), "")
+        xl_kind = str(cua_cells.get((r, "D"), "")).strip()
         xl_g = cua_cells.get((r, "G"), "")
         xl_j = cua_cells.get((r, "J"), "")
+        xl_o = str(cua_cells.get((r, "O"), "")).strip()
+        exp_kind_vi = opening_kind_vi(op.get("opening_kind") or op.get("kind", ""))
         if xl_mark != exp_mark:
             door_sync_issues.append(f"Cua!C{r} ({op_id or h_key}): Excel mark='{xl_mark}' != canonical JSON mark='{exp_mark}'")
+        if exp_kind_vi and xl_kind != exp_kind_vi:
+            door_sync_issues.append(f"Cua!D{r} ({op_id or h_key}): Excel type='{xl_kind}' != canonical JSON type='{exp_kind_vi}'")
+        if "(None)" in xl_o:
+            door_sync_issues.append(f"Cua!O{r} ({op_id or h_key}): Excel adjacent spaces leaked '(None)': '{xl_o}'")
         if xl_g == "" or abs(float(xl_g) - exp_open_w) > 0.5:
             door_sync_issues.append(f"Cua!G{r} ({op_id or h_key}): Excel='{xl_g}' != JSON opening_width={exp_open_w}")
         if exp_frame_d is None and xl_j != "":
