@@ -7,14 +7,28 @@
 pub mod blind;
 pub mod dossier;
 pub mod elements;
+pub mod feasibility;
 pub mod layout;
 pub mod model;
+pub mod plan_adapter;
 pub mod project_context;
 pub mod rough_doors_levels;
 pub mod spaces;
 pub mod spatial_25d;
+pub mod takeoff_summary;
 
+pub use feasibility::{
+    evaluate_non_invasive_furniture_zones, evaluate_partition_feasibility,
+    scan_parallel_feasible_band, VALID_USER_INTENTS,
+};
+pub use plan_adapter::{
+    adapt_mcp_opening, adapt_mcp_walls_for_room, audit_and_adapt_space_from_mcp_plan,
+};
 pub use project_context::{build_project_context, ProjectContext};
+pub use takeoff_summary::{
+    build_takeoff_summary, TakeoffFixtureRow, TakeoffOpeningRow, TakeoffProvenanceSummary,
+    TakeoffSpaceRow, TakeoffSummary, TakeoffWallRow,
+};
 
 pub use dossier::{
     run_full_dossier_search, CrossDrawingAlignmentReport, CrossSheetElementGroup, DossierBlockItem,
@@ -98,9 +112,10 @@ pub fn recognize_plan(
 
     let mut extracted = extract_elements(&proc_top, &proc_exp, opts);
     let mut spaces = extract_and_infer_spaces(&mut extracted, opts);
-    rough_doors_levels::snap_space_polygons_to_exact_wall_faces(
+    rough_doors_levels::snap_space_polygons_to_exact_wall_faces_with_openings(
         &mut spaces,
         &extracted.wall_segments,
+        &extracted.openings,
     );
     let (micro_gaps, unclassified_strokes, virtual_closure_scenarios, rejected_false_gaps) =
         rough_doors_levels::analyze_rough_plan_features(&proc_top, &mut extracted, &mut spaces, opts);

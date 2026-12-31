@@ -130,8 +130,16 @@ pub fn extract_and_infer_spaces(
         }
     }
 
-    // Rasterize door/window closure bars along each opening's true oriented closure_line (if rotated) or wall-snapped axis
+    // Rasterize door/window closure bars along each opening's true oriented closure_line or wall-snapped axis.
+    // Stage 1 Fix 1A: Use razor-sharp 1-cell barriers (`radius_cells = 0` with 4-connected elbow guard) when
+    // `cell_mm > 40 mm` so large multi-plan envelopes NEVER carve 315 mm wide trenches into rooms!
     // P1: NEVER rasterize interior sanitary shower glass partitions as room-splitting barriers (prevents slicing WCs in half!).
+    let open_rad: isize = if cell_mm <= 40.0 { 1 } else { 0 };
+    let open_ext_mm: f64 = if cell_mm <= 40.0 {
+        (cell_mm * 5.5).max(140.0)
+    } else {
+        (cell_mm * 2.2).max(150.0)
+    };
     for o in &elems.openings {
         if o.opening_role == "sanitary_shower_partition" {
             continue;
@@ -140,10 +148,9 @@ pub fn extract_and_infer_spaces(
             let dx = cp2.x - cp1.x;
             let dy = cp2.y - cp1.y;
             let l = dx.hypot(dy).max(1.0);
-            let ext = (cell_mm * 5.5).max(140.0);
-            let ep1 = Point3D::xy(cp1.x - (dx / l) * ext, cp1.y - (dy / l) * ext);
-            let ep2 = Point3D::xy(cp2.x + (dx / l) * ext, cp2.y + (dy / l) * ext);
-            rasterize_segment(&mut grid, ep1, ep2, 1);
+            let ep1 = Point3D::xy(cp1.x - (dx / l) * open_ext_mm, cp1.y - (dy / l) * open_ext_mm);
+            let ep2 = Point3D::xy(cp2.x + (dx / l) * open_ext_mm, cp2.y + (dy / l) * open_ext_mm);
+            rasterize_segment(&mut grid, ep1, ep2, open_rad);
             continue;
         }
         let bw = o.bounds.max.x - o.bounds.min.x;
@@ -236,21 +243,21 @@ pub fn extract_and_infer_spaces(
                     best = cand;
                 }
             }
-            // Extend swing-door jamb bar by 140 mm (standard frame/jamb clearance) to seal wall-jamb snap gaps
+            // Extend swing-door jamb bar to seal wall-jamb snap gaps
             let dx = best.1.x - best.0.x;
             let dy = best.1.y - best.0.y;
             let l = dx.hypot(dy).max(1.0);
-            let ext = (cell_mm * 5.5).max(140.0);
             rasterize_segment(
                 &mut grid,
-                Point3D::xy(best.0.x - (dx / l) * ext, best.0.y - (dy / l) * ext),
-                Point3D::xy(best.1.x + (dx / l) * ext, best.1.y + (dy / l) * ext),
-                1,
+                Point3D::xy(best.0.x - (dx / l) * open_ext_mm, best.0.y - (dy / l) * open_ext_mm),
+                Point3D::xy(best.1.x + (dx / l) * open_ext_mm, best.1.y + (dy / l) * open_ext_mm),
+                open_rad,
             );
         } else if bh >= bw {
-            let candidates = [o.bounds.min.x, cx, o.bounds.max.x];
-            let mut best_x = snap_x_to_nearest_wall_or_col(cx, o.bounds.min.x, o.bounds.max.x, elems);
-            let mut best_hits = -1i32;
+            let wall_snap_x = snap_x_to_nearest_wall_or_col(cx, o.bounds.min.x, o.bounds.max.x, elems);
+            let candidates = [wall_snap_x, cx, o.bounds.min.x, o.bounds.max.x];
+            let mut best_x = wall_snap_x;
+            let mut best_score = i32::MIN;
             let search_r = (200.0 / cell_mm).ceil() as isize;
             for cand_x in candidates {
                 let mut hits = 0i32;
@@ -273,22 +280,23 @@ pub fn extract_and_infer_spaces(
                         }
                     }
                 }
-                if hits > best_hits {
-                    best_hits = hits;
+                let score = hits * 1000 - (cand_x - wall_snap_x).abs() as i32;
+                if score > best_score {
+                    best_score = score;
                     best_x = cand_x;
                 }
             }
-            let ext = (cell_mm * 5.5).max(150.0);
             rasterize_segment(
                 &mut grid,
-                Point3D::xy(best_x, o.bounds.min.y - ext),
-                Point3D::xy(best_x, o.bounds.max.y + ext),
-                1,
+                Point3D::xy(best_x, o.bounds.min.y - open_ext_mm),
+                Point3D::xy(best_x, o.bounds.max.y + open_ext_mm),
+                open_rad,
             );
         } else {
-            let candidates = [o.bounds.min.y, cy, o.bounds.max.y];
-            let mut best_y = snap_y_to_nearest_wall_or_col(cy, o.bounds.min.y, o.bounds.max.y, elems);
-            let mut best_hits = -1i32;
+            let wall_snap_y = snap_y_to_nearest_wall_or_col(cy, o.bounds.min.y, o.bounds.max.y, elems);
+            let candidates = [wall_snap_y, cy, o.bounds.min.y, o.bounds.max.y];
+            let mut best_y = wall_snap_y;
+            let mut best_score = i32::MIN;
             let search_r = (220.0 / cell_mm).ceil() as isize;
             for cand_y in candidates {
                 let mut hits = 0i32;
@@ -311,17 +319,17 @@ pub fn extract_and_infer_spaces(
                         }
                     }
                 }
-                if hits > best_hits {
-                    best_hits = hits;
+                let score = hits * 1000 - (cand_y - wall_snap_y).abs() as i32;
+                if score > best_score {
+                    best_score = score;
                     best_y = cand_y;
                 }
             }
-            let ext = (cell_mm * 5.5).max(150.0);
             rasterize_segment(
                 &mut grid,
-                Point3D::xy(o.bounds.min.x - ext, best_y),
-                Point3D::xy(o.bounds.max.x + ext, best_y),
-                1,
+                Point3D::xy(o.bounds.min.x - open_ext_mm, best_y),
+                Point3D::xy(o.bounds.max.x + open_ext_mm, best_y),
+                open_rad,
             );
         }
     }
@@ -830,33 +838,74 @@ pub fn extract_and_infer_spaces(
         None
     };
 
-    // Assign fixtures to containing spaces.
-    // IMPORTANT: For Staircase flights, use STRICT interior point sampling (`lookup_space_exact`) so a staircase
-    // sitting just outside a stair hall (`Sảnh thang`) NEVER falsely attaches as "contained inside" the hall!
+    // Strict interior lookup for fixtures & room labels:
+    // - NEVER pull an exterior point (`grid == 2`, e.g. balcony text outside a sliding door) into a room!
+    // - NEVER jump `4 * cell_mm` across a solid masonry wall to grab a neighbor room's fixture!
+    let is_exterior_cell = |p: Point3D| -> bool {
+        let gx = to_gx(p.x);
+        let gy = to_gy(p.y);
+        if gx >= 0 && gy >= 0 && (gx as usize) < nx && (gy as usize) < ny {
+            grid[(gy as usize) * nx + (gx as usize)] == 2
+        } else {
+            true
+        }
+    };
+
+    // Assign fixtures to containing spaces using strict interior cell lookup + footprint interior voting.
     for fix in &mut elems.fixtures {
-        let matched_sidx = if fix.category == FixtureCategory::Staircase {
-            if let Some(sidx) = lookup_space_exact(fix.center) {
-                Some(sidx)
-            } else {
-                let mut votes: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
-                let b = fix.bounds;
-                for ix in 0..=2 {
-                    for iy in 0..=2 {
-                        let px = b.min.x + (b.max.x - b.min.x) * (ix as f64 / 2.0);
-                        let py = b.min.y + (b.max.y - b.min.y) * (iy as f64 / 2.0);
-                        if let Some(sidx) = lookup_space_exact(Point3D::xy(px, py)) {
-                            *votes.entry(sidx).or_insert(0) += 1;
-                        }
+        let matched_sidx = if let Some(sidx) = lookup_space_exact(fix.center) {
+            Some(sidx)
+        } else {
+            let mut votes: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+            let b = fix.bounds;
+            let inset_x = (b.max.x - b.min.x) * 0.12;
+            let inset_y = (b.max.y - b.min.y) * 0.12;
+            let x_lo = b.min.x + inset_x;
+            let x_hi = b.max.x - inset_x;
+            let y_lo = b.min.y + inset_y;
+            let y_hi = b.max.y - inset_y;
+            for ix in 0..=2 {
+                for iy in 0..=2 {
+                    let px = x_lo + (x_hi - x_lo) * (ix as f64 / 2.0);
+                    let py = y_lo + (y_hi - y_lo) * (iy as f64 / 2.0);
+                    if let Some(sidx) = lookup_space_exact(Point3D::xy(px, py)) {
+                        *votes.entry(sidx).or_insert(0) += 1;
                     }
                 }
-                votes
-                    .iter()
-                    .max_by_key(|&(_, c)| *c)
-                    .filter(|&(_, &cnt)| cnt >= 3)
-                    .map(|(&best_sidx, _)| best_sidx)
             }
-        } else {
-            lookup_space_at(fix.center)
+            let min_votes = if fix.category == FixtureCategory::Staircase { 3 } else { 1 };
+            votes
+                .iter()
+                .max_by_key(|&(_, c)| *c)
+                .filter(|&(_, &cnt)| cnt >= min_votes)
+                .map(|(&best_sidx, _)| best_sidx)
+                .or_else(|| {
+                    if fix.category == FixtureCategory::Staircase || is_exterior_cell(fix.center) {
+                        None
+                    } else {
+                        // Allow 1-cell fallback ONLY if center landed on an interior barrier touching 1 unambiguous space
+                        let gx = to_gx(fix.center.x);
+                        let gy = to_gy(fix.center.y);
+                        let mut uniq = BTreeSet::new();
+                        for dy in -1isize..=1 {
+                            for dx in -1isize..=1 {
+                                let xx = gx + dx;
+                                let yy = gy + dy;
+                                if xx >= 0 && yy >= 0 && (xx as usize) < nx && (yy as usize) < ny {
+                                    let sid = cell_to_space[(yy as usize) * nx + (xx as usize)];
+                                    if sid > 0 {
+                                        uniq.insert(sid - 1);
+                                    }
+                                }
+                            }
+                        }
+                        if uniq.len() == 1 {
+                            uniq.into_iter().next()
+                        } else {
+                            None
+                        }
+                    }
+                })
         };
         if let Some(sidx) = matched_sidx {
             let sid = spaces[sidx].space_id.clone();
@@ -872,18 +921,120 @@ pub fn extract_and_infer_spaces(
         }
     }
 
-    // Assign openings to adjacent spaces (sample 4 points offset around opening center)
+    // Stage 1 Fix 1C: Assign openings to adjacent spaces using NORMAL-AXIS ray marching with wall-barrier stop!
+    // Never probe along the opening's wall axis across perpendicular flanking walls (prevents OP-13 -> SP-06 across WALL-10!).
+    // Ignore the opening's own inner sill/frame lines while still inside `open_bounds` (+1 cell margin), then stop
+    // immediately if the ray hits a second solid wall barrier or exterior (`grid == 2`) outside the opening!
+    let ray_probe_space = |origin: Point3D,
+                           dir_x: f64,
+                           dir_y: f64,
+                           max_dist_mm: f64,
+                           open_bounds: &BoundingBox3D|
+     -> Option<usize> {
+        let step_mm = (cell_mm * 0.5).clamp(20.0, 60.0);
+        let steps = (max_dist_mm / step_mm).ceil() as usize;
+        let pad = cell_mm * 1.1;
+        let mut left_opening_zone = false;
+        let mut outside_barrier_run_mm = 0.0_f64;
+        for s in 1..=steps {
+            let d = (s as f64) * step_mm;
+            let px = origin.x + dir_x * d;
+            let py = origin.y + dir_y * d;
+            let gx = to_gx(px);
+            let gy = to_gy(py);
+            if gx < 0 || gy < 0 || (gx as usize) >= nx || (gy as usize) >= ny {
+                return None;
+            }
+            let idx = (gy as usize) * nx + (gx as usize);
+            let sid = cell_to_space[idx];
+            if sid > 0 {
+                return Some(sid - 1);
+            }
+            let inside_own_opening = px >= open_bounds.min.x - pad
+                && px <= open_bounds.max.x + pad
+                && py >= open_bounds.min.y - pad
+                && py <= open_bounds.max.y + pad;
+            match grid[idx] {
+                2 => {
+                    if !inside_own_opening {
+                        return None; // Reached exterior outside opening — stop immediately!
+                    }
+                }
+                1 => {
+                    if inside_own_opening {
+                        continue; // Crossing opening's own sill/frame/glass lines — keep marching!
+                    }
+                    if left_opening_zone {
+                        // Hit a distinct solid wall barrier outside the opening — stop!
+                        return None;
+                    }
+                    outside_barrier_run_mm += step_mm;
+                    if outside_barrier_run_mm > (cell_mm * 2.5).max(320.0) {
+                        return None;
+                    }
+                }
+                _ => {
+                    if !inside_own_opening {
+                        left_opening_zone = true;
+                    }
+                }
+            }
+        }
+        None
+    };
+
     for open in &mut elems.openings {
         let mut adj = BTreeSet::new();
-        let off = 450.0;
-        for pt in [
-            Point3D::xy(open.bounds.min.x - off, open.center.y),
-            Point3D::xy(open.bounds.max.x + off, open.center.y),
-            Point3D::xy(open.center.x, open.bounds.min.y - off),
-            Point3D::xy(open.center.x, open.bounds.max.y + off),
-            open.center,
-        ] {
-            if let Some(sidx) = lookup_space_at(pt) {
+        let bw = open.bounds.max.x - open.bounds.min.x;
+        let bh = open.bounds.max.y - open.bounds.min.y;
+        // Determine longitudinal segment `(p1, p2)` when opening orientation is known
+        let oriented_seg: Option<(Point3D, Point3D)> = if let Some((p1, p2)) = open.closure_line {
+            let l = ((p2.x - p1.x).hypot(p2.y - p1.y)).max(1.0);
+            if l >= 120.0 { Some((p1, p2)) } else { None }
+        } else if bw >= bh * 1.45 && bw >= 350.0 {
+            Some((
+                Point3D::xy(open.bounds.min.x, open.center.y),
+                Point3D::xy(open.bounds.max.x, open.center.y),
+            ))
+        } else if bh >= bw * 1.45 && bh >= 350.0 {
+            Some((
+                Point3D::xy(open.center.x, open.bounds.min.y),
+                Point3D::xy(open.center.x, open.bounds.max.y),
+            ))
+        } else {
+            None
+        };
+
+        if let Some((p1, p2)) = oriented_seg {
+            let dx = p2.x - p1.x;
+            let dy = p2.y - p1.y;
+            let l = dx.hypot(dy).max(1.0);
+            let nx_dir = -dy / l;
+            let ny_dir = dx / l;
+            let max_probe = (cell_mm * 3.5).clamp(360.0, 520.0);
+            for t in [0.25, 0.50, 0.75] {
+                let st = Point3D::xy(p1.x + dx * t, p1.y + dy * t);
+                if let Some(sidx) = ray_probe_space(st, nx_dir, ny_dir, max_probe, &open.bounds) {
+                    adj.insert(sidx);
+                }
+                if let Some(sidx) = ray_probe_space(st, -nx_dir, -ny_dir, max_probe, &open.bounds) {
+                    adj.insert(sidx);
+                }
+            }
+        } else {
+            // Square/unoriented swing door without closure_line: probe 4 cardinal rays with wall-barrier stop
+            let max_probe = (cell_mm * 3.5).clamp(380.0, 520.0);
+            for (orig, rx, ry) in [
+                (Point3D::xy(open.bounds.min.x, open.center.y), -1.0, 0.0),
+                (Point3D::xy(open.bounds.max.x, open.center.y), 1.0, 0.0),
+                (Point3D::xy(open.center.x, open.bounds.min.y), 0.0, -1.0),
+                (Point3D::xy(open.center.x, open.bounds.max.y), 0.0, 1.0),
+            ] {
+                if let Some(sidx) = ray_probe_space(orig, rx, ry, max_probe, &open.bounds) {
+                    adj.insert(sidx);
+                }
+            }
+            if let Some(sidx) = lookup_space_exact(open.center) {
                 adj.insert(sidx);
             }
         }
@@ -925,6 +1076,9 @@ pub fn extract_and_infer_spaces(
     }
 
     // Pass A: Attach existing room labels (empty in Pass B blind mode!)
+    // Stage 1 Fix 1A: Strict interior containment — NEVER attach an exterior label (e.g. "ban công" outside
+    // a balcony sliding door) to an interior bedroom!
+    let _ = &lookup_space_at;
     if !opts.blind_mode {
         for lbl in &elems.room_labels {
             let Some(cleaned_text) =
@@ -945,7 +1099,34 @@ pub fn extract_and_infer_spaces(
             {
                 continue;
             }
-            if let Some(sidx) = lookup_space_at(lbl.position) {
+            let matched_lbl_space = if let Some(sidx) = lookup_space_exact(lbl.position) {
+                Some(sidx)
+            } else if !is_exterior_cell(lbl.position) {
+                // Anchor landed on an interior 1-cell barrier line (e.g. grid/furniture): accept 1-cell neighbor ONLY if unambiguous
+                let gx = to_gx(lbl.position.x);
+                let gy = to_gy(lbl.position.y);
+                let mut uniq = BTreeSet::new();
+                for dy in -1isize..=1 {
+                    for dx in -1isize..=1 {
+                        let xx = gx + dx;
+                        let yy = gy + dy;
+                        if xx >= 0 && yy >= 0 && (xx as usize) < nx && (yy as usize) < ny {
+                            let sid = cell_to_space[(yy as usize) * nx + (xx as usize)];
+                            if sid > 0 {
+                                uniq.insert(sid - 1);
+                            }
+                        }
+                    }
+                }
+                if uniq.len() == 1 {
+                    uniq.into_iter().next()
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(sidx) = matched_lbl_space {
                 let sp = &mut spaces[sidx];
                 match &mut sp.existing_name {
                     None => sp.existing_name = Some(cleaned_text.clone()),
@@ -2215,6 +2396,20 @@ fn snap_x_to_nearest_wall_or_col(
             }
         }
     }
+    for w in &elems.walls {
+        let wdx = w.bounds.max.x - w.bounds.min.x;
+        let wdy = w.bounds.max.y - w.bounds.min.y;
+        if wdx <= 420.0 && wdy >= wdx {
+            let wx = 0.5 * (w.bounds.min.x + w.bounds.max.x);
+            if wx >= min_x - 250.0 && wx <= max_x + 250.0 {
+                let d = (wx - cx).abs();
+                if d < best_d {
+                    best_d = d;
+                    best_x = wx;
+                }
+            }
+        }
+    }
     best_x
 }
 
@@ -2232,6 +2427,20 @@ fn snap_y_to_nearest_wall_or_col(
             if d < best_d {
                 best_d = d;
                 best_y = c.center.y;
+            }
+        }
+    }
+    for w in &elems.walls {
+        let wdx = w.bounds.max.x - w.bounds.min.x;
+        let wdy = w.bounds.max.y - w.bounds.min.y;
+        if wdy <= 420.0 && wdx >= wdy {
+            let wy = 0.5 * (w.bounds.min.y + w.bounds.max.y);
+            if wy >= min_y - 250.0 && wy <= max_y + 250.0 {
+                let d = (wy - cy).abs();
+                if d < best_d {
+                    best_d = d;
+                    best_y = wy;
+                }
             }
         }
     }
@@ -2738,22 +2947,113 @@ pub fn rebuild_spatial_topology(report: &mut crate::model::RecognitionReport) ->
     disambiguate_lavabo_vs_kitchen_sink(&mut report.fixtures);
 
     // 3. Rebuild opening <-> space links (supports exterior doors touching 1 space AND interior doors touching 2!)
+    // Stage 1 Fix 1C: Check normal-axis probes & reject links blocked by a perpendicular solid wall (e.g. OP-13 across WALL-10)!
+    let seg_hits_blocking_wall = |a: Point3D, b: Point3D, open_ux: f64, open_uy: f64, walls: &[crate::model::RecognizedWall]| -> bool {
+        let abx = b.x - a.x;
+        let aby = b.y - a.y;
+        let ab_len = abx.hypot(aby);
+        if ab_len < 1e-3 {
+            return false;
+        }
+        for w in walls {
+            // Skip walls collinear with the opening (those are the opening's own host wall piers, not cross walls)
+            let wdx = w.bounds.max.x - w.bounds.min.x;
+            let wdy = w.bounds.max.y - w.bounds.min.y;
+            let w_ang = if wdx >= wdy { 0.0 } else { std::f64::consts::FRAC_PI_2 };
+            let o_ang = open_uy.atan2(open_ux);
+            if (w_ang - o_ang).sin().abs() <= 0.25 {
+                continue;
+            }
+            // Check 5 interior samples along segment a->b against the perpendicular wall's footprint/bounds
+            for k in 1..=5 {
+                let t = (k as f64) / 6.0;
+                let px = a.x + abx * t;
+                let py = a.y + aby * t;
+                let in_wall = if w.footprint_polygon.len() >= 3 {
+                    point_in_polygon_2d(Point3D::xy(px, py), &w.footprint_polygon)
+                } else {
+                    px >= w.bounds.min.x
+                        && px <= w.bounds.max.x
+                        && py >= w.bounds.min.y
+                        && py <= w.bounds.max.y
+                };
+                if in_wall {
+                    return true;
+                }
+            }
+        }
+        false
+    };
+
     for op in &mut report.openings {
         op.adjacent_space_ids.clear();
+        let bw = op.bounds.max.x - op.bounds.min.x;
+        let bh = op.bounds.max.y - op.bounds.min.y;
+        let oriented_seg: Option<(Point3D, Point3D)> = if let Some((p1, p2)) = op.closure_line {
+            if (p2.x - p1.x).hypot(p2.y - p1.y) >= 120.0 {
+                Some((p1, p2))
+            } else {
+                None
+            }
+        } else if bw >= bh * 1.45 && bw >= 350.0 {
+            Some((
+                Point3D::xy(op.bounds.min.x, op.center.y),
+                Point3D::xy(op.bounds.max.x, op.center.y),
+            ))
+        } else if bh >= bw * 1.45 && bh >= 350.0 {
+            Some((
+                Point3D::xy(op.center.x, op.bounds.min.y),
+                Point3D::xy(op.center.x, op.bounds.max.y),
+            ))
+        } else {
+            None
+        };
+
         let mut matched: Vec<usize> = Vec::new();
         for (i, sp) in report.spaces.iter().enumerate() {
             if sp.boundary_polygon.len() < 3 {
                 continue;
             }
-            let d_outer = point_to_ring_dist_mm(op.center, &sp.boundary_polygon);
-            let d_holes = sp
-                .boundary_holes
-                .iter()
-                .map(|h| point_to_ring_dist_mm(op.center, h))
-                .fold(f64::INFINITY, f64::min);
-            let near_edge = d_outer.min(d_holes) <= 450.0;
-            let inside = point_in_space_with_holes(op.center, sp);
-            if near_edge || inside {
+            let linked = if let Some((p1, p2)) = oriented_seg {
+                let dx = p2.x - p1.x;
+                let dy = p2.y - p1.y;
+                let l = dx.hypot(dy).max(1.0);
+                let ux = dx / l;
+                let uy = dy / l;
+                let nx = -uy;
+                let ny = ux;
+                // Require at least one station along the opening to probe cleanly along +-normal into `sp`
+                // without crossing a blocking perpendicular wall!
+                let mut hit = false;
+                'probe: for t in [0.25, 0.50, 0.75] {
+                    let st = Point3D::xy(p1.x + dx * t, p1.y + dy * t);
+                    if point_in_space_with_holes(st, sp) {
+                        hit = true;
+                        break 'probe;
+                    }
+                    for sign in [-1.0_f64, 1.0_f64] {
+                        for dist in [120.0_f64, 240.0, 380.0] {
+                            let pt = Point3D::xy(st.x + sign * nx * dist, st.y + sign * ny * dist);
+                            if point_in_space_with_holes(pt, sp)
+                                && !seg_hits_blocking_wall(st, pt, ux, uy, &report.walls)
+                            {
+                                hit = true;
+                                break 'probe;
+                            }
+                        }
+                    }
+                }
+                hit
+            } else {
+                let d_outer = point_to_ring_dist_mm(op.center, &sp.boundary_polygon);
+                let d_holes = sp
+                    .boundary_holes
+                    .iter()
+                    .map(|h| point_to_ring_dist_mm(op.center, h))
+                    .fold(f64::INFINITY, f64::min);
+                d_outer.min(d_holes) <= 450.0 || point_in_space_with_holes(op.center, sp)
+            };
+            if linked {
                 matched.push(i);
             }
         }

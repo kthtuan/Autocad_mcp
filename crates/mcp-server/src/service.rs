@@ -5702,6 +5702,257 @@ impl AutoCadMcpService {
             recommended_placement_guard: placement_guard_out,
         })
     }
+
+    /// Stage 1 Native MCP Tool 1: Read-only schema-preserving normalization & boundary/opening audit
+    /// for a target room from either a live AutoCAD scan or a previously captured `recognize_architectural_plan` report.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn normalize_plan_for_audit(
+        &self,
+        space_id: String,
+        raw_plan: Option<serde_json::Value>,
+        window: Option<BoundingBox3D>,
+        layers: Option<Vec<String>>,
+        floor_label: Option<String>,
+        option_label: Option<String>,
+        blind_mode: bool,
+        strip_block_names: bool,
+        subdivide_open_plan_by_columns: bool,
+        max_entities: usize,
+        max_block_depth: Option<u8>,
+        boundary_proximity_mm: f64,
+        dossier_checked: bool,
+    ) -> Result<NormalizePlanForAuditResult, StructuredError> {
+        let t0 = Instant::now();
+        let (source_mode, drawing_token, plan_val) = if let Some(rp) = raw_plan {
+            let inner = rp.get("report").cloned().unwrap_or(rp);
+            let tok = inner
+                .get("drawing_revision")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            ("provided_raw_plan".to_string(), tok, inner)
+        } else {
+            let rec = self
+                .recognize_architectural_plan(
+                    window,
+                    layers,
+                    floor_label,
+                    option_label,
+                    blind_mode,
+                    strip_block_names,
+                    subdivide_open_plan_by_columns,
+                    max_entities,
+                    max_block_depth,
+                )
+                .await?;
+            let val = serde_json::to_value(&rec.report).map_err(|e| {
+                StructuredError::new(
+                    ErrorCode::InternalError,
+                    format!("Failed to serialize RecognitionReport for normalization: {e}"),
+                )
+            })?;
+            ("live_autocad_scan".to_string(), Some(rec.drawing_token), val)
+        };
+
+        let normalized = recognition::audit_and_adapt_space_from_mcp_plan(
+            &plan_val,
+            &space_id,
+            boundary_proximity_mm,
+            dossier_checked,
+        )
+        .map_err(|msg| StructuredError::new(ErrorCode::InvalidParameters, msg))?;
+
+        Ok(NormalizePlanForAuditResult {
+            source_mode,
+            drawing_token,
+            space_id,
+            analysis_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            normalized_scenario: normalized,
+        })
+    }
+
+    /// Stage 1 Native MCP Tool 2: Read-only fail-closed architectural feasibility & pre-write guard.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn evaluate_architectural_feasibility(
+        &self,
+        scenario: serde_json::Value,
+        mode: Option<String>,
+        target_desk_size_mm: Option<[f64; 2]>,
+        chair_clearance_mm: Option<f64>,
+        enforce_chair_glazing_clearance: bool,
+    ) -> Result<EvaluateArchitecturalFeasibilityResult, StructuredError> {
+        let t0 = Instant::now();
+        let desk_sz = target_desk_size_mm.unwrap_or([1050.0, 550.0]);
+        let chair_clr = chair_clearance_mm.unwrap_or(750.0);
+        let eff_mode = mode
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("partition_feasibility")
+            .to_lowercase();
+
+        let evaluation = if eff_mode == "non_invasive_furniture_only" {
+            recognition::evaluate_non_invasive_furniture_zones(
+                &scenario,
+                (desk_sz[0], desk_sz[1]),
+                chair_clr,
+                50.0,
+                enforce_chair_glazing_clearance,
+            )
+        } else if scenario.get("proposal").is_none() || scenario.get("proposal").is_some_and(|v| v.is_null()) {
+            // Fail-closed handling when caller omits `proposal`:
+            // - missing/unknown or read/fix intent -> strictly fail-closed with zero design proposals!
+            // - add_secondary_function_same_room -> non-invasive furniture scan only (`cad_write_allowed=false`)!
+            // - split_enclosed_rooms / full_redesign -> require explicit `proposal.wall_axis_segment` (never invent coordinates!).
+            let raw_intent = scenario.get("user_intent").cloned().unwrap_or(serde_json::Value::Null);
+            let ui = raw_intent
+                .as_str()
+                .map(|s| s.trim().to_lowercase())
+                .filter(|s| !s.is_empty());
+            let is_valid = ui
+                .as_deref()
+                .is_some_and(|i| recognition::VALID_USER_INTENTS.contains(&i));
+            if !is_valid {
+                serde_json::json!({
+                    "feasible": false,
+                    "allow_write": false,
+                    "permissions": {
+                        "geometric_feasibility": "NOT_EVALUATED_NO_PROPOSAL",
+                        "design_proposal_allowed": false,
+                        "cad_write_allowed": false,
+                    },
+                    "recommended_action": "KEEP_EXISTING_STATE",
+                    "non_invasive_alternative": serde_json::Value::Null,
+                    "rejection_count": 1,
+                    "rejection_reasons": [{
+                        "code": "USER_INTENT_MISSING_OR_UNKNOWN",
+                        "severity": "blocking",
+                        "supplied_user_intent": raw_intent,
+                        "details": format!(
+                            "User intent is missing or unrecognized. Clarify explicit intent {:?} before proposing or planning any modification.",
+                            recognition::VALID_USER_INTENTS
+                        ),
+                    }],
+                })
+            } else if matches!(ui.as_deref(), Some("read_audit_only" | "fix_cad_error")) {
+                let ui_s = ui.as_deref().unwrap();
+                serde_json::json!({
+                    "feasible": false,
+                    "allow_write": false,
+                    "permissions": {
+                        "geometric_feasibility": "NOT_EVALUATED_READ_ONLY",
+                        "design_proposal_allowed": false,
+                        "cad_write_allowed": false,
+                    },
+                    "recommended_action": "KEEP_EXISTING_STATE",
+                    "non_invasive_alternative": serde_json::Value::Null,
+                    "rejection_count": 1,
+                    "rejection_reasons": [{
+                        "code": "USER_INTENT_FORBIDS_DESIGN_CHANGE",
+                        "severity": "blocking",
+                        "user_intent": ui_s,
+                        "details": format!("User intent '{ui_s}' permits inspection or scoped CAD defect repair only; generating design proposals or partitions is forbidden."),
+                    }],
+                })
+            } else if ui.as_deref() == Some("add_secondary_function_same_room") {
+                let nip = recognition::evaluate_non_invasive_furniture_zones(
+                    &scenario,
+                    (desk_sz[0], desk_sz[1]),
+                    chair_clr,
+                    50.0,
+                    enforce_chair_glazing_clearance,
+                );
+                serde_json::json!({
+                    "feasible": nip.get("feasible_non_invasive_exists").and_then(|v| v.as_bool()).unwrap_or(false),
+                    "allow_write": false,
+                    "permissions": {
+                        "geometric_feasibility": if nip.get("feasible_non_invasive_exists").and_then(|v| v.as_bool()).unwrap_or(false) { "PASS" } else { "FAIL" },
+                        "design_proposal_allowed": true,
+                        "cad_write_allowed": false,
+                    },
+                    "recommended_action": "KEEP_EXISTING_STATE",
+                    "non_invasive_furniture_evaluation": nip,
+                })
+            } else {
+                return Err(StructuredError::new(
+                    ErrorCode::InvalidParameters,
+                    "proposal.wall_axis_segment is required when evaluating partition feasibility for split_enclosed_rooms or full_redesign (MCP never invents wall coordinates).",
+                ));
+            }
+        } else {
+            recognition::evaluate_partition_feasibility(
+                &scenario,
+                (desk_sz[0], desk_sz[1]),
+                chair_clr,
+                enforce_chair_glazing_clearance,
+            )
+            .map_err(|msg| StructuredError::new(ErrorCode::InvalidParameters, msg))?
+        };
+
+        Ok(EvaluateArchitecturalFeasibilityResult {
+            mode: eff_mode,
+            analysis_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            evaluation,
+        })
+    }
+
+    /// Stage 1 Native MCP Tool 3: Read-only source-traced architectural takeoff packager.
+    /// Every row carries `drawing_id`, `revision`, `handle`, `block_instance_path`, `measurement_kind`,
+    /// and `verification_status` with `boq_release_allowed=false` and `approved_model=0`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn export_takeoff_summary(
+        &self,
+        raw_plan: Option<serde_json::Value>,
+        window: Option<BoundingBox3D>,
+        layers: Option<Vec<String>>,
+        floor_label: Option<String>,
+        option_label: Option<String>,
+        blind_mode: bool,
+        strip_block_names: bool,
+        subdivide_open_plan_by_columns: bool,
+        max_entities: usize,
+        max_block_depth: Option<u8>,
+        space_id_filter: Option<String>,
+    ) -> Result<ExportTakeoffSummaryResult, StructuredError> {
+        let t0 = Instant::now();
+        let (source_mode, drawing_token, report) = if let Some(rp) = raw_plan {
+            let inner = rp.get("report").cloned().unwrap_or(rp);
+            let parsed: RecognitionReport = serde_json::from_value(inner).map_err(|e| {
+                StructuredError::new(
+                    ErrorCode::InvalidParameters,
+                    format!("Failed to parse raw_plan as RecognitionReport: {e}"),
+                )
+            })?;
+            let tok = if parsed.drawing_revision.is_empty() {
+                None
+            } else {
+                Some(parsed.drawing_revision.clone())
+            };
+            ("provided_raw_plan".to_string(), tok, parsed)
+        } else {
+            let rec = self
+                .recognize_architectural_plan(
+                    window,
+                    layers,
+                    floor_label,
+                    option_label,
+                    blind_mode,
+                    strip_block_names,
+                    subdivide_open_plan_by_columns,
+                    max_entities,
+                    max_block_depth,
+                )
+                .await?;
+            ("live_autocad_scan".to_string(), Some(rec.drawing_token), rec.report)
+        };
+
+        let summary = recognition::build_takeoff_summary(&report, space_id_filter.as_deref());
+        Ok(ExportTakeoffSummaryResult {
+            source_mode,
+            drawing_token,
+            analysis_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            summary,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -6005,4 +6256,42 @@ pub struct PlanObjectPlacementResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recommended_placement_guard: Option<project_schema::PlacementGuardSpec>,
     pub items: Vec<PlannedObjectPlacement>,
+}
+
+/// Result of read-only `normalize_plan_for_audit` (Stage 1 native MCP adapter).
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct NormalizePlanForAuditResult {
+    /// Whether the input came from `"live_autocad_scan"` or `"provided_raw_plan"`.
+    pub source_mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drawing_token: Option<String>,
+    pub space_id: String,
+    pub analysis_ms: f64,
+    /// Schema-preserving normalized audit bundle (`verified_cad_walls`, `derived_boundary_walls`,
+    /// `accepted_openings`, `adapted_fixtures`, `opening_audit_ledger`, `boundary_integrity_audit`, `scan_completeness`).
+    pub normalized_scenario: serde_json::Value,
+}
+
+/// Result of read-only `evaluate_architectural_feasibility` (Stage 1 fail-closed pre-write gate).
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct EvaluateArchitecturalFeasibilityResult {
+    pub mode: String,
+    pub analysis_ms: f64,
+    /// Complete fail-closed feasibility & pre-write audit (`feasible`, `allow_write`, `permissions`,
+    /// `rejection_reasons`, `user_intent_audit`, `functional_area_audit`, `environmental_and_design_intent_audit`,
+    /// `minimal_intervention_audit`, `wall_ends_audit`, `furniture_visible_geometry_audit`, `door_assembly_audit`,
+    /// `circulation_audit`, `usability_and_privacy_audit`, `separated_verdicts`).
+    pub evaluation: serde_json::Value,
+}
+
+/// Result of read-only `export_takeoff_summary` (Stage 1 source-traced takeoff packager).
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ExportTakeoffSummaryResult {
+    pub source_mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drawing_token: Option<String>,
+    pub analysis_ms: f64,
+    /// Source-traced takeoff summary with per-entity handles, block paths, measurement kinds,
+    /// verification statuses, and explicit BOQ lock (`boq_release_allowed=false`, `approved_model=0`).
+    pub summary: recognition::TakeoffSummary,
 }
