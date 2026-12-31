@@ -1010,7 +1010,7 @@ def apply_resolutions(
         action_type = act.get("action")
         cat = act.get("category")
         t_pid = act.get("target_persistent_id")
-        t_did = act.get("target_display_id")
+        t_did = act.get("target_display_id") or act.get("target_id")
         updates = act.get("updates") or {}
         reason = act.get("reason") or ""
         actor = act.get("actor") or "dossier_reconciliation"
@@ -1057,8 +1057,84 @@ def apply_resolutions(
                 "source_evidence": evidence,
                 "reversible": True,
             })
+        elif action_type == "resolve_conflict":
+            if not evidence or not reason:
+                res_report.setdefault("blocked_approvals", []).append({
+                    "target_display_id": did,
+                    "target_persistent_id": pid,
+                    "category": cat,
+                    "blocked_reason": "MISSING_CONFLICT_RESOLUTION_EVIDENCE_OR_REASON",
+                    "message": f"resolve_conflict on {did} requires non-empty source_evidence and architect reason.",
+                })
+                continue
+            for field, new_val in updates.items():
+                if "." in field:
+                    parent_k, child_k = field.split(".", 1)
+                    parent_obj = item.setdefault(parent_k, {})
+                    old_val = parent_obj.get(child_k)
+                    parent_obj[child_k] = new_val
+                else:
+                    old_val = item.get(field)
+                    item[field] = new_val
+                change_log.append({
+                    "change_id": f"CHG-{len(change_log) + 1:04d}",
+                    "timestamp": now_iso,
+                    "layer_from": "resolved_model",
+                    "layer_to": "resolved_model",
+                    "actor": actor,
+                    "action": "resolve_conflict",
+                    "category": cat,
+                    "target_persistent_id": pid,
+                    "target_display_id": did,
+                    "field": field,
+                    "old_value": old_val,
+                    "new_value": new_val,
+                    "reason": reason,
+                    "source_evidence": evidence,
+                    "reversible": True,
+                })
+            # Clear unresolved conflict flags ONLY via explicit evidence-backed resolve_conflict
+            item["has_unresolved_conflict"] = False
+            if str(item.get("verification_status") or "").strip().lower() == "conflict":
+                item["verification_status"] = updates.get("verification_status") or "architect_confirmed"
+            if str(item.get("mark_status") or "").strip().lower() == "conflict":
+                item["mark_status"] = updates.get("mark_status") or "architect_confirmed"
+            da_obj = item.get("door_assembly")
+            if isinstance(da_obj, dict) and da_obj.get("contradictions"):
+                item.setdefault("resolved_contradictions_history", []).append({
+                    "timestamp": now_iso,
+                    "actor": actor,
+                    "reason": reason,
+                    "source_evidence": evidence,
+                    "cleared_contradictions": list(da_obj.get("contradictions") or []),
+                })
+                da_obj["contradictions"] = []
+            item.setdefault("conflict_resolution_history", []).append({
+                "timestamp": now_iso,
+                "actor": actor,
+                "reason": reason,
+                "source_evidence": evidence,
+                "updates": copy.deepcopy(updates),
+            })
         elif action_type in ("update", "approve", "revoke_approve", "unapprove"):
             is_revoke = action_type in ("revoke_approve", "unapprove")
+            if action_type == "approve":
+                da_chk = item.get("door_assembly") if isinstance(item.get("door_assembly"), dict) else {}
+                item_in_conflict = (
+                    str(item.get("mark_status") or "").strip().lower() == "conflict"
+                    or str(item.get("verification_status") or "").strip().lower() == "conflict"
+                    or bool(da_chk.get("contradictions"))
+                    or bool(item.get("has_unresolved_conflict"))
+                )
+                if item_in_conflict:
+                    res_report.setdefault("blocked_approvals", []).append({
+                        "target_display_id": did,
+                        "target_persistent_id": pid,
+                        "category": cat,
+                        "blocked_reason": "UNRESOLVED_CONFLICT",
+                        "message": f"Cannot approve {did} while unresolved conflict exists; submit explicit resolve_conflict with source_evidence and reason first.",
+                    })
+                    continue
             layer_to = "approved_model" if action_type == "approve" else "resolved_model"
             for field, new_val in updates.items():
                 if "." in field:

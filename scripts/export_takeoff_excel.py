@@ -383,10 +383,21 @@ def format_wall_segments(w: dict) -> str:
                 seen.add(tok)
                 parts.append(tok)
         return ", ".join(parts)
+    handles = []
+    seen_h = set()
     prov = w.get("provenance") or {}
-    h1 = prov.get("handle", "")
-    h2 = prov.get("source_entity_handle")
-    return f"{h1}, {h2}" if h2 else h1
+    for cand in (
+        w.get("source_handles") or [],
+        prov.get("source_handles") or [],
+        [prov.get("handle"), prov.get("source_entity_handle")],
+        [ev.get("handle") for ev in (w.get("source_evidence") or []) if isinstance(ev, dict)],
+    ):
+        for h in cand:
+            hs = str(h or "").strip()
+            if hs and hs not in seen_h:
+                seen_h.add(hs)
+                handles.append(hs)
+    return ", ".join(handles)
 
 
 def build_takeoff_sheets(payload: dict, meta: dict):
@@ -722,15 +733,31 @@ def build_takeoff_sheets(payload: dict, meta: dict):
         bbox_str = f"{bb_w:.0f}x{bb_d:.0f}"
         h_mm = op.get("height_mm")
         conf = round(float(op.get("confidence", 0.0)), 2)
-        status = "Chờ duyệt (thiếu chiều cao 2D)" if h_mm is None else "Chờ duyệt"
+        verified_door_code, is_verified_mark = format_door_mark_display(op)
+        da = op.get("door_assembly") or {}
+        ms_l = str(op.get("mark_status") or "").strip().lower()
+        ver_l = str(op.get("verification_status") or "").strip().lower()
+        has_conflict = (
+            ms_l == "conflict"
+            or ver_l == "conflict"
+            or bool(da.get("contradictions"))
+            or bool(op.get("has_unresolved_conflict"))
+            or "xung đột" in verified_door_code.lower()
+        )
+        if has_conflict:
+            status = "Xung đột — khóa duyệt (chờ KTS chọn nguồn)"
+        elif h_mm is None:
+            status = "Chờ duyệt (thiếu chiều cao 2D)"
+        else:
+            status = "Chờ duyệt"
         area_formula = (
             f'IF(OR(AND(ISNUMBER(F{r}),F{r}<=0),AND(ISNUMBER(G{r}),G{r}<=0),AND(ISNUMBER(M{r}),M{r}<=0)),'
             f'"LỖI: Kích thước/SL <= 0",'
+            f'IF(AND(OR(Q{r}="Đã duyệt",Q{r}="Đã xác nhận"),OR(LEFT(C{r},8)="Xung đột",ISNUMBER(SEARCH("xung đột",LOWER(C{r}))),ISNUMBER(SEARCH("xung đột",LOWER(V{r}))))),'
+            f'"LỖI: Còn xung đột chưa giải quyết — khóa duyệt",'
             f'IF(AND(OR(Q{r}="Đã duyệt",Q{r}="Đã xác nhận"),E{r}="Đo trực tiếp",ISNUMBER(F{r}),ISNUMBER(G{r}),ISNUMBER(M{r})),'
-            f'F{r}*G{r}*M{r}/1000000,""))'
+            f'F{r}*G{r}*M{r}/1000000,"")))'
         )
-
-        verified_door_code, is_verified_mark = format_door_mark_display(op)
         stid = op.get("stable_target_id") or {}
         op_id = str(op.get("opening_id") or "").strip()
         op_pid = str(op.get("persistent_id") or "").strip()
@@ -746,7 +773,6 @@ def build_takeoff_sheets(payload: dict, meta: dict):
         else:
             stable_str = h_raw or op_id
 
-        da = op.get("door_assembly") or {}
         da_parts = []
         if da.get("assembly_kind") and da.get("assembly_kind") != "unknown":
             da_parts.append(f"loại={da['assembly_kind']}")
@@ -759,6 +785,8 @@ def build_takeoff_sheets(payload: dict, meta: dict):
             if da.get("fixed_glazing_width_mm") is not None:
                 fg_s += f"({da['fixed_glazing_width_mm']:.0f}mm)"
             da_parts.append(f"kính_fix={fg_s}")
+        if da.get("contradictions"):
+            da_parts.append(f"xung đột={len(da['contradictions'])}")
         if da.get("sill_height_mm") is not None:
             da_parts.append(f"bậu={da['sill_height_mm']:.0f}mm")
         if da.get("fire_rated"):
@@ -948,6 +976,8 @@ def build_takeoff_sheets(payload: dict, meta: dict):
     col_fp_direct = 0.0
 
     # Walls
+    wall_thresholds = report.get("wall_thresholds") or []
+    thresh_fp_sum = 0.0
     for w in walls:
         mk = w.get("measurement_kind") or "unknown"
         ov = w.get("overlap_status") or "unique"
@@ -955,9 +985,18 @@ def build_takeoff_sheets(payload: dict, meta: dict):
         ov_vi = wall_overlap_vi(ov)
         len_m = round(float(w.get("length_mm", 0.0)) / 1000.0, 3)
         thk_m = round(float(w.get("thickness_mm", 0.0)) / 1000.0, 3)
-        fp_m2 = round(float(w.get("footprint_area_m2", 0.0)), 3)
+        raw_fp = w.get("net_footprint_area_m2")
+        if raw_fp is None:
+            raw_fp = w.get("footprint_area_m2")
+        fp_missing = raw_fp is None
+        fp_m2 = round(float(raw_fp), 4) if not fp_missing else None
+        area_basis = str(w.get("area_basis") or ("net_masonry_after_openings" if w.get("net_footprint_area_m2") is not None else "gross_wall_strip"))
+        door_already_deducted = bool(w.get("door_already_deducted", False) or area_basis == "net_masonry_after_openings")
 
-        if ov == "exact_duplicate_excluded":
+        if fp_missing:
+            lock_key = "BLK|MISSING_AREA"
+            row_st = 12
+        elif ov == "exact_duplicate_excluded":
             lock_key = f'BLK|DUPLICATE|{w.get("duplicate_of_wall_id") or ""}'
             wall_len_blocked += len_m
             wall_fp_blocked += fp_m2
@@ -968,7 +1007,7 @@ def build_takeoff_sheets(payload: dict, meta: dict):
             wall_fp_blocked += fp_m2
             row_st = 12
         elif mk == "direct_measurement":
-            lock_key = "DIR|UNIQUE"
+            lock_key = "DIR|UNIQUE|NET" if door_already_deducted else "DIR|UNIQUE"
             wall_len_direct += len_m
             wall_fp_direct += fp_m2
             row_st = 9
@@ -984,19 +1023,27 @@ def build_takeoff_sheets(payload: dict, meta: dict):
         if am:
             attr_note = f' [DT:{am.get("footprint_area","?")}, Dài:{am.get("length","?")}, Dày:{am.get("thickness","?")}, Cao:{am.get("height","?")}]'
 
-        # STRICT WALL VOLUME FORMULA (NO MAX(0, ...)! Explicit error on K<=0, L<0, or L*H > I*K!):
+        # STRICT WALL VOLUME FORMULA (NO MAX(0, ...)! Explicit error on K<=0, L<0, missing I, or L*H > I*K!):
         vol_formula = (
             f'IF(OR(AND(ISNUMBER(K{cur_r}),K{cur_r}<=0),AND(ISNUMBER(L{cur_r}),L{cur_r}<0)),'
             f'"LỖI: Chiều cao <= 0 hoặc trừ ô mở âm",'
             f'IF(AND(ISNUMBER(K{cur_r}),ISNUMBER(L{cur_r}),ISNUMBER(I{cur_r}),ISNUMBER(H{cur_r}),L{cur_r}*H{cur_r}>I{cur_r}*K{cur_r}),'
             f'"LỖI: DT trừ ô mở vượt diện tích tường",'
             f'IF(AND(OR(R{cur_r}="Đã duyệt",R{cur_r}="Đã xác nhận"),LEFT(N{cur_r},10)="DIR|UNIQUE",'
-            f'E{cur_r}="Đo trực tiếp",F{cur_r}="Hợp lệ (duy nhất)",ISNUMBER(I{cur_r}),ISNUMBER(H{cur_r}),ISNUMBER(K{cur_r}),ISNUMBER(L{cur_r})),'
+            f'E{cur_r}="Đo trực tiếp",F{cur_r}="Hợp lệ (duy nhất)",ISNUMBER(I{cur_r}),I{cur_r}>0,ISNUMBER(H{cur_r}),ISNUMBER(K{cur_r}),ISNUMBER(L{cur_r})),'
             f'I{cur_r}*K{cur_r}-L{cur_r}*H{cur_r},"")))'
         )
         segs_txt = format_wall_segments(w)
-        rule_txt = f"V = I*K - L*H (chặn trùng/ước lượng/số âm/trừ quá DT; cho phép L=0){attr_note}"
-        st_label = "Loại trừ (trùng/xung đột)" if lock_key.startswith("BLK|") else "Chờ duyệt"
+        if door_already_deducted:
+            rule_txt = f"V = I*K - L*H [I là DT VÁCH RÒNG đã tách ngưỡng cửa; cột L chỉ nhập DT ô mở bổ sung trên chính đoạn vách này — KHÔNG trừ cửa 2 lần]{attr_note}"
+        else:
+            rule_txt = f"V = I*K - L*H (chặn trùng/ước lượng/thiếu DT/số âm/trừ quá DT; cho phép L=0){attr_note}"
+        if fp_missing:
+            st_label = "Thiếu diện tích tường (chặn)"
+        elif lock_key.startswith("BLK|"):
+            st_label = "Loại trừ (trùng/xung đột)"
+        else:
+            st_label = "Chờ duyệt"
 
         th_rows.append([
             Cell.text(floor_label, 0),
@@ -1007,12 +1054,12 @@ def build_takeoff_sheets(payload: dict, meta: dict):
             Cell.text(ov_vi, 12 if lock_key.startswith("BLK|") else 11),
             Cell.num(len_m, 3),
             Cell.num(thk_m, 3),
-            Cell.num(fp_m2, 3),
+            Cell.blank(12) if fp_missing else Cell.num(fp_m2, 3),
             Cell.blank(0),
             Cell.blank(10),  # K: height
             Cell.blank(10),  # L: opening deduction
             Cell.blank(10),  # M: material
-            Cell.text(lock_key, 11),
+            Cell.text(lock_key, 12 if fp_missing else 11),
             Cell.text(rule_txt, 0),
             Cell.text("m³", 0),
             Cell.formula_text(vol_formula, "", 9),
@@ -1023,8 +1070,55 @@ def build_takeoff_sheets(payload: dict, meta: dict):
         ])
         th_csv.append([
             floor_label, option_label, w.get("wall_id", ""), "Tường cắt 2D", mk_vi, ov_vi,
-            f"{len_m:.3f}", f"{thk_m:.3f}", f"{fp_m2:.3f}", "", "", "", "", lock_key,
+            f"{len_m:.3f}", f"{thk_m:.3f}", "" if fp_missing else f"{fp_m2:.3f}", "", "", "", "", lock_key,
             rule_txt, "m³", "", st_label, "", segs_txt, dwg_name
+        ])
+        cur_r += 1
+
+    # Door thresholds (strictly separated from net masonry walls so door strips are NEVER double-counted!)
+    for th_item in wall_thresholds:
+        mk = th_item.get("measurement_kind") or "direct_measurement"
+        mk_vi = measurement_kind_vi(mk)
+        len_m = round(float(th_item.get("length_mm", 0.0)) / 1000.0, 3)
+        thk_m = round(float(th_item.get("thickness_mm", 0.0)) / 1000.0, 3)
+        raw_ta = th_item.get("area_m2")
+        if raw_ta is None:
+            raw_ta = th_item.get("threshold_area_m2")
+        ta_missing = raw_ta is None
+        ta_m2 = round(float(raw_ta), 4) if not ta_missing else None
+        if ta_m2 is not None:
+            thresh_fp_sum += ta_m2
+        t_handles = format_wall_segments(th_item)
+        t_id = str(th_item.get("threshold_id") or th_item.get("opening_id") or "NGUONG-CUA")
+        t_lock = "BLK|MISSING_AREA" if ta_missing else "REF|THRESHOLD"
+        t_rule = "Ngưỡng cửa tách riêng khỏi tường xây ròng (đối chiếu tổng dải vách gộp = Vách ròng + Ngưỡng; KHÔNG cộng vào thể tích xây)"
+        th_rows.append([
+            Cell.text(floor_label, 0),
+            Cell.text(option_label, 0),
+            Cell.text(t_id, 0),
+            Cell.text("Ngưỡng cửa (tách riêng)", 0),
+            Cell.text(mk_vi, 11),
+            Cell.text("Tách khỏi vách ròng", 11),
+            Cell.num(len_m, 3),
+            Cell.num(thk_m, 3),
+            Cell.blank(12) if ta_missing else Cell.num(ta_m2, 3),
+            Cell.blank(0),
+            Cell.blank(0),
+            Cell.blank(0),
+            Cell.blank(0),
+            Cell.text(t_lock, 11),
+            Cell.text(t_rule, 0),
+            Cell.text("m²", 0),
+            Cell.blank(11),
+            Cell.text("Tham khảo đối chiếu — không tính xây", 11),
+            Cell.blank(10),
+            Cell.text(t_handles, 0),
+            Cell.text(dwg_name, 0),
+        ])
+        th_csv.append([
+            floor_label, option_label, t_id, "Ngưỡng cửa (tách riêng)", mk_vi, "Tách khỏi vách ròng",
+            f"{len_m:.3f}", f"{thk_m:.3f}", "" if ta_missing else f"{ta_m2:.3f}", "", "", "", "", t_lock,
+            t_rule, "m²", "", "Tham khảo đối chiếu — không tính xây", "", t_handles, dwg_name
         ])
         cur_r += 1
 
@@ -1142,10 +1236,10 @@ def build_takeoff_sheets(payload: dict, meta: dict):
             Cell.text("TỔNG ĐO TRỰC TIẾP 2D DUY NHẤT — Tường cắt (LOẠI TRỪ TRÙNG/XUNG ĐỘT/ƯỚC LƯỢNG)", 5),
             Cell.blank(5), Cell.blank(5), Cell.text("Tường cắt 2D", 5),
             Cell.text("Đo trực tiếp", 5), Cell.text("Hợp lệ (duy nhất)", 5),
-            Cell.formula_num(f'SUMIFS(G{th_start}:G{th_end},D{th_start}:D{th_end},"Tường cắt 2D",N{th_start}:N{th_end},"DIR|UNIQUE")', round(wall_len_direct, 3), 6),
+            Cell.formula_num(f'SUMIFS(G{th_start}:G{th_end},D{th_start}:D{th_end},"Tường cắt 2D",N{th_start}:N{th_end},"DIR|UNIQUE*")', round(wall_len_direct, 3), 6),
             Cell.blank(5),
-            Cell.formula_num(f'SUMIFS(I{th_start}:I{th_end},D{th_start}:D{th_end},"Tường cắt 2D",N{th_start}:N{th_end},"DIR|UNIQUE")', round(wall_fp_direct, 3), 6),
-            Cell.blank(5), Cell.blank(5), Cell.blank(5), Cell.blank(5), Cell.text("DIR|UNIQUE", 5),
+            Cell.formula_num(f'SUMIFS(I{th_start}:I{th_end},D{th_start}:D{th_end},"Tường cắt 2D",N{th_start}:N{th_end},"DIR|UNIQUE*")', round(wall_fp_direct, 3), 6),
+            Cell.blank(5), Cell.blank(5), Cell.blank(5), Cell.blank(5), Cell.text("DIR|UNIQUE*", 5),
             Cell.text("Chỉ tính tường đo trực tiếp duy nhất; mỗi phần vật lý tính tối đa 1 lần", 5),
             Cell.text("m | m²", 5), Cell.blank(5), Cell.text("Tham khảo 2D — chưa phải KL 3D", 8),
             Cell.blank(5), Cell.blank(5), Cell.blank(5),
@@ -1673,7 +1767,17 @@ def verify_takeoff_excel_against_source(
         xl_g = cua_cells.get((r, "G"), "")
         xl_j = cua_cells.get((r, "J"), "")
         xl_o = str(cua_cells.get((r, "O"), "")).strip()
+        xl_q = str(cua_cells.get((r, "Q"), "")).strip()
         exp_kind_vi = opening_kind_vi(op.get("opening_kind") or op.get("kind", ""))
+        da_chk = op.get("door_assembly") or {}
+        op_has_conflict = (
+            str(op.get("mark_status") or "").strip().lower() == "conflict"
+            or str(op.get("verification_status") or "").strip().lower() == "conflict"
+            or bool(da_chk.get("contradictions"))
+            or "xung đột" in exp_mark.lower()
+        )
+        if op_has_conflict and xl_q in ("Đã duyệt", "Đã xác nhận"):
+            door_sync_issues.append(f"Cua!Q{r} ({op_id or h_key}): Conflicted opening cannot be approved ('{xl_q}') before resolving conflict")
         if xl_mark != exp_mark:
             door_sync_issues.append(f"Cua!C{r} ({op_id or h_key}): Excel mark='{xl_mark}' != canonical JSON mark='{exp_mark}'")
         if exp_kind_vi and xl_kind != exp_kind_vi:
@@ -1741,16 +1845,120 @@ def verify_takeoff_excel_against_source(
     for extra_eid in [k for k in xl_l25_by_id if k not in {str(e.get("element_id") or "").strip() for e in layered_els}]:
         layered_sync_issues.append(f"EXTRA_LAYERED_25D_IN_EXCEL: '{extra_eid}'")
 
+    # Audit Tuong_HoanThien sheet (Group A: wall net areas, source handles, duplicates, missing/extra rows & thresholds!)
+    walls_src = report.get("walls") or []
+    thresholds_src = report.get("wall_thresholds") or []
+    th_cells = _read_xlsx_sheet_cells(xlsx_path, "Tuong_HoanThien")
+    max_th_r = max((r for (r, _c) in th_cells.keys()), default=2)
+    xl_walls_rows = []
+    xl_thresh_rows = []
+    for r in range(3, max_th_r + 1):
+        col_a = str(th_cells.get((r, "A"), "")).strip()
+        if col_a.startswith("TỔNG "):
+            break
+        col_c = str(th_cells.get((r, "C"), "")).strip()
+        col_d = str(th_cells.get((r, "D"), "")).strip()
+        if not col_c:
+            continue
+        if col_d == "Tường cắt 2D":
+            xl_walls_rows.append((col_c, r))
+        elif col_d.startswith("Ngưỡng cửa"):
+            xl_thresh_rows.append((col_c, r))
+
+    wall_sync_issues = []
+    xl_walls_by_id = {}
+    for wid, r in xl_walls_rows:
+        if wid in xl_walls_by_id:
+            wall_sync_issues.append(f"DUPLICATE_WALL_IN_EXCEL: Tuong_HoanThien!C{r} duplicate wall_id '{wid}' (first at row {xl_walls_by_id[wid]})")
+        else:
+            xl_walls_by_id[wid] = r
+
+    src_wall_ids = []
+    wall_net_area_sum = 0.0
+    for w in walls_src:
+        wid = str(w.get("wall_id") or "").strip()
+        src_wall_ids.append(wid)
+        r = xl_walls_by_id.get(wid)
+        if r is None:
+            wall_sync_issues.append(f"MISSING_WALL_IN_EXCEL: wall_id '{wid}' missing from Tuong_HoanThien sheet")
+            continue
+        raw_fp = w.get("net_footprint_area_m2")
+        if raw_fp is None:
+            raw_fp = w.get("footprint_area_m2")
+        xl_i = str(th_cells.get((r, "I"), "")).strip()
+        xl_t = str(th_cells.get((r, "T"), "")).strip()
+        if raw_fp is None:
+            if xl_i != "":
+                wall_sync_issues.append(f"Tuong_HoanThien!I{r} ({wid}): expected blank when JSON area missing, found '{xl_i}'")
+        else:
+            exp_fp = round(float(raw_fp), 4)
+            if xl_i == "":
+                wall_sync_issues.append(f"Tuong_HoanThien!I{r} ({wid}): Excel wall area is BLANK != JSON {exp_fp:.4f} m²")
+            else:
+                try:
+                    got_fp = float(xl_i)
+                    if abs(got_fp - exp_fp) > 0.01:
+                        wall_sync_issues.append(f"Tuong_HoanThien!I{r} ({wid}): Excel wall area={got_fp:.4f} != JSON {exp_fp:.4f} m²")
+                    else:
+                        wall_net_area_sum += got_fp
+                except Exception:
+                    wall_sync_issues.append(f"Tuong_HoanThien!I{r} ({wid}): non-numeric wall area '{xl_i}'")
+        exp_segs = format_wall_segments(w)
+        exp_handles = [h.strip().upper() for h in exp_segs.split(",") if h.strip()]
+        if exp_handles:
+            if not xl_t:
+                wall_sync_issues.append(f"Tuong_HoanThien!T{r} ({wid}): Excel source handle cell is BLANK (expected '{exp_segs}')")
+            else:
+                xl_t_u = xl_t.upper()
+                missing_hs = [h for h in exp_handles if h not in xl_t_u]
+                if missing_hs:
+                    wall_sync_issues.append(f"Tuong_HoanThien!T{r} ({wid}): Excel source handles='{xl_t}' missing/swapped expected {missing_hs} (expected '{exp_segs}')")
+
+    for wid, r in xl_walls_rows:
+        if wid not in set(src_wall_ids):
+            wall_sync_issues.append(f"EXTRA_WALL_IN_EXCEL: Tuong_HoanThien!C{r} wall_id '{wid}' not present in source JSON")
+
+    # Audit threshold rows if present
+    xl_thresh_by_id = {}
+    for tid, r in xl_thresh_rows:
+        if tid in xl_thresh_by_id:
+            wall_sync_issues.append(f"DUPLICATE_THRESHOLD_IN_EXCEL: Tuong_HoanThien!C{r} duplicate threshold_id '{tid}'")
+        else:
+            xl_thresh_by_id[tid] = r
+    threshold_area_sum = 0.0
+    for th_item in thresholds_src:
+        tid = str(th_item.get("threshold_id") or th_item.get("opening_id") or "NGUONG-CUA").strip()
+        r = xl_thresh_by_id.get(tid)
+        if r is None:
+            wall_sync_issues.append(f"MISSING_THRESHOLD_IN_EXCEL: threshold_id '{tid}' missing from Tuong_HoanThien")
+            continue
+        raw_ta = th_item.get("area_m2") if th_item.get("area_m2") is not None else th_item.get("threshold_area_m2")
+        xl_i = str(th_cells.get((r, "I"), "")).strip()
+        xl_t = str(th_cells.get((r, "T"), "")).strip()
+        if raw_ta is not None:
+            exp_ta = round(float(raw_ta), 4)
+            try:
+                got_ta = float(xl_i)
+                if abs(got_ta - exp_ta) > 0.01:
+                    wall_sync_issues.append(f"Tuong_HoanThien!I{r} ({tid}): Excel threshold={got_ta:.4f} != JSON {exp_ta:.4f} m²")
+                else:
+                    threshold_area_sum += got_ta
+            except Exception:
+                wall_sync_issues.append(f"Tuong_HoanThien!I{r} ({tid}): invalid threshold area '{xl_i}'")
+        exp_t_segs = format_wall_segments(th_item)
+        if exp_t_segs and exp_t_segs.upper() not in xl_t.upper():
+            wall_sync_issues.append(f"Tuong_HoanThien!T{r} ({tid}): threshold handle '{xl_t}' != expected '{exp_t_segs}'")
+
     # Item 2 Zero-Object Guard: NEVER return PASS on 0 checked objects!
-    total_checked = len(spaces) + len(openings) + len(layered_els)
+    total_checked = len(spaces) + len(openings) + len(layered_els) + len(walls_src)
     zero_object_issues = []
     if total_checked == 0 and not allow_empty_approved:
         zero_object_issues.append(
-            "ZERO_OBJECTS_CHECKED_INVALID_SYNC: source JSON contains 0 spaces, 0 openings, and 0 layered elements — vacuous PASS forbidden"
+            "ZERO_OBJECTS_CHECKED_INVALID_SYNC: source JSON contains 0 spaces, 0 openings, 0 walls, and 0 layered elements — vacuous PASS forbidden"
         )
     zero_object_guard_passed = len(zero_object_issues) == 0
 
-    all_sync_issues = zero_object_issues + space_sync_issues + door_sync_issues + layered_sync_issues
+    all_sync_issues = zero_object_issues + space_sync_issues + door_sync_issues + layered_sync_issues + wall_sync_issues
     sync_ok = (len(all_sync_issues) == 0) and zero_object_guard_passed
     gov_ok = (len(findings) == 0) and sync_ok
     return {
@@ -1765,6 +1973,11 @@ def verify_takeoff_excel_against_source(
         "space_sync_issues": space_sync_issues,
         "door_sync_checked": len(openings),
         "door_sync_issues": door_sync_issues,
+        "wall_sync_checked": len(walls_src),
+        "wall_sync_issues": wall_sync_issues,
+        "wall_net_area_sum_m2": round(wall_net_area_sum, 4),
+        "threshold_sync_checked": len(thresholds_src),
+        "threshold_area_sum_m2": round(threshold_area_sum, 4),
         "layered_25d_sync_checked": len(layered_els),
         "layered_25d_sync_issues": layered_sync_issues,
         "zero_object_guard_passed": zero_object_guard_passed,
@@ -1778,6 +1991,7 @@ def verify_takeoff_excel_against_source(
             "zero_object_guard_passed": zero_object_guard_passed,
             "spaces_checked": len(spaces),
             "openings_checked": len(openings),
+            "walls_checked": len(walls_src),
             "layered_25d_checked": len(layered_els),
             "total_sync_issues": len(all_sync_issues),
         },

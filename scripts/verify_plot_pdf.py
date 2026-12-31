@@ -159,24 +159,62 @@ def inspect_pdf_content(pdf_path: Path) -> Dict[str, Any]:
     clip_box: Optional[Tuple[float, float, float, float]] = None
     state_stack: List[Tuple[Tuple[float, float, float, float, float, float], Optional[Tuple[float, float, float, float]]]] = []
 
-    for sm in re.finditer(rb"(<<.*?>>)\s*stream\r?\n(.*?)\r?\nendstream", data, re.S):
-        dict_bytes = sm.group(1)
-        raw_stream = sm.group(2)
+    # Linear O(N) stream scanner (zero regex backtracking on binary PDFs; handles nested << /DecodeParms << ... >> >>!)
+    pos = 0
+    while True:
+        s_idx = data.find(b"stream", pos)
+        if s_idx < 0:
+            break
+        # Verify newline immediately after "stream"
+        after_s = s_idx + 6
+        if data[after_s:after_s + 2] == b"\r\n":
+            body_start = after_s + 2
+        elif data[after_s:after_s + 1] == b"\n":
+            body_start = after_s + 1
+        else:
+            pos = after_s
+            continue
+        end_idx = data.find(b"endstream", body_start)
+        if end_idx < 0:
+            break
+        pos = end_idx + 9
+        # Extract the enclosing object dictionary immediately preceding `stream` (bounded search backwards <= 1024 bytes)
+        dict_window = data[max(0, s_idx - 1024):s_idx]
+        obj_start = dict_window.rfind(b" obj")
+        if obj_start >= 0:
+            dict_bytes = dict_window[obj_start + 4:]
+        else:
+            dict_bytes = dict_window
+        raw_stream = data[body_start:end_idx]
         stream_count += 1
         # Skip embedded raster images and embedded TrueType/Type1 font binary streams (/Length1)
         if b"/Subtype /Image" in dict_bytes or b"/Subtype/Image" in dict_bytes or b"/Length1" in dict_bytes:
             continue
+        # Respect explicit /Length when present so FlateDecode gets exact byte count (never truncated!)
+        m_len = re.search(rb"/Length\s+(\d+)", dict_bytes)
+        cands = []
+        if m_len:
+            n_len = int(m_len.group(1))
+            if 0 < n_len <= len(raw_stream):
+                cands.append(raw_stream[:n_len])
+        cands.extend([raw_stream, raw_stream.rstrip(b"\r\n"), raw_stream.lstrip(b"\r\n")])
         decoded: Optional[bytes] = None
         if b"/FlateDecode" in dict_bytes:
-            try:
-                decoded = zlib.decompress(raw_stream)
-            except zlib.error:
+            for cand in cands:
                 try:
-                    decoded = zlib.decompress(raw_stream.rstrip(b"\r\n"))
+                    decoded = zlib.decompress(cand)
+                    break
                 except zlib.error:
-                    decoded = None
+                    try:
+                        dobj = zlib.decompressobj()
+                        out_b = dobj.decompress(cand) + dobj.flush()
+                        if out_b:
+                            decoded = out_b
+                            break
+                    except zlib.error:
+                        continue
         else:
-            decoded = raw_stream
+            decoded = cands[0] if cands else raw_stream
 
         if not decoded:
             continue
@@ -646,6 +684,201 @@ def audit_room_split_area_balance(
         "table_reported_threshold_m2": table_reported_threshold_m2,
         "table_reported_gross_strip_m2": table_reported_gross_strip_m2,
         "issues": issues,
+    }
+
+
+def _bbox_from_any(obj: Any) -> Optional[Tuple[float, float, float, float]]:
+    if isinstance(obj, (list, tuple)) and len(obj) == 4:
+        return (float(obj[0]), float(obj[1]), float(obj[2]), float(obj[3]))
+    if isinstance(obj, dict):
+        if "min" in obj and "max" in obj:
+            mn, mx = obj["min"], obj["max"]
+            return (float(mn["x"]), float(mn["y"]), float(mx["x"]), float(mx["y"]))
+        if "bbox" in obj:
+            return _bbox_from_any(obj["bbox"])
+        if "bounds" in obj:
+            return _bbox_from_any(obj["bounds"])
+    return None
+
+
+def _aabb_overlap_metrics(
+    a: Tuple[float, float, float, float],
+    b: Tuple[float, float, float, float],
+    clearance_mm: float = 0.0,
+) -> Tuple[bool, float, float]:
+    ax0, ay0, ax1, ay1 = min(a[0], a[2]), min(a[1], a[3]), max(a[0], a[2]), max(a[1], a[3])
+    bx0, by0, bx1, by1 = min(b[0], b[2]), min(b[1], b[3]), max(b[0], b[2]), max(b[1], b[3])
+    dx = max(0.0, max(bx0 - ax1, ax0 - bx1))
+    dy = max(0.0, max(by0 - ay1, ay0 - by1))
+    dist = math.hypot(dx, dy)
+    ov_x = max(0.0, min(ax1, bx1) - max(ax0, bx0))
+    ov_y = max(0.0, min(ay1, by1) - max(ay0, by0))
+    ov_area = ov_x * ov_y
+    return (dist < clearance_mm or ov_area > 0.0), round(dist, 2), round(ov_area, 2)
+
+
+def audit_actual_entity_collisions(
+    placed_annotations: Sequence[Dict[str, Any]],
+    scene_obstacles: Sequence[Dict[str, Any]],
+    clearance_mm: float = 40.0,
+) -> Dict[str, Any]:
+    """Audit ACTUAL AutoCAD-queried bounds of placed MTEXT/DIM/MLeader against furniture, axes, walls, door swings & symbols."""
+    collisions: List[Dict[str, Any]] = []
+    for ann in (placed_annotations or []):
+        ab = _bbox_from_any(ann)
+        if ab is None:
+            collisions.append({
+                "annotation_id": ann.get("id") or ann.get("handle"),
+                "annotation_kind": ann.get("kind"),
+                "reason": "MISSING_ACTUAL_CAD_BOUNDS",
+            })
+            continue
+        ann_handle = str(ann.get("handle") or "").strip().upper()
+        for obs in (scene_obstacles or []):
+            obs_handle = str(obs.get("handle") or "").strip().upper()
+            if ann_handle and obs_handle and ann_handle == obs_handle:
+                continue
+            ob = _bbox_from_any(obs)
+            if ob is None:
+                continue
+            # For thin axis lines use tighter horizontal/vertical contact check, otherwise full clearance_mm
+            eff_clr = 10.0 if str(obs.get("category") or "") == "grid_axis" else float(clearance_mm)
+            hit, dist_mm, ov_area = _aabb_overlap_metrics(ab, ob, clearance_mm=eff_clr)
+            if hit:
+                collisions.append({
+                    "annotation_id": ann.get("id") or ann_handle,
+                    "annotation_handle": ann_handle,
+                    "annotation_kind": ann.get("kind") or ann.get("entity_type"),
+                    "obstacle_id": obs.get("id") or obs_handle,
+                    "obstacle_handle": obs_handle,
+                    "obstacle_category": obs.get("category") or "scene_entity",
+                    "distance_mm": dist_mm,
+                    "overlap_area_mm2": ov_area,
+                    "clearance_required_mm": eff_clr,
+                })
+    return {
+        "pass": len(collisions) == 0,
+        "annotations_checked": len(placed_annotations or []),
+        "obstacles_checked": len(scene_obstacles or []),
+        "clearance_mm": clearance_mm,
+        "collision_count": len(collisions),
+        "collisions": collisions,
+    }
+
+
+def audit_partition_furniture_and_walkway(
+    partition_bbox: Sequence[float],
+    door_opening_bbox: Sequence[float],
+    room_furniture: Sequence[Dict[str, Any]],
+    *,
+    min_walkway_mm: float = 600.0,
+) -> Dict[str, Any]:
+    """Check whether a proposed partition crosses original furniture or pinches bed/door walkway (< min_walkway_mm).
+
+    Never silently moves original furniture; emits concrete clashes and walkway measurements for KTS review.
+    """
+    pb = _bbox_from_any(partition_bbox)
+    db = _bbox_from_any(door_opening_bbox)
+    assert pb is not None and db is not None
+    clashes: List[Dict[str, Any]] = []
+    walkway_issues: List[Dict[str, Any]] = []
+    min_walkway: Optional[float] = None
+
+    for fx in (room_furniture or []):
+        fb = _bbox_from_any(fx)
+        if fb is None:
+            continue
+        hit, dist_mm, ov_area = _aabb_overlap_metrics(pb, fb, clearance_mm=1.0)
+        if hit and ov_area > 10.0:
+            clashes.append({
+                "furniture_id": fx.get("id") or fx.get("handle"),
+                "handle": fx.get("handle"),
+                "kind": fx.get("kind") or "furniture",
+                "overlap_area_mm2": ov_area,
+                "reason": "PARTITION_INTERSECTS_EXISTING_FURNITURE",
+            })
+        # Check walkway clearance from furniture to partition & door opening
+        _dh, door_dist_mm, _dov = _aabb_overlap_metrics(db, fb, clearance_mm=0.0)
+        _ph, part_dist_mm, _pov = _aabb_overlap_metrics(pb, fb, clearance_mm=0.0)
+        eff_walk = min(door_dist_mm, part_dist_mm) if not (hit and ov_area > 10.0) else 0.0
+        if str(fx.get("kind") or "").lower() in ("bed", "giuong", "sofa", "desk", "table"):
+            if min_walkway is None or eff_walk < min_walkway:
+                min_walkway = eff_walk
+            if eff_walk < float(min_walkway_mm):
+                walkway_issues.append({
+                    "furniture_id": fx.get("id") or fx.get("handle"),
+                    "handle": fx.get("handle"),
+                    "kind": fx.get("kind"),
+                    "measured_walkway_mm": round(eff_walk, 1),
+                    "required_min_walkway_mm": float(min_walkway_mm),
+                    "reason": "INSUFFICIENT_WALKWAY_CLEARANCE",
+                })
+
+    passed = (len(clashes) == 0) and (len(walkway_issues) == 0)
+    return {
+        "pass": passed,
+        "needs_architect_review": not passed,
+        "furniture_checked": len(room_furniture or []),
+        "furniture_clashes": clashes,
+        "walkway_issues": walkway_issues,
+        "min_measured_walkway_mm": round(min_walkway, 1) if min_walkway is not None else None,
+        "required_min_walkway_mm": float(min_walkway_mm),
+        "original_furniture_moved": False,
+    }
+
+
+def diff_neighbor_entity_snapshots(
+    before_entities: Sequence[Dict[str, Any]],
+    after_entities: Sequence[Dict[str, Any]],
+    *,
+    pos_tol_mm: float = 0.05,
+) -> Dict[str, Any]:
+    """Full field-by-field before/after diff of neighbor entities (bounds, geometry, layer, color, type, text/attributes)."""
+    b_map = {str(e.get("handle") or "").strip().upper(): e for e in (before_entities or []) if e.get("handle")}
+    a_map = {str(e.get("handle") or "").strip().upper(): e for e in (after_entities or []) if e.get("handle")}
+    diffs: List[Dict[str, Any]] = []
+    missing_handles: List[str] = []
+
+    for h, be in sorted(b_map.items()):
+        ae = a_map.get(h)
+        if ae is None:
+            missing_handles.append(h)
+            diffs.append({"handle": h, "field": "existence", "before": "present", "after": "missing"})
+            continue
+        ent_changes: List[Dict[str, Any]] = []
+        for fld in ("entity_type", "layer", "color", "color_index", "linetype", "lineweight"):
+            if be.get(fld) != ae.get(fld):
+                ent_changes.append({"field": fld, "before": be.get(fld), "after": ae.get(fld)})
+        bb = _bbox_from_any(be.get("bounds"))
+        ab = _bbox_from_any(ae.get("bounds"))
+        if (bb is None) != (ab is None):
+            ent_changes.append({"field": "bounds", "before": bb, "after": ab})
+        elif bb is not None and ab is not None:
+            max_delta = max(abs(bb[i] - ab[i]) for i in range(4))
+            if max_delta > pos_tol_mm:
+                ent_changes.append({"field": "bounds", "before": list(bb), "after": list(ab), "max_delta_mm": round(max_delta, 4)})
+        bg = be.get("geometry") or {}
+        ag = ae.get("geometry") or {}
+        for gfld in ("kind", "plain_text", "content", "block_name"):
+            if bg.get(gfld) != ag.get(gfld):
+                ent_changes.append({"field": f"geometry.{gfld}", "before": bg.get(gfld), "after": ag.get(gfld)})
+        for nfld in ("length", "area", "radius", "rotation_rad"):
+            bv, av = bg.get(nfld), ag.get(nfld)
+            if (bv is None) != (av is None):
+                ent_changes.append({"field": f"geometry.{nfld}", "before": bv, "after": av})
+            elif bv is not None and av is not None and abs(float(bv) - float(av)) > pos_tol_mm:
+                ent_changes.append({"field": f"geometry.{nfld}", "before": bv, "after": av})
+        if (be.get("attributes") or {}) != (ae.get("attributes") or {}):
+            ent_changes.append({"field": "attributes", "before": be.get("attributes"), "after": ae.get("attributes")})
+        if ent_changes:
+            diffs.append({"handle": h, "changes": ent_changes})
+
+    return {
+        "pass": len(diffs) == 0 and len(missing_handles) == 0,
+        "entities_checked": len(b_map),
+        "missing_handles": missing_handles,
+        "changed_count": len(diffs),
+        "diffs": diffs,
     }
 
 

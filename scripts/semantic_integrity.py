@@ -1220,7 +1220,14 @@ _FUNCTION_REVIEW_FIXTURES = {
 
 
 def _norm_fixture_cat(fx: Dict[str, Any]) -> str:
-    raw = _strip_accents_upper(fx.get("category") or fx.get("kind") or fx.get("label") or "")
+    raw = _strip_accents_upper(
+        fx.get("fixture_kind")
+        or fx.get("fixture_category")
+        or fx.get("category")
+        or fx.get("kind")
+        or fx.get("label")
+        or ""
+    ).replace("_", " ")
     if any(k in raw for k in ("BED", "GIUONG")):
         return "bed"
     if any(k in raw for k in ("URINAL", "BON TIEU")):
@@ -1235,9 +1242,9 @@ def _norm_fixture_cat(fx: Dict[str, Any]) -> str:
         return "sanitary_set"
     if any(k in raw for k in ("COOKTOP", "BEP NAU", "STOVE")):
         return "cooktop"
-    if any(k in raw for k in ("KITCHEN_COUNTER", "QUAY BEP", "TU BEP")):
+    if any(k in raw for k in ("KITCHEN COUNTER", "QUAY BEP", "TU BEP")):
         return "kitchen_counter"
-    if any(k in raw for k in ("KITCHEN_SINK", "CHAU RUA CHEN")):
+    if any(k in raw for k in ("KITCHEN SINK", "CHAU RUA CHEN")):
         return "kitchen_sink"
     if any(k in raw for k in ("SOFA", "GHE TIEP KHACH", "LOUNGE")):
         return "sofa_set"
@@ -1266,7 +1273,7 @@ def _norm_space_fn_simple(sp: Dict[str, Any]) -> str:
         or sp.get("existing_name")
         or sp.get("name")
         or ""
-    )
+    ).replace("_", " ")
     if any(k in raw for k in ("VOID", "THONG TANG", "GIENG TROI")):
         return "void"
     if any(k in raw for k in ("WC", "VE SINH", "TOILET", "BATHROOM")):
@@ -1442,19 +1449,23 @@ def evaluate_semantic_regression_snapshot(
     building_typology: Optional[str] = None,
     allow_zero_fixtures: bool = False,
     explained_orphan_opening_ids: Optional[Sequence[str]] = None,
+    exempt_out_of_space_fixtures: Optional[Sequence[Dict[str, Any]]] = None,
+    pending_architect_review_fixtures: Optional[Sequence[Dict[str, Any]]] = None,
     max_unexplained_orphans: int = 0,
     provenance_stage: str = "static_snapshot",
 ) -> Dict[str, Any]:
     """
-    Honest Alpha.13.1 semantic regression status evaluator (NEVER hardcodes PASS!).
+    Honest Alpha.13.1-r2 semantic regression status evaluator (NEVER hardcodes PASS!).
 
     Explicitly separates:
       - `BLOCKED`: snapshot missing / unreadable.
-      - `NOT_RUN`: zero spaces with valid polygons, or zero eligible fixtures (unless explicitly allowed)
-                   and zero openings — prevents empty/summary-only files from reporting false PASS.
-      - `FAIL`: unexplained orphan openings > `max_unexplained_orphans`, or out-of-space non-exempt fixtures
-                beyond expected exclusions.
-      - `PASS`: real polygons + eligible objects verified with zero unexplained orphan openings.
+      - `NOT_RUN`: zero spaces with valid polygons, or zero eligible fixtures (unless explicitly allowed).
+      - `FAIL`: unexplained orphan openings > `max_unexplained_orphans`, OR any unexempted out-of-space
+                fixture, OR any high-severity wrong-room / typology fixture anomaly.
+      - `PARTIAL`: zero `FAIL` conditions, and one or more out-of-space fixtures explicitly queued for
+                   architect confirmation (`pending_architect_review_fixtures` with ID + source_handle + reason).
+      - `PASS`: real polygons + eligible objects verified with zero unexplained orphan openings,
+                zero unexempted out-of-space fixtures, zero wrong-room high anomalies, and zero pending review items.
     """
     if report is None:
         return {
@@ -1468,7 +1479,14 @@ def evaluate_semantic_regression_snapshot(
             "fixtures_checked": 0,
             "orphan_openings": 0,
             "unexplained_orphan_openings": 0,
+            "out_of_space_fixtures": 0,
+            "unexempted_out_of_space_fixtures": 0,
+            "pending_review_fixtures": 0,
+            "wrong_room_high_anomalies": 0,
             "plausibility_high_anomalies": 0,
+            "out_of_space_fixture_details": [],
+            "wrong_room_fixture_anomalies": [],
+            "invalid_exemptions": [],
         }
 
     rep_copy = copy.deepcopy(report)
@@ -1492,7 +1510,14 @@ def evaluate_semantic_regression_snapshot(
             "fixtures_checked": len(fixtures),
             "orphan_openings": len(openings),
             "unexplained_orphan_openings": len(openings),
+            "out_of_space_fixtures": 0,
+            "unexempted_out_of_space_fixtures": 0,
+            "pending_review_fixtures": 0,
+            "wrong_room_high_anomalies": 0,
             "plausibility_high_anomalies": 0,
+            "out_of_space_fixture_details": [],
+            "wrong_room_fixture_anomalies": [],
+            "invalid_exemptions": [],
         }
 
     if len(fixtures) == 0 and not allow_zero_fixtures:
@@ -1507,21 +1532,144 @@ def evaluate_semantic_regression_snapshot(
             "fixtures_checked": 0,
             "orphan_openings": 0,
             "unexplained_orphan_openings": 0,
+            "out_of_space_fixtures": 0,
+            "unexempted_out_of_space_fixtures": 0,
+            "pending_review_fixtures": 0,
+            "wrong_room_high_anomalies": 0,
             "plausibility_high_anomalies": 0,
+            "out_of_space_fixture_details": [],
+            "wrong_room_fixture_anomalies": [],
+            "invalid_exemptions": [],
         }
 
     topo = rebuild_spatial_relationships(rep_copy)
     plaus = audit_building_fixture_plausibility(rep_copy, building_typology=building_typology)
 
+    # Validate explicit exemptions & pending-review entries (must provide fixture_id + source_handle + reason)
+    invalid_exemptions: List[Dict[str, Any]] = []
+    valid_exempt_map: Dict[str, Dict[str, str]] = {}
+    for ex in (exempt_out_of_space_fixtures or []):
+        if not isinstance(ex, dict):
+            invalid_exemptions.append({"entry": str(ex), "error": "NOT_A_DICT"})
+            continue
+        fid = str(ex.get("fixture_id") or "").strip()
+        sh = str(ex.get("source_handle") or "").strip()
+        rsn = str(ex.get("reason") or "").strip()
+        if not fid or not sh or not rsn:
+            invalid_exemptions.append({"entry": ex, "error": "MISSING_FIXTURE_ID_SOURCE_HANDLE_OR_REASON"})
+            continue
+        valid_exempt_map[fid] = {"source_handle": sh, "reason": rsn}
+
+    valid_pending_map: Dict[str, Dict[str, str]] = {}
+    for pr in (pending_architect_review_fixtures or []):
+        if not isinstance(pr, dict):
+            invalid_exemptions.append({"entry": str(pr), "error": "NOT_A_DICT"})
+            continue
+        fid = str(pr.get("fixture_id") or "").strip()
+        sh = str(pr.get("source_handle") or "").strip()
+        rsn = str(pr.get("reason") or "").strip()
+        if not fid or not sh or not rsn:
+            invalid_exemptions.append({"entry": pr, "error": "MISSING_FIXTURE_ID_SOURCE_HANDLE_OR_REASON"})
+            continue
+        valid_pending_map[fid] = {"source_handle": sh, "reason": rsn}
+
+    fx_by_id = {str(f.get("fixture_id") or f.get("id") or ""): f for f in (rep_copy.get("fixtures") or [])}
+    out_ids = list(topo.get("out_of_space_fixture_ids") or [])
+    out_details: List[Dict[str, Any]] = []
+    unexempted_out_ids: List[str] = []
+    pending_out_ids: List[str] = []
+    exempted_out_ids: List[str] = []
+
+    for fid in out_ids:
+        fx = fx_by_id.get(str(fid), {})
+        prov = fx.get("provenance") or {}
+        src_h = str(prov.get("handle") or fx.get("source_handle") or "").strip()
+        blk = prov.get("block_name") or fx.get("block_name")
+        fcat = _norm_fixture_cat(fx)
+        pt = _pt_xy(fx.get("centroid") or fx.get("position"))
+        if pt is None and isinstance(fx.get("bounds"), dict):
+            bmn = _pt_xy(fx["bounds"].get("min"))
+            bmx = _pt_xy(fx["bounds"].get("max"))
+            if bmn and bmx:
+                pt = (0.5 * (bmn[0] + bmx[0]), 0.5 * (bmn[1] + bmx[1]))
+        # Compute nearest space polygon distance for audit transparency
+        nearest_sid = None
+        nearest_dist = None
+        if pt is not None:
+            for sp in spaces:
+                ring = _norm_ring_xy(sp.get("boundary_polygon") or sp.get("polygon") or [])
+                if len(ring) >= 3:
+                    d_mm = point_to_ring_dist_2d(pt, ring)
+                    if nearest_dist is None or d_mm < nearest_dist:
+                        nearest_dist = d_mm
+                        nearest_sid = str(sp.get("space_id") or sp.get("id") or "")
+
+        if str(fid) in valid_exempt_map:
+            ex_info = valid_exempt_map[str(fid)]
+            ex_status = "exempted"
+            ex_reason = ex_info["reason"]
+            exempted_out_ids.append(str(fid))
+        elif str(fid) in valid_pending_map:
+            pr_info = valid_pending_map[str(fid)]
+            ex_status = "pending_architect_review"
+            ex_reason = pr_info["reason"]
+            pending_out_ids.append(str(fid))
+        else:
+            ex_status = "unexempted_fail"
+            ex_reason = "No verified exemption or architect review disposition"
+            unexempted_out_ids.append(str(fid))
+
+        out_details.append({
+            "fixture_id": str(fid),
+            "fixture_category": fcat,
+            "source_handle": src_h or None,
+            "block_name": blk,
+            "centroid_xy": [round(pt[0], 1), round(pt[1], 1)] if pt else None,
+            "nearest_space_id": nearest_sid,
+            "nearest_space_distance_mm": round(nearest_dist, 1) if nearest_dist is not None else None,
+            "exemption_status": ex_status,
+            "exemption_reason": ex_reason,
+        })
+
+    # High-severity wrong-room / typology anomalies INSIDE spaces
+    wrong_room_anomalies = []
+    for an in (plaus.get("anomalies") or []):
+        if an.get("severity") == "high" and an.get("rule") in ("SPACE_FUNCTION_FIXTURE_CONFLICT", "TYPOLOGY_FIXTURE_CONFLICT"):
+            fx = fx_by_id.get(str(an.get("fixture_id") or ""), {})
+            prov = fx.get("provenance") or {}
+            wrong_room_anomalies.append({
+                "fixture_id": an.get("fixture_id"),
+                "fixture_category": an.get("fixture_category"),
+                "space_id": an.get("space_id"),
+                "space_function": an.get("space_function"),
+                "source_handle": str(prov.get("handle") or fx.get("source_handle") or "").strip() or None,
+                "rule": an.get("rule"),
+                "message": an.get("message"),
+            })
+
     explained_set = {str(x).strip() for x in (explained_orphan_opening_ids or []) if str(x).strip()}
     orphans_all = list(topo.get("orphan_opening_ids") or [])
     unexplained_orphans = [oid for oid in orphans_all if str(oid).strip() not in explained_set]
 
-    status = "PASS"
-    reason = "VERIFIED_TOPOLOGY_AND_PLAUSIBILITY"
+    fail_reasons: List[str] = []
     if len(unexplained_orphans) > max_unexplained_orphans:
+        fail_reasons.append(f"UNEXPLAINED_ORPHAN_OPENINGS ({len(unexplained_orphans)}/{len(openings)})")
+    if unexempted_out_ids:
+        fail_reasons.append(f"UNEXEMPTED_OUT_OF_SPACE_FIXTURES ({len(unexempted_out_ids)}/{len(fixtures)}: {', '.join(unexempted_out_ids)})")
+    if wrong_room_anomalies:
+        fail_reasons.append(f"WRONG_ROOM_FIXTURE_ANOMALIES ({len(wrong_room_anomalies)}: {', '.join(str(a['fixture_id']) for a in wrong_room_anomalies)})")
+    if invalid_exemptions:
+        fail_reasons.append(f"INVALID_EXEMPTION_ENTRIES ({len(invalid_exemptions)})")
+
+    if fail_reasons:
         status = "FAIL"
-        reason = f"UNEXPLAINED_ORPHAN_OPENINGS ({len(unexplained_orphans)}/{len(openings)})"
+        reason = "; ".join(fail_reasons)
+    elif pending_out_ids:
+        status = "PARTIAL"
+        reason = f"OUT_OF_SPACE_FIXTURES_PENDING_ARCHITECT_REVIEW ({len(pending_out_ids)}: {', '.join(pending_out_ids)})"
+    else:
+        status = "PASS"
+        reason = "VERIFIED_TOPOLOGY_AND_PLAUSIBILITY"
 
     return {
         "corpus": corpus_name,
@@ -1538,7 +1686,14 @@ def evaluate_semantic_regression_snapshot(
         "orphan_opening_ids": orphans_all,
         "unexplained_orphan_openings": len(unexplained_orphans),
         "unexplained_orphan_opening_ids": unexplained_orphans,
-        "out_of_space_fixtures": len(topo.get("out_of_space_fixture_ids") or []),
+        "out_of_space_fixtures": len(out_ids),
+        "unexempted_out_of_space_fixtures": len(unexempted_out_ids),
+        "pending_review_fixtures": len(pending_out_ids),
+        "exempted_out_of_space_fixtures": exempted_out_ids,
+        "out_of_space_fixture_details": out_details,
+        "wrong_room_high_anomalies": len(wrong_room_anomalies),
+        "wrong_room_fixture_anomalies": wrong_room_anomalies,
+        "invalid_exemptions": invalid_exemptions,
         "building_typology": plaus["building_typology"],
         "plausibility_high_anomalies": plaus["high_severity_count"],
         "plausibility_anomalies_total": plaus["anomaly_count"],

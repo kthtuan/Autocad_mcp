@@ -3508,6 +3508,40 @@ def evaluate(
     return scorecard
 
 
+def load_corpus_j_three_level_summary(p11_dir: str) -> Dict[str, Any]:
+    """Strictly load all 3 Corpus-J P1.1 evaluation levels; NEVER silently omit missing files!"""
+    from pathlib import Path
+    base = Path(p11_dir)
+    expected = [
+        ("level_1_full_labels", "eval_level_1_full_labels.json"),
+        ("level_2_hidden_function_labels", "eval_level_2_hidden_function_labels.json"),
+        ("level_3_rough_linework_t5_strict", "eval_level_3_rough_linework_t5_strict.json"),
+    ]
+    levels: Dict[str, Any] = {}
+    missing_levels: List[Dict[str, str]] = []
+    for key, fname in expected:
+        p = base / fname
+        if not p.is_file():
+            missing_levels.append({"level": key, "expected_file": fname})
+            continue
+        d = json.loads(p.read_text(encoding="utf-8-sig"))
+        levels[key] = {
+            "source_file": fname,
+            "spaces_f1_pct": d["object_detection"]["spaces"]["f1"]["percent"],
+            "area_mae_m2": d["area_and_perimeter"]["area_mae_m2"],
+            "function_accuracy": d["room_semantics"]["function_accuracy"]["display"],
+            "openings_f1_pct": d["object_detection"]["openings"]["f1"]["percent"],
+        }
+    return {
+        "status": "COMPLETE" if not missing_levels else "INCOMPLETE",
+        "source_dir": str(base),
+        "levels_loaded_count": len(levels),
+        "levels_expected_count": len(expected),
+        "missing_levels": missing_levels,
+        "levels": levels,
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Independent zero-hardcode architectural evaluator (v0.3.0-alpha.11.1)")
     parser.add_argument("--gt", required=True, help="Path to independent ground truth JSON")
