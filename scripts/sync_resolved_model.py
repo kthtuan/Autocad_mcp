@@ -321,7 +321,18 @@ def is_architect_approved(item: Dict[str, Any]) -> bool:
     """
     P0.1: Strictly distinguishes explicit architect sign-off from dossier verification.
     `dossier_verified` alone NEVER qualifies an element for `approved_model`!
+    Any unresolved conflict (`has_unresolved_conflict`, `architectural_conflicts`, or `conflict` status)
+    ALWAYS blocks qualification for `approved_model` / BOQ release.
     """
+    da_chk = item.get("door_assembly") if isinstance(item.get("door_assembly"), dict) else {}
+    if (
+        bool(item.get("has_unresolved_conflict"))
+        or bool(item.get("architectural_conflicts"))
+        or bool(da_chk.get("contradictions"))
+        or str(item.get("verification_status") or "").strip().lower() == "conflict"
+        or str(item.get("mark_status") or "").strip().lower() == "conflict"
+    ):
+        return False
     if item.get("architect_approved") is True:
         return True
     if item.get("architect_approved") is False:
@@ -1109,6 +1120,15 @@ def apply_resolutions(
                     "cleared_contradictions": list(da_obj.get("contradictions") or []),
                 })
                 da_obj["contradictions"] = []
+            if item.get("architectural_conflicts"):
+                item.setdefault("resolved_architectural_conflicts_history", []).append({
+                    "timestamp": now_iso,
+                    "actor": actor,
+                    "reason": reason,
+                    "source_evidence": evidence,
+                    "cleared_conflicts": list(item.get("architectural_conflicts") or []),
+                })
+                item["architectural_conflicts"] = []
             item.setdefault("conflict_resolution_history", []).append({
                 "timestamp": now_iso,
                 "actor": actor,
@@ -1125,6 +1145,7 @@ def apply_resolutions(
                     or str(item.get("verification_status") or "").strip().lower() == "conflict"
                     or bool(da_chk.get("contradictions"))
                     or bool(item.get("has_unresolved_conflict"))
+                    or bool(item.get("architectural_conflicts"))
                 )
                 if item_in_conflict:
                     res_report.setdefault("blocked_approvals", []).append({
@@ -2649,6 +2670,66 @@ def verify_pipeline_sync_integrity(
             "issues": l25_issues,
         },
         "all_issues_count": len(all_issues) + area_parity["discrepancies_count"],
+    }
+
+
+def audit_proposal_vs_existing_provenance(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    R3 Provenance Integrity Audit:
+      - Strictly separates observed existing CAD state from draft measured geometry & AI design proposals.
+      - Fails if ANY `design_proposal` entity:
+        1) stuffs an AI-invented name into `existing_name` (PROPOSAL_AS_EXISTING_NAME)
+        2) claims `verification_status == 'observed'` (PROPOSAL_MARKED_OBSERVED)
+        3) claims `confidence >= 1.0` without explicit architect confirmation (PROPOSAL_CONFIDENCE_1_0)
+        4) has unresolved architectural conflicts while flagged `architect_approved == True` (CONFLICT_APPROVED_VIOLATION)
+    """
+    rep, _ = _extract_report(payload)
+    issues: List[str] = []
+    checked = 0
+    for cat_key, id_key in (
+        ("spaces", "space_id"),
+        ("walls", "wall_id"),
+        ("openings", "opening_id"),
+        ("fixtures", "fixture_id"),
+    ):
+        for it in (rep.get(cat_key) or []):
+            checked += 1
+            eid = str(it.get(id_key) or it.get("display_id") or it.get("id") or "?")
+            origin = str(it.get("data_origin") or "").strip().lower()
+            is_prop = origin == "design_proposal" or bool(it.get("is_design_proposal"))
+            if is_prop:
+                ex_name = str(it.get("existing_name") or "").strip()
+                parent_lbl = str(it.get("parent_existing_label") or "").strip()
+                if ex_name and (not parent_lbl or ex_name.lower() != parent_lbl.lower()):
+                    issues.append(
+                        f"PROPOSAL_AS_EXISTING_NAME:{cat_key}:{eid}:existing_name='{ex_name}' "
+                        f"must not contain AI-invented proposal label (parent_existing_label='{parent_lbl}')"
+                    )
+                v_st = str(it.get("verification_status") or "").strip().lower()
+                if v_st == "observed":
+                    issues.append(
+                        f"PROPOSAL_MARKED_OBSERVED:{cat_key}:{eid}:design_proposal must NOT claim verification_status='observed'"
+                    )
+                conf = it.get("confidence")
+                if isinstance(conf, (int, float)) and float(conf) >= 1.0 and not is_architect_approved(it):
+                    issues.append(
+                        f"PROPOSAL_CONFIDENCE_1_0:{cat_key}:{eid}:unapproved design_proposal cannot claim confidence={conf}"
+                    )
+            has_conf = (
+                bool(it.get("has_unresolved_conflict"))
+                or bool(it.get("architectural_conflicts"))
+                or str(it.get("verification_status") or "").strip().lower() == "conflict"
+            )
+            if has_conf and it.get("architect_approved") is True:
+                issues.append(
+                    f"CONFLICT_APPROVED_VIOLATION:{cat_key}:{eid}:unresolved architectural conflict cannot be architect_approved"
+                )
+    return {
+        "pass": len(issues) == 0,
+        "entities_checked": checked,
+        "issue_count": len(issues),
+        "issues": issues,
+        "verdict": "PASS" if not issues else "FAIL",
     }
 
 

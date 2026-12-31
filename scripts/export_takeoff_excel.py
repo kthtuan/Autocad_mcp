@@ -496,7 +496,12 @@ def build_takeoff_sheets(payload: dict, meta: dict):
         is_merged = (sc == "merged_needs_review" or code == "vung_gop_can_kiem_tra")
         is_open = bk in ("open_plan_bay_subdivision", "semi_open_boundary")
         is_bbox_fb = (sp.get("geometry_source") == "bbox_fallback_estimate" or mk == "bbox_fallback_estimate")
-        if is_merged:
+        has_arch_conflict = bool(sp.get("has_unresolved_conflict") or sp.get("architectural_conflicts") or sp.get("conflict_evidences"))
+        is_design_prop = str(sp.get("data_origin") or "").strip().lower() == "design_proposal"
+        if has_arch_conflict:
+            orig_bstate = "Xung đột kiến trúc — khóa duyệt"
+            lock_key = f"BLK|CONFLICT|{bhash}"
+        elif is_merged:
             orig_bstate = "Vùng gộp / cần kiểm tra"
             lock_key = f"MRG|{bhash}"
         elif is_bbox_fb:
@@ -509,7 +514,7 @@ def build_takeoff_sheets(payload: dict, meta: dict):
             orig_bstate = "Ranh mở giả định"
             lock_key = f"EST|{bhash}"
         elif mk == "direct_measurement" and bk == "wall_enclosed":
-            orig_bstate = "Ranh kín"
+            orig_bstate = "Ranh kín (đề xuất dự thảo)" if is_design_prop else "Ranh kín"
             lock_key = f"DIR|{bhash}"
         else:
             orig_bstate = "Ranh kín (lưới ước lượng)"
@@ -582,24 +587,35 @@ def build_takeoff_sheets(payload: dict, meta: dict):
             for e in (sp.get("source_evidence") or [])
             if isinstance(e, dict) and (e.get("handle") or e.get("sheet_id"))
         ) or (sp.get("provenance_summary") or "")
+        # NEVER emit AI-invented room names into Phong!D ("Tên hiện có") for design_proposal spaces!
+        if is_design_prop:
+            parent_lbl = str(sp.get("parent_existing_label") or "").strip()
+            parent_h = str(sp.get("parent_existing_label_handle") or "").strip()
+            if parent_lbl:
+                existing_name_cell = f"(Đề xuất tách từ: {parent_lbl}" + (f" [{parent_h}]" if parent_h else "") + ")"
+            else:
+                existing_name_cell = "(Đề xuất mới — không có tên hiện trạng)"
+        else:
+            existing_name_cell = sp.get("existing_name") or ""
+        q_default_lbl = "Xung đột kiến trúc — khóa duyệt" if has_arch_conflict else "Chờ duyệt"
         phong_rows.append([
             Cell.text(floor_label, 0),
             Cell.text(option_label, 0),
             Cell.text(sp.get("space_id", ""), 0),
-            Cell.text(sp.get("existing_name") or "", 0),
+            Cell.text(existing_name_cell, 0),
             Cell.text(sp.get("proposed_function", ""), 0),
-            Cell.text(sc_vi, 12 if is_merged else 11),
+            Cell.text(sc_vi, 12 if (is_merged or has_arch_conflict) else 11),
             Cell.text(mk_vi, 9 if mk_vi == "Đo trực tiếp" else 11),
             Cell.num(area, 3),
             Cell.num(perim, 3),
-            Cell.text(lock_key, 11),
-            Cell.text(orig_bstate, 12 if is_merged else 11),
+            Cell.text(lock_key, 12 if has_arch_conflict else 11),
+            Cell.text(orig_bstate, 12 if (is_merged or has_arch_conflict) else 11),
             Cell.blank(10),  # L: verified replacement area
             Cell.blank(10),  # M: boundary/evidence ref
             Cell.blank(10),  # N: unit ("m²")
             Cell.blank(10),  # O: approver
             Cell.blank(10),  # P: timestamp
-            Cell.text("Chờ duyệt", 8),  # Q: approval status
+            Cell.text(q_default_lbl, 12 if has_arch_conflict else 8),  # Q: approval status
             Cell.blank(10),  # R: split/boundary confirmation
             Cell.formula_text(elig_formula, "", 9),  # S: eligible confirmed area
             Cell.num(conf, 3),
@@ -609,9 +625,9 @@ def build_takeoff_sheets(payload: dict, meta: dict):
             Cell.text(prov_sum_p03, 0),
         ])
         phong_csv.append([
-            floor_label, option_label, sp.get("space_id", ""), sp.get("existing_name") or "",
+            floor_label, option_label, sp.get("space_id", ""), existing_name_cell,
             sp.get("proposed_function", ""), sc_vi, mk_vi, f"{area:.2f}", f"{perim:.2f}",
-            lock_key, orig_bstate, "", "", "", "", "", "Chờ duyệt", "", "",
+            lock_key, orig_bstate, "", "", "", "", "", q_default_lbl, "", "",
             f"{conf:.2f}", ev_full, src_full, sbk_p06, prov_sum_p03,
         ])
 
@@ -1649,7 +1665,10 @@ def verify_takeoff_excel_against_source(
         bk = sp.get("boundary_kind", "")
         is_merged = (sc == "merged_needs_review" or sp.get("proposed_function_code") == "vung_gop_can_kiem_tra")
         is_bbox_fb = (sp.get("geometry_source") == "bbox_fallback_estimate" or mk == "bbox_fallback_estimate")
-        if is_merged:
+        has_arch_conflict = bool(sp.get("has_unresolved_conflict") or sp.get("architectural_conflicts") or sp.get("conflict_evidences"))
+        if has_arch_conflict:
+            expected_lock = f"BLK|CONFLICT|{bhash}"
+        elif is_merged:
             expected_lock = f"MRG|{bhash}"
         elif is_bbox_fb:
             expected_lock = f"EST|BBOX|{bhash}"

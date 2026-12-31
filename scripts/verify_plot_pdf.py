@@ -717,12 +717,65 @@ def _aabb_overlap_metrics(
     return (dist < clearance_mm or ov_area > 0.0), round(dist, 2), round(ov_area, 2)
 
 
+def _seg_to_aabb_dist(
+    p1: Tuple[float, float],
+    p2: Tuple[float, float],
+    box: Tuple[float, float, float, float],
+) -> float:
+    """Exact minimum 2D distance between line segment p1-p2 and axis-aligned box (0.0 if intersecting/contained)."""
+    bx0, by0, bx1, by1 = min(box[0], box[2]), min(box[1], box[3]), max(box[0], box[2]), max(box[1], box[3])
+    # Endpoint inside box
+    for px, py in (p1, p2):
+        if bx0 <= px <= bx1 and by0 <= py <= by1:
+            return 0.0
+    # Liang-Barsky segment vs AABB intersection test
+    dx = p2[0] - p1[0]
+    dy = p2[1] - p1[1]
+    t0, t1 = 0.0, 1.0
+    for p, q in ((-dx, p1[0] - bx0), (dx, bx1 - p1[0]), (-dy, p1[1] - by0), (dy, by1 - p1[1])):
+        if abs(p) < 1e-12:
+            if q < 0:
+                t0 = 2.0
+                break
+        else:
+            r = q / p
+            if p < 0:
+                if r > t1:
+                    t0 = 2.0
+                    break
+                if r > t0:
+                    t0 = r
+            else:
+                if r < t0:
+                    t0 = 2.0
+                    break
+                if r < t1:
+                    t1 = r
+    if t0 <= t1 and 0.0 <= t1 and t0 <= 1.0:
+        return 0.0
+    # Minimum distance between segment and the 4 box edges / corners
+    corners = [(bx0, by0), (bx1, by0), (bx1, by1), (bx0, by1)]
+    def _pt_seg(pt, a, b):
+        abx, aby = b[0] - a[0], b[1] - a[1]
+        l2 = abx * abx + aby * aby
+        if l2 < 1e-12:
+            return math.hypot(pt[0] - a[0], pt[1] - a[1])
+        t = max(0.0, min(1.0, ((pt[0] - a[0]) * abx + (pt[1] - a[1]) * aby) / l2))
+        return math.hypot(pt[0] - (a[0] + t * abx), pt[1] - (a[1] + t * aby))
+    best = min(_pt_seg(c, p1, p2) for c in corners)
+    for i in range(4):
+        c1, c2 = corners[i], corners[(i + 1) % 4]
+        best = min(best, _pt_seg(p1, c1, c2), _pt_seg(p2, c1, c2))
+    return best
+
+
 def audit_actual_entity_collisions(
     placed_annotations: Sequence[Dict[str, Any]],
     scene_obstacles: Sequence[Dict[str, Any]],
     clearance_mm: float = 40.0,
 ) -> Dict[str, Any]:
-    """Audit ACTUAL AutoCAD-queried bounds of placed MTEXT/DIM/MLeader against furniture, axes, walls, door swings & symbols."""
+    """Audit ACTUAL AutoCAD-queried bounds of placed MTEXT/DIM/MLeader (including ALL MLeader stem/dogleg segments!)
+    against furniture, axes, walls, door swings, existing DIMs & symbols."""
     collisions: List[Dict[str, Any]] = []
     for ann in (placed_annotations or []):
         ab = _bbox_from_any(ann)
@@ -734,6 +787,7 @@ def audit_actual_entity_collisions(
             })
             continue
         ann_handle = str(ann.get("handle") or "").strip().upper()
+        leader_segs = ann.get("leader_segments") or []
         for obs in (scene_obstacles or []):
             obs_handle = str(obs.get("handle") or "").strip().upper()
             if ann_handle and obs_handle and ann_handle == obs_handle:
@@ -749,6 +803,7 @@ def audit_actual_entity_collisions(
                     "annotation_id": ann.get("id") or ann_handle,
                     "annotation_handle": ann_handle,
                     "annotation_kind": ann.get("kind") or ann.get("entity_type"),
+                    "collision_part": "ANNOTATION_BBOX",
                     "obstacle_id": obs.get("id") or obs_handle,
                     "obstacle_handle": obs_handle,
                     "obstacle_category": obs.get("category") or "scene_entity",
@@ -756,6 +811,27 @@ def audit_actual_entity_collisions(
                     "overlap_area_mm2": ov_area,
                     "clearance_required_mm": eff_clr,
                 })
+            # Check EVERY MLeader segment (arrow -> waypoints -> dogleg -> landing) against DIMs, texts, furniture, symbols!
+            for s_idx, seg in enumerate(leader_segs):
+                if not isinstance(seg, (list, tuple)) or len(seg) < 2:
+                    continue
+                sp1 = (float(seg[0][0]), float(seg[0][1])) if isinstance(seg[0], (list, tuple)) else (float(seg[0]["x"]), float(seg[0]["y"]))
+                sp2 = (float(seg[1][0]), float(seg[1][1])) if isinstance(seg[1], (list, tuple)) else (float(seg[1]["x"]), float(seg[1]["y"]))
+                seg_clr = 15.0 if str(obs.get("category") or "") in ("existing_dim", "text", "symbol", "grid_axis") else float(clearance_mm)
+                s_dist = _seg_to_aabb_dist(sp1, sp2, ob)
+                if s_dist < seg_clr:
+                    collisions.append({
+                        "annotation_id": ann.get("id") or ann_handle,
+                        "annotation_handle": ann_handle,
+                        "annotation_kind": ann.get("kind") or ann.get("entity_type"),
+                        "collision_part": f"LEADER_SEGMENT_{s_idx}",
+                        "obstacle_id": obs.get("id") or obs_handle,
+                        "obstacle_handle": obs_handle,
+                        "obstacle_category": obs.get("category") or "scene_entity",
+                        "distance_mm": round(s_dist, 2),
+                        "overlap_area_mm2": 0.0,
+                        "clearance_required_mm": seg_clr,
+                    })
     return {
         "pass": len(collisions) == 0,
         "annotations_checked": len(placed_annotations or []),
@@ -825,6 +901,44 @@ def audit_partition_furniture_and_walkway(
         "required_min_walkway_mm": float(min_walkway_mm),
         "original_furniture_moved": False,
     }
+
+
+def audit_partition_feasibility_and_circulation(
+    scenario: Dict[str, Any],
+    *,
+    cad_write_ok: Optional[bool] = None,
+    mleader_collision_audit: Optional[Dict[str, Any]] = None,
+    provenance_audit: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Full R3 architectural feasibility + continuous circulation + 5-axis verdict wrapper.
+
+    Delegates pure geometry, expanded visible block checks, sliding glazing wall-end support,
+    door assembly jamb/frame verification, continuous walkable circulation pathfinding, and
+    privacy/sightline checks to `architectural_feasibility.evaluate_partition_feasibility`,
+    then fuses actual CAD/MLeader collision audit & data-provenance audit into 5 strictly
+    separated verdicts (`cad_write`, `collision`, `usability_and_circulation`,
+    `data_provenance`, `architectural_approval`).
+    """
+    import architectural_feasibility as _af
+
+    feas = _af.evaluate_partition_feasibility(scenario)
+    v5 = dict(feas.get("separated_verdicts") or {})
+    if cad_write_ok is not None:
+        v5["cad_write_verdict"] = "PASS" if cad_write_ok else "FAIL"
+    else:
+        v5["cad_write_verdict"] = "BLOCKED_BEFORE_WRITE" if not feas["allow_write"] else "NOT_EXECUTED"
+
+    ml_ok = True if mleader_collision_audit is None else bool(mleader_collision_audit.get("pass"))
+    geom_coll_ok = (v5.get("collision_verdict") == "PASS")
+    v5["collision_verdict"] = "PASS" if (geom_coll_ok and ml_ok) else "FAIL"
+
+    if provenance_audit is not None:
+        v5["data_provenance_verdict"] = "PASS" if bool(provenance_audit.get("pass")) else "FAIL"
+
+    feas["mleader_collision_audit"] = mleader_collision_audit
+    feas["provenance_audit"] = provenance_audit
+    feas["separated_verdicts"] = v5
+    return feas
 
 
 def diff_neighbor_entity_snapshots(
