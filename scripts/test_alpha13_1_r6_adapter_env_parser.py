@@ -14,7 +14,7 @@
      - (b) Fixed glass window -> `daylight=present`, `ventilation=absent`, `failed`, blocks write!
      - (c) Verified windowless enclosure (`no_exterior_opening_verified=True`) -> `absent`, `failed`, blocks write!
      - (d) Verified operable exterior windows with evidence -> `verified_pass`, `pass=True`!
-  5. Honest test-log parser (`scripts/test_log_parser.py`) unit tests:
+  5. Honest test-log parser (`scripts/parse_test_logs.py`) unit tests:
      - Adversarial `"7 PASS + 1 [A12-08] SKIP + trailing 8/8 PASS"` -> `passed=7, skipped=1, contradiction=True`!
      - `unittest`, standalone `[PASS]/[FAIL]/[ERROR]/[SKIP]`, `node:test`, and `cargo test` exact counts!
 """
@@ -31,7 +31,7 @@ sys.path.insert(0, str(SCRIPTS_DIR))
 
 import architectural_feasibility as af
 import mcp_plan_adapter as mpa
-import test_log_parser as tlp
+import parse_test_logs as tlp
 from test_alpha13_1_r4_architectural_reasoning import _make_clean_feasible_split_room
 
 
@@ -458,6 +458,18 @@ class TestAlpha131R6AdapterEnvAndParser(unittest.TestCase):
         )
         p_rs = tlp.parse_cargo_test_log(rs_raw, exit_code=101)
         self.assertEqual((p_rs["passed"], p_rs["failed"], p_rs["skipped"], p_rs["total"], p_rs["suites"]), (17, 1, 3, 21, 2))
+
+
+        # 6. Embedded fraction inside a [PASS] line ("all 3/3 elements & 2/2 relations PASS") MUST NOT falsely trigger contradiction!
+        emb_raw = "\n".join([
+            "[PASS] P02-01: first check",
+            "[PASS] P02-02: all 3/3 elements & 2/2 relations PASS",
+            "",
+            "ALL 2/2 CHECKS PASSED!",
+        ])
+        p_emb = tlp.parse_python_script_log(emb_raw, exit_code=0)
+        self.assertEqual((p_emb["passed"], p_emb["failed"], p_emb["skipped"], p_emb["total"]), (2, 0, 0, 2))
+        self.assertFalse(p_emb["summary_contradiction_detected"])
 
 
 if __name__ == "__main__":

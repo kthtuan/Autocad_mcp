@@ -6,11 +6,27 @@ Guarantees:
   - Line-by-line individual test statuses ([PASS], [FAIL], [ERROR], [SKIP]) take precedence over
     misleading trailing summary fractions (e.g. a log containing "[A12-08] SKIP" followed by "8/8 PASS"
     counts passed=7, skipped=1 and flags `summary_contradiction_detected=True`).
+  - Summary fraction extraction inspects ONLY summary lines (never matching fractions embedded inside
+    individual `[PASS]` descriptions such as "all 3/3 elements & 2/2 relations PASS").
 """
 from __future__ import annotations
 
 import re
-from typing import Any, Dict
+from typing import Any, Dict, Optional, Tuple
+
+
+def _extract_summary_fraction(raw: str) -> Tuple[Optional[int], Optional[int]]:
+    """Extract the final summary fraction (e.g. '8/8 PASS' or 'ALL 10/10 ... PASSED!') from non-test lines."""
+    summary_p: Optional[int] = None
+    summary_tot: Optional[int] = None
+    for ln in raw.splitlines():
+        s = ln.strip()
+        if not s or s.startswith("["):
+            continue
+        m = re.search(r"\b(\d+)/(\d+)\s+(?:[A-Z0-9._\-\s&]+)?PASS(?:ED)?\b", s, re.IGNORECASE)
+        if m:
+            summary_p, summary_tot = int(m.group(1)), int(m.group(2))
+    return summary_p, summary_tot
 
 
 def parse_python_script_log(raw: str, exit_code: int) -> Dict[str, Any]:
@@ -48,30 +64,21 @@ def parse_python_script_log(raw: str, exit_code: int) -> Dict[str, Any]:
         s = ln.strip()
         if not s:
             continue
-        # Patterns used across MCP_AutoCAD standalone scripts:
-        #   "[A12-01] PASS | ...", "[PASS] P01-...", "[A12-08] SKIP | ...", "[SKIP] ...", "[FAIL] ...", "[ERROR] ..."
         if re.match(r"^(?:\[[^\]]+\]\s+SKIP\b|\[SKIP\](?:\s|$))", s, re.IGNORECASE):
             line_skip += 1
-        elif re.match(r"^(?:\[[^\]]+\]\s+ERROR\b|\[ERROR\](?:\s|$)|ERROR:|Traceback\b)", s, re.IGNORECASE):
-            if s.startswith("Traceback"):
-                continue  # counted via assertion/exit_code below unless explicit [ERROR] line
+        elif re.match(r"^(?:\[[^\]]+\]\s+ERROR\b|\[ERROR\](?:\s|$)|ERROR:)", s, re.IGNORECASE):
             line_err += 1
         elif re.match(r"^(?:\[[^\]]+\]\s+FAIL\b|\[FAIL\](?:\s|$))", s, re.IGNORECASE):
             line_fail += 1
         elif re.match(r"^(?:\[[^\]]+\]\s+PASS\b|\[PASS\](?:\s|$))", s, re.IGNORECASE):
             line_pass += 1
 
-    # Also check summary fraction (if present) ONLY to detect contradictions or as fallback when no per-test lines exist
-    m_frac = re.search(r"(\d+)/(\d+)\s+(?:[A-Z0-9._\-\s&]+)?PASS(?:ED)?\b", raw, re.IGNORECASE)
-    summary_p = int(m_frac.group(1)) if m_frac else None
-    summary_tot = int(m_frac.group(2)) if m_frac else None
-
+    summary_p, summary_tot = _extract_summary_fraction(raw)
     line_total = line_pass + line_fail + line_err + line_skip
     contradiction = False
 
     if line_total > 0:
         passed, failed, errors, skipped = line_pass, line_fail, line_err, line_skip
-        # If process crashed with non-zero exit_code without an explicit [FAIL]/[ERROR] line (e.g. uncaught AssertionError)
         if exit_code != 0 and failed == 0 and errors == 0:
             if "AssertionError" in raw:
                 failed = 1
@@ -92,7 +99,6 @@ def parse_python_script_log(raw: str, exit_code: int) -> Dict[str, Any]:
 
     # 3. Fallback when script emitted no per-test lines (e.g. only summary or bare exit)
     if summary_p is not None and summary_tot is not None:
-        # Check for any bare SKIP word anywhere in output!
         bare_skips = len(re.findall(r"\bSKIP(?:PED)?\b", raw))
         skipped = min(bare_skips, summary_tot)
         passed = max(0, summary_p - skipped) if (summary_p + skipped > summary_tot) else summary_p
