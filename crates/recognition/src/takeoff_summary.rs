@@ -21,6 +21,8 @@ pub struct TakeoffProvenanceSummary {
     pub drawing_revision: String,
     pub source_drawing_name: String,
     pub units: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grid_cell_mm: Option<f64>,
     pub floor_label: String,
     pub option_label: String,
     pub data_truncated: bool,
@@ -53,6 +55,8 @@ pub struct TakeoffSpaceRow {
     pub boundary_vertex_count: usize,
     pub boundary_kind: String,
     pub measurement_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grid_cell_mm: Option<f64>,
     pub boundary_hash: String,
     pub verification_status: String,
     pub needs_confirmation: bool,
@@ -172,6 +176,20 @@ pub fn build_takeoff_summary(
         } else {
             pending_sp += 1;
         }
+        let sp_grid_cell = sp.grid_cell_mm.or_else(|| {
+            if sp.measurement_kind == MeasurementKind::GridEstimate {
+                report.grid_cell_mm
+            } else {
+                None
+            }
+        });
+        let verif_status = if sp.measurement_kind == MeasurementKind::GridEstimate {
+            "grid_estimate_pending_boundary_verification".into()
+        } else if sp.needs_confirmation {
+            "pending_architect_confirmation".into()
+        } else {
+            "preliminary_observed_pending_signoff".into()
+        };
         spaces_out.push(TakeoffSpaceRow {
             space_id: sp.space_id.clone(),
             existing_name: sp.existing_name.clone(),
@@ -184,13 +202,10 @@ pub fn build_takeoff_summary(
             boundary_vertex_count: sp.boundary_polygon.len(),
             boundary_kind: enum_snake(&sp.boundary_kind),
             measurement_kind: enum_snake(&sp.measurement_kind),
+            grid_cell_mm: sp_grid_cell,
             boundary_hash: sp.boundary_hash.clone(),
-            verification_status: if sp.needs_confirmation {
-                "pending_architect_confirmation".into()
-            } else {
-                "preliminary_observed_pending_signoff".into()
-            },
-            needs_confirmation: sp.needs_confirmation,
+            verification_status: verif_status,
+            needs_confirmation: sp.needs_confirmation || sp.measurement_kind == MeasurementKind::GridEstimate,
             drawing_id: dwg_id.clone(),
             revision: rev.clone(),
             anchor_handle: sp
@@ -332,11 +347,17 @@ pub fn build_takeoff_summary(
         });
     }
 
+    let summary_grid_cell = report
+        .grid_cell_mm
+        .or_else(|| spaces_out.iter().find_map(|s| s.grid_cell_mm))
+        .or_else(|| report.spaces.iter().find_map(|s| s.grid_cell_mm));
+
     let summary = TakeoffProvenanceSummary {
         drawing_id: dwg_id,
         drawing_revision: rev,
         source_drawing_name: report.source_drawing_name.clone(),
         units: format!("{:?}", report.units),
+        grid_cell_mm: summary_grid_cell,
         floor_label: report.floor_label.clone(),
         option_label: report.option_label.clone(),
         data_truncated: report.data_truncated,

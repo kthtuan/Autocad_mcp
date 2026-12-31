@@ -399,6 +399,7 @@ class TestAlpha131R6AdapterEnvAndParser(unittest.TestCase):
             "dossier_checked": True,
             "no_exterior_opening_verified": False,
             "unrecognized_wall_gaps_count": 0,
+            "boundary_verified": True,
         }
         r_ok = af.evaluate_partition_feasibility(sc_ok)
         env4 = r_ok["environmental_and_design_intent_audit"]

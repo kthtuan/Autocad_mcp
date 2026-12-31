@@ -629,12 +629,19 @@ pub fn recognize_plan(
             let trace_id = if o.provenance.block_instance_path.is_empty() {
                 format!("{} [{}]", o.provenance.handle, o.opening_id)
             } else {
-                format!(
-                    "{}:{} [{}]",
-                    o.provenance.block_instance_path.join("/"),
-                    o.provenance.handle,
-                    o.opening_id
-                )
+                let bp_slash = o.provenance.block_instance_path.join("/");
+                let bp_colon = o.provenance.block_instance_path.join(":");
+                let h = o.provenance.handle.trim();
+                let hu = h.to_ascii_uppercase();
+                let already_prefixed = h.eq_ignore_ascii_case(&bp_colon)
+                    || h.eq_ignore_ascii_case(&bp_slash)
+                    || hu.starts_with(&format!("{}:", bp_colon.to_ascii_uppercase()))
+                    || hu.starts_with(&format!("{}:", bp_slash.to_ascii_uppercase()));
+                if already_prefixed {
+                    format!("{h} [{}]", o.opening_id)
+                } else {
+                    format!("{bp_slash}:{h} [{}]", o.opening_id)
+                }
             };
             vec![
                 verified_mark_cell,
@@ -683,6 +690,8 @@ pub fn recognize_plan(
     let (layered_elements, sketchup_intermediate) =
         spatial_25d::extract_layered_elements_and_sketchup(&proc_top, &extracted, &spaces, opts);
 
+    let report_grid_cell_mm = spaces.iter().find_map(|s| s.grid_cell_mm);
+
     RecognitionReport {
         data_layer: project_schema::DataLayerKind::RawModel,
         project_context: Some(project_context),
@@ -692,6 +701,7 @@ pub fn recognize_plan(
         floor_label: opts.floor_label.clone(),
         option_label: opts.option_label.clone(),
         units: opts.units,
+        grid_cell_mm: report_grid_cell_mm,
         scope_window: opts.scope_window,
         blind_stats,
         input_top_entity_count: top_entities.len(),

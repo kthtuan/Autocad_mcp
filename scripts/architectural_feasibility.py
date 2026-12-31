@@ -1075,7 +1075,7 @@ def _check_functional_area(
     existing_fn: str,
     secondary_fn: str,
     *,
-    boundary_verified: bool = True,
+    boundary_verified: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """Capability 3 (Functional Area): Strictly separates:
       - occupied_solid_wall_area_m2 (truly unusable floor consumed by solid masonry)
@@ -1148,19 +1148,36 @@ def _check_functional_area(
     }
     max_combined_pct = float(prop.get("max_functional_loss_ratio_pct", 12.0))
     issues: List[Dict[str, Any]] = []
-    pinch_status = (
-        "measured_on_verified_room_boundary"
-        if boundary_verified
-        else "measured_on_unverified_or_merged_polygon_not_architect_confirmed"
-    )
-    if not boundary_verified:
+    if boundary_verified is True:
+        boundary_verification_status = "verified"
+        pinch_status = "measured_on_verified_room_boundary"
+    elif boundary_verified is False:
+        boundary_verification_status = "unverified_explicit_false"
+        pinch_status = "measured_on_unverified_or_merged_polygon_not_architect_confirmed"
         issues.append({
             "code": "ROOM_BOUNDARY_UNVERIFIED_OR_MERGED",
             "severity": "blocking",
+            "boundary_verified": False,
+            "boundary_verification_status": boundary_verification_status,
             "pinch_measurement_status": pinch_status,
             "details": (
                 "Room boundary polygon is unverified, grid-rasterized, or merged with an adjacent zone (e.g. balcony/WC); "
                 "separate and verify actual wall boundaries before using area or interior pinch widths to authorize CAD edits."
+            ),
+        })
+    else:
+        boundary_verification_status = "unverified_not_provided"
+        pinch_status = "boundary_verification_not_provided_unverified"
+        issues.append({
+            "code": "ROOM_BOUNDARY_VERIFICATION_NOT_PROVIDED",
+            "severity": "blocking",
+            "boundary_verified": None,
+            "boundary_verification_status": boundary_verification_status,
+            "pinch_measurement_status": pinch_status,
+            "details": (
+                "boundary_verified flag was omitted/null in both scenario and scan_completeness; "
+                "missing boundary verification MUST NOT silently default to verified. "
+                "Explicitly audit and verify room boundaries before authorizing CAD edits."
             ),
         })
 
@@ -1221,6 +1238,7 @@ def _check_functional_area(
     return {
         "pass": len(issues) == 0,
         "boundary_verified": boundary_verified,
+        "boundary_verification_status": boundary_verification_status,
         "pinch_measurement_status": pinch_status,
         "area_semantics_note": (
             "occupied_solid_wall_area_m2 is truly unusable solid masonry floor; "
@@ -2110,11 +2128,11 @@ def evaluate_partition_feasibility(
         pass_through_privacy_confirmed=bool(prop.get("pass_through_privacy_confirmed", False)),
     )
     scan_comp = scenario.get("scan_completeness") or scenario.get("environmental_evidence_state") or {}
-    bnd_verified = bool(
-        scenario.get("boundary_verified")
-        if scenario.get("boundary_verified") is not None
-        else scan_comp.get("boundary_verified", True)
-    )
+    # Fail-closed: NEVER silently default missing/null boundary_verified to True!
+    raw_bv = scenario.get("boundary_verified")
+    if not isinstance(raw_bv, bool):
+        raw_bv = scan_comp.get("boundary_verified")
+    bnd_verified: Optional[bool] = raw_bv if isinstance(raw_bv, bool) else None
     func_audit = _check_functional_area(
         room_poly, wall_axis, thickness, split_geom, prop, furn, existing_fn, secondary_fn, boundary_verified=bnd_verified
     )

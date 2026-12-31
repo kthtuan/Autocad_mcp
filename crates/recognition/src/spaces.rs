@@ -799,6 +799,7 @@ pub fn extract_and_infer_spaces(
             boundary_kind,
             space_boundary_kind: String::new(),
             measurement_kind,
+            grid_cell_mm: Some(cell_mm),
             area_m2,
             polygon_area_m2,
             perimeter_m: perimeter_rounded,
@@ -1212,14 +1213,60 @@ pub fn extract_and_infer_spaces(
         if is_builtin_closet {
             removed_ids.insert(sp.space_id.clone());
             next_fix_num += 1;
-            let prov = sp.source_refs.first().cloned().unwrap_or(ProvenanceRef {
-                handle: sp.source_handles.first().cloned().unwrap_or_default(),
-                source_entity_handle: None,
-                block_name: None,
-                block_instance_path: vec![],
-                layer: "BUILT_IN_FIXTURE".into(),
-                is_from_xref: false,
-            });
+            let prov = sp
+                .source_refs
+                .iter()
+                .find(|r| !r.handle.trim().is_empty())
+                .cloned()
+                .or_else(|| {
+                    elems
+                        .openings
+                        .iter()
+                        .find(|o| {
+                            !o.provenance.handle.trim().is_empty()
+                                && box_expanded_intersects(&o.bounds, &sp.bounds, 500.0)
+                        })
+                        .map(|o| o.provenance.clone())
+                })
+                .or_else(|| {
+                    elems
+                        .fixtures
+                        .iter()
+                        .find(|f| {
+                            !f.provenance.handle.trim().is_empty()
+                                && box_expanded_intersects(&f.bounds, &sp.bounds, 500.0)
+                        })
+                        .map(|f| f.provenance.clone())
+                })
+                .or_else(|| {
+                    elems
+                        .walls
+                        .iter()
+                        .find(|w| {
+                            !w.provenance.handle.trim().is_empty()
+                                && box_expanded_intersects(&w.bounds, &sp.bounds, 1500.0)
+                        })
+                        .map(|w| w.provenance.clone())
+                })
+                .or_else(|| {
+                    elems
+                        .columns
+                        .iter()
+                        .find(|c| {
+                            !c.provenance.handle.trim().is_empty()
+                                && box_expanded_intersects(&c.bounds, &sp.bounds, 1500.0)
+                        })
+                        .map(|c| c.provenance.clone())
+                })
+                .unwrap_or(ProvenanceRef {
+                    handle: sp.source_handles.first().cloned().unwrap_or_default(),
+                    source_entity_handle: None,
+                    block_name: None,
+                    block_instance_path: vec![],
+                    layer: "BUILT_IN_FIXTURE".into(),
+                    is_from_xref: false,
+                });
+            let prov_missing = prov.handle.trim().is_empty();
             elems.fixtures.push(RecognizedFixture {
                 fixture_id: format!("FIX-{next_fix_num:02}"),
                 stable_target_id: None,
@@ -1243,7 +1290,7 @@ pub fn extract_and_infer_spaces(
                 )],
                 provenance: prov,
                 confidence: 0.85,
-                needs_confirmation: false,
+                needs_confirmation: prov_missing,
             });
         } else if sp.area_m2 >= 0.85 {
             kept_spaces.push(sp);
@@ -2321,6 +2368,15 @@ fn infer_space_function(
                     "Công năng suy luận ở chế độ ẩn tên phòng (Pass B) — chưa tự ghi vào DWG khi chưa duyệt."
                         .into(),
                 );
+                sp.needs_confirmation = true;
+            } else if sp.measurement_kind == MeasurementKind::GridEstimate {
+                let res_note = sp
+                    .grid_cell_mm
+                    .map(|g| format!("lưới {g:.0}mm"))
+                    .unwrap_or_else(|| "lưới chưa có độ phân giải".into());
+                sp.uncertainties.push(format!(
+                    "Biên phân khu trích xuất từ {res_note} (grid_estimate) — chưa phải đo vector trực tiếp mặt tường thực; cần KTS xác nhận ranh phòng."
+                ));
                 sp.needs_confirmation = true;
             } else {
                 sp.needs_confirmation = *conf < 0.85;

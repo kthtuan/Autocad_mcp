@@ -31,6 +31,482 @@ fn r3(v: f64) -> f64 {
     (v * 1000.0).round() / 1000.0
 }
 
+fn r4(v: f64) -> f64 {
+    (v * 10000.0).round() / 10000.0
+}
+
+fn signed_poly_area(poly: &[Pt]) -> f64 {
+    let n = poly.len();
+    if n < 3 {
+        return 0.0;
+    }
+    let mut s = 0.0;
+    for i in 0..n {
+        let (x1, y1) = poly[i];
+        let (x2, y2) = poly[(i + 1) % n];
+        s += x1 * y2 - x2 * y1;
+    }
+    s * 0.5
+}
+
+fn poly_area(poly: &[Pt]) -> f64 {
+    signed_poly_area(poly).abs()
+}
+
+fn ensure_ccw(poly: &[Pt]) -> Vec<Pt> {
+    let mut out = poly.to_vec();
+    if signed_poly_area(&out) < 0.0 {
+        out.reverse();
+    }
+    out
+}
+
+fn clip_poly_by_convex_ccw(subject: &[Pt], clip_ccw: &[Pt]) -> Vec<Pt> {
+    if subject.len() < 3 || clip_ccw.len() < 3 {
+        return vec![];
+    }
+    let mut out = subject.to_vec();
+    let m = clip_ccw.len();
+    for i in 0..m {
+        let c0 = clip_ccw[i];
+        let c1 = clip_ccw[(i + 1) % m];
+        let ex = c1.0 - c0.0;
+        let ey = c1.1 - c0.1;
+        if ex.hypot(ey) < 1e-9 {
+            continue;
+        }
+        let inp = out;
+        out = Vec::new();
+        if inp.is_empty() {
+            break;
+        }
+        let inside = |p: Pt| ex * (p.1 - c0.1) - ey * (p.0 - c0.0) >= -1e-6;
+        let k = inp.len();
+        for j in 0..k {
+            let s = inp[j];
+            let e = inp[(j + 1) % k];
+            let ds = ex * (s.1 - c0.1) - ey * (s.0 - c0.0);
+            let de = ex * (e.1 - c0.1) - ey * (e.0 - c0.0);
+            let s_in = inside(s);
+            let e_in = inside(e);
+            if s_in {
+                out.push(s);
+            }
+            if s_in != e_in && (ds - de).abs() > 1e-12 {
+                let t = (ds / (ds - de)).clamp(0.0, 1.0);
+                out.push((s.0 + t * (e.0 - s.0), s.1 + t * (e.1 - s.1)));
+            }
+        }
+    }
+    out
+}
+
+fn audit_wall_alignment(
+    rpts: &[Pt],
+    verified_walls: &[Value],
+    raw_columns: &[Value],
+    accepted_openings: &[Value],
+    alignment_tolerance_mm: f64,
+) -> Value {
+    if rpts.len() < 3 {
+        return json!({
+            "alignment_tolerance_mm": alignment_tolerance_mm,
+            "verified_reference_walls_count": 0,
+            "verified_reference_columns_count": 0,
+            "verified_reference_openings_count": 0,
+            "total_perimeter_mm": 0.0,
+            "aligned_perimeter_mm": 0.0,
+            "aligned_perimeter_ratio": 0.0,
+            "max_edge_deviation_mm": Value::Null,
+            "unaligned_edges_count": 0,
+            "unaligned_edge_details": [],
+            "wall_inner_face_intrusion_edges_count": 0,
+            "max_wall_intrusion_mm": 0.0,
+            "wall_overlap_area_m2": 0.0,
+            "intrusion_details": [],
+            "alignment_status": "insufficient_verified_references",
+        });
+    }
+
+    let rx0 = rpts.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
+    let ry0 = rpts.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
+    let rx1 = rpts.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max);
+    let ry1 = rpts.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max);
+    let rcenter = (0.5 * (rx0 + rx1), 0.5 * (ry0 + ry1));
+
+    struct IntrudedWall {
+        a: Pt,
+        u: Pt,
+        n: Pt,
+        len: f64,
+        ht: f64,
+        side_sign: f64,
+    }
+
+    let mut ref_face_segments: Vec<(Pt, Pt)> = Vec::new();
+    let mut intruded_walls: Vec<IntrudedWall> = Vec::new();
+    let mut intrusion_details: Vec<Value> = Vec::new();
+    let mut max_wall_intrusion_mm = 0.0_f64;
+    let mut wall_overlap_area_mm2 = 0.0_f64;
+    let mut ver_wall_cnt = 0usize;
+
+    for vw in verified_walls {
+        if vw.get("structural_support_verified").and_then(|v| v.as_bool()) != Some(true) {
+            continue;
+        }
+        let seg_pts: Option<(Pt, Pt)> = vw
+            .get("segment")
+            .and_then(|v| v.as_array())
+            .and_then(|arr| {
+                if arr.len() < 2 {
+                    return None;
+                }
+                let p0 = arr[0].as_array()?;
+                let p1 = arr[1].as_array()?;
+                if p0.len() < 2 || p1.len() < 2 {
+                    return None;
+                }
+                Some((
+                    (p0[0].as_f64()?, p0[1].as_f64()?),
+                    (p1[0].as_f64()?, p1[1].as_f64()?),
+                ))
+            });
+        let bb_arr: Option<[f64; 4]> = vw
+            .get("bounds_xy")
+            .and_then(|v| v.as_array())
+            .and_then(|b| {
+                if b.len() < 4 {
+                    return None;
+                }
+                Some([b[0].as_f64()?, b[1].as_f64()?, b[2].as_f64()?, b[3].as_f64()?])
+            });
+        let thk = vw
+            .get("thickness_mm")
+            .and_then(|v| v.as_f64())
+            .filter(|&x| x > 1.0)
+            .unwrap_or(200.0);
+
+        let fp_raw = extract_poly_pts(vw.get("footprint_polygon"));
+        let wpoly_pts: Vec<Pt> = if fp_raw.len() >= 3 {
+            ensure_ccw(&fp_raw.iter().map(|p| (p[0], p[1])).collect::<Vec<_>>())
+        } else if let Some((a, b)) = seg_pts {
+            let l = dist(a, b);
+            if l > 1.0 {
+                let ux = (b.0 - a.0) / l;
+                let uy = (b.1 - a.1) / l;
+                let nx = -uy;
+                let ny = ux;
+                let ht = thk * 0.5;
+                ensure_ccw(&[
+                    (a.0 - nx * ht, a.1 - ny * ht),
+                    (b.0 - nx * ht, b.1 - ny * ht),
+                    (b.0 + nx * ht, b.1 + ny * ht),
+                    (a.0 + nx * ht, a.1 + ny * ht),
+                ])
+            } else if let Some([x0, y0, x1, y1]) = bb_arr {
+                ensure_ccw(&[(x0, y0), (x1, y0), (x1, y1), (x0, y1)])
+            } else {
+                continue;
+            }
+        } else if let Some([x0, y0, x1, y1]) = bb_arr {
+            ensure_ccw(&[(x0, y0), (x1, y0), (x1, y1), (x0, y1)])
+        } else {
+            continue;
+        };
+
+        ver_wall_cnt += 1;
+        for i in 0..wpoly_pts.len() {
+            ref_face_segments.push((wpoly_pts[i], wpoly_pts[(i + 1) % wpoly_pts.len()]));
+        }
+
+        let (wa, wb) = if let Some((a, b)) = seg_pts {
+            (a, b)
+        } else if let Some([x0, y0, x1, y1]) = bb_arr {
+            if (x1 - x0) >= (y1 - y0) {
+                ((x0, 0.5 * (y0 + y1)), (x1, 0.5 * (y0 + y1)))
+            } else {
+                ((0.5 * (x0 + x1), y0), (0.5 * (x0 + x1), y1))
+            }
+        } else {
+            continue;
+        };
+        let wlen = dist(wa, wb);
+        if wlen < 1.0 {
+            continue;
+        }
+        let wu = ((wb.0 - wa.0) / wlen, (wb.1 - wa.1) / wlen);
+        let wn = (-wu.1, wu.0);
+        let ht = thk * 0.5;
+
+        let clipped = clip_poly_by_convex_ccw(rpts, &wpoly_pts);
+        let ov_mm2 = poly_area(&clipped);
+        if ov_mm2 > 500.0 && clipped.len() >= 3 {
+            let mut s_min = f64::INFINITY;
+            let mut s_max = f64::NEG_INFINITY;
+            let mut d_min = f64::INFINITY;
+            let mut d_max = f64::NEG_INFINITY;
+            for &cp in &clipped {
+                let dx = cp.0 - wa.0;
+                let dy = cp.1 - wa.1;
+                let sv = dx * wu.0 + dy * wu.1;
+                let dv = dx * wn.0 + dy * wn.1;
+                s_min = s_min.min(sv);
+                s_max = s_max.max(sv);
+                d_min = d_min.min(dv);
+                d_max = d_max.max(dv);
+            }
+            let span_s = s_max - s_min;
+            let span_d = d_max - d_min;
+            if span_d > alignment_tolerance_mm && span_s > alignment_tolerance_mm {
+                wall_overlap_area_mm2 += ov_mm2;
+                if span_d > max_wall_intrusion_mm {
+                    max_wall_intrusion_mm = span_d;
+                }
+                let wmid = (0.5 * (wa.0 + wb.0), 0.5 * (wa.1 + wb.1));
+                let probe_pos = (wmid.0 + wn.0 * (ht + 150.0), wmid.1 + wn.1 * (ht + 150.0));
+                let probe_neg = (wmid.0 - wn.0 * (ht + 150.0), wmid.1 - wn.1 * (ht + 150.0));
+                let in_pos = point_in_poly(probe_pos, rpts);
+                let in_neg = point_in_poly(probe_neg, rpts);
+                let side_sign = if in_pos && !in_neg {
+                    1.0
+                } else if in_neg && !in_pos {
+                    -1.0
+                } else if (rcenter.0 - wmid.0) * wn.0 + (rcenter.1 - wmid.1) * wn.1 >= 0.0 {
+                    1.0
+                } else {
+                    -1.0
+                };
+                intruded_walls.push(IntrudedWall {
+                    a: wa,
+                    u: wu,
+                    n: wn,
+                    len: wlen,
+                    ht,
+                    side_sign,
+                });
+                intrusion_details.push(json!({
+                    "wall_id": vw.get("id").cloned().unwrap_or(Value::Null),
+                    "source_handles": vw.get("source_handles").cloned().unwrap_or(json!([])),
+                    "max_intrusion_mm": r1(span_d),
+                    "overlap_area_m2": r4(ov_mm2 / 1e6),
+                }));
+            }
+        }
+    }
+
+    let mut ver_col_cnt = 0usize;
+    for col in raw_columns {
+        let (chnds, _, _) = extract_provenance_handles(col);
+        if chnds.is_empty() {
+            continue;
+        }
+        let cpoly_raw = extract_poly_pts(col.get("footprint_polygon"));
+        let cpoly_pts: Vec<Pt> = if cpoly_raw.len() >= 3 {
+            cpoly_raw.iter().map(|p| (p[0], p[1])).collect()
+        } else if let Some([cx0, cy0, cx1, cy1]) = extract_bounds_xy(col) {
+            vec![(cx0, cy0), (cx1, cy0), (cx1, cy1), (cx0, cy1)]
+        } else {
+            continue;
+        };
+        let cx0 = cpoly_pts.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
+        let cy0 = cpoly_pts.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
+        let cx1 = cpoly_pts.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max);
+        let cy1 = cpoly_pts.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max);
+        if cx1 < rx0 - 450.0 || cx0 > rx1 + 450.0 || cy1 < ry0 - 450.0 || cy0 > ry1 + 450.0 {
+            continue;
+        }
+        ver_col_cnt += 1;
+        for i in 0..cpoly_pts.len() {
+            ref_face_segments.push((cpoly_pts[i], cpoly_pts[(i + 1) % cpoly_pts.len()]));
+        }
+    }
+
+    let mut ver_op_cnt = 0usize;
+    for op in accepted_openings {
+        let has_h = op
+            .get("source_handles")
+            .and_then(|v| v.as_array())
+            .is_some_and(|a| !a.is_empty());
+        if !has_h {
+            continue;
+        }
+        let Some(seg) = op.get("segment").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        if seg.len() < 2 {
+            continue;
+        }
+        let (Some(sa), Some(sb)) = (seg[0].as_array(), seg[1].as_array()) else {
+            continue;
+        };
+        if sa.len() < 2 || sb.len() < 2 {
+            continue;
+        }
+        let (Some(oax), Some(oay), Some(obx), Some(oby)) =
+            (sa[0].as_f64(), sa[1].as_f64(), sb[0].as_f64(), sb[1].as_f64())
+        else {
+            continue;
+        };
+        let oa = (oax, oay);
+        let ob = (obx, oby);
+        let olen = dist(oa, ob);
+        if olen < 1.0 {
+            continue;
+        }
+        ver_op_cnt += 1;
+        ref_face_segments.push((oa, ob));
+        let depth_opt = op
+            .get("frame_depth_mm")
+            .and_then(|v| v.as_f64())
+            .filter(|&d| (40.0..=250.0).contains(&d))
+            .or_else(|| {
+                op.get("bounds_xy")
+                    .and_then(|v| v.as_array())
+                    .and_then(|b| {
+                        if b.len() < 4 {
+                            return None;
+                        }
+                        let dx = (b[2].as_f64()? - b[0].as_f64()?).abs();
+                        let dy = (b[3].as_f64()? - b[1].as_f64()?).abs();
+                        let short_s = dx.min(dy);
+                        let long_s = dx.max(dy);
+                        if long_s >= short_s * 1.4 && (40.0..=250.0).contains(&short_s) {
+                            Some(short_s)
+                        } else {
+                            None
+                        }
+                    })
+            });
+        if let Some(d_mm) = depth_opt {
+            let ou = ((ob.0 - oa.0) / olen, (ob.1 - oa.1) / olen);
+            let mut on = (-ou.1, ou.0);
+            let omid = (0.5 * (oa.0 + ob.0), 0.5 * (oa.1 + ob.1));
+            if (rcenter.0 - omid.0) * on.0 + (rcenter.1 - omid.1) * on.1 < 0.0 {
+                on = (-on.0, -on.1);
+            }
+            let hd = d_mm * 0.5;
+            ref_face_segments.push((
+                (oa.0 + on.0 * hd, oa.1 + on.1 * hd),
+                (ob.0 + on.0 * hd, ob.1 + on.1 * hd),
+            ));
+        }
+    }
+
+    let mut total_perim = 0.0_f64;
+    let mut aligned_perim = 0.0_f64;
+    let mut global_max_dev = 0.0_f64;
+    let mut unaligned_edges_cnt = 0usize;
+    let mut unaligned_edge_details: Vec<Value> = Vec::new();
+    let mut intrusion_edges_cnt = 0usize;
+
+    for i in 0..rpts.len() {
+        let e0 = rpts[i];
+        let e1 = rpts[(i + 1) % rpts.len()];
+        let elen = dist(e0, e1);
+        if elen < 1.0 {
+            continue;
+        }
+        total_perim += elen;
+        let k = ((elen / 100.0).ceil() as usize).max(1);
+        let sw = elen / (k as f64);
+        let mut edge_aligned = 0.0_f64;
+        let mut edge_max_dev = 0.0_f64;
+        let mut edge_protrudes = false;
+
+        for s in 0..k {
+            let t = (s as f64 + 0.5) / (k as f64);
+            let m = (e0.0 + t * (e1.0 - e0.0), e0.1 + t * (e1.1 - e0.1));
+            let d_face = if ref_face_segments.is_empty() {
+                f64::INFINITY
+            } else {
+                ref_face_segments
+                    .iter()
+                    .map(|&(sa, sb)| dist_pt_seg(m, sa, sb))
+                    .fold(f64::INFINITY, f64::min)
+            };
+            let mut pt_protrudes = false;
+            for iw in &intruded_walls {
+                let dx = m.0 - iw.a.0;
+                let dy = m.1 - iw.a.1;
+                let s_proj = dx * iw.u.0 + dy * iw.u.1;
+                if s_proj >= -alignment_tolerance_mm && s_proj <= iw.len + alignment_tolerance_mm {
+                    let d_proj = dx * iw.n.0 + dy * iw.n.1;
+                    let intr = iw.side_sign * iw.ht - iw.side_sign * d_proj;
+                    if intr > alignment_tolerance_mm && intr <= 2.0 * iw.ht + alignment_tolerance_mm {
+                        pt_protrudes = true;
+                        break;
+                    }
+                }
+            }
+            if pt_protrudes {
+                edge_protrudes = true;
+            }
+            if !pt_protrudes && d_face <= alignment_tolerance_mm {
+                edge_aligned += sw;
+            }
+            if d_face > edge_max_dev {
+                edge_max_dev = d_face;
+            }
+        }
+        if edge_protrudes {
+            intrusion_edges_cnt += 1;
+        }
+        aligned_perim += edge_aligned;
+        if edge_max_dev > global_max_dev {
+            global_max_dev = edge_max_dev;
+        }
+        if ref_face_segments.is_empty()
+            || (edge_aligned / elen) < 0.75
+            || edge_max_dev > alignment_tolerance_mm
+            || edge_protrudes
+        {
+            unaligned_edges_cnt += 1;
+            unaligned_edge_details.push(json!({
+                "edge_index": i,
+                "length_mm": r1(elen),
+                "max_deviation_mm": if edge_max_dev < 1e8 { json!(r1(edge_max_dev)) } else { Value::Null },
+                "unaligned_length_mm": r1((elen - edge_aligned).max(0.0)),
+                "protrudes_past_wall_inner_face": edge_protrudes,
+            }));
+        }
+    }
+
+    let aligned_ratio = if total_perim > 1e-6 {
+        r4(aligned_perim / total_perim)
+    } else {
+        0.0
+    };
+    let wall_ov_m2 = r4(wall_overlap_area_mm2 / 1e6);
+    let has_intrusion = !intrusion_details.is_empty() || intrusion_edges_cnt > 0 || wall_ov_m2 > 0.02;
+    let alignment_status = if ver_wall_cnt == 0 {
+        "insufficient_verified_references"
+    } else if has_intrusion {
+        "protrudes_past_wall_inner_face"
+    } else if aligned_ratio >= 0.92 && global_max_dev <= alignment_tolerance_mm {
+        "aligned_to_verified_references"
+    } else {
+        "deviates_from_verified_references"
+    };
+
+    json!({
+        "alignment_tolerance_mm": alignment_tolerance_mm,
+        "verified_reference_walls_count": ver_wall_cnt,
+        "verified_reference_columns_count": ver_col_cnt,
+        "verified_reference_openings_count": ver_op_cnt,
+        "total_perimeter_mm": r1(total_perim),
+        "aligned_perimeter_mm": r1(aligned_perim),
+        "aligned_perimeter_ratio": aligned_ratio,
+        "max_edge_deviation_mm": if !ref_face_segments.is_empty() && global_max_dev < 1e8 { json!(r1(global_max_dev)) } else { Value::Null },
+        "unaligned_edges_count": unaligned_edges_cnt,
+        "unaligned_edge_details": unaligned_edge_details,
+        "wall_inner_face_intrusion_edges_count": intrusion_edges_cnt.max(intrusion_details.len()),
+        "max_wall_intrusion_mm": r1(max_wall_intrusion_mm),
+        "wall_overlap_area_m2": wall_ov_m2,
+        "intrusion_details": intrusion_details,
+        "alignment_status": alignment_status,
+    })
+}
+
 fn dist(a: Pt, b: Pt) -> f64 {
     (b.0 - a.0).hypot(b.1 - a.1)
 }
@@ -1236,7 +1712,8 @@ pub fn audit_and_adapt_space_from_mcp_plan(
     let (verified_walls, derived_walls) =
         adapt_mcp_walls_for_room(raw_walls, &room_poly, &accepted_openings, 450.0);
 
-    // Boundary integrity & completeness audit
+    // Boundary integrity & completeness audit (strict separation of appears_enclosed, leak heuristics,
+    // measurement_kind / grid_cell_mm, verified CAD wall/column/opening alignment, and final verification status)
     let short_step_edges = redges
         .iter()
         .filter(|&&(a, b)| {
@@ -1244,13 +1721,38 @@ pub fn audit_and_adapt_space_from_mcp_plan(
             (40.0..=160.0).contains(&d)
         })
         .count();
-    let meas_kind_low = target
-        .get("measurement_kind")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_lowercase();
-    let is_grid_raster =
-        meas_kind_low == "grid_estimate" && rpts.len() >= 16 && short_step_edges >= 4;
+    let meas_kind_str = val_to_nonempty_str(target.get("measurement_kind"))
+        .unwrap_or_else(|| "unknown".into());
+    let meas_kind_low = meas_kind_str.to_lowercase();
+    let bnd_kind_str = val_to_nonempty_str(target.get("boundary_kind"))
+        .unwrap_or_else(|| "unknown".into());
+    let bnd_kind_low = bnd_kind_str.to_lowercase();
+    let units_str = val_to_nonempty_str(raw_plan.get("units")).unwrap_or_else(|| "unknown".into());
+    let grid_cell_mm_opt = target
+        .get("grid_cell_mm")
+        .and_then(|v| v.as_f64())
+        .or_else(|| raw_plan.get("grid_cell_mm").and_then(|v| v.as_f64()));
+
+    let appears_enclosed = rpts.len() >= 3
+        && !matches!(
+            bnd_kind_low.as_str(),
+            "open_plan_bay_subdivision" | "semi_open_boundary"
+        );
+    let is_grid_estimate = meas_kind_low == "grid_estimate";
+    // Any polygon emitted from flood-fill grid_estimate IS a grid raster polygon regardless of short-edge count!
+    let is_grid_raster = is_grid_estimate;
+
+    let raw_columns = raw_plan
+        .get("columns")
+        .and_then(|v| v.as_array())
+        .unwrap_or(&empty_vec);
+    let wall_alignment = audit_wall_alignment(
+        &rpts,
+        &verified_walls,
+        raw_columns,
+        &accepted_openings,
+        25.0,
+    );
 
     let ex_name_low = target
         .get("existing_name")
@@ -1442,9 +1944,40 @@ pub fn audit_and_adapt_space_from_mcp_plan(
         }
     }
 
+    let no_leak_heuristics_triggered = !balcony_label_in_bedroom
+        && engulfed_balcony_sliders.is_empty()
+        && swallowed_wet_fixtures.is_empty();
+    let align_status = wall_alignment
+        .get("alignment_status")
+        .and_then(|v| v.as_str())
+        .unwrap_or("insufficient_verified_references");
+    let unaligned_edges_cnt = wall_alignment
+        .get("unaligned_edges_count")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let intrusion_edges_cnt = wall_alignment
+        .get("wall_inner_face_intrusion_edges_count")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let wall_ov_m2 = wall_alignment
+        .get("wall_overlap_area_m2")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    let ver_ref_walls_cnt = wall_alignment
+        .get("verified_reference_walls_count")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let aligned_ratio = wall_alignment
+        .get("aligned_perimeter_ratio")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    let max_edge_dev = wall_alignment
+        .get("max_edge_deviation_mm")
+        .and_then(|v| v.as_f64());
+
     let mut boundary_issues: Vec<&str> = Vec::new();
-    if is_grid_raster {
-        boundary_issues.push("GRID_RASTER_STAIRSTEP_POLYGON_UNVERIFIED");
+    if !appears_enclosed {
+        boundary_issues.push("BOUNDARY_OPEN_OR_SEMI_OPEN_NOT_WALL_ENCLOSED");
     }
     if balcony_label_in_bedroom || !engulfed_balcony_sliders.is_empty() {
         boundary_issues.push("BOUNDARY_MERGED_OR_LEAKED_ACROSS_BALCONY_OPENING");
@@ -1452,8 +1985,43 @@ pub fn audit_and_adapt_space_from_mcp_plan(
     if !swallowed_wet_fixtures.is_empty() {
         boundary_issues.push("BOUNDARY_LEAKED_INTO_ADJACENT_WET_ROOM_FIXTURE");
     }
+    if is_grid_estimate {
+        boundary_issues.push("BOUNDARY_MEASUREMENT_IS_GRID_ESTIMATE_NOT_DIRECT_VECTOR");
+        if short_step_edges >= 1 {
+            boundary_issues.push("GRID_RASTER_STAIRSTEP_POLYGON_UNVERIFIED");
+        }
+    } else if meas_kind_low != "direct_measurement" {
+        boundary_issues.push("BOUNDARY_MEASUREMENT_KIND_NOT_DIRECT_VERIFIED");
+    }
+    if intrusion_edges_cnt > 0 || wall_ov_m2 > 0.02 || align_status == "protrudes_past_wall_inner_face" {
+        boundary_issues.push("BOUNDARY_PROTRUDES_PAST_VERIFIED_WALL_INNER_FACE");
+    }
+    if ver_ref_walls_cnt == 0 {
+        boundary_issues.push("BOUNDARY_MISSING_VERIFIED_WALL_REFERENCES");
+    } else if aligned_ratio < 0.92 || max_edge_dev.is_none_or(|d| d > 25.0) {
+        boundary_issues.push("BOUNDARY_DEVIATES_FROM_VERIFIED_WALL_FACES");
+    }
+    if !is_grid_estimate && short_step_edges >= 3 && unaligned_edges_cnt > 0 {
+        boundary_issues.push("BOUNDARY_HAS_UNEXPLAINED_SHORT_STEP_EDGES");
+    }
 
-    let boundary_verified = boundary_issues.is_empty();
+    let boundary_verification_status = if !no_leak_heuristics_triggered {
+        "failed_leak_or_merge"
+    } else if intrusion_edges_cnt > 0 || wall_ov_m2 > 0.02 || align_status == "protrudes_past_wall_inner_face" {
+        "failed_protrudes_past_wall_inner_face"
+    } else if !appears_enclosed {
+        "unverified_open_boundary"
+    } else if is_grid_estimate {
+        "unverified_grid_estimate"
+    } else if ver_ref_walls_cnt == 0 || meas_kind_low != "direct_measurement" {
+        "unverified_missing_evidence"
+    } else if aligned_ratio < 0.92 || max_edge_dev.is_none_or(|d| d > 25.0) || (!is_grid_estimate && short_step_edges >= 3 && unaligned_edges_cnt > 0) {
+        "unverified_alignment_deviation"
+    } else {
+        "verified"
+    };
+
+    let boundary_verified = boundary_verification_status == "verified";
     let data_truncated = raw_plan
         .get("data_truncated")
         .and_then(|v| v.as_bool())
@@ -1505,6 +2073,10 @@ pub fn audit_and_adapt_space_from_mcp_plan(
         "target_area_m2_raw".into(),
         target.get("area_m2").cloned().unwrap_or(Value::Null),
     );
+    out.insert("target_units".into(), json!(units_str));
+    out.insert("target_boundary_kind".into(), json!(bnd_kind_str));
+    out.insert("target_measurement_kind".into(), json!(meas_kind_str));
+    out.insert("target_grid_cell_mm".into(), json!(grid_cell_mm_opt));
     out.insert("room_polygon_raw".into(), json!(room_poly));
     out.insert("verified_cad_walls".into(), Value::Array(clean_verified_walls));
     out.insert("derived_boundary_walls".into(), Value::Array(derived_walls));
@@ -1524,9 +2096,18 @@ pub fn audit_and_adapt_space_from_mcp_plan(
         "boundary_integrity_audit".into(),
         json!({
             "boundary_verified": boundary_verified,
+            "boundary_verification_status": boundary_verification_status,
+            "appears_enclosed": appears_enclosed,
+            "no_leak_heuristics_triggered": no_leak_heuristics_triggered,
+            "measurement_kind": meas_kind_str,
+            "boundary_kind": bnd_kind_str,
+            "units": units_str,
+            "grid_cell_mm": grid_cell_mm_opt,
+            "is_grid_estimate": is_grid_estimate,
             "is_grid_raster_polygon": is_grid_raster,
             "vertex_count": rpts.len(),
             "short_raster_step_edges": short_step_edges,
+            "wall_alignment_audit": wall_alignment,
             "balcony_label_in_bedroom": balcony_label_in_bedroom,
             "engulfed_balcony_sliders": engulfed_balcony_sliders,
             "swallowed_wet_fixtures": swallowed_wet_fixtures,
@@ -1543,6 +2124,7 @@ pub fn audit_and_adapt_space_from_mcp_plan(
             "exterior_classification_verified": exterior_verified,
             "dossier_checked": dossier_checked,
             "boundary_verified": boundary_verified,
+            "boundary_verification_status": boundary_verification_status,
             "no_exterior_opening_verified": false,
         }),
     );

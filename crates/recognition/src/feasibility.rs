@@ -1640,7 +1640,7 @@ fn check_functional_area(
     furniture: &[Value],
     existing_fn: &str,
     secondary_fn: &str,
-    boundary_verified: bool,
+    boundary_verified: Option<bool>,
 ) -> (Value, SubspaceMeta, SubspaceMeta) {
     let (p0, p1) = wall_axis;
     let u = unit(sub(p1, p0));
@@ -1736,18 +1736,39 @@ fn check_functional_area(
         .and_then(|v| v.as_f64())
         .unwrap_or(12.0);
     let mut issues: Vec<Value> = Vec::new();
-    let pinch_status = if boundary_verified {
-        "measured_on_verified_room_boundary"
-    } else {
-        "measured_on_unverified_or_merged_polygon_not_architect_confirmed"
+    let (boundary_verification_status, pinch_status) = match boundary_verified {
+        Some(true) => ("verified", "measured_on_verified_room_boundary"),
+        Some(false) => (
+            "unverified_explicit_false",
+            "measured_on_unverified_or_merged_polygon_not_architect_confirmed",
+        ),
+        None => (
+            "unverified_not_provided",
+            "boundary_verification_not_provided_unverified",
+        ),
     };
-    if !boundary_verified {
-        issues.push(json!({
-            "code": "ROOM_BOUNDARY_UNVERIFIED_OR_MERGED",
-            "severity": "blocking",
-            "pinch_measurement_status": pinch_status,
-            "details": "Room boundary polygon is unverified, grid-rasterized, or merged with an adjacent zone (e.g. balcony/WC); separate and verify actual wall boundaries before using area or interior pinch widths to authorize CAD edits.",
-        }));
+    match boundary_verified {
+        Some(true) => {}
+        Some(false) => {
+            issues.push(json!({
+                "code": "ROOM_BOUNDARY_UNVERIFIED_OR_MERGED",
+                "severity": "blocking",
+                "boundary_verified": false,
+                "boundary_verification_status": boundary_verification_status,
+                "pinch_measurement_status": pinch_status,
+                "details": "Room boundary polygon is unverified, grid-rasterized, or merged with an adjacent zone (e.g. balcony/WC); separate and verify actual wall boundaries before using area or interior pinch widths to authorize CAD edits.",
+            }));
+        }
+        None => {
+            issues.push(json!({
+                "code": "ROOM_BOUNDARY_VERIFICATION_NOT_PROVIDED",
+                "severity": "blocking",
+                "boundary_verified": Value::Null,
+                "boundary_verification_status": boundary_verification_status,
+                "pinch_measurement_status": pinch_status,
+                "details": "boundary_verified flag was omitted/null in both scenario and scan_completeness; missing boundary verification MUST NOT silently default to verified. Explicitly audit and verify room boundaries before authorizing CAD edits.",
+            }));
+        }
     }
 
     for sub in [&primary, &secondary] {
@@ -1813,6 +1834,7 @@ fn check_functional_area(
     let val = json!({
         "pass": issues.is_empty(),
         "boundary_verified": boundary_verified,
+        "boundary_verification_status": boundary_verification_status,
         "pinch_measurement_status": pinch_status,
         "area_semantics_note": "occupied_solid_wall_area_m2 is truly unusable solid masonry floor; walkable_door_threshold_area_m2 and furniture_restricted_swing_area_m2 remain walkable circulation (restricted only for fixed furniture), reported separately from solid floor loss.",
         "parent_net_area_m2": parent_area_m2,
@@ -3076,11 +3098,15 @@ pub fn evaluate_partition_feasibility(
     let scan_comp = scenario
         .get("scan_completeness")
         .or_else(|| scenario.get("environmental_evidence_state"));
-    let bnd_verified = scenario
+    // Fail-closed: NEVER silently default missing/null boundary_verified to true!
+    let bnd_verified: Option<bool> = scenario
         .get("boundary_verified")
         .and_then(|v| v.as_bool())
-        .or_else(|| scan_comp.and_then(|sc| sc.get("boundary_verified")).and_then(|v| v.as_bool()))
-        .unwrap_or(true);
+        .or_else(|| {
+            scan_comp
+                .and_then(|sc| sc.get("boundary_verified"))
+                .and_then(|v| v.as_bool())
+        });
 
     let (func_audit_pub, prim_meta, sec_meta) = check_functional_area(
         &room_poly,

@@ -1742,7 +1742,10 @@ pub fn extract_elements(
                         }
                         // Compute exact jamb-to-jamb closure_line for BOTH axis-aligned and rotated blocks!
                         // Requires matched jamb dimensions (excludes door-leaf glass panels inside swing leaves)
-                        // and alignment within 8 deg of block principal axes or OBB axis.
+                        // and tight collinear alignment (<= 15 mm perpendicular offset across jamb centers so
+                        // hinge-to-leaf-tip diagonals like 43 mm on Corpus-C never masquerade as a doorway threshold,
+                        // while swing doors that also draw a threshold line — Corpus-B OP-08 / Corpus-K OP-03 —
+                        // keep their exact 0 mm-collinear jamb closure!).
                         let jamb_pair_closure_line: Option<(Point3D, Point3D)> = if explicit_jambs.len() >= 2 {
                             let ref_axes = [
                                 *rotation_rad,
@@ -1761,15 +1764,18 @@ pub fn extract_elements(
                                     if d < 400.0 {
                                         continue;
                                     }
+                                    let ux = (cb.x - ca.x) / d;
+                                    let uy = (cb.y - ca.y) / d;
                                     let ang = (cb.y - ca.y).atan2(cb.x - ca.x);
-                                    let axis_aligned = ref_axes
-                                        .iter()
-                                        .any(|&ra| (ang - ra).sin().abs() <= 0.14);
+                                    // Require both angular alignment (<= 8 deg) AND tight perpendicular offset (<= 15 mm)
+                                    // against at least one principal block/OBB axis!
+                                    let axis_aligned = ref_axes.iter().any(|&ra| {
+                                        let sin_err = (ang - ra).sin().abs();
+                                        sin_err <= 0.14 && (d * sin_err) <= 15.0
+                                    });
                                     if !axis_aligned {
                                         continue;
                                     }
-                                    let ux = (cb.x - ca.x) / d;
-                                    let uy = (cb.y - ca.y) / d;
                                     // Extend cleanly to outer face of each jamb along the jamb-pair axis
                                     let half_a = 0.5
                                         * ((bba.max.x - bba.min.x) * ux.abs()

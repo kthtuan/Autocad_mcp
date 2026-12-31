@@ -62,7 +62,7 @@ def _point_in_poly(p: Pt, poly: Sequence[Pt]) -> bool:
     return inside
 
 
-def _poly_area(poly: Sequence[Pt]) -> float:
+def _signed_poly_area(poly: Sequence[Pt]) -> float:
     n = len(poly)
     if n < 3:
         return 0.0
@@ -71,7 +71,331 @@ def _poly_area(poly: Sequence[Pt]) -> float:
         x1, y1 = poly[i]
         x2, y2 = poly[(i + 1) % n]
         s += x1 * y2 - x2 * y1
-    return abs(s) * 0.5
+    return s * 0.5
+
+
+def _poly_area(poly: Sequence[Pt]) -> float:
+    return abs(_signed_poly_area(poly))
+
+
+def _ensure_ccw(poly: Sequence[Pt]) -> List[Pt]:
+    out = list(poly)
+    if _signed_poly_area(out) < 0.0:
+        out.reverse()
+    return out
+
+
+def _clip_poly_by_convex_ccw(subject: Sequence[Pt], clip_ccw: Sequence[Pt]) -> List[Pt]:
+    if len(subject) < 3 or len(clip_ccw) < 3:
+        return []
+    out = list(subject)
+    m = len(clip_ccw)
+    for i in range(m):
+        c0 = clip_ccw[i]
+        c1 = clip_ccw[(i + 1) % m]
+        ex = c1[0] - c0[0]
+        ey = c1[1] - c0[1]
+        if math.hypot(ex, ey) < 1e-9:
+            continue
+        inp = out
+        out = []
+        if not inp:
+            break
+        k = len(inp)
+        for j in range(k):
+            s = inp[j]
+            e = inp[(j + 1) % k]
+            ds = ex * (s[1] - c0[1]) - ey * (s[0] - c0[0])
+            de = ex * (e[1] - c0[1]) - ey * (e[0] - c0[0])
+            s_in = ds >= -1e-6
+            e_in = de >= -1e-6
+            if s_in:
+                out.append(s)
+            if s_in != e_in and abs(ds - de) > 1e-12:
+                t = max(0.0, min(1.0, ds / (ds - de)))
+                out.append((s[0] + t * (e[0] - s[0]), s[1] + t * (e[1] - s[1])))
+    return out
+
+
+def _audit_wall_alignment(
+    rpts: Sequence[Pt],
+    verified_walls: Sequence[Dict[str, Any]],
+    raw_columns: Sequence[Dict[str, Any]],
+    accepted_openings: Sequence[Dict[str, Any]],
+    alignment_tolerance_mm: float = 25.0,
+) -> Dict[str, Any]:
+    if len(rpts) < 3:
+        return {
+            "alignment_tolerance_mm": alignment_tolerance_mm,
+            "verified_reference_walls_count": 0,
+            "verified_reference_columns_count": 0,
+            "verified_reference_openings_count": 0,
+            "total_perimeter_mm": 0.0,
+            "aligned_perimeter_mm": 0.0,
+            "aligned_perimeter_ratio": 0.0,
+            "max_edge_deviation_mm": None,
+            "unaligned_edges_count": 0,
+            "unaligned_edge_details": [],
+            "wall_inner_face_intrusion_edges_count": 0,
+            "max_wall_intrusion_mm": 0.0,
+            "wall_overlap_area_m2": 0.0,
+            "intrusion_details": [],
+            "alignment_status": "insufficient_verified_references",
+        }
+
+    rx0 = min(p[0] for p in rpts)
+    ry0 = min(p[1] for p in rpts)
+    rx1 = max(p[0] for p in rpts)
+    ry1 = max(p[1] for p in rpts)
+    rcenter = (0.5 * (rx0 + rx1), 0.5 * (ry0 + ry1))
+
+    ref_face_segments: List[Tuple[Pt, Pt]] = []
+    intruded_walls: List[Tuple[Pt, Pt, Pt, float, float, float]] = []
+    intrusion_details: List[Dict[str, Any]] = []
+    max_wall_intrusion_mm = 0.0
+    wall_overlap_area_mm2 = 0.0
+    ver_wall_cnt = 0
+
+    for vw in verified_walls:
+        if vw.get("structural_support_verified") is not True:
+            continue
+        seg = vw.get("segment")
+        seg_pts: Optional[Tuple[Pt, Pt]] = None
+        if isinstance(seg, (list, tuple)) and len(seg) >= 2 and len(seg[0]) >= 2 and len(seg[1]) >= 2:
+            seg_pts = ((float(seg[0][0]), float(seg[0][1])), (float(seg[1][0]), float(seg[1][1])))
+        bb = vw.get("bounds_xy")
+        bb_arr = (float(bb[0]), float(bb[1]), float(bb[2]), float(bb[3])) if isinstance(bb, (list, tuple)) and len(bb) >= 4 else None
+        raw_thk = vw.get("thickness_mm")
+        thk = float(raw_thk) if raw_thk is not None and float(raw_thk) > 1.0 else 200.0
+
+        fp_raw = _extract_poly_pts(vw.get("footprint_polygon"))
+        if len(fp_raw) >= 3:
+            wpoly_pts = _ensure_ccw([(p[0], p[1]) for p in fp_raw])
+        elif seg_pts is not None and _dist(seg_pts[0], seg_pts[1]) > 1.0:
+            a, b = seg_pts
+            l = _dist(a, b)
+            ux, uy = (b[0] - a[0]) / l, (b[1] - a[1]) / l
+            nx, ny = -uy, ux
+            ht = thk * 0.5
+            wpoly_pts = _ensure_ccw([
+                (a[0] - nx * ht, a[1] - ny * ht),
+                (b[0] - nx * ht, b[1] - ny * ht),
+                (b[0] + nx * ht, b[1] + ny * ht),
+                (a[0] + nx * ht, a[1] + ny * ht),
+            ])
+        elif bb_arr is not None:
+            x0, y0, x1, y1 = bb_arr
+            wpoly_pts = _ensure_ccw([(x0, y0), (x1, y0), (x1, y1), (x0, y1)])
+        else:
+            continue
+
+        ver_wall_cnt += 1
+        for i in range(len(wpoly_pts)):
+            ref_face_segments.append((wpoly_pts[i], wpoly_pts[(i + 1) % len(wpoly_pts)]))
+
+        if seg_pts is not None:
+            wa, wb = seg_pts
+        elif bb_arr is not None:
+            x0, y0, x1, y1 = bb_arr
+            if (x1 - x0) >= (y1 - y0):
+                wa, wb = (x0, 0.5 * (y0 + y1)), (x1, 0.5 * (y0 + y1))
+            else:
+                wa, wb = (0.5 * (x0 + x1), y0), (0.5 * (x0 + x1), y1)
+        else:
+            continue
+        wlen = _dist(wa, wb)
+        if wlen < 1.0:
+            continue
+        wu = ((wb[0] - wa[0]) / wlen, (wb[1] - wa[1]) / wlen)
+        wn = (-wu[1], wu[0])
+        ht = thk * 0.5
+
+        clipped = _clip_poly_by_convex_ccw(rpts, wpoly_pts)
+        ov_mm2 = _poly_area(clipped)
+        if ov_mm2 > 500.0 and len(clipped) >= 3:
+            s_vals = [(cp[0] - wa[0]) * wu[0] + (cp[1] - wa[1]) * wu[1] for cp in clipped]
+            d_vals = [(cp[0] - wa[0]) * wn[0] + (cp[1] - wa[1]) * wn[1] for cp in clipped]
+            span_s = max(s_vals) - min(s_vals)
+            span_d = max(d_vals) - min(d_vals)
+            if span_d > alignment_tolerance_mm and span_s > alignment_tolerance_mm:
+                wall_overlap_area_mm2 += ov_mm2
+                if span_d > max_wall_intrusion_mm:
+                    max_wall_intrusion_mm = span_d
+                wmid = (0.5 * (wa[0] + wb[0]), 0.5 * (wa[1] + wb[1]))
+                probe_pos = (wmid[0] + wn[0] * (ht + 150.0), wmid[1] + wn[1] * (ht + 150.0))
+                probe_neg = (wmid[0] - wn[0] * (ht + 150.0), wmid[1] - wn[1] * (ht + 150.0))
+                in_pos = _point_in_poly(probe_pos, rpts)
+                in_neg = _point_in_poly(probe_neg, rpts)
+                if in_pos and not in_neg:
+                    side_sign = 1.0
+                elif in_neg and not in_pos:
+                    side_sign = -1.0
+                elif (rcenter[0] - wmid[0]) * wn[0] + (rcenter[1] - wmid[1]) * wn[1] >= 0.0:
+                    side_sign = 1.0
+                else:
+                    side_sign = -1.0
+                intruded_walls.append((wa, wu, wn, wlen, ht, side_sign))
+                intrusion_details.append({
+                    "wall_id": vw.get("id"),
+                    "source_handles": vw.get("source_handles") or [],
+                    "max_intrusion_mm": round(span_d, 1),
+                    "overlap_area_m2": round(ov_mm2 / 1e6, 4),
+                })
+
+    ver_col_cnt = 0
+    for col in (raw_columns or []):
+        chnds, _, _ = _extract_provenance_handles(col)
+        if not chnds:
+            continue
+        cpoly_raw = _extract_poly_pts(col.get("footprint_polygon"))
+        if len(cpoly_raw) >= 3:
+            cpoly_pts = [(p[0], p[1]) for p in cpoly_raw]
+        else:
+            cbb = _extract_bounds_xy(col)
+            if not cbb:
+                continue
+            cpoly_pts = [(cbb[0], cbb[1]), (cbb[2], cbb[1]), (cbb[2], cbb[3]), (cbb[0], cbb[3])]
+        cx0 = min(p[0] for p in cpoly_pts)
+        cy0 = min(p[1] for p in cpoly_pts)
+        cx1 = max(p[0] for p in cpoly_pts)
+        cy1 = max(p[1] for p in cpoly_pts)
+        if cx1 < rx0 - 450.0 or cx0 > rx1 + 450.0 or cy1 < ry0 - 450.0 or cy0 > ry1 + 450.0:
+            continue
+        ver_col_cnt += 1
+        for i in range(len(cpoly_pts)):
+            ref_face_segments.append((cpoly_pts[i], cpoly_pts[(i + 1) % len(cpoly_pts)]))
+
+    ver_op_cnt = 0
+    for op in accepted_openings:
+        if not (op.get("source_handles") or []):
+            continue
+        seg = op.get("segment")
+        if not (isinstance(seg, (list, tuple)) and len(seg) >= 2 and len(seg[0]) >= 2 and len(seg[1]) >= 2):
+            continue
+        oa = (float(seg[0][0]), float(seg[0][1]))
+        ob = (float(seg[1][0]), float(seg[1][1]))
+        olen = _dist(oa, ob)
+        if olen < 1.0:
+            continue
+        ver_op_cnt += 1
+        ref_face_segments.append((oa, ob))
+        fd = op.get("frame_depth_mm")
+        d_mm: Optional[float] = None
+        if fd is not None and 40.0 <= float(fd) <= 250.0:
+            d_mm = float(fd)
+        elif isinstance(op.get("bounds_xy"), (list, tuple)) and len(op["bounds_xy"]) >= 4:
+            bx0, by0, bx1, by1 = [float(x) for x in op["bounds_xy"][:4]]
+            dx, dy = abs(bx1 - bx0), abs(by1 - by0)
+            short_s, long_s = min(dx, dy), max(dx, dy)
+            if long_s >= short_s * 1.4 and 40.0 <= short_s <= 250.0:
+                d_mm = short_s
+        if d_mm is not None:
+            ou = ((ob[0] - oa[0]) / olen, (ob[1] - oa[1]) / olen)
+            on = (-ou[1], ou[0])
+            omid = (0.5 * (oa[0] + ob[0]), 0.5 * (oa[1] + ob[1]))
+            if (rcenter[0] - omid[0]) * on[0] + (rcenter[1] - omid[1]) * on[1] < 0.0:
+                on = (-on[0], -on[1])
+            hd = d_mm * 0.5
+            ref_face_segments.append((
+                (oa[0] + on[0] * hd, oa[1] + on[1] * hd),
+                (ob[0] + on[0] * hd, ob[1] + on[1] * hd),
+            ))
+
+    total_perim = 0.0
+    aligned_perim = 0.0
+    global_max_dev = 0.0
+    unaligned_edges_cnt = 0
+    unaligned_edge_details: List[Dict[str, Any]] = []
+    intrusion_edges_cnt = 0
+
+    for i in range(len(rpts)):
+        e0 = rpts[i]
+        e1 = rpts[(i + 1) % len(rpts)]
+        elen = _dist(e0, e1)
+        if elen < 1.0:
+            continue
+        total_perim += elen
+        k = max(1, int(math.ceil(elen / 100.0)))
+        sw = elen / float(k)
+        edge_aligned = 0.0
+        edge_max_dev = 0.0
+        edge_protrudes = False
+
+        for s in range(k):
+            t = (s + 0.5) / float(k)
+            m = (e0[0] + t * (e1[0] - e0[0]), e0[1] + t * (e1[1] - e0[1]))
+            d_face = (
+                min(_dist_pt_seg(m, sa, sb) for sa, sb in ref_face_segments)
+                if ref_face_segments
+                else float("inf")
+            )
+            pt_protrudes = False
+            for wa, wu, wn, wlen, ht, side_sign in intruded_walls:
+                dx = m[0] - wa[0]
+                dy = m[1] - wa[1]
+                s_proj = dx * wu[0] + dy * wu[1]
+                if -alignment_tolerance_mm <= s_proj <= wlen + alignment_tolerance_mm:
+                    d_proj = dx * wn[0] + dy * wn[1]
+                    intr = side_sign * ht - side_sign * d_proj
+                    if alignment_tolerance_mm < intr <= 2.0 * ht + alignment_tolerance_mm:
+                        pt_protrudes = True
+                        break
+            if pt_protrudes:
+                edge_protrudes = True
+            if not pt_protrudes and d_face <= alignment_tolerance_mm:
+                edge_aligned += sw
+            if d_face > edge_max_dev:
+                edge_max_dev = d_face
+
+        if edge_protrudes:
+            intrusion_edges_cnt += 1
+        aligned_perim += edge_aligned
+        if edge_max_dev > global_max_dev:
+            global_max_dev = edge_max_dev
+        if (
+            not ref_face_segments
+            or (edge_aligned / elen) < 0.75
+            or edge_max_dev > alignment_tolerance_mm
+            or edge_protrudes
+        ):
+            unaligned_edges_cnt += 1
+            unaligned_edge_details.append({
+                "edge_index": i,
+                "length_mm": round(elen, 1),
+                "max_deviation_mm": round(edge_max_dev, 1) if edge_max_dev < 1e8 else None,
+                "unaligned_length_mm": round(max(0.0, elen - edge_aligned), 1),
+                "protrudes_past_wall_inner_face": edge_protrudes,
+            })
+
+    aligned_ratio = round(aligned_perim / total_perim, 4) if total_perim > 1e-6 else 0.0
+    wall_ov_m2 = round(wall_overlap_area_mm2 / 1e6, 4)
+    has_intrusion = bool(intrusion_details) or intrusion_edges_cnt > 0 or wall_ov_m2 > 0.02
+    if ver_wall_cnt == 0:
+        alignment_status = "insufficient_verified_references"
+    elif has_intrusion:
+        alignment_status = "protrudes_past_wall_inner_face"
+    elif aligned_ratio >= 0.92 and global_max_dev <= alignment_tolerance_mm:
+        alignment_status = "aligned_to_verified_references"
+    else:
+        alignment_status = "deviates_from_verified_references"
+
+    return {
+        "alignment_tolerance_mm": alignment_tolerance_mm,
+        "verified_reference_walls_count": ver_wall_cnt,
+        "verified_reference_columns_count": ver_col_cnt,
+        "verified_reference_openings_count": ver_op_cnt,
+        "total_perimeter_mm": round(total_perim, 1),
+        "aligned_perimeter_mm": round(aligned_perim, 1),
+        "aligned_perimeter_ratio": aligned_ratio,
+        "max_edge_deviation_mm": round(global_max_dev, 1) if (ref_face_segments and global_max_dev < 1e8) else None,
+        "unaligned_edges_count": unaligned_edges_cnt,
+        "unaligned_edge_details": unaligned_edge_details,
+        "wall_inner_face_intrusion_edges_count": max(intrusion_edges_cnt, len(intrusion_details)),
+        "max_wall_intrusion_mm": round(max_wall_intrusion_mm, 1),
+        "wall_overlap_area_m2": wall_ov_m2,
+        "intrusion_details": intrusion_details,
+        "alignment_status": alignment_status,
+    }
 
 
 def _extract_poly_pts(raw_poly: Any) -> List[List[float]]:
@@ -492,7 +816,7 @@ def adapt_mcp_walls_for_room(
         has_handle = len(handles) > 0
         verified_walls.append({
             "id": str(rw.get("wall_id") or f"CAD_WALL_{len(verified_walls)+1}"),
-            "segment": axis,
+            "segment": [[axis[0][0], axis[0][1]], [axis[1][0], axis[1][1]]],
             "thickness_mm": round(float(rw.get("thickness_mm") or 200.0), 1),
             "length_mm": round(float(rw.get("length_mm") or _dist(a0, a1)), 1),
             "wall_provenance": "verified_cad_wall_entity" if has_handle else "unverified_wall_missing_handle",
@@ -719,9 +1043,28 @@ def audit_and_adapt_space_from_mcp_plan(
     # Recompute walls cleanly with accepted openings
     verified_walls, derived_walls = adapt_mcp_walls_for_room(raw_plan.get("walls") or [], room_poly, accepted_openings, proximity_mm=450.0)
 
-    # Boundary integrity & completeness audit (raster stair-stepping, balcony/WC merge leak, unrecognized gaps)
+    # Boundary integrity & completeness audit (strict separation of appears_enclosed, leak heuristics,
+    # measurement_kind / grid_cell_mm, verified CAD wall/column/opening alignment, and final verification status)
     short_step_edges = sum(1 for a, b in redges if 40.0 <= _dist(a, b) <= 160.0)
-    is_grid_raster = (str(target.get("measurement_kind") or "").lower() == "grid_estimate") and (len(rpts) >= 16 and short_step_edges >= 4)
+    meas_kind_str = str(target.get("measurement_kind") or "").strip() or "unknown"
+    meas_kind_low = meas_kind_str.lower()
+    bnd_kind_str = str(target.get("boundary_kind") or "").strip() or "unknown"
+    bnd_kind_low = bnd_kind_str.lower()
+    units_str = str(raw_plan.get("units") or "").strip() or "unknown"
+    raw_gc = target.get("grid_cell_mm") if target.get("grid_cell_mm") is not None else raw_plan.get("grid_cell_mm")
+    grid_cell_mm_opt: Optional[float] = float(raw_gc) if raw_gc is not None else None
+
+    appears_enclosed = len(rpts) >= 3 and bnd_kind_low not in ("open_plan_bay_subdivision", "semi_open_boundary")
+    is_grid_estimate = meas_kind_low == "grid_estimate"
+    is_grid_raster = is_grid_estimate
+
+    wall_alignment = _audit_wall_alignment(
+        rpts,
+        verified_walls,
+        raw_plan.get("columns") or [],
+        accepted_openings,
+        alignment_tolerance_mm=25.0,
+    )
 
     ex_name_low = str(target.get("existing_name") or "").lower()
     balcony_label_in_bedroom = ("ngủ" in ex_name_low or "ngu" in ex_name_low or "bed" in ex_name_low) and any(
@@ -829,15 +1172,57 @@ def audit_and_adapt_space_from_mcp_plan(
                                 "reason": "Perimeter gap between verified CAD walls has no corresponding MCP recognized opening (possible missed window/door — cannot conclude environmental absent!).",
                             })
 
+    no_leak_heuristics_triggered = (
+        (not balcony_label_in_bedroom)
+        and (not engulfed_balcony_sliders)
+        and (not swallowed_wet_fixtures)
+    )
+    align_status = wall_alignment["alignment_status"]
+    unaligned_edges_cnt = int(wall_alignment["unaligned_edges_count"])
+    intrusion_edges_cnt = int(wall_alignment["wall_inner_face_intrusion_edges_count"])
+    wall_ov_m2 = float(wall_alignment["wall_overlap_area_m2"])
+    ver_ref_walls_cnt = int(wall_alignment["verified_reference_walls_count"])
+    aligned_ratio = float(wall_alignment["aligned_perimeter_ratio"])
+    max_edge_dev = wall_alignment["max_edge_deviation_mm"]
+
     boundary_issues: List[str] = []
-    if is_grid_raster:
-        boundary_issues.append("GRID_RASTER_STAIRSTEP_POLYGON_UNVERIFIED")
+    if not appears_enclosed:
+        boundary_issues.append("BOUNDARY_OPEN_OR_SEMI_OPEN_NOT_WALL_ENCLOSED")
     if balcony_label_in_bedroom or engulfed_balcony_sliders:
         boundary_issues.append("BOUNDARY_MERGED_OR_LEAKED_ACROSS_BALCONY_OPENING")
     if swallowed_wet_fixtures:
         boundary_issues.append("BOUNDARY_LEAKED_INTO_ADJACENT_WET_ROOM_FIXTURE")
+    if is_grid_estimate:
+        boundary_issues.append("BOUNDARY_MEASUREMENT_IS_GRID_ESTIMATE_NOT_DIRECT_VECTOR")
+        if short_step_edges >= 1:
+            boundary_issues.append("GRID_RASTER_STAIRSTEP_POLYGON_UNVERIFIED")
+    elif meas_kind_low != "direct_measurement":
+        boundary_issues.append("BOUNDARY_MEASUREMENT_KIND_NOT_DIRECT_VERIFIED")
+    if intrusion_edges_cnt > 0 or wall_ov_m2 > 0.02 or align_status == "protrudes_past_wall_inner_face":
+        boundary_issues.append("BOUNDARY_PROTRUDES_PAST_VERIFIED_WALL_INNER_FACE")
+    if ver_ref_walls_cnt == 0:
+        boundary_issues.append("BOUNDARY_MISSING_VERIFIED_WALL_REFERENCES")
+    elif aligned_ratio < 0.92 or max_edge_dev is None or float(max_edge_dev) > 25.0:
+        boundary_issues.append("BOUNDARY_DEVIATES_FROM_VERIFIED_WALL_FACES")
+    if (not is_grid_estimate) and short_step_edges >= 3 and unaligned_edges_cnt > 0:
+        boundary_issues.append("BOUNDARY_HAS_UNEXPLAINED_SHORT_STEP_EDGES")
 
-    boundary_verified = len(boundary_issues) == 0
+    if not no_leak_heuristics_triggered:
+        boundary_verification_status = "failed_leak_or_merge"
+    elif intrusion_edges_cnt > 0 or wall_ov_m2 > 0.02 or align_status == "protrudes_past_wall_inner_face":
+        boundary_verification_status = "failed_protrudes_past_wall_inner_face"
+    elif not appears_enclosed:
+        boundary_verification_status = "unverified_open_boundary"
+    elif is_grid_estimate:
+        boundary_verification_status = "unverified_grid_estimate"
+    elif ver_ref_walls_cnt == 0 or meas_kind_low != "direct_measurement":
+        boundary_verification_status = "unverified_missing_evidence"
+    elif aligned_ratio < 0.92 or max_edge_dev is None or float(max_edge_dev) > 25.0 or ((not is_grid_estimate) and short_step_edges >= 3 and unaligned_edges_cnt > 0):
+        boundary_verification_status = "unverified_alignment_deviation"
+    else:
+        boundary_verification_status = "verified"
+
+    boundary_verified = boundary_verification_status == "verified"
     openings_scan_complete = (len(unrecognized_wall_gaps) == 0) and (not bool(raw_plan.get("data_truncated")))
     exterior_verified = all(op["is_exterior"] is not None for op in accepted_openings) and openings_scan_complete
 
@@ -849,6 +1234,10 @@ def audit_and_adapt_space_from_mcp_plan(
         "target_existing_name": target.get("existing_name"),
         "target_proposed_function": target.get("proposed_function"),
         "target_area_m2_raw": target.get("area_m2"),
+        "target_units": units_str,
+        "target_boundary_kind": bnd_kind_str,
+        "target_measurement_kind": meas_kind_str,
+        "target_grid_cell_mm": grid_cell_mm_opt,
         "room_polygon_raw": room_poly,
         "verified_cad_walls": clean_verified_walls,
         "derived_boundary_walls": derived_walls,
@@ -863,9 +1252,18 @@ def audit_and_adapt_space_from_mcp_plan(
         },
         "boundary_integrity_audit": {
             "boundary_verified": boundary_verified,
+            "boundary_verification_status": boundary_verification_status,
+            "appears_enclosed": appears_enclosed,
+            "no_leak_heuristics_triggered": no_leak_heuristics_triggered,
+            "measurement_kind": meas_kind_str,
+            "boundary_kind": bnd_kind_str,
+            "units": units_str,
+            "grid_cell_mm": grid_cell_mm_opt,
+            "is_grid_estimate": is_grid_estimate,
             "is_grid_raster_polygon": is_grid_raster,
             "vertex_count": len(rpts),
             "short_raster_step_edges": short_step_edges,
+            "wall_alignment_audit": wall_alignment,
             "balcony_label_in_bedroom": balcony_label_in_bedroom,
             "engulfed_balcony_sliders": engulfed_balcony_sliders,
             "swallowed_wet_fixtures": swallowed_wet_fixtures,
@@ -879,6 +1277,7 @@ def audit_and_adapt_space_from_mcp_plan(
             "exterior_classification_verified": exterior_verified,
             "dossier_checked": dossier_checked,
             "boundary_verified": boundary_verified,
+            "boundary_verification_status": boundary_verification_status,
             "no_exterior_opening_verified": False,  # NEVER assumed True without explicit architect/perimeter proof!
         },
     }

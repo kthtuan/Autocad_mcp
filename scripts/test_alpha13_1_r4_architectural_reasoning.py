@@ -102,6 +102,7 @@ def _make_sp06_like_geometry_scenario(user_intent: str = "add_secondary_function
     W, H = 3800.0, 4600.0
     return {
         "user_intent": user_intent,
+        "boundary_verified": True,
         "room_polygon": _rect(0.0, 0.0, W, H),
         "existing_room_function": "bedroom",
         "existing_label": {"text": "phòng ngủ 1", "handle": "GEN_LBL"},
@@ -254,6 +255,7 @@ def _make_clean_feasible_split_room(
         })
     return {
         "user_intent": user_intent,
+        "boundary_verified": True,
         "room_polygon": _rect(0.0, 0.0, W, H),
         "existing_room_function": "bedroom",
         "existing_label": {"text": "PHONG NGU", "handle": "CTRL_LBL"},
