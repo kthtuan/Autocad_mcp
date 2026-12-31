@@ -196,6 +196,7 @@ def _make_base_scenario(
     )
 
     return {
+        "user_intent": "split_enclosed_rooms",
         "room_polygon": _rect_poly(0.0, 0.0, W, H),
         "existing_room_function": "bedroom",
         "existing_label": {"text": "phòng ngủ 1", "handle": "SRC_LBL_01"},

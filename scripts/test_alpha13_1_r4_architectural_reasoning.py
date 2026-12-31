@@ -295,14 +295,15 @@ def _make_clean_feasible_split_room(
     }
 
 
-def _make_alternate_courtyard_bedroom() -> dict:
-    """Completely different room layout (NOT SP-06!):
+def _make_synthetic_courtyard_control_fixture() -> dict:
+    """SYNTHETIC control fixture (NOT a real DWG building!):
     4400 x 3900 mm; entrance door at South-East corner; courtyard window on West wall;
     bed against North wall; wardrobe on East wall; TV along South wall.
     Expected top non-invasive study desk zone (purely from geometry): South-West corner
     adjacent to West courtyard window & far from South-East entrance!"""
     W, H = 4400.0, 3900.0
     return {
+        "data_source": "synthetic_control_fixture_not_real_building",
         "user_intent": "add_secondary_function_same_room",
         "room_polygon": _rect(0.0, 0.0, W, H),
         "existing_room_function": "bedroom",
@@ -415,30 +416,39 @@ class TestAlpha131R4GeneralArchitecturalReasoning(unittest.TestCase):
 
     def test_r4_04_furniture_planning_general_scoring_prefers_quiet_daylight_over_door_zone(self):
         # On SP-06-like geometry (ZERO compass/handle hardcoding):
-        #   - Corner near OP_ENTRY (X ~ 0..1300, Y ~ 3900..4600) is active door/entry zone & far from glazing!
-        #   - Corner near OP_GLAZING along TV wall (X ~ 2800..3800, Y ~ 3900..4600) is quiet + side-lit + view!
+        #   - A 1000 x 550 mm desk at [2800..3800] places its chair zone inside the 250 mm operable glazing strip
+        #     by 0.1825 m2 and MUST be rejected by r5's chair-vs-glazing check!
+        #   - A compact 750 x 550 mm desk clears BOTH TV (2780) and the 250 mm glazing strip (3550),
+        #     and MUST rank the quiet glazing-adjacent corner (X > 2600, Y > 3800) above the entry door zone!
         sc = _make_sp06_like_geometry_scenario(user_intent="add_secondary_function_same_room")
-        plan = af.evaluate_non_invasive_furniture_zones(sc, target_size_mm=(1000.0, 550.0), chair_clearance_mm=750.0)
-        self.assertTrue(plan["feasible_non_invasive_exists"], f"Expected valid non-invasive desk zone: {plan}")
+        plan_1000 = af.evaluate_non_invasive_furniture_zones(sc, target_size_mm=(1000.0, 550.0), chair_clearance_mm=750.0)
+        self.assertFalse(plan_1000["feasible_non_invasive_exists"])
+        self.assertEqual(plan_1000["rejected_by_reason_counts"].get("CHAIR_ZONE_OVERLAPS_OPERABLE_GLAZING_STRIP"), 1)
+        self.assertAlmostEqual(plan_1000["rejected_chair_glazing_overlap_candidates"][0]["chair_glazing_overlap_m2"], 0.1825, places=4)
+
+        plan = af.evaluate_non_invasive_furniture_zones(sc, target_size_mm=(750.0, 550.0), chair_clearance_mm=750.0)
+        self.assertTrue(plan["feasible_non_invasive_exists"], f"Expected valid compact desk zone clearing glazing strip: {plan}")
         best = plan["best_candidate"]
         bx, by = best["desk_center"]
         # Best desk MUST be on the quiet glazing side (X > 2600, Y > 3800), NOT near the entrance door (X < 1500)!
         self.assertGreater(bx, 2600.0, f"Best desk should be adjacent to glazing/daylight, not entry door! Got: {best}")
         self.assertGreater(by, 3800.0, f"Best desk should align along TV/north wall quiet corner! Got: {best}")
-        self.assertEqual(best["wall_area_loss_m2"], 0.0)
+        self.assertEqual(best["occupied_solid_wall_area_m2"], 0.0)
+        self.assertEqual(best["chair_glazing_overlap_mm2"], 0.0)
         # Verify candidates overlapping/adjacent to entrance door swing are explicitly penalized or rejected!
         self.assertTrue(len(plan["rejected_or_penalized_door_zone_candidates"]) >= 1)
 
-    def test_r4_05_multi_building_generalization_different_orientation_courtyard_room(self):
-        # Completely different building/room: entrance South-East, courtyard window West, bed North, TV South.
+    def test_r4_05_synthetic_courtyard_control_fixture_different_orientation(self):
+        # SYNTHETIC control fixture (NOT a real building): entrance SE, courtyard window West, bed North, TV South.
         # Pure geometry MUST automatically select South-West corner (X < 1400, Y < 900) next to West courtyard!
-        sc_alt = _make_alternate_courtyard_bedroom()
+        sc_alt = _make_synthetic_courtyard_control_fixture()
+        self.assertEqual(sc_alt["data_source"], "synthetic_control_fixture_not_real_building")
         plan = af.evaluate_non_invasive_furniture_zones(sc_alt, target_size_mm=(1100.0, 550.0), chair_clearance_mm=750.0)
         self.assertTrue(plan["feasible_non_invasive_exists"], f"Expected valid courtyard desk zone: {plan}")
         best = plan["best_candidate"]
         bx, by = best["desk_center"]
-        self.assertLess(bx, 1500.0, f"In alternate layout, best desk must sit near WEST courtyard window, got: {best}")
-        self.assertLess(by, 1000.0, f"In alternate layout, best desk must align on SOUTH TV wall away from SE door, got: {best}")
+        self.assertLess(bx, 1500.0, f"In synthetic courtyard layout, best desk must sit near WEST courtyard window, got: {best}")
+        self.assertLess(by, 1000.0, f"In synthetic courtyard layout, best desk must align on SOUTH TV wall away from SE door, got: {best}")
 
     def test_r4_06_full_transform_invariance_across_all_6_capabilities(self):
         transforms = [
@@ -453,10 +463,10 @@ class TestAlpha131R4GeneralArchitecturalReasoning(unittest.TestCase):
         base_part = _make_sp06_like_geometry_scenario(user_intent="split_enclosed_rooms")
         ref_part = af.evaluate_partition_feasibility(base_part)
         ref_codes = sorted({r["code"] for r in ref_part["rejection_reasons"]})
-        ref_loss = ref_part["functional_area_audit"]["total_functional_loss_m2"]
+        ref_loss = ref_part["functional_area_audit"]["combined_wall_and_restriction_union_m2"]
 
-        # 2. Non-invasive furniture planning invariance (best desk center transforms identically!)
-        ref_furn = af.evaluate_non_invasive_furniture_zones(base_part, target_size_mm=(1000.0, 550.0), chair_clearance_mm=750.0)
+        # 2. Non-invasive furniture planning invariance (for compact 750 x 550 desk clearing glazing strip!)
+        ref_furn = af.evaluate_non_invasive_furniture_zones(base_part, target_size_mm=(750.0, 550.0), chair_clearance_mm=750.0)
         self.assertTrue(ref_furn["feasible_non_invasive_exists"])
         ref_center = ref_furn["best_candidate"]["desk_center"]
         ref_score = ref_furn["best_candidate"]["total_score"]
@@ -468,11 +478,11 @@ class TestAlpha131R4GeneralArchitecturalReasoning(unittest.TestCase):
             self.assertEqual(t_part["feasible"], ref_part["feasible"], f"Feasible drift on tf={tf}")
             self.assertEqual(t_codes, ref_codes, f"Rejection codes drift on tf={tf}: {t_codes} != {ref_codes}")
             self.assertAlmostEqual(
-                t_part["functional_area_audit"]["total_functional_loss_m2"], ref_loss, places=2,
-                msg=f"Functional area loss drifted under tf={tf}",
+                t_part["functional_area_audit"]["combined_wall_and_restriction_union_m2"], ref_loss, places=2,
+                msg=f"Functional area union drifted under tf={tf}",
             )
 
-            t_furn = af.evaluate_non_invasive_furniture_zones(t_sc, target_size_mm=(1000.0, 550.0), chair_clearance_mm=750.0)
+            t_furn = af.evaluate_non_invasive_furniture_zones(t_sc, target_size_mm=(750.0, 550.0), chair_clearance_mm=750.0)
             self.assertTrue(t_furn["feasible_non_invasive_exists"], f"Furniture zone lost under tf={tf}")
             exp_center = _t_pt(ref_center, **tf)
             got_center = t_furn["best_candidate"]["desk_center"]
