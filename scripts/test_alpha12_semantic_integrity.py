@@ -362,7 +362,7 @@ def test_a12_08_real_corpus_i_mode4_alpha12_check():
     raw_p = os.path.join(base, "predictions", "raw_mcp", "corpus_i_raw_mcp_t5_strict.json")
     if not (os.path.exists(gt_p) and os.path.exists(m4_p) and os.path.exists(raw_p)):
         print("  [A12-08] SKIP | Local Corpus-I gitignored files not present on this host")
-        return
+        return "SKIP"
     gt = json.load(open(gt_p, "r", encoding="utf-8"))
     m4 = json.load(open(m4_p, "r", encoding="utf-8"))
     m4["dossier_used"] = True
@@ -395,15 +395,30 @@ def test_a12_08_real_corpus_i_mode4_alpha12_check():
         f"@85={mt['iou_85']['f1']['percent']:.1f}% @90={mt['iou_90']['f1']['percent']:.1f}%, "
         f"TopoOrphans=0, ProvLoss=0, Typology={res_rep['building_typology']}"
     )
+    return "PASS"
 
 
 if __name__ == "__main__":
-    test_a12_01_p01_topology_rebuild_after_polygon_change()
-    test_a12_02_p02_standardized_door_assembly_spec()
-    test_a12_03_p03_lossless_provenance_across_5_stages()
-    test_a12_04_p04_typology_and_fixture_plausibility()
-    test_a12_05_p05_multi_threshold_iou_monotonicity()
-    test_a12_06_p05_property_verification_and_local_id_conflict_mapping()
-    test_a12_07_p06_continuous_circulation_vs_wall_crossing_merge()
-    test_a12_08_real_corpus_i_mode4_alpha12_check()
-    print("\nALPHA.12 P0.1-P0.6 SEMANTIC INTEGRITY SUITE: 8/8 PASS")
+    tests = [
+        test_a12_01_p01_topology_rebuild_after_polygon_change,
+        test_a12_02_p02_standardized_door_assembly_spec,
+        test_a12_03_p03_lossless_provenance_across_5_stages,
+        test_a12_04_p04_typology_and_fixture_plausibility,
+        test_a12_05_p05_multi_threshold_iou_monotonicity,
+        test_a12_06_p05_property_verification_and_local_id_conflict_mapping,
+        test_a12_07_p06_continuous_circulation_vs_wall_crossing_merge,
+        test_a12_08_real_corpus_i_mode4_alpha12_check,
+    ]
+    passed = 0
+    skipped = 0
+    for fn in tests:
+        outcome = fn()
+        if outcome == "SKIP":
+            skipped += 1
+        else:
+            passed += 1
+    total = len(tests)
+    if skipped > 0:
+        print(f"\nALPHA.12 P0.1-P0.6 SEMANTIC INTEGRITY SUITE: {passed}/{total} PASS, {skipped} SKIP")
+    else:
+        print(f"\nALPHA.12 P0.1-P0.6 SEMANTIC INTEGRITY SUITE: {passed}/{total} PASS (0 SKIP)")

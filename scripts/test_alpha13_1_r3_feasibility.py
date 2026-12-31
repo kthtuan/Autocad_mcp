@@ -134,6 +134,26 @@ def _make_base_scenario(
         })
     else:
         solid_walls.append({"id": "W_EAST_FULL", "segment": [[W, 0.0], [W, H]], "thickness_mm": 200.0})
+        # Verified operable exterior windows on North & South walls so a solid-east-wall room
+        # genuinely has verified daylight & ventilation in BOTH sub-rooms!
+        openings.append({
+            "id": "WIN_SOUTH_EXT",
+            "kind": "window",
+            "role": "daylight_ventilation",
+            "provides_daylight": True,
+            "provides_ventilation": True,
+            "provides_view": True,
+            "segment": [[1200.0, 0.0], [2600.0, 0.0]],
+        })
+        openings.append({
+            "id": "WIN_NORTH_EXT",
+            "kind": "window",
+            "role": "daylight_ventilation",
+            "provides_daylight": True,
+            "provides_ventilation": True,
+            "provides_view": True,
+            "segment": [[1200.0, H], [2600.0, H]],
+        })
 
     furniture = [
         {

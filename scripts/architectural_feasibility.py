@@ -320,18 +320,36 @@ def _check_wall_ends(
                     "distance_mm": round(min(d_main, d_vis), 2),
                 })
 
-        # Check whether ALL 5 sample points across the end face have continuous solid wall support
-        solid_hits = 0
+        # Check whether ALL 5 sample points across the end face have continuous VERIFIED solid wall support
+        # (walls tagged derived_from_room_boundary or structural_support_verified=False cannot prove masonry support!)
+        verified_solid_hits = 0
+        derived_only_hits = 0
         matched_wall_ids = set()
+        derived_wall_ids = set()
         for sp in samples:
+            hit_ver = False
+            hit_der = False
             for sw in host_solid_walls:
                 sa, sb = _pt(sw["segment"][0]), _pt(sw["segment"][1])
                 if _dist_pt_seg(sp, sa, sb) <= end_tol_mm:
-                    solid_hits += 1
-                    matched_wall_ids.add(str(sw.get("id") or sw.get("handle") or "WALL"))
-                    break
+                    is_derived = (
+                        str(sw.get("wall_provenance") or "").lower() == "derived_from_room_boundary"
+                        or sw.get("structural_support_verified") is False
+                    )
+                    if not is_derived:
+                        hit_ver = True
+                        matched_wall_ids.add(str(sw.get("id") or sw.get("handle") or "WALL"))
+                        break
+                    else:
+                        hit_der = True
+                        derived_wall_ids.add(str(sw.get("id") or "DERIVED_WALL"))
+            if hit_ver:
+                verified_solid_hits += 1
+            elif hit_der:
+                derived_only_hits += 1
 
-        fully_supported = (solid_hits == len(samples)) and (len(hit_openings) == 0)
+        fully_supported = (verified_solid_hits == len(samples)) and (len(hit_openings) == 0)
+        only_derived_support = (verified_solid_hits + derived_only_hits == len(samples)) and (derived_only_hits > 0) and (len(hit_openings) == 0)
         end_status = "SOLID_SUPPORT_VERIFIED"
         if hit_openings:
             kinds = {h["kind"] for h in hit_openings}
@@ -353,6 +371,19 @@ def _check_wall_ends(
                     "point": [round(end_pt[0], 1), round(end_pt[1], 1)],
                     "details": f"Partition {label} intersects host opening {hit_openings}.",
                 })
+        elif only_derived_support:
+            end_status = "WALL_END_SUPPORT_UNVERIFIED_DERIVED_BOUNDARY_ONLY"
+            issues.append({
+                "code": "WALL_END_SUPPORT_UNVERIFIED_DERIVED_BOUNDARY_ONLY",
+                "severity": "blocking",
+                "location": label,
+                "point": [round(end_pt[0], 1), round(end_pt[1], 1)],
+                "derived_boundary_ids": sorted(derived_wall_ids),
+                "details": (
+                    f"Partition {label} at {[round(end_pt[0], 1), round(end_pt[1], 1)]} lands only on edges derived from "
+                    f"room_polygon ({sorted(derived_wall_ids)}) without verified CAD wall handles; structural support unverified."
+                ),
+            })
         elif not fully_supported:
             end_status = "WALL_END_MISSING_SOLID_SUPPORT"
             issues.append({
@@ -360,7 +391,7 @@ def _check_wall_ends(
                 "severity": "blocking",
                 "location": label,
                 "point": [round(end_pt[0], 1), round(end_pt[1], 1)],
-                "details": f"Partition {label} has only {solid_hits}/{len(samples)} face samples supported by verified solid walls/columns.",
+                "details": f"Partition {label} has only {verified_solid_hits}/{len(samples)} face samples supported by verified solid walls/columns.",
             })
 
         results.append({
@@ -369,6 +400,7 @@ def _check_wall_ends(
             "status": end_status,
             "fully_supported": fully_supported,
             "solid_wall_ids": sorted(matched_wall_ids),
+            "derived_boundary_wall_ids": sorted(derived_wall_ids),
             "intersected_openings": hit_openings,
         })
 
@@ -607,7 +639,16 @@ def _check_continuous_circulation(
         if str(op.get("role") or "").lower() == "room_entrance":
             ap = op.get("access_point")
             if ap:
-                sc = nearest_walkable_cell(_pt(ap), max_r_cells=4)
+                ep = _pt(ap)
+            elif op.get("segment"):
+                ep = _scale(_add(_pt(op["segment"][0]), _pt(op["segment"][1])), 0.5)
+            elif op.get("bounds_xy") and len(op["bounds_xy"]) >= 4:
+                b = op["bounds_xy"]
+                ep = (0.5 * (float(b[0]) + float(b[2])), 0.5 * (float(b[1]) + float(b[3])))
+            else:
+                ep = None
+            if ep is not None:
+                sc = nearest_walkable_cell(ep, max_r_cells=6)
                 if sc:
                     starts.append((str(op.get("id") or "ENTRANCE"), sc))
 
@@ -750,7 +791,15 @@ def _check_privacy_and_sightline(
         entrances = [op for op in host_openings if str(op.get("role") or "").lower() == "room_entrance"]
         bed_side_entrances = []
         for op in entrances:
-            ep = _pt(op["access_point"]) if op.get("access_point") else _scale(_add(_pt(op["segment"][0]), _pt(op["segment"][1])), 0.5)
+            if op.get("access_point"):
+                ep = _pt(op["access_point"])
+            elif op.get("segment"):
+                ep = _scale(_add(_pt(op["segment"][0]), _pt(op["segment"][1])), 0.5)
+            elif op.get("bounds_xy") and len(op["bounds_xy"]) >= 4:
+                b = op["bounds_xy"]
+                ep = (0.5 * (float(b[0]) + float(b[2])), 0.5 * (float(b[1]) + float(b[3])))
+            else:
+                continue
             if (side_of(ep) * bed_side) > 0:
                 bed_side_entrances.append(op.get("id"))
         if entrances and not bed_side_entrances and not pass_through_privacy_confirmed:
@@ -1025,6 +1074,8 @@ def _check_functional_area(
     furniture: Sequence[Dict[str, Any]],
     existing_fn: str,
     secondary_fn: str,
+    *,
+    boundary_verified: bool = True,
 ) -> Dict[str, Any]:
     """Capability 3 (Functional Area): Strictly separates:
       - occupied_solid_wall_area_m2 (truly unusable floor consumed by solid masonry)
@@ -1097,6 +1148,21 @@ def _check_functional_area(
     }
     max_combined_pct = float(prop.get("max_functional_loss_ratio_pct", 12.0))
     issues: List[Dict[str, Any]] = []
+    pinch_status = (
+        "measured_on_verified_room_boundary"
+        if boundary_verified
+        else "measured_on_unverified_or_merged_polygon_not_architect_confirmed"
+    )
+    if not boundary_verified:
+        issues.append({
+            "code": "ROOM_BOUNDARY_UNVERIFIED_OR_MERGED",
+            "severity": "blocking",
+            "pinch_measurement_status": pinch_status,
+            "details": (
+                "Room boundary polygon is unverified, grid-rasterized, or merged with an adjacent zone (e.g. balcony/WC); "
+                "separate and verify actual wall boundaries before using area or interior pinch widths to authorize CAD edits."
+            ),
+        })
 
     for sub in (primary, secondary):
         fn_k = str(sub["function"] or "").lower()
@@ -1110,9 +1176,10 @@ def _check_functional_area(
                 "bbox_min_span_mm": sub["bbox_min_span_mm"],
                 "true_interior_pinch_width_mm": sub["true_interior_pinch_width_mm"],
                 "required_min_span_mm": min_s,
+                "pinch_measurement_status": pinch_status,
                 "details": (
                     f"Concave/L-shaped {sub['role']} subspace ({sub['function']}) has outer bbox span {sub['bbox_min_span_mm']} mm "
-                    f"but pinches internally to {sub['true_interior_pinch_width_mm']} mm (< {min_s} mm minimum)."
+                    f"but pinches internally to {sub['true_interior_pinch_width_mm']} mm (< {min_s} mm minimum; status={pinch_status})."
                 ),
             })
         if sub["area_m2"] < min_a or sub["min_span_mm"] < min_s:
@@ -1153,6 +1220,8 @@ def _check_functional_area(
 
     return {
         "pass": len(issues) == 0,
+        "boundary_verified": boundary_verified,
+        "pinch_measurement_status": pinch_status,
         "area_semantics_note": (
             "occupied_solid_wall_area_m2 is truly unusable solid masonry floor; "
             "walkable_door_threshold_area_m2 and furniture_restricted_swing_area_m2 remain walkable circulation "
@@ -1187,14 +1256,20 @@ def _check_environmental_and_design_intent(
     env_features: Sequence[Dict[str, Any]],
     furniture: Sequence[Dict[str, Any]],
     func_audit: Dict[str, Any],
+    *,
+    scan_completeness: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Capabilities 2 & 4 (Design Intent & Environmental Analysis):
     - Uses EXACT analytic half-plane segment clipping (0.01 mm tolerance; eliminates 25 mm sampling error).
-    - Strictly separates daylight, ventilation, and view into ('present' | 'absent' | 'unknown').
-    - Never assumes lower-floor ventilation solely from the word 'void'; distinguishes capped/unknown/verified."""
+    - Strictly separates daylight, ventilation, and view into ('present' | 'absent' | 'unknown' | 'not_checked').
+    - NEVER treats 'no detected exterior opening' as verified 'absent' unless `no_exterior_opening_verified=True`
+      or verified parent openings were cut off on a complete scan!
+    - Returns tri-state `environmental_verification_status`: 'verified_pass' | 'unverified_insufficient_data' | 'failed'.
+      Unverified environmental data NEVER reports `pass=True` and blocks write authorization!"""
     p0, p1 = wall_axis
     pm = func_audit["_primary_meta"]
     sm = func_audit["_secondary_meta"]
+    sc_info = scan_completeness or {}
 
     classified_ops = []
     for op in host_openings:
@@ -1237,9 +1312,25 @@ def _check_environmental_and_design_intent(
                 "provenance": str(ef.get("provenance") or ef.get("evidence_source") or "unspecified"),
             })
 
+    parent_dl_mm = round(sum(i["full_len_mm"] for i in classified_ops if i["caps"]["daylight"] == "present"), 2)
+    parent_vent_mm = round(sum(i["full_len_mm"] for i in classified_ops if i["caps"]["ventilation"] == "present"), 2)
+    parent_view_mm = round(sum(i["full_len_mm"] for i in classified_ops if i["caps"]["view"] == "present"), 2)
+    has_any_non_interior_op = any(i["caps"]["scope"] != "interior_only" for i in classified_ops)
+
+    openings_scan_status = str(
+        sc_info.get("openings_scan_status")
+        or ("complete_verified" if has_any_non_interior_op else "unverified_no_exterior_openings_detected")
+    ).strip().lower()
+    dossier_checked = sc_info.get("dossier_checked")
+    unrecognized_gaps = int(sc_info.get("unrecognized_wall_gaps_count") or 0)
+    no_ext_verified = bool(sc_info.get("no_exterior_opening_verified", False))
+    scan_complete_clean = (openings_scan_status == "complete_verified") and (unrecognized_gaps == 0) and (not bool(sc_info.get("data_truncated", False)))
+    missing_state_token = "not_checked" if (openings_scan_status == "not_checked" or (dossier_checked is False and not has_any_non_interior_op and not no_ext_verified)) else "unknown"
+
     def _agg_subspace_env(meta: Dict[str, Any]) -> Dict[str, Any]:
         dl_mm = 0.0; vent_mm = 0.0; view_mm = 0.0
         dl_unk = False; vent_unk = False; view_unk = False
+        explicit_fixed_vent_absent = False
         per_op = []
         for item in classified_ops:
             if item["caps"]["scope"] == "interior_only":
@@ -1256,79 +1347,117 @@ def _check_environmental_and_design_intent(
                 vent_mm += seg_mm
             elif c["ventilation"] == "unknown":
                 vent_unk = True
+            elif c["ventilation"] == "absent":
+                explicit_fixed_vent_absent = True
             if c["view"] == "present":
                 view_mm += seg_mm
             elif c["view"] == "unknown":
                 view_unk = True
             per_op.append({"opening_id": item["id"], "clipped_projection_mm": round(seg_mm, 2), **c})
 
+        # Daylight: ONLY 'absent' when verified windowless OR cut off from verified parent daylight on complete scan!
+        if dl_mm >= 100.0:
+            dl_st = "present"
+        elif dl_unk:
+            dl_st = "unknown"
+        elif no_ext_verified or (parent_dl_mm >= 100.0 and scan_complete_clean):
+            dl_st = "absent"
+        else:
+            dl_st = missing_state_token
+
+        # Ventilation: ONLY 'absent' when fixed-only (with no unrecognized gaps) OR verified windowless OR cut off from verified parent vent!
+        if vent_mm >= 100.0:
+            vent_st = "present"
+        elif explicit_fixed_vent_absent and not vent_unk and unrecognized_gaps == 0:
+            vent_st = "absent"
+        elif vent_unk:
+            vent_st = "unknown"
+        elif no_ext_verified or (parent_vent_mm >= 100.0 and scan_complete_clean):
+            vent_st = "absent"
+        else:
+            vent_st = missing_state_token
+
+        # View: same strict evidence rule!
+        if view_mm >= 100.0:
+            view_st = "present"
+        elif view_unk:
+            view_st = "unknown"
+        elif no_ext_verified or (parent_view_mm >= 100.0 and scan_complete_clean):
+            view_st = "absent"
+        else:
+            view_st = missing_state_token
+
         return {
-            "daylight_status": "present" if dl_mm >= 100.0 else ("unknown" if dl_unk else "absent"),
-            "ventilation_status": "present" if vent_mm >= 100.0 else ("unknown" if vent_unk else "absent"),
-            "view_status": "present" if view_mm >= 100.0 else ("unknown" if view_unk else "absent"),
+            "daylight_status": dl_st,
+            "ventilation_status": vent_st,
+            "view_status": view_st,
             "daylight_projection_mm": round(dl_mm, 2),
             "ventilation_projection_mm": round(vent_mm, 2),
             "view_projection_mm": round(view_mm, 2),
             "openings": per_op,
         }
 
-    parent_dl_mm = round(sum(i["full_len_mm"] for i in classified_ops if i["caps"]["daylight"] == "present"), 2)
-    parent_vent_mm = round(sum(i["full_len_mm"] for i in classified_ops if i["caps"]["ventilation"] == "present"), 2)
-    parent_view_mm = round(sum(i["full_len_mm"] for i in classified_ops if i["caps"]["view"] == "present"), 2)
-
     prim_env = _agg_subspace_env(pm)
     sec_env = _agg_subspace_env(sm)
 
-    issues: List[Dict[str, Any]] = []
+    hard_issues: List[Dict[str, Any]] = []
     unverified_notes: List[Dict[str, Any]] = []
 
+    if unrecognized_gaps > 0:
+        unverified_notes.append({
+            "code": "UNRECOGNIZED_PERIMETER_WALL_GAPS_DETECTED",
+            "unrecognized_wall_gaps_count": unrecognized_gaps,
+            "details": (
+                f"Detected {unrecognized_gaps} unrecognized perimeter wall gap(s) without MCP openings; "
+                "environmental scan is incomplete — missing windows cannot be treated as absent."
+            ),
+        })
+
     for role_lbl, env_s in (("primary", prim_env), ("secondary", sec_env)):
-        if parent_dl_mm >= 100.0 and env_s["daylight_status"] == "absent":
-            issues.append({
+        if env_s["daylight_status"] == "absent":
+            hard_issues.append({
                 "code": "SUBSPACE_LACKS_NATURAL_LIGHT_OR_VENTILATION",
                 "sub_code": "SUBSPACE_LACKS_NATURAL_DAYLIGHT",
                 "severity": "blocking",
                 "subspace_role": role_lbl,
                 "daylight_projection_mm": env_s["daylight_projection_mm"],
-                "details": f"Splitting leaves {role_lbl} subspace with 0 mm exterior daylight (parent had {parent_dl_mm} mm).",
+                "details": (
+                    f"Verified lack of natural daylight in {role_lbl} subspace "
+                    f"(0 mm exterior daylight; parent={parent_dl_mm} mm, no_exterior_opening_verified={no_ext_verified})."
+                ),
             })
-        if parent_vent_mm >= 100.0 and env_s["ventilation_status"] == "absent":
-            issues.append({
+        elif env_s["daylight_status"] in ("unknown", "not_checked"):
+            unverified_notes.append({
+                "code": "SUBSPACE_DAYLIGHT_UNVERIFIED_UNKNOWN",
+                "subspace_role": role_lbl,
+                "status": env_s["daylight_status"],
+                "details": (
+                    f"Daylight in {role_lbl} subspace is '{env_s['daylight_status']}' "
+                    f"(openings_scan_status={openings_scan_status}, dossier_checked={dossier_checked}); cannot treat as absent or pass."
+                ),
+            })
+
+        if env_s["ventilation_status"] == "absent":
+            hard_issues.append({
                 "code": "SUBSPACE_LACKS_NATURAL_VENTILATION",
                 "severity": "blocking",
                 "subspace_role": role_lbl,
                 "ventilation_projection_mm": env_s["ventilation_projection_mm"],
                 "daylight_status": env_s["daylight_status"],
                 "details": (
-                    f"Splitting leaves {role_lbl} subspace with NO operable natural ventilation "
-                    f"(daylight={env_s['daylight_status']}, ventilation=absent — e.g. fixed glazing only or no window)."
+                    f"Verified lack of operable natural ventilation in {role_lbl} subspace "
+                    f"(daylight={env_s['daylight_status']}, ventilation=absent — e.g. fixed glazing only or verified windowless enclosure)."
                 ),
             })
-        elif env_s["ventilation_status"] == "absent" and any(
-            o.get("scope") != "interior_only" and o.get("ventilation") == "absent" for o in env_s["openings"]
-        ):
-            issues.append({
-                "code": "SUBSPACE_LACKS_NATURAL_VENTILATION",
-                "severity": "blocking",
-                "subspace_role": role_lbl,
-                "ventilation_projection_mm": 0.0,
-                "daylight_status": env_s["daylight_status"],
-                "details": (
-                    f"{role_lbl} subspace only has non-operable/fixed glazing (daylight={env_s['daylight_status']}, "
-                    "ventilation=absent); cannot claim natural ventilation."
-                ),
-            })
-        elif env_s["ventilation_status"] == "unknown":
+        elif env_s["ventilation_status"] in ("unknown", "not_checked"):
             unverified_notes.append({
                 "code": "SUBSPACE_VENTILATION_UNVERIFIED_UNKNOWN",
                 "subspace_role": role_lbl,
-                "details": f"Opening operability in {role_lbl} subspace is unverified (unknown != present and unknown != absent); verify from door/window schedule.",
-            })
-        if env_s["daylight_status"] == "unknown":
-            unverified_notes.append({
-                "code": "SUBSPACE_DAYLIGHT_UNVERIFIED_UNKNOWN",
-                "subspace_role": role_lbl,
-                "details": f"Facade opening daylight capability in {role_lbl} subspace is unverified (unknown); verify from elevation/schedule.",
+                "status": env_s["ventilation_status"],
+                "details": (
+                    f"Natural ventilation in {role_lbl} subspace is '{env_s['ventilation_status']}' "
+                    "(unknown/not_checked != present and != absent); verify from elevation/window schedule."
+                ),
             })
 
     # Design intent: bisected continuous glazing/view opening OR blocked direct view rays
@@ -1365,7 +1494,7 @@ def _check_environmental_and_design_intent(
                     view_rays_blocked += 1
 
     if bisected_openings or (view_rays_total > 0 and view_rays_blocked > 0):
-        issues.append({
+        hard_issues.append({
             "code": "DESIGN_INTENT_VIEW_AND_DAYLIGHT_DEGRADED",
             "severity": "blocking",
             "bisected_openings": sorted(set(bisected_openings)),
@@ -1379,8 +1508,37 @@ def _check_environmental_and_design_intent(
             ),
         })
 
+    issues: List[Dict[str, Any]] = list(hard_issues)
+    if unverified_notes:
+        issues.append({
+            "code": "ENVIRONMENTAL_DATA_UNVERIFIED_CANNOT_AUTHORIZE_WRITE",
+            "severity": "blocking",
+            "unverified_codes": sorted({n["code"] for n in unverified_notes}),
+            "openings_scan_status": openings_scan_status,
+            "dossier_checked": dossier_checked,
+            "details": (
+                "Required daylight/ventilation verification is incomplete ('unknown' or 'not_checked'); "
+                "cannot report environmental PASS or authorize CAD write until exterior openings and operability are verified."
+            ),
+        })
+
+    if hard_issues:
+        env_verif_status = "failed"
+    elif unverified_notes:
+        env_verif_status = "unverified_insufficient_data"
+    else:
+        env_verif_status = "verified_pass"
+
     return {
-        "pass": len(issues) == 0,
+        "pass": env_verif_status == "verified_pass",
+        "environmental_verification_status": env_verif_status,
+        "scan_completeness": {
+            "openings_scan_status": openings_scan_status,
+            "dossier_checked": dossier_checked,
+            "unrecognized_wall_gaps_count": unrecognized_gaps,
+            "no_exterior_opening_verified": no_ext_verified,
+            "exterior_classification_verified": sc_info.get("exterior_classification_verified"),
+        },
         "measurement_meaning": "2d_plan_projection_only_not_operable_vent_area",
         "analytic_tolerance_mm": 0.01,
         "parent_daylight_opening_mm": parent_dl_mm,
@@ -1485,14 +1643,18 @@ def evaluate_non_invasive_furniture_zones(
     glazing_ops: List[Tuple[str, Pt, Pt, Pt, bool, List[Tuple[Pt, Pt]]]] = []
     operable_strips: List[Tuple[str, List[Tuple[Pt, Pt]]]] = []
     for op in host_ops:
+        op_id = str(op.get("id") or "OP")
+        op_k = str(op.get("kind") or "").lower()
         seg = op.get("segment")
         if not seg:
+            # Even when orientation/segment is unverified (segment=None), keep entrance swing exclusion active from swing_polygon!
+            if str(op.get("role") or "").lower() == "room_entrance" and op.get("swing_polygon") and len(op["swing_polygon"]) >= 3:
+                swp = [_pt(p) for p in op["swing_polygon"]]
+                entrance_swings.append((op_id, swp, _poly_centroid(swp)))
             continue
         oa, ob = _pt(seg[0]), _pt(seg[1])
         ou = _unit(_sub(ob, oa))
         omid = _scale(_add(oa, ob), 0.5)
-        op_id = str(op.get("id") or "OP")
-        op_k = str(op.get("kind") or "").lower()
         if str(op.get("role") or "").lower() == "room_entrance":
             if op.get("swing_polygon") and len(op["swing_polygon"]) >= 3:
                 swp = [_pt(p) for p in op["swing_polygon"]]
@@ -1947,11 +2109,17 @@ def evaluate_partition_feasibility(
         furn,
         pass_through_privacy_confirmed=bool(prop.get("pass_through_privacy_confirmed", False)),
     )
+    scan_comp = scenario.get("scan_completeness") or scenario.get("environmental_evidence_state") or {}
+    bnd_verified = bool(
+        scenario.get("boundary_verified")
+        if scenario.get("boundary_verified") is not None
+        else scan_comp.get("boundary_verified", True)
+    )
     func_audit = _check_functional_area(
-        room_poly, wall_axis, thickness, split_geom, prop, furn, existing_fn, secondary_fn
+        room_poly, wall_axis, thickness, split_geom, prop, furn, existing_fn, secondary_fn, boundary_verified=bnd_verified
     )
     env_audit = _check_environmental_and_design_intent(
-        room_poly, wall_axis, host_ops, env_feats, furn, func_audit
+        room_poly, wall_axis, host_ops, env_feats, furn, func_audit, scan_completeness=scan_comp
     )
     band_scan = scan_parallel_feasible_band(scenario)
 
