@@ -1697,7 +1697,7 @@ def apply_prediction_to_raw(
                     op["opening_kind"] = "single_swing_door"
                 elif ok_l in ("sliding_door", "folding_door", "sliding_or_folding_door"):
                     op["opening_kind"] = "sliding_or_folding_door"
-                elif ok_l in ("window", "single_swing_door", "double_swing_door", "glazing_partition", "cased_opening", "unclassified_opening"):
+                elif ok_l in ("window", "single_swing_door", "double_swing_door", "glazing_partition", "sanitary_shower_partition", "glass_sliding_door", "pocket_door", "cased_opening", "unclassified_opening"):
                     op["opening_kind"] = ok_l
                 elif "window" in ok_l:
                     op["opening_kind"] = "window"

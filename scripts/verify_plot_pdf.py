@@ -131,17 +131,40 @@ def inspect_pdf_content(pdf_path: Path) -> Dict[str, Any]:
             }
         )
 
-    # Decompress all streams (FlateDecode or raw) and inspect vector + text operators
+    # Decompress all streams (FlateDecode or raw) and inspect vector + text operators.
+    # Keep PDF graphics state (CTM + clip_box) across continuation content streams of a page
+    # (AutoCAD DWG To PDF.pc3 emits `0.12 0 0 0.12 dx dy cm` in stream 0 and continues drawing in streams 1..N!).
     vector_ops = 0
     vector_coords_pt: List[Tuple[float, float]] = []
     extracted_texts: List[str] = []
     stream_count = 0
 
+    def _mat_mul(m1: Tuple[float, float, float, float, float, float], m2: Tuple[float, float, float, float, float, float]) -> Tuple[float, float, float, float, float, float]:
+        a1, b1, c1, d1, e1, f1 = m1
+        a2, b2, c2, d2, e2, f2 = m2
+        return (
+            a1 * a2 + c1 * b2,
+            b1 * a2 + d1 * b2,
+            a1 * c2 + c1 * d2,
+            b1 * c2 + d1 * d2,
+            a1 * e2 + c1 * f2 + e1,
+            b1 * e2 + d1 * f2 + f1,
+        )
+
+    def _mat_pt(m: Tuple[float, float, float, float, float, float], x: float, y: float) -> Tuple[float, float]:
+        a, b, c, d, e, f = m
+        return (a * x + c * y + e, b * x + d * y + f)
+
+    ctm: Tuple[float, float, float, float, float, float] = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+    clip_box: Optional[Tuple[float, float, float, float]] = None
+    state_stack: List[Tuple[Tuple[float, float, float, float, float, float], Optional[Tuple[float, float, float, float]]]] = []
+
     for sm in re.finditer(rb"(<<.*?>>)\s*stream\r?\n(.*?)\r?\nendstream", data, re.S):
         dict_bytes = sm.group(1)
         raw_stream = sm.group(2)
         stream_count += 1
-        if b"/Subtype /Image" in dict_bytes or b"/Subtype/Image" in dict_bytes:
+        # Skip embedded raster images and embedded TrueType/Type1 font binary streams (/Length1)
+        if b"/Subtype /Image" in dict_bytes or b"/Subtype/Image" in dict_bytes or b"/Length1" in dict_bytes:
             continue
         decoded: Optional[bytes] = None
         if b"/FlateDecode" in dict_bytes:
@@ -157,27 +180,87 @@ def inspect_pdf_content(pdf_path: Path) -> Dict[str, Any]:
 
         if not decoded:
             continue
+        # Skip ToUnicode CMap streams & raw TrueType binary tables
+        if b"begincmap" in decoded[:256] or decoded[:4] in (b"\x00\x01\x00\x00", b"OTTO", b"true"):
+            continue
 
-        # Count vector path operators (m, l, re, c) & collect coordinates
-        for vm in re.finditer(
-            rb"([-+]?\d*\.?\d+)\s+([-+]?\d*\.?\d+)\s+(?:m|l)(?=[\s\r\n])", decoded
-        ):
-            vector_ops += 1
+        pending_path_pts: List[Tuple[float, float]] = []
+        pending_rect_box: Optional[Tuple[float, float, float, float]] = None
+        num_buf: List[float] = []
+
+        # Strip literal/hex strings before numeric operator scan so string contents never confuse path parser
+        stripped_ops = re.sub(rb"\((?:\\.|[^\\)])*\)|<[0-9A-Fa-f\s]*>", b" ", decoded)
+        for tok_b in re.findall(rb"[-+]?(?:\d+\.?\d*|\.\d+)|[A-Za-z*]+", stripped_ops):
+            tok = tok_b.decode("ascii", errors="ignore")
             try:
-                vector_coords_pt.append((float(vm.group(1)), float(vm.group(2))))
+                num_buf.append(float(tok))
+                continue
             except ValueError:
                 pass
-        for rm in re.finditer(
-            rb"([-+]?\d*\.?\d+)\s+([-+]?\d*\.?\d+)\s+([-+]?\d*\.?\d+)\s+([-+]?\d*\.?\d+)\s+re(?=[\s\r\n])",
-            decoded,
-        ):
-            vector_ops += 1
-            try:
-                rx, ry, rw, rh = (float(rm.group(k)) for k in range(1, 5))
-                vector_coords_pt.append((rx, ry))
-                vector_coords_pt.append((rx + rw, ry + rh))
-            except ValueError:
-                pass
+            if tok == "q":
+                state_stack.append((ctm, clip_box))
+            elif tok == "Q":
+                if state_stack:
+                    ctm, clip_box = state_stack.pop()
+            elif tok == "cm" and len(num_buf) >= 6:
+                a, b, c, d, e, f = num_buf[-6:]
+                ctm = _mat_mul(ctm, (a, b, c, d, e, f))
+            elif tok in ("m", "l") and len(num_buf) >= 2:
+                vector_ops += 1
+                px, py = _mat_pt(ctm, num_buf[-2], num_buf[-1])
+                pending_path_pts.append((px, py))
+                pending_rect_box = None
+            elif tok == "re" and len(num_buf) >= 4:
+                vector_ops += 1
+                rx, ry, rw, rh = num_buf[-4:]
+                c1 = _mat_pt(ctm, rx, ry)
+                c2 = _mat_pt(ctm, rx + rw, ry + rh)
+                c3 = _mat_pt(ctm, rx + rw, ry)
+                c4 = _mat_pt(ctm, rx, ry + rh)
+                pts4 = [c1, c2, c3, c4]
+                pending_path_pts.extend(pts4)
+                pending_rect_box = (
+                    min(p[0] for p in pts4),
+                    min(p[1] for p in pts4),
+                    max(p[0] for p in pts4),
+                    max(p[1] for p in pts4),
+                )
+            elif tok in ("W", "W*"):
+                cand_box = pending_rect_box
+                if cand_box is None and pending_path_pts:
+                    cand_box = (
+                        min(p[0] for p in pending_path_pts),
+                        min(p[1] for p in pending_path_pts),
+                        max(p[0] for p in pending_path_pts),
+                        max(p[1] for p in pending_path_pts),
+                    )
+                if cand_box is not None:
+                    if clip_box is None:
+                        clip_box = cand_box
+                    else:
+                        clip_box = (
+                            max(clip_box[0], cand_box[0]),
+                            max(clip_box[1], cand_box[1]),
+                            min(clip_box[2], cand_box[2]),
+                            min(clip_box[3], cand_box[3]),
+                        )
+            elif tok == "n":
+                pending_path_pts.clear()
+                pending_rect_box = None
+            elif tok in ("S", "s", "f", "F", "f*", "B", "B*", "b", "b*"):
+                for px, py in pending_path_pts:
+                    if clip_box is not None:
+                        cx = min(max(px, clip_box[0]), clip_box[2])
+                        cy = min(max(py, clip_box[1]), clip_box[3])
+                        vector_coords_pt.append((cx, cy))
+                    else:
+                        vector_coords_pt.append((px, py))
+                pending_path_pts.clear()
+                pending_rect_box = None
+            num_buf.clear()
+        # Flush any unstroked synthetic vector paths (preserves backward compatibility with minimal synthetic PDFs)
+        if not vector_coords_pt and pending_path_pts:
+            vector_coords_pt.extend(pending_path_pts)
 
         # Extract text from (...) Tj and [...] TJ and <hex> Tj
         for tm in re.finditer(rb"\(((?:\\.|[^\\)])*)\)\s*Tj", decoded):
