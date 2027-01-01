@@ -95,6 +95,7 @@ fn make_rect_poly(
             ],
             closed: true,
             elevation: 0.0,
+            normal: Point3D::new(0.0, 0.0, 1.0),
         },
     )
 }

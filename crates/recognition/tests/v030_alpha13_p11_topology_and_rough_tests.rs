@@ -23,6 +23,7 @@ fn mk_rect_poly(handle: &str, layer: &str, x0: f64, y0: f64, x1: f64, y1: f64) -
         ],
         closed: true,
         elevation: 0.0,
+        normal: Point3D::new(0.0, 0.0, 1.0),
     };
     CadEntity {
         handle: handle.into(),

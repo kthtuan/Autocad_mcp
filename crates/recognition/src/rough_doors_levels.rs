@@ -335,6 +335,7 @@ fn collect_linework_segments(entities: &[CadEntity], scope: Option<BoundingBox3D
                 vertices,
                 closed,
                 elevation,
+                ..
             } if vertices.len() >= 2 => {
                 let cnt = if *closed {
                     vertices.len()

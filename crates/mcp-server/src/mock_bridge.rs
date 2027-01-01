@@ -411,6 +411,21 @@ impl MockAutoCadBridge {
         })
     }
 
+    /// Test helper: inject an arbitrary pre-existing entity (e.g. -Z normal or tilted polyline)
+    /// into the active mock drawing for regression tests.
+    pub fn inject_entity(&self, ent: CadEntity) {
+        let mut st = self.state.write().unwrap();
+        if let Some(idx) = st.active_index {
+            if let Some(d) = st.drawings.get_mut(idx) {
+                let _ = d.ensure_layer(&ent.layer);
+                d.entities.insert(ent.handle.to_uppercase(), ent);
+                d.info.model_space_entity_count = d.entities.len() as u64;
+                d.recompute_layer_counts();
+                d.bump_revision();
+            }
+        }
+    }
+
     /// Test helper: inject a visible entity with unmeasurable bounds (`bounds: None`) to test P0.3 fail-closed behavior.
     pub fn inject_unmeasurable_entity(&self, handle: impl Into<String>, layer: impl Into<String>) {
         let mut st = self.state.write().unwrap();
@@ -502,7 +517,7 @@ impl MockAutoCadBridge {
                 continue;
             }
             if let Some(b) = o.bounds {
-                if let EntityGeometry::Polyline { vertices, closed, elevation } = &o.geometry {
+                if let EntityGeometry::Polyline { vertices, closed, elevation, .. } = &o.geometry {
                     if (3..=64).contains(&vertices.len())
                         && (b.max.x - b.min.x) >= 500.0
                         && (b.max.y - b.min.y) >= 500.0
@@ -597,7 +612,23 @@ impl MockAutoCadBridge {
                 vertices,
                 closed,
                 elevation,
+                normal,
             } => {
+                if (m.set_vertices.is_some() || m.move_vertices.is_some())
+                    && !matches!(
+                        geometry_core::classify_ocs_normal(*normal),
+                        geometry_core::OcsNormalKind::PlusZ | geometry_core::OcsNormalKind::MinusZ
+                    )
+                {
+                    return Err(StructuredError::new(
+                        ErrorCode::InvalidGeometry,
+                        format!(
+                            "Polyline '{}' has tilted/non-planar OCS normal {:?}; 2D WCS vertex modification is not supported.",
+                            ent.handle, normal
+                        ),
+                    )
+                    .with_handle(ent.handle.clone()));
+                }
                 if let Some(new_verts) = &m.set_vertices {
                     *vertices = new_verts.clone();
                 } else if let Some(moves) = &m.move_vertices {
@@ -756,6 +787,7 @@ impl MockAutoCadBridge {
             EntityGeometry::Polyline {
                 vertices,
                 elevation,
+                normal,
                 ..
             } => {
                 for v in vertices.iter_mut() {
@@ -764,21 +796,50 @@ impl MockAutoCadBridge {
                     v.y = mp.y;
                     v.bulge = -v.bulge;
                 }
+                if matches!(
+                    geometry_core::classify_ocs_normal(*normal),
+                    geometry_core::OcsNormalKind::PlusZ | geometry_core::OcsNormalKind::MinusZ
+                ) {
+                    *normal = Point3D::new(0.0, 0.0, 1.0);
+                }
             }
-            EntityGeometry::Circle { center, .. } => {
+            EntityGeometry::Circle { center, normal, .. } => {
                 *center = Self::mirror_point_2d(*center, a, b);
+                if matches!(
+                    geometry_core::classify_ocs_normal(*normal),
+                    geometry_core::OcsNormalKind::PlusZ | geometry_core::OcsNormalKind::MinusZ
+                ) {
+                    *normal = Point3D::new(0.0, 0.0, 1.0);
+                }
             }
             EntityGeometry::Arc {
                 center,
                 start_angle_rad,
                 end_angle_rad,
+                normal,
                 ..
             } => {
+                let (sa, ea) = if geometry_core::classify_ocs_normal(*normal)
+                    == geometry_core::OcsNormalKind::MinusZ
+                {
+                    (
+                        (std::f64::consts::PI - *end_angle_rad).rem_euclid(std::f64::consts::TAU),
+                        (std::f64::consts::PI - *start_angle_rad).rem_euclid(std::f64::consts::TAU),
+                    )
+                } else {
+                    (*start_angle_rad, *end_angle_rad)
+                };
                 *center = Self::mirror_point_2d(*center, a, b);
-                let new_start = (2.0 * axis_ang - *end_angle_rad).rem_euclid(std::f64::consts::TAU);
-                let new_end = (2.0 * axis_ang - *start_angle_rad).rem_euclid(std::f64::consts::TAU);
+                let new_start = (2.0 * axis_ang - ea).rem_euclid(std::f64::consts::TAU);
+                let new_end = (2.0 * axis_ang - sa).rem_euclid(std::f64::consts::TAU);
                 *start_angle_rad = new_start;
                 *end_angle_rad = new_end;
+                if matches!(
+                    geometry_core::classify_ocs_normal(*normal),
+                    geometry_core::OcsNormalKind::PlusZ | geometry_core::OcsNormalKind::MinusZ
+                ) {
+                    *normal = Point3D::new(0.0, 0.0, 1.0);
+                }
             }
             EntityGeometry::BlockReference {
                 insertion,
@@ -1267,6 +1328,7 @@ impl BridgeTransport for MockAutoCadBridge {
                                     vertices: p.vertices.clone(),
                                     closed: p.closed,
                                     elevation: p.elevation,
+                                    normal: Point3D::new(0.0, 0.0, 1.0),
                                 };
                                 let ent = CadEntity {
                                     handle: handle.clone(),
@@ -2980,7 +3042,7 @@ impl BridgeTransport for MockAutoCadBridge {
                         continue;
                     }
                     if let Some(bb) = ent.bounds {
-                        if let EntityGeometry::Polyline { vertices, closed, elevation } = &ent.geometry {
+                        if let EntityGeometry::Polyline { vertices, closed, elevation, .. } = &ent.geometry {
                             if (3..=64).contains(&vertices.len())
                                 && (bb.max.x - bb.min.x) >= 500.0
                                 && (bb.max.y - bb.min.y) >= 500.0

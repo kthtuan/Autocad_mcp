@@ -134,6 +134,7 @@ pub fn audit_entities(
                 vertices,
                 closed,
                 elevation,
+                ..
             } => {
                 if elevation.abs() > tolerance {
                     is_non_zero_z = true;

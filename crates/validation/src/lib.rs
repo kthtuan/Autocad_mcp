@@ -1,12 +1,12 @@
 //! Safety guardrails, CAD parameter validation, locked-layer/Xref enforcement,
 //! and batch policy checks for `MCP_AutoCAD`.
 
-use geometry_core::{distance_3d, DEFAULT_EPSILON};
+use geometry_core::{classify_ocs_normal, distance_2d, distance_3d, OcsNormalKind, DEFAULT_EPSILON};
 use project_schema::{
     ArcSpec, BlockInsertSpec, CadEntity, CadOperation, CircleSpec, DimensionSpec, DrawingSpace,
-    EntityModification, ErrorCode, HatchSpec, LayerInfo, LayerMutationAction, LayerMutationSpec,
-    LineSpec, MLeaderSpec, MTextSpec, PermissionMode, PlacementGuardSpec, Point3D, PolylineSpec,
-    SplineSpec, StructuredError, TableSpec, TextSpec,
+    EntityGeometry, EntityModification, ErrorCode, HatchSpec, LayerInfo, LayerMutationAction,
+    LayerMutationSpec, LineSpec, MLeaderSpec, MTextSpec, PermissionMode, PlacementGuardSpec,
+    Point3D, PolylineSpec, SplineSpec, StructuredError, TableSpec, TextSpec,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -1731,6 +1731,30 @@ fn validate_modification(
             layer: None,
         });
     }
+    if m.move_vertices.is_some() || m.set_vertices.is_some() {
+        if let Some(live) = ctx {
+            if let Some(ent) = live.target_entities.get(&m.handle.to_uppercase()) {
+                if let EntityGeometry::Polyline { normal, .. } = &ent.geometry {
+                    if matches!(
+                        classify_ocs_normal(*normal),
+                        OcsNormalKind::Tilted | OcsNormalKind::Invalid
+                    ) {
+                        diags.push(ValidationDiagnostic {
+                            severity: DiagnosticSeverity::Error,
+                            code: ErrorCode::InvalidGeometry,
+                            operation_index: op_idx,
+                            message: format!(
+                                "Polyline '{}' has tilted/non-planar OCS normal ({:.4}, {:.4}, {:.4}); 2D WCS vertex modification is not supported.",
+                                m.handle, normal.x, normal.y, normal.z
+                            ),
+                            handle: Some(m.handle.clone()),
+                            layer: Some(ent.layer.clone()),
+                        });
+                    }
+                }
+            }
+        }
+    }
     if let Some(moves) = &m.move_vertices {
         if moves.is_empty() {
             diags.push(ValidationDiagnostic {
@@ -2350,13 +2374,14 @@ pub fn validate_operations(
                     validate_point(m.axis_point2, "mirror.axis_point2", op_idx, policy, &mut diags);
                     if m.axis_point1.is_finite()
                         && m.axis_point2.is_finite()
-                        && distance_3d(m.axis_point1, m.axis_point2) < policy.min_line_length
+                        && distance_2d(m.axis_point1, m.axis_point2) < policy.min_line_length
                     {
                         diags.push(ValidationDiagnostic {
                             severity: DiagnosticSeverity::Error,
                             code: ErrorCode::InvalidGeometry,
                             operation_index: op_idx,
-                            message: "mirror axis_point1 and axis_point2 must be distinct.".to_string(),
+                            message: "mirror axis_point1 and axis_point2 must have distinct XY coordinates."
+                                .to_string(),
                             handle: Some(m.handle.clone()),
                             layer: None,
                         });

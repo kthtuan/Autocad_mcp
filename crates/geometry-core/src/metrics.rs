@@ -467,33 +467,40 @@ pub fn compute_bounds(geometry: &EntityGeometry) -> Option<BoundingBox3D> {
             vertices,
             closed,
             elevation,
+            normal,
         } => {
             let mut pts: Vec<Point3D> = vertices
                 .iter()
                 .map(|v| Point3D::new(v.x, v.y, *elevation))
                 .collect();
+            let is_planar_xy = matches!(
+                crate::narrow_phase::classify_ocs_normal(*normal),
+                crate::narrow_phase::OcsNormalKind::PlusZ | crate::narrow_phase::OcsNormalKind::MinusZ
+            );
             let seg_count = if *closed && vertices.len() >= 2 {
                 vertices.len()
             } else {
                 vertices.len().saturating_sub(1)
             };
-            for i in 0..seg_count {
-                let va = &vertices[i];
-                if va.bulge.abs() > 1e-9 {
-                    let vb = &vertices[(i + 1) % vertices.len()];
-                    let pa = Point3D::new(va.x, va.y, *elevation);
-                    let pb = Point3D::new(vb.x, vb.y, *elevation);
-                    if let Some((ctr, r, sa, ea)) = bulge_arc_2d(pa, pb, va.bulge) {
-                        let sweep = arc_sweep_angle(sa, ea);
-                        if let Some(bb) = analytical_conic_arc_bounds(
-                            ctr,
-                            Point3D::new(r, 0.0, 0.0),
-                            Point3D::new(0.0, r, 0.0),
-                            sa,
-                            sweep,
-                        ) {
-                            pts.push(bb.min);
-                            pts.push(bb.max);
+            if is_planar_xy {
+                for i in 0..seg_count {
+                    let va = &vertices[i];
+                    if va.bulge.abs() > 1e-9 {
+                        let vb = &vertices[(i + 1) % vertices.len()];
+                        let pa = Point3D::new(va.x, va.y, *elevation);
+                        let pb = Point3D::new(vb.x, vb.y, *elevation);
+                        if let Some((ctr, r, sa, ea)) = bulge_arc_2d(pa, pb, va.bulge) {
+                            let sweep = arc_sweep_angle(sa, ea);
+                            if let Some(bb) = analytical_conic_arc_bounds(
+                                ctr,
+                                Point3D::new(r, 0.0, 0.0),
+                                Point3D::new(0.0, r, 0.0),
+                                sa,
+                                sweep,
+                            ) {
+                                pts.push(bb.min);
+                                pts.push(bb.max);
+                            }
                         }
                     }
                 }

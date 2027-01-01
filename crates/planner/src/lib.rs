@@ -7,7 +7,8 @@
 
 use chrono::{DateTime, Utc};
 use project_schema::{
-    CadEntity, CadOperation, ErrorCode, ExecuteBatchResult, StageTimings, StructuredError,
+    BoundingBox3D, CadEntity, CadOperation, EntityGeometry, ErrorCode, ExecuteBatchResult, Point3D,
+    StageTimings, StructuredError,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -430,16 +431,434 @@ pub fn build_preview(operations: &[CadOperation]) -> PlanPreview {
     }
 }
 
+fn mirror_point_2d_exact(p: Point3D, a: Point3D, b: Point3D) -> Point3D {
+    let dx = b.x - a.x;
+    let dy = b.y - a.y;
+    let len2 = dx * dx + dy * dy;
+    if len2 <= 1e-18 {
+        return p;
+    }
+    let inv = 1.0 / len2.sqrt();
+    let ux = dx * inv;
+    let uy = dy * inv;
+    let vx = p.x - a.x;
+    let vy = p.y - a.y;
+    let proj = vx * ux + vy * uy;
+    let fx = a.x + proj * ux;
+    let fy = a.y + proj * uy;
+    Point3D::new(2.0 * fx - p.x, 2.0 * fy - p.y, p.z)
+}
+
+pub fn check_geometry_bounds_consistency(ent: &CadEntity) -> Option<String> {
+    let reported = ent.bounds?;
+    // Only enforce 2D XY consistency on planar XY entities where `compute_bounds` is exact.
+    let is_planar_exact = match &ent.geometry {
+        EntityGeometry::Line { .. } => true,
+        EntityGeometry::Polyline { normal, .. }
+        | EntityGeometry::Circle { normal, .. }
+        | EntityGeometry::Arc { normal, .. } => matches!(
+            geometry_core::classify_ocs_normal(*normal),
+            geometry_core::OcsNormalKind::PlusZ | geometry_core::OcsNormalKind::MinusZ
+        ),
+        _ => false,
+    };
+    if !is_planar_exact {
+        return None;
+    }
+    let geom_bb = geometry_core::compute_bounds(&ent.geometry)?;
+    let dx_span = (reported.max.x - reported.min.x).abs();
+    let dy_span = (reported.max.y - reported.min.y).abs();
+    let diag = (dx_span * dx_span + dy_span * dy_span).sqrt();
+    let tol = 2.0_f64.max(0.01 * diag);
+    let max_diff = (reported.min.x - geom_bb.min.x)
+        .abs()
+        .max((reported.max.x - geom_bb.max.x).abs())
+        .max((reported.min.y - geom_bb.min.y).abs())
+        .max((reported.max.y - geom_bb.max.y).abs());
+    if max_diff > tol {
+        Some(format!(
+            "Geometry/bounds position mismatch on handle '{}': reported XY [{:.2}..{:.2}, {:.2}..{:.2}] != geometry XY [{:.2}..{:.2}, {:.2}..{:.2}] (max_diff={:.2} > tol={:.2}).",
+            ent.handle,
+            reported.min.x,
+            reported.max.x,
+            reported.min.y,
+            reported.max.y,
+            geom_bb.min.x,
+            geom_bb.max.x,
+            geom_bb.min.y,
+            geom_bb.max.y,
+            max_diff,
+            tol
+        ))
+    } else {
+        None
+    }
+}
+
+/// Verify post-execution geometric positions of mirrored entities against their pre-execution
+/// source entities (checks exact WCS mirrored vertices/bulges/centers, canonical +Z normal
+/// preservation on planar sources, and mirrored bounding envelope for arbitrary entity types).
+pub fn verify_mirrored_entity_positions(
+    operations: &[CadOperation],
+    batch: &ExecuteBatchResult,
+    pre_entities: &HashMap<String, CadEntity>,
+    reinspected_present: &[CadEntity],
+) -> Vec<String> {
+    let mut discrepancies = Vec::new();
+    let present_by_handle: HashMap<String, &CadEntity> = reinspected_present
+        .iter()
+        .map(|e| (e.handle.to_uppercase(), e))
+        .collect();
+
+    let mut mapping_cursor = 0usize;
+    for op in operations {
+        let CadOperation::MirrorEntities { mirrors } = op else {
+            continue;
+        };
+        for spec in mirrors {
+            let src_upper = spec.handle.trim().to_uppercase();
+            let Some(src_ent) = pre_entities.get(&src_upper) else {
+                continue;
+            };
+            // Match handle lineage mapping in order for this mirror_entities item
+            let mapped = batch.handle_mappings[mapping_cursor..]
+                .iter()
+                .enumerate()
+                .find(|(_, m)| {
+                    m.operation == "mirror_entities"
+                        && m.source_handle.trim().eq_ignore_ascii_case(&spec.handle)
+                });
+            let Some((rel_idx, lineage)) = mapped else {
+                continue;
+            };
+            mapping_cursor += rel_idx + 1;
+            let Some(new_handle) = lineage.new_handles.first() else {
+                continue;
+            };
+            let Some(res_ent) = present_by_handle.get(&new_handle.trim().to_uppercase()) else {
+                continue;
+            };
+
+            let a = spec.axis_point1;
+            let b = spec.axis_point2;
+            match (&src_ent.geometry, &res_ent.geometry) {
+                (
+                    EntityGeometry::Polyline {
+                        vertices: sv,
+                        normal: sn,
+                        ..
+                    },
+                    EntityGeometry::Polyline {
+                        vertices: rv,
+                        normal: rn,
+                        ..
+                    },
+                ) if matches!(
+                    geometry_core::classify_ocs_normal(*sn),
+                    geometry_core::OcsNormalKind::PlusZ | geometry_core::OcsNormalKind::MinusZ
+                ) =>
+                {
+                    if geometry_core::classify_ocs_normal(*rn) != geometry_core::OcsNormalKind::PlusZ {
+                        discrepancies.push(format!(
+                            "Mirrored polyline '{}' (from '{}') did not preserve +Z normal (got {:?}).",
+                            res_ent.handle, src_ent.handle, rn
+                        ));
+                    }
+                    if sv.len() != rv.len() {
+                        discrepancies.push(format!(
+                            "Mirrored polyline '{}' vertex count {} != source '{}' count {}.",
+                            res_ent.handle,
+                            rv.len(),
+                            src_ent.handle,
+                            sv.len()
+                        ));
+                    } else {
+                        for (i, (s, r)) in sv.iter().zip(rv.iter()).enumerate() {
+                            let exp = mirror_point_2d_exact(Point3D::xy(s.x, s.y), a, b);
+                            let dist = ((r.x - exp.x).hypot(r.y - exp.y)).abs();
+                            if dist > 1.0 {
+                                discrepancies.push(format!(
+                                    "Mirrored polyline '{}' vertex[{i}] at ({:.2}, {:.2}) != expected mirrored WCS ({:.2}, {:.2}) (err={:.2}).",
+                                    res_ent.handle, r.x, r.y, exp.x, exp.y, dist
+                                ));
+                                break;
+                            }
+                            let exp_bulge = -s.bulge;
+                            if (r.bulge - exp_bulge).abs() > 1e-3 {
+                                discrepancies.push(format!(
+                                    "Mirrored polyline '{}' vertex[{i}] bulge {:.4} != expected {:.4}.",
+                                    res_ent.handle, r.bulge, exp_bulge
+                                ));
+                                break;
+                            }
+                        }
+                    }
+                }
+                (
+                    EntityGeometry::Line { start: ss, end: se },
+                    EntityGeometry::Line { start: rs, end: re },
+                ) => {
+                    let es = mirror_point_2d_exact(*ss, a, b);
+                    let ee = mirror_point_2d_exact(*se, a, b);
+                    let direct_ok =
+                        (rs.x - es.x).hypot(rs.y - es.y) <= 1.0 && (re.x - ee.x).hypot(re.y - ee.y) <= 1.0;
+                    let swapped_ok =
+                        (rs.x - ee.x).hypot(rs.y - ee.y) <= 1.0 && (re.x - es.x).hypot(re.y - es.y) <= 1.0;
+                    if !direct_ok && !swapped_ok {
+                        discrepancies.push(format!(
+                            "Mirrored line '{}' ({:.2},{:.2})->({:.2},{:.2}) != expected ({:.2},{:.2})->({:.2},{:.2}).",
+                            res_ent.handle, rs.x, rs.y, re.x, re.y, es.x, es.y, ee.x, ee.y
+                        ));
+                    }
+                }
+                (
+                    EntityGeometry::Circle {
+                        center: sc,
+                        radius: sr,
+                        normal: sn,
+                    },
+                    EntityGeometry::Circle {
+                        center: rc,
+                        radius: rr,
+                        normal: rn,
+                    },
+                ) if matches!(
+                    geometry_core::classify_ocs_normal(*sn),
+                    geometry_core::OcsNormalKind::PlusZ | geometry_core::OcsNormalKind::MinusZ
+                ) =>
+                {
+                    if geometry_core::classify_ocs_normal(*rn) != geometry_core::OcsNormalKind::PlusZ {
+                        discrepancies.push(format!(
+                            "Mirrored circle '{}' (from '{}') did not preserve +Z normal (got {:?}).",
+                            res_ent.handle, src_ent.handle, rn
+                        ));
+                    }
+                    let ec = mirror_point_2d_exact(*sc, a, b);
+                    let d = (rc.x - ec.x).hypot(rc.y - ec.y);
+                    if d > 1.0 || (rr - sr).abs() > 1.0 {
+                        discrepancies.push(format!(
+                            "Mirrored circle '{}' center=({:.2},{:.2}) r={:.2} != expected center=({:.2},{:.2}) r={:.2}.",
+                            res_ent.handle, rc.x, rc.y, rr, ec.x, ec.y, sr
+                        ));
+                    }
+                }
+                (
+                    EntityGeometry::Arc {
+                        center: sc,
+                        radius: sr,
+                        start_angle_rad: s_sa,
+                        end_angle_rad: s_ea,
+                        normal: sn,
+                    },
+                    EntityGeometry::Arc {
+                        center: rc,
+                        radius: rr,
+                        start_angle_rad: r_sa,
+                        end_angle_rad: r_ea,
+                        normal: rn,
+                    },
+                ) if matches!(
+                    geometry_core::classify_ocs_normal(*sn),
+                    geometry_core::OcsNormalKind::PlusZ | geometry_core::OcsNormalKind::MinusZ
+                ) =>
+                {
+                    if geometry_core::classify_ocs_normal(*rn) != geometry_core::OcsNormalKind::PlusZ {
+                        discrepancies.push(format!(
+                            "Mirrored arc '{}' (from '{}') did not preserve +Z normal (got {:?}).",
+                            res_ent.handle, src_ent.handle, rn
+                        ));
+                    }
+                    let ec = mirror_point_2d_exact(*sc, a, b);
+                    let d = (rc.x - ec.x).hypot(rc.y - ec.y);
+                    if d > 1.0 || (rr - sr).abs() > 1.0 {
+                        discrepancies.push(format!(
+                            "Mirrored arc '{}' center=({:.2},{:.2}) r={:.2} != expected center=({:.2},{:.2}) r={:.2}.",
+                            res_ent.handle, rc.x, rc.y, rr, ec.x, ec.y, sr
+                        ));
+                    } else {
+                        let tau = std::f64::consts::TAU;
+                        let s_sign_x = if geometry_core::classify_ocs_normal(*sn)
+                            == geometry_core::OcsNormalKind::MinusZ
+                        {
+                            -1.0
+                        } else {
+                            1.0
+                        };
+                        let eval_arc = |c: Point3D, r: f64, ang: f64, sx: f64| {
+                            Point3D::new(c.x + r * sx * ang.cos(), c.y + r * ang.sin(), c.z)
+                        };
+                        let s_sweep = {
+                            let raw = (*s_ea - *s_sa).rem_euclid(tau);
+                            if raw <= 1e-9 { tau } else { raw }
+                        };
+                        let r_sweep = {
+                            let raw = (*r_ea - *r_sa).rem_euclid(tau);
+                            if raw <= 1e-9 { tau } else { raw }
+                        };
+                        let exp_start = mirror_point_2d_exact(eval_arc(*sc, *sr, *s_sa, s_sign_x), a, b);
+                        let exp_end = mirror_point_2d_exact(eval_arc(*sc, *sr, *s_ea, s_sign_x), a, b);
+                        let exp_mid = mirror_point_2d_exact(
+                            eval_arc(*sc, *sr, *s_sa + 0.5 * s_sweep, s_sign_x),
+                            a,
+                            b,
+                        );
+                        let act_start = eval_arc(*rc, *rr, *r_sa, 1.0);
+                        let act_end = eval_arc(*rc, *rr, *r_ea, 1.0);
+                        let act_mid = eval_arc(*rc, *rr, *r_sa + 0.5 * r_sweep, 1.0);
+                        let mid_err = (act_mid.x - exp_mid.x).hypot(act_mid.y - exp_mid.y);
+                        let end_err_swapped = (act_start.x - exp_end.x)
+                            .hypot(act_start.y - exp_end.y)
+                            .max((act_end.x - exp_start.x).hypot(act_end.y - exp_start.y));
+                        let end_err_direct = (act_start.x - exp_start.x)
+                            .hypot(act_start.y - exp_start.y)
+                            .max((act_end.x - exp_end.x).hypot(act_end.y - exp_end.y));
+                        if mid_err > 1.0 || end_err_swapped.min(end_err_direct) > 1.0 {
+                            discrepancies.push(format!(
+                                "Mirrored arc '{}' sweep/endpoints did not match mirrored source arc (mid_err={:.2}, end_err={:.2}).",
+                                res_ent.handle,
+                                mid_err,
+                                end_err_swapped.min(end_err_direct)
+                            ));
+                        }
+                    }
+                }
+                _ => {
+                    if let (Some(sb), Some(rb)) = (src_ent.bounds, res_ent.bounds) {
+                        let corners = [
+                            mirror_point_2d_exact(Point3D::xy(sb.min.x, sb.min.y), a, b),
+                            mirror_point_2d_exact(Point3D::xy(sb.max.x, sb.min.y), a, b),
+                            mirror_point_2d_exact(Point3D::xy(sb.max.x, sb.max.y), a, b),
+                            mirror_point_2d_exact(Point3D::xy(sb.min.x, sb.max.y), a, b),
+                        ];
+                        if let Some(exp_bb) = BoundingBox3D::from_points(&corners) {
+                            let rcx = 0.5 * (rb.min.x + rb.max.x);
+                            let rcy = 0.5 * (rb.min.y + rb.max.y);
+                            let diag = (sb.max.x - sb.min.x).hypot(sb.max.y - sb.min.y);
+                            let pad = 5.0_f64.max(0.15 * diag);
+                            if rcx < exp_bb.min.x - pad
+                                || rcx > exp_bb.max.x + pad
+                                || rcy < exp_bb.min.y - pad
+                                || rcy > exp_bb.max.y + pad
+                            {
+                                discrepancies.push(format!(
+                                    "Mirrored entity '{}' centroid ({:.2}, {:.2}) fell outside expected mirrored source bounds [{:.2}..{:.2}, {:.2}..{:.2}].",
+                                    res_ent.handle, rcx, rcy, exp_bb.min.x, exp_bb.max.x, exp_bb.min.y, exp_bb.max.y
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    discrepancies
+}
+
+/// Verify post-execution positions of entities modified via explicit WCS coordinates
+/// (`set_vertices`, `move_vertices`, `set_start_point`, `set_end_point`) when no extra
+/// rigid transform (`translate`/`rotate_z_deg`/`scale_factor`) was combined in the same item.
+pub fn verify_modified_entity_positions(
+    operations: &[CadOperation],
+    reinspected_present: &[CadEntity],
+) -> Vec<String> {
+    let mut discrepancies = Vec::new();
+    let present_by_handle: HashMap<String, &CadEntity> = reinspected_present
+        .iter()
+        .map(|e| (e.handle.to_uppercase(), e))
+        .collect();
+
+    for op in operations {
+        let CadOperation::ModifyEntities { modifications } = op else {
+            continue;
+        };
+        for m in modifications {
+            if m.translate.is_some() || m.rotate_z_deg.is_some() || m.scale_factor.is_some() {
+                continue;
+            }
+            let Some(res_ent) = present_by_handle.get(&m.handle.trim().to_uppercase()) else {
+                continue;
+            };
+            if let Some(expected_verts) = &m.set_vertices {
+                if let EntityGeometry::Polyline { vertices, .. } = &res_ent.geometry {
+                    if vertices.len() != expected_verts.len() {
+                        discrepancies.push(format!(
+                            "Modified polyline '{}' vertex count {} != requested set_vertices count {}.",
+                            res_ent.handle,
+                            vertices.len(),
+                            expected_verts.len()
+                        ));
+                    } else {
+                        for (i, (exp, act)) in expected_verts.iter().zip(vertices.iter()).enumerate()
+                        {
+                            let err = (act.x - exp.x).hypot(act.y - exp.y);
+                            if err > 1.0 || (act.bulge - exp.bulge).abs() > 1e-3 {
+                                discrepancies.push(format!(
+                                    "Modified polyline '{}' set_vertices[{i}] landed at ({:.2}, {:.2}, b={:.4}) != requested ({:.2}, {:.2}, b={:.4}).",
+                                    res_ent.handle, act.x, act.y, act.bulge, exp.x, exp.y, exp.bulge
+                                ));
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(moves) = &m.move_vertices {
+                if let EntityGeometry::Polyline { vertices, .. } = &res_ent.geometry {
+                    for mv in moves {
+                        if let Some(act) = vertices.get(mv.index) {
+                            let err = (act.x - mv.x).hypot(act.y - mv.y);
+                            let bulge_bad = mv
+                                .bulge
+                                .is_some_and(|eb| (act.bulge - eb).abs() > 1e-3);
+                            if err > 1.0 || bulge_bad {
+                                discrepancies.push(format!(
+                                    "Modified polyline '{}' move_vertices[{}] landed at ({:.2}, {:.2}, b={:.4}) != requested ({:.2}, {:.2}, b={:?}).",
+                                    res_ent.handle, mv.index, act.x, act.y, act.bulge, mv.x, mv.y, mv.bulge
+                                ));
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if m.set_start_point.is_some() || m.set_end_point.is_some() {
+                if let EntityGeometry::Line { start, end } = &res_ent.geometry {
+                    if let Some(es) = m.set_start_point {
+                        let err = (start.x - es.x).hypot(start.y - es.y);
+                        if err > 1.0 {
+                            discrepancies.push(format!(
+                                "Modified line '{}' start ({:.2}, {:.2}) != requested ({:.2}, {:.2}).",
+                                res_ent.handle, start.x, start.y, es.x, es.y
+                            ));
+                        }
+                    }
+                    if let Some(ee) = m.set_end_point {
+                        let err = (end.x - ee.x).hypot(end.y - ee.y);
+                        if err > 1.0 {
+                            discrepancies.push(format!(
+                                "Modified line '{}' end ({:.2}, {:.2}) != requested ({:.2}, {:.2}).",
+                                res_ent.handle, end.x, end.y, ee.x, ee.y
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    discrepancies
+}
+
 /// Compare actual post-execution AutoCAD entities returned by `inspect_entities`
-/// against what the transaction claimed to create, modify, and delete.
+/// against what the transaction claimed to create, modify, and delete, and enforce
+/// geometry-vs-bounds spatial consistency on every created/modified planar entity.
 pub fn verify_execution_state(
     batch: &ExecuteBatchResult,
     reinspected_present: &[CadEntity],
     reinspected_missing: &[String],
 ) -> VerificationSummary {
-    let present_set: HashSet<String> = reinspected_present
+    let present_map: HashMap<String, &CadEntity> = reinspected_present
         .iter()
-        .map(|e| e.handle.to_uppercase())
+        .map(|e| (e.handle.to_uppercase(), e))
         .collect();
     let missing_set: HashSet<String> = reinspected_missing
         .iter()
@@ -449,8 +868,13 @@ pub fn verify_execution_state(
     let mut discrepancies = Vec::new();
     let mut verified_created = 0usize;
     for h in &batch.created_handles {
-        if present_set.contains(&h.to_uppercase()) {
-            verified_created += 1;
+        let up = h.to_uppercase();
+        if let Some(ent) = present_map.get(&up) {
+            if let Some(err) = check_geometry_bounds_consistency(ent) {
+                discrepancies.push(err);
+            } else {
+                verified_created += 1;
+            }
         } else {
             discrepancies.push(format!(
                 "Created handle '{h}' was not found during post-execution verification."
@@ -460,8 +884,13 @@ pub fn verify_execution_state(
 
     let mut verified_modified = 0usize;
     for h in &batch.modified_handles {
-        if present_set.contains(&h.to_uppercase()) {
-            verified_modified += 1;
+        let up = h.to_uppercase();
+        if let Some(ent) = present_map.get(&up) {
+            if let Some(err) = check_geometry_bounds_consistency(ent) {
+                discrepancies.push(err);
+            } else {
+                verified_modified += 1;
+            }
         } else {
             discrepancies.push(format!(
                 "Modified handle '{h}' could not be re-read during post-execution verification."
@@ -472,7 +901,7 @@ pub fn verify_execution_state(
     let mut verified_deleted = 0usize;
     for h in &batch.deleted_handles {
         let upper = h.to_uppercase();
-        if missing_set.contains(&upper) || !present_set.contains(&upper) {
+        if missing_set.contains(&upper) || !present_map.contains_key(&upper) {
             verified_deleted += 1;
         } else {
             discrepancies.push(format!(

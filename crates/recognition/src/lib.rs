@@ -1087,6 +1087,7 @@ mod tests {
             vertices,
             closed,
             elevation: 0.0,
+            normal: Point3D::new(0.0, 0.0, 1.0),
         };
         CadEntity {
             handle: handle.into(),

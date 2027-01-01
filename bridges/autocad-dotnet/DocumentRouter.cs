@@ -57,6 +57,7 @@ public sealed class EntitySnapshot
     public List<(Point2d Pt, double Bulge, double StartWidth, double EndWidth)>? PolylineVertices { get; init; }
     public bool PolylineClosed { get; init; }
     public double PolylineElevation { get; init; }
+    public Vector3d? PolylineNormal { get; init; }
     public string? TextContent { get; init; }
     public Point3d? EntityPosition { get; init; }
     public Point3d? TablePosition { get; init; }
