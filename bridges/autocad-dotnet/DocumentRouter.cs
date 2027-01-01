@@ -174,6 +174,7 @@ public sealed class DocumentRouter : IDisposable
         "manage_layers.merge_purge",
         "modify_entities.attributes",
         "copy_mirror_entities",
+        "array_entities",
         "geometry_writeback",
         "layout_plot_metadata",
         "placement_guard",

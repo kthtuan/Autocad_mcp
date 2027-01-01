@@ -3,10 +3,11 @@
 
 use geometry_core::{classify_ocs_normal, distance_2d, distance_3d, OcsNormalKind, DEFAULT_EPSILON};
 use project_schema::{
-    ArcSpec, BlockInsertSpec, CadEntity, CadOperation, CircleSpec, DimensionSpec, DrawingSpace,
-    EntityGeometry, EntityModification, ErrorCode, HatchSpec, LayerInfo, LayerMutationAction,
-    LayerMutationSpec, LineSpec, MLeaderSpec, MTextSpec, PermissionMode, PlacementGuardSpec,
-    Point3D, PolylineSpec, SplineSpec, StructuredError, TableSpec, TextSpec,
+    ArcSpec, ArrayPattern, BlockInsertSpec, CadEntity, CadOperation, CircleSpec, DimensionSpec,
+    DrawingSpace, EntityGeometry, EntityModification, ErrorCode, HatchSpec, LayerInfo,
+    LayerMutationAction, LayerMutationSpec, LineSpec, MLeaderSpec, MTextSpec, PermissionMode,
+    PlacementGuardSpec, Point3D, PolylineSpec, SplineSpec, StructuredError, TableSpec, TextSpec,
+    MAX_ARRAY_COPIES_PER_CALL,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -222,6 +223,19 @@ pub fn assess_operation_risk(
                     }
                     if let Some(l) = &m.target_layer {
                         layers.insert(l.to_lowercase());
+                    }
+                }
+            }
+            CadOperation::ArrayEntities { array } => {
+                total_affected += array.total_copy_count().unwrap_or(MAX_ARRAY_COPIES_PER_CALL + 1);
+                if let Some(l) = &array.target_layer {
+                    layers.insert(l.to_lowercase());
+                }
+                if let Some(live) = ctx {
+                    for h in &array.handles {
+                        if let Some(ent) = live.target_entities.get(&h.to_uppercase()) {
+                            layers.insert(ent.layer.to_lowercase());
+                        }
                     }
                 }
             }
@@ -2388,6 +2402,219 @@ pub fn validate_operations(
                     }
                     validate_layer_name(m.target_layer.as_deref(), op_idx, ctx, &mut diags);
                 }
+            }
+            CadOperation::ArrayEntities { array } => {
+                if array.handles.is_empty() {
+                    diags.push(ValidationDiagnostic {
+                        severity: DiagnosticSeverity::Error,
+                        code: ErrorCode::InvalidParameters,
+                        operation_index: op_idx,
+                        message: "array_entities requires at least 1 source handle.".to_string(),
+                        handle: None,
+                        layer: None,
+                    });
+                }
+
+                let mut seen_handles = HashSet::new();
+                for raw_h in &array.handles {
+                    if validate_handle_format(raw_h, op_idx, &mut diags) {
+                        let key = raw_h.trim().to_uppercase();
+                        if !seen_handles.insert(key.clone()) {
+                            diags.push(ValidationDiagnostic {
+                                severity: DiagnosticSeverity::Error,
+                                code: ErrorCode::InvalidParameters,
+                                operation_index: op_idx,
+                                message: format!("Duplicate source handle '{}' in array_entities.", raw_h),
+                                handle: Some(raw_h.clone()),
+                                layer: None,
+                            });
+                            continue;
+                        }
+                        if let Some(live) = ctx {
+                            match live.target_entities.get(&key) {
+                                None => diags.push(ValidationDiagnostic {
+                                    severity: DiagnosticSeverity::Error,
+                                    code: ErrorCode::HandleNotFound,
+                                    operation_index: op_idx,
+                                    message: format!("Array source handle '{}' not found.", raw_h),
+                                    handle: Some(raw_h.clone()),
+                                    layer: None,
+                                }),
+                                Some(ent) if ent.is_from_xref => diags.push(ValidationDiagnostic {
+                                    severity: DiagnosticSeverity::Error,
+                                    code: ErrorCode::XrefReadOnly,
+                                    operation_index: op_idx,
+                                    message: format!("Array source handle '{}' belongs to an Xref.", raw_h),
+                                    handle: Some(raw_h.clone()),
+                                    layer: Some(ent.layer.clone()),
+                                }),
+                                Some(ent) if ent.space != DrawingSpace::ModelSpace => {
+                                    diags.push(ValidationDiagnostic {
+                                        severity: DiagnosticSeverity::Error,
+                                        code: ErrorCode::UnsupportedSpace,
+                                        operation_index: op_idx,
+                                        message: format!(
+                                            "Array source handle '{}' is in {:?}; only ModelSpace entities are supported.",
+                                            raw_h, ent.space
+                                        ),
+                                        handle: Some(raw_h.clone()),
+                                        layer: Some(ent.layer.clone()),
+                                    });
+                                }
+                                Some(ent) if ent.is_on_locked_layer => {
+                                    diags.push(ValidationDiagnostic {
+                                        severity: DiagnosticSeverity::Error,
+                                        code: ErrorCode::LayerLocked,
+                                        operation_index: op_idx,
+                                        message: format!(
+                                            "Array source handle '{}' is on locked layer '{}'.",
+                                            raw_h, ent.layer
+                                        ),
+                                        handle: Some(raw_h.clone()),
+                                        layer: Some(ent.layer.clone()),
+                                    });
+                                }
+                                Some(_) => {}
+                            }
+                        }
+                    }
+                }
+
+                match &array.pattern {
+                    ArrayPattern::Rectangular {
+                        rows,
+                        columns,
+                        row_spacing,
+                        column_spacing,
+                        grid_angle_deg,
+                    } => {
+                        if *rows == 0 || *columns == 0 {
+                            diags.push(ValidationDiagnostic {
+                                severity: DiagnosticSeverity::Error,
+                                code: ErrorCode::InvalidParameters,
+                                operation_index: op_idx,
+                                message: format!(
+                                    "Rectangular array rows ({rows}) and columns ({columns}) must both be >= 1."
+                                ),
+                                handle: None,
+                                layer: None,
+                            });
+                        } else if (*rows as u64).saturating_mul(*columns as u64) < 2 {
+                            diags.push(ValidationDiagnostic {
+                                severity: DiagnosticSeverity::Error,
+                                code: ErrorCode::InvalidParameters,
+                                operation_index: op_idx,
+                                message: "Rectangular array must create at least 1 copy (rows * columns >= 2)."
+                                    .to_string(),
+                                handle: None,
+                                layer: None,
+                            });
+                        }
+                        if !row_spacing.is_finite()
+                            || !column_spacing.is_finite()
+                            || !grid_angle_deg.is_finite()
+                        {
+                            diags.push(ValidationDiagnostic {
+                                severity: DiagnosticSeverity::Error,
+                                code: ErrorCode::InvalidGeometry,
+                                operation_index: op_idx,
+                                message: "Rectangular array spacing and grid_angle_deg must be finite numbers."
+                                    .to_string(),
+                                handle: None,
+                                layer: None,
+                            });
+                        } else {
+                            if *rows > 1 && row_spacing.abs() < 1e-9 {
+                                diags.push(ValidationDiagnostic {
+                                    severity: DiagnosticSeverity::Error,
+                                    code: ErrorCode::InvalidGeometry,
+                                    operation_index: op_idx,
+                                    message: "row_spacing must be non-zero when rows > 1.".to_string(),
+                                    handle: None,
+                                    layer: None,
+                                });
+                            }
+                            if *columns > 1 && column_spacing.abs() < 1e-9 {
+                                diags.push(ValidationDiagnostic {
+                                    severity: DiagnosticSeverity::Error,
+                                    code: ErrorCode::InvalidGeometry,
+                                    operation_index: op_idx,
+                                    message: "column_spacing must be non-zero when columns > 1."
+                                        .to_string(),
+                                    handle: None,
+                                    layer: None,
+                                });
+                            }
+                        }
+                    }
+                    ArrayPattern::Polar {
+                        center,
+                        count,
+                        fill_angle_deg,
+                        ..
+                    } => {
+                        validate_point(*center, "array.polar.center", op_idx, policy, &mut diags);
+                        if *count < 2 {
+                            diags.push(ValidationDiagnostic {
+                                severity: DiagnosticSeverity::Error,
+                                code: ErrorCode::InvalidParameters,
+                                operation_index: op_idx,
+                                message: format!(
+                                    "Polar array count ({count}, including original) must be >= 2."
+                                ),
+                                handle: None,
+                                layer: None,
+                            });
+                        }
+                        if !fill_angle_deg.is_finite()
+                            || fill_angle_deg.abs() <= 1e-6
+                            || fill_angle_deg.abs() > 360.0 + 1e-6
+                        {
+                            diags.push(ValidationDiagnostic {
+                                severity: DiagnosticSeverity::Error,
+                                code: ErrorCode::InvalidGeometry,
+                                operation_index: op_idx,
+                                message: format!(
+                                    "Polar array fill_angle_deg ({fill_angle_deg}) must be finite, non-zero, and within [-360, 360]."
+                                ),
+                                handle: None,
+                                layer: None,
+                            });
+                        }
+                    }
+                }
+
+                match array.total_copy_count() {
+                    None => {
+                        diags.push(ValidationDiagnostic {
+                            severity: DiagnosticSeverity::Error,
+                            code: ErrorCode::InvalidParameters,
+                            operation_index: op_idx,
+                            message: format!(
+                                "array_entities copy count overflowed or exceeded hard limit of {} copies per call (requests are never truncated).",
+                                MAX_ARRAY_COPIES_PER_CALL
+                            ),
+                            handle: None,
+                            layer: None,
+                        });
+                    }
+                    Some(total_copies) if total_copies > MAX_ARRAY_COPIES_PER_CALL => {
+                        diags.push(ValidationDiagnostic {
+                            severity: DiagnosticSeverity::Error,
+                            code: ErrorCode::InvalidParameters,
+                            operation_index: op_idx,
+                            message: format!(
+                                "array_entities would create {} copies, exceeding the hard limit of {} copies per call (requests are never truncated).",
+                                total_copies, MAX_ARRAY_COPIES_PER_CALL
+                            ),
+                            handle: None,
+                            layer: None,
+                        });
+                    }
+                    Some(_) => {}
+                }
+
+                validate_layer_name(array.target_layer.as_deref(), op_idx, ctx, &mut diags);
             }
             CadOperation::ModifyEntities { modifications } => {
                 if modifications.is_empty()

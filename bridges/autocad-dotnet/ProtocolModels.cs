@@ -7,7 +7,7 @@ public static class ProtocolJson
 {
     public const uint ProtocolVersion = 1;
     public const int MaxFrameBytes = 32 * 1024 * 1024;
-    public const string BridgeVersion = "0.3.0-alpha.13.1";
+    public const string BridgeVersion = "0.3.0-alpha.14";
 
     public static readonly JsonSerializerOptions Options = new()
     {

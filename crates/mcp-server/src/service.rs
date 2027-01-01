@@ -18,21 +18,22 @@ use geometry_core::{
     SpatialQualityReport, DEFAULT_EPSILON,
 };
 use planner::{
-    check_geometry_bounds_consistency, collect_referenced_handles, verify_execution_state,
-    verify_mirrored_entity_positions, verify_modified_entity_positions, ExecutionReport,
-    OperationPlan, PlanStatus, PlanStore, WorkflowStage,
+    check_geometry_bounds_consistency, collect_referenced_handles,
+    verify_arrayed_entity_positions, verify_execution_state, verify_mirrored_entity_positions,
+    verify_modified_entity_positions, ExecutionReport, OperationPlan, PlanStatus, PlanStore,
+    WorkflowStage,
 };
 use project_schema::{
-    ArcSpec, AssignPersistentIdsResult, BlockInsertSpec, BlocksResult, BoundingBox3D,
-    BridgeRequest, CadEntity, CadOperation, CaptureViewResult, CircleSpec, CopyEntitySpec,
-    DimensionSpec, DrawingInfo, EntityGeometry, EntityModification, EntityQueryFilter, ErrorCode,
-    ExecuteBatchParams, ExecuteBatchResult, ExecutionReceiptLookupResult,
-    GetExecutionReceiptParams, HatchSpec, InspectBlockDefinitionResult, InspectEntitiesResult,
-    LayerMutationSpec, LayersResult, LineSpec, ListLayoutsResult, ListStylesResult, MLeaderSpec,
-    MTextSpec, MirrorEntitySpec, OpenDrawingsResult, PermissionMode, Point3D, PolylineSpec,
-    QueryEntitiesResult, RemoteStatusResult, RollbackParams, RollbackResult, SaveDrawingResult,
-    SelectionResult, SplineSpec, StageTimings, StructuredError, TableSpec, TextSpec,
-    BRIDGE_PROTOCOL_VERSION,
+    ArcSpec, ArrayEntitiesSpec, AssignPersistentIdsResult, BlockInsertSpec, BlocksResult,
+    BoundingBox3D, BridgeRequest, CadEntity, CadOperation, CaptureViewResult, CircleSpec,
+    CopyEntitySpec, DimensionSpec, DrawingInfo, EntityGeometry, EntityModification,
+    EntityQueryFilter, ErrorCode, ExecuteBatchParams, ExecuteBatchResult,
+    ExecutionReceiptLookupResult, GetExecutionReceiptParams, HatchSpec,
+    InspectBlockDefinitionResult, InspectEntitiesResult, LayerMutationSpec, LayersResult,
+    LineSpec, ListLayoutsResult, ListStylesResult, MLeaderSpec, MTextSpec, MirrorEntitySpec,
+    OpenDrawingsResult, PermissionMode, Point3D, PolylineSpec, QueryEntitiesResult,
+    RemoteStatusResult, RollbackParams, RollbackResult, SaveDrawingResult, SelectionResult,
+    SplineSpec, StageTimings, StructuredError, TableSpec, TextSpec, BRIDGE_PROTOCOL_VERSION,
 };
 use recognition::{
     recognize_plan, rect_inside_space_polygon, run_full_dossier_search,
@@ -659,6 +660,25 @@ impl AutoCadMcpService {
         .await
     }
 
+    pub async fn array_entities(
+        &self,
+        drawing_token: Option<String>,
+        array: ArrayEntitiesSpec,
+        dry_run: bool,
+        confirm_high_risk: bool,
+        idempotency_key: Option<String>,
+    ) -> Result<DirectMutationOutcome, StructuredError> {
+        self.run_direct_mutation_idempotent(
+            drawing_token,
+            "Direct array_entities",
+            CadOperation::ArrayEntities { array },
+            dry_run,
+            confirm_high_risk,
+            idempotency_key,
+        )
+        .await
+    }
+
     // -------------------------------------------------------------------------
     // Live Context Inspection Helper (Stages 1-3)
     // -------------------------------------------------------------------------
@@ -807,6 +827,12 @@ impl AutoCadMcpService {
                     verify_mirrored_entity_positions(ops, &batch_res, pre, &verified_entities);
                 if !mirror_errs.is_empty() {
                     verification.discrepancies.extend(mirror_errs);
+                    verification.verified = false;
+                }
+                let array_errs =
+                    verify_arrayed_entity_positions(ops, &batch_res, pre, &verified_entities);
+                if !array_errs.is_empty() {
+                    verification.discrepancies.extend(array_errs);
                     verification.verified = false;
                 }
             }

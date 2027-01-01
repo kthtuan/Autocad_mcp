@@ -508,6 +508,9 @@ public static class WriteHandlers
                         case "mirror_entities":
                             HandleMirrorEntities(db, tr, ms, opElem, createdHandles, deletedHandles, handleMappings, postFingerprints, ctx);
                             break;
+                        case "array_entities":
+                            HandleArrayEntities(db, tr, ms, opElem, createdHandles, handleMappings, postFingerprints, ctx);
+                            break;
                         case "modify_entities":
                             HandleModifyEntities(db, tr, opElem, modifiedHandles, modifiedSnapshots, postFingerprints, ctx);
                             break;
@@ -3181,6 +3184,260 @@ public static class WriteHandlers
                 NewHandles = new List<string> { newH },
                 Operation = "mirror_entities",
                 KtsIdReminted = reminted
+            });
+        }
+    }
+
+    private const int MaxArrayCopiesPerCall = 500;
+
+    private static Point3d GetArrayReferencePointWcs(Entity ent)
+    {
+        switch (ent)
+        {
+            case Line ln:
+                return new Point3d(
+                    0.5 * (ln.StartPoint.X + ln.EndPoint.X),
+                    0.5 * (ln.StartPoint.Y + ln.EndPoint.Y),
+                    0.5 * (ln.StartPoint.Z + ln.EndPoint.Z));
+            case Circle c:
+                return c.Center;
+            case Arc a:
+                return a.Center;
+            case BlockReference br:
+                return br.Position;
+            case DBText dbt:
+                return (dbt.HorizontalMode == TextHorizontalMode.TextLeft && dbt.VerticalMode == TextVerticalMode.TextBase)
+                    ? dbt.Position
+                    : dbt.AlignmentPoint;
+            case MText mt:
+                return mt.Location;
+            case Ellipse el:
+                return el.Center;
+            case Polyline pl when pl.NumberOfVertices > 0:
+            {
+                double minX = double.PositiveInfinity, maxX = double.NegativeInfinity;
+                double minY = double.PositiveInfinity, maxY = double.NegativeInfinity;
+                for (int i = 0; i < pl.NumberOfVertices; i++)
+                {
+                    var p3 = pl.GetPoint3dAt(i);
+                    if (p3.X < minX) minX = p3.X;
+                    if (p3.X > maxX) maxX = p3.X;
+                    if (p3.Y < minY) minY = p3.Y;
+                    if (p3.Y > maxY) maxY = p3.Y;
+                }
+                return new Point3d(0.5 * (minX + maxX), 0.5 * (minY + maxY), 0.0);
+            }
+            default:
+                try
+                {
+                    var ext = ent.GeometricExtents;
+                    return new Point3d(
+                        0.5 * (ext.MinPoint.X + ext.MaxPoint.X),
+                        0.5 * (ext.MinPoint.Y + ext.MaxPoint.Y),
+                        0.5 * (ext.MinPoint.Z + ext.MaxPoint.Z));
+                }
+                catch
+                {
+                    return Point3d.Origin;
+                }
+        }
+    }
+
+    private static void HandleArrayEntities(
+        Database db,
+        Transaction tr,
+        BlockTableRecord ms,
+        JsonElement opElem,
+        List<string> createdHandles,
+        List<HandleLineageMappingDto> handleMappings,
+        Dictionary<string, string> postFingerprints,
+        RequestExecutionContext ctx)
+    {
+        if (!opElem.TryGetProperty("array", out var arrSpec) || arrSpec.ValueKind != JsonValueKind.Object)
+            throw new BridgeException("INVALID_PARAMETERS", "array_entities missing 'array' object.");
+
+        if (!arrSpec.TryGetProperty("handles", out var handlesElem) || handlesElem.ValueKind != JsonValueKind.Array)
+            throw new BridgeException("INVALID_PARAMETERS", "array_entities missing 'handles' array.");
+
+        var rawHandles = new List<string>();
+        var seenHandles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var hElem in handlesElem.EnumerateArray())
+        {
+            var raw = (hElem.GetString() ?? string.Empty).Trim();
+            if (string.IsNullOrWhiteSpace(raw))
+                throw new BridgeException("INVALID_PARAMETERS", "array_entities contains empty handle.");
+            if (!seenHandles.Add(raw))
+                throw new BridgeException("INVALID_PARAMETERS", $"Duplicate source handle '{raw}' in array_entities.", handle: raw);
+            rawHandles.Add(raw);
+        }
+        if (rawHandles.Count == 0)
+            throw new BridgeException("INVALID_PARAMETERS", "array_entities requires at least 1 source handle.");
+
+        if (!arrSpec.TryGetProperty("pattern", out var patElem) || patElem.ValueKind != JsonValueKind.Object)
+            throw new BridgeException("INVALID_PARAMETERS", "array_entities missing 'pattern' object.");
+
+        var patKind = (patElem.TryGetProperty("kind", out var kElem) ? kElem.GetString() : null)?.Trim().ToLowerInvariant();
+        var explicitDestLayer = EnsureWritableLayer(db, tr, ReadOptionalString(arrSpec, "target_layer"));
+
+        bool isRectangular;
+        int rows = 1, columns = 1;
+        double rowSpacing = 0.0, colSpacing = 0.0, gridAngleDeg = 0.0;
+        Point3d polarCenter = Point3d.Origin;
+        int polarCount = 0;
+        double polarFillAngleDeg = 360.0;
+        bool polarRotateItems = true;
+        long perHandleCopies;
+
+        if (patKind == "rectangular")
+        {
+            isRectangular = true;
+            rows = patElem.GetProperty("rows").GetInt32();
+            columns = patElem.GetProperty("columns").GetInt32();
+            rowSpacing = patElem.GetProperty("row_spacing").GetDouble();
+            colSpacing = patElem.GetProperty("column_spacing").GetDouble();
+            gridAngleDeg = patElem.TryGetProperty("grid_angle_deg", out var ga) && ga.ValueKind == JsonValueKind.Number
+                ? ga.GetDouble() : 0.0;
+
+            if (rows < 1 || columns < 1 || (long)rows * columns < 2)
+                throw new BridgeException("INVALID_PARAMETERS", $"Rectangular array requires rows>=1, columns>=1, rows*columns>=2 (got {rows}x{columns}).");
+            if (!double.IsFinite(rowSpacing) || !double.IsFinite(colSpacing) || !double.IsFinite(gridAngleDeg))
+                throw new BridgeException("INVALID_GEOMETRY", "Rectangular array spacing and grid_angle_deg must be finite.");
+            if (rows > 1 && Math.Abs(rowSpacing) < 1e-9)
+                throw new BridgeException("INVALID_GEOMETRY", "row_spacing must be non-zero when rows > 1.");
+            if (columns > 1 && Math.Abs(colSpacing) < 1e-9)
+                throw new BridgeException("INVALID_GEOMETRY", "column_spacing must be non-zero when columns > 1.");
+
+            perHandleCopies = (long)rows * columns - 1L;
+        }
+        else if (patKind == "polar")
+        {
+            isRectangular = false;
+            polarCenter = ReadPoint(patElem, "center");
+            polarCount = patElem.GetProperty("count").GetInt32();
+            polarFillAngleDeg = patElem.TryGetProperty("fill_angle_deg", out var fa) && fa.ValueKind == JsonValueKind.Number
+                ? fa.GetDouble() : 360.0;
+            polarRotateItems = !patElem.TryGetProperty("rotate_items", out var ri) || ri.ValueKind != JsonValueKind.False;
+
+            if (polarCount < 2)
+                throw new BridgeException("INVALID_PARAMETERS", $"Polar array count (including original) must be >= 2 (got {polarCount}).");
+            if (!double.IsFinite(polarFillAngleDeg) || Math.Abs(polarFillAngleDeg) <= 1e-6 || Math.Abs(polarFillAngleDeg) > 360.0 + 1e-6)
+                throw new BridgeException("INVALID_GEOMETRY", $"Polar array fill_angle_deg ({polarFillAngleDeg}) must be non-zero and within [-360, 360].");
+
+            perHandleCopies = (long)polarCount - 1L;
+        }
+        else
+        {
+            throw new BridgeException("INVALID_PARAMETERS", $"Unsupported array pattern kind '{patKind}'. Expected 'rectangular' or 'polar'.");
+        }
+
+        long totalCopies = perHandleCopies * rawHandles.Count;
+        if (totalCopies <= 0 || totalCopies > MaxArrayCopiesPerCall)
+        {
+            throw new BridgeException(
+                "INVALID_PARAMETERS",
+                $"array_entities would create {totalCopies} copies, exceeding the hard limit of {MaxArrayCopiesPerCall} copies per call (requests are never truncated).");
+        }
+
+        // Pre-validate all source entities belong to ModelSpace and are writable/non-Xref before creating any clone
+        var srcEntities = new List<Entity>(rawHandles.Count);
+        foreach (var rawH in rawHandles)
+        {
+            ctx.ThrowIfCancelledOrExpired();
+            var srcEnt = ResolveMutableEntity(db, tr, rawH);
+            if (srcEnt.OwnerId != ms.ObjectId)
+            {
+                throw new BridgeException(
+                    "UNSUPPORTED_SPACE",
+                    $"Entity '{rawH}' is not in ModelSpace (PaperSpace/nested entities are out of scope).",
+                    handle: rawH);
+            }
+            srcEntities.Add(srcEnt);
+        }
+
+        // Pre-compute rectangular displacements (row-major, skipping (0,0)) or polar step angles
+        List<Matrix3d>? rectMatrices = null;
+        List<double>? polarStepAnglesRad = null;
+        if (isRectangular)
+        {
+            rectMatrices = new List<Matrix3d>((int)perHandleCopies);
+            double rad = gridAngleDeg * Math.PI / 180.0;
+            double cosA = Math.Cos(rad);
+            double sinA = Math.Sin(rad);
+            for (int r = 0; r < rows; r++)
+            {
+                for (int c = 0; c < columns; c++)
+                {
+                    if (r == 0 && c == 0) continue;
+                    double lx = c * colSpacing;
+                    double ly = r * rowSpacing;
+                    double dx = lx * cosA - ly * sinA;
+                    double dy = lx * sinA + ly * cosA;
+                    rectMatrices.Add(Matrix3d.Displacement(new Vector3d(dx, dy, 0.0)));
+                }
+            }
+        }
+        else
+        {
+            polarStepAnglesRad = new List<double>((int)perHandleCopies);
+            bool isFullCircle = Math.Abs(Math.Abs(polarFillAngleDeg) - 360.0) <= 1e-6;
+            double denom = isFullCircle ? polarCount : (polarCount - 1);
+            double stepDeg = polarFillAngleDeg / denom;
+            for (int k = 1; k < polarCount; k++)
+            {
+                polarStepAnglesRad.Add((stepDeg * k) * Math.PI / 180.0);
+            }
+        }
+
+        foreach (var srcEnt in srcEntities)
+        {
+            ctx.ThrowIfCancelledOrExpired();
+            var newHandles = new List<string>((int)perHandleCopies);
+            bool anyReminted = false;
+
+            if (isRectangular)
+            {
+                foreach (var mat in rectMatrices!)
+                {
+                    ctx.ThrowIfCancelledOrExpired();
+                    var clone = CloneEntityIntoModelSpace(srcEnt, ms, tr, mat, explicitDestLayer, preserveReadableText: false, out bool reminted);
+                    if (reminted) anyReminted = true;
+                    var h = clone.Handle.ToString();
+                    createdHandles.Add(h);
+                    newHandles.Add(h);
+                    postFingerprints[h] = ComputeEntityFingerprint(clone, tr);
+                }
+            }
+            else
+            {
+                Point3d refPt = polarRotateItems ? Point3d.Origin : GetArrayReferencePointWcs(srcEnt);
+                foreach (var angleRad in polarStepAnglesRad!)
+                {
+                    ctx.ThrowIfCancelledOrExpired();
+                    Matrix3d mat;
+                    if (polarRotateItems)
+                    {
+                        mat = Matrix3d.Rotation(angleRad, Vector3d.ZAxis, polarCenter);
+                    }
+                    else
+                    {
+                        var rotPt = refPt.TransformBy(Matrix3d.Rotation(angleRad, Vector3d.ZAxis, polarCenter));
+                        mat = Matrix3d.Displacement(new Vector3d(rotPt.X - refPt.X, rotPt.Y - refPt.Y, 0.0));
+                    }
+                    var clone = CloneEntityIntoModelSpace(srcEnt, ms, tr, mat, explicitDestLayer, preserveReadableText: false, out bool reminted);
+                    if (reminted) anyReminted = true;
+                    var h = clone.Handle.ToString();
+                    createdHandles.Add(h);
+                    newHandles.Add(h);
+                    postFingerprints[h] = ComputeEntityFingerprint(clone, tr);
+                }
+            }
+
+            handleMappings.Add(new HandleLineageMappingDto
+            {
+                SourceHandle = srcEnt.Handle.ToString(),
+                NewHandles = newHandles,
+                Operation = "array_entities",
+                KtsIdReminted = anyReminted
             });
         }
     }

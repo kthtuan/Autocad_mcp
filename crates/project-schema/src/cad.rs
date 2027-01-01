@@ -729,6 +729,150 @@ pub struct MirrorEntitySpec {
     pub target_layer: Option<String>,
 }
 
+/// Hard maximum total copies created by a single `array_entities` call (never truncated).
+pub const MAX_ARRAY_COPIES_PER_CALL: usize = 500;
+
+fn default_polar_fill_angle_deg() -> f64 {
+    360.0
+}
+
+/// Array pattern geometry for non-associative `array_entities`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ArrayPattern {
+    /// 2D rectangular grid array in the WCS XY plane.
+    /// The original entity occupies `(row = 0, col = 0)`.
+    /// Each copy `(r, c) != (0, 0)` is translated by `(c * column_spacing, r * row_spacing)`
+    /// rotated CCW by `grid_angle_deg`.
+    Rectangular {
+        /// Total number of rows including the source row (`>= 1`).
+        rows: u32,
+        /// Total number of columns including the source column (`>= 1`).
+        columns: u32,
+        /// Distance between adjacent rows in drawing units (negative values allowed).
+        row_spacing: f64,
+        /// Distance between adjacent columns in drawing units (negative values allowed).
+        column_spacing: f64,
+        /// Optional CCW rotation angle of the rectangular grid axes in degrees (default `0.0`).
+        #[serde(default)]
+        grid_angle_deg: f64,
+    },
+    /// 2D polar array around a WCS center point.
+    /// `count` includes the original entity (`>= 2`).
+    /// For full 360° sweeps (`|fill_angle_deg| == 360`), copies are placed at `k * (fill_angle_deg / count)`
+    /// for `k = 1..count` so no copy overlaps the original at 0°.
+    /// For partial sweeps (`0 < |fill_angle_deg| < 360`), copies are placed at `k * (fill_angle_deg / (count - 1))`.
+    Polar {
+        /// 2D/3D WCS center point of the polar array.
+        center: Point3D,
+        /// Total item count INCLUDING the original entity (`>= 2`).
+        count: u32,
+        /// Total angular sweep in degrees (`0 < |fill_angle_deg| <= 360`; positive = CCW, negative = CW; default `360.0`).
+        #[serde(default = "default_polar_fill_angle_deg")]
+        fill_angle_deg: f64,
+        /// When true (default), rotates each copy around `center`. When false, translates each copy along the orbit without rotating it.
+        #[serde(default = "default_true_bool")]
+        rotate_items: bool,
+    },
+}
+
+impl ArrayPattern {
+    /// Returns the number of NEW copies created per source handle (excluding the original), or `None` on overflow/invalid counts.
+    pub fn per_handle_copy_count(&self) -> Option<usize> {
+        match self {
+            ArrayPattern::Rectangular { rows, columns, .. } => {
+                let total = (*rows as u64).checked_mul(*columns as u64)?;
+                let copies = total.checked_sub(1)?;
+                usize::try_from(copies).ok()
+            }
+            ArrayPattern::Polar { count, .. } => {
+                let copies = (*count as u64).checked_sub(1)?;
+                usize::try_from(copies).ok()
+            }
+        }
+    }
+
+    /// Computes the ordered list of rectangular 2D WCS displacements `(dx, dy)` in row-major order,
+    /// skipping `(row = 0, col = 0)`.
+    pub fn rectangular_displacements(&self) -> Option<Vec<(f64, f64)>> {
+        let ArrayPattern::Rectangular {
+            rows,
+            columns,
+            row_spacing,
+            column_spacing,
+            grid_angle_deg,
+        } = *self
+        else {
+            return None;
+        };
+        let cap = self.per_handle_copy_count()?;
+        let rad = grid_angle_deg.to_radians();
+        let (sin_a, cos_a) = rad.sin_cos();
+        let mut out = Vec::with_capacity(cap.min(MAX_ARRAY_COPIES_PER_CALL));
+        for r in 0..rows {
+            for c in 0..columns {
+                if r == 0 && c == 0 {
+                    continue;
+                }
+                let lx = (c as f64) * column_spacing;
+                let ly = (r as f64) * row_spacing;
+                let dx = lx * cos_a - ly * sin_a;
+                let dy = lx * sin_a + ly * cos_a;
+                out.push((dx, dy));
+            }
+        }
+        Some(out)
+    }
+
+    /// Computes the ordered list of polar angular steps in degrees for copies `k = 1..count`.
+    /// When `|fill_angle_deg| == 360` (within 1e-6 deg), divides by `count` so no copy overlaps 0°.
+    pub fn polar_step_angles_deg(&self) -> Option<Vec<f64>> {
+        let ArrayPattern::Polar {
+            count,
+            fill_angle_deg,
+            ..
+        } = *self
+        else {
+            return None;
+        };
+        if count < 2 {
+            return Some(Vec::new());
+        }
+        let is_full_circle = (fill_angle_deg.abs() - 360.0).abs() <= 1e-6;
+        let denom = if is_full_circle {
+            count as f64
+        } else {
+            (count - 1) as f64
+        };
+        let step = fill_angle_deg / denom;
+        let mut out = Vec::with_capacity((count as usize - 1).min(MAX_ARRAY_COPIES_PER_CALL));
+        for k in 1..count {
+            out.push(step * (k as f64));
+        }
+        Some(out)
+    }
+}
+
+/// Specification for creating independent (non-associative) arrayed copies of existing ModelSpace entities.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ArrayEntitiesSpec {
+    /// Source entity handles in ModelSpace to array.
+    pub handles: Vec<String>,
+    /// Rectangular or Polar pattern definition.
+    pub pattern: ArrayPattern,
+    /// Optional writable destination layer override (defaults to each source entity's own layer).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_layer: Option<String>,
+}
+
+impl ArrayEntitiesSpec {
+    /// Computes exact total new copies (`handles.len() * per_handle_copies`), returning `None` on overflow.
+    pub fn total_copy_count(&self) -> Option<usize> {
+        let per = self.pattern.per_handle_copy_count()?;
+        self.handles.len().checked_mul(per)
+    }
+}
+
 /// Explicit source-to-new handle mapping reported whenever entities are copied, mirrored, or split.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct HandleLineageMapping {
@@ -1028,6 +1172,7 @@ pub enum CadOperation {
     ManageLayers { layers: Vec<LayerMutationSpec> },
     CopyEntities { copies: Vec<CopyEntitySpec> },
     MirrorEntities { mirrors: Vec<MirrorEntitySpec> },
+    ArrayEntities { array: ArrayEntitiesSpec },
     ModifyEntities { modifications: Vec<EntityModification> },
     DeleteEntities { handles: Vec<String> },
 }

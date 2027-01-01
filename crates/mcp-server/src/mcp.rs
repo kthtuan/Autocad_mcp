@@ -8,13 +8,13 @@ use crate::service::{
 };
 use planner::{ExecutionReport, OperationPlan};
 use project_schema::{
-    ArcSpec, AssignPersistentIdsResult, BlockInsertSpec, BlocksResult, BoundingBox3D, CadOperation,
-    CaptureViewResult, CircleSpec, CopyEntitySpec, DimensionSpec, DrawingInfo, EntityModification,
-    EntityQueryFilter, HatchSpec, InspectBlockDefinitionResult, InspectEntitiesResult,
-    LayerMutationSpec, LayersResult, LineSpec, ListLayoutsResult, ListStylesResult, MTextSpec,
-    MirrorEntitySpec, OpenDrawingsResult, Point3D, PolylineSpec, QueryEntitiesResult,
-    RemoteStatusResult, RollbackResult, SaveDrawingResult, SelectionResult, SplineSpec,
-    StructuredError, TableSpec, TextSpec,
+    ArcSpec, ArrayEntitiesSpec, ArrayPattern, AssignPersistentIdsResult, BlockInsertSpec,
+    BlocksResult, BoundingBox3D, CadOperation, CaptureViewResult, CircleSpec, CopyEntitySpec,
+    DimensionSpec, DrawingInfo, EntityModification, EntityQueryFilter, HatchSpec,
+    InspectBlockDefinitionResult, InspectEntitiesResult, LayerMutationSpec, LayersResult, LineSpec,
+    ListLayoutsResult, ListStylesResult, MTextSpec, MirrorEntitySpec, OpenDrawingsResult, Point3D,
+    PolylineSpec, QueryEntitiesResult, RemoteStatusResult, RollbackResult, SaveDrawingResult,
+    SelectionResult, SplineSpec, StructuredError, TableSpec, TextSpec,
 };
 use rmcp::{
     handler::server::{
@@ -657,6 +657,25 @@ pub struct MirrorEntitiesArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct ArrayEntitiesArgs {
+    #[serde(default)]
+    pub drawing_token: Option<String>,
+    /// Source entity handles in ModelSpace to array (total generated copies hard-capped at 500 per call; rejected if exceeded, never truncated).
+    pub handles: Vec<String>,
+    /// Rectangular (rows, columns, row_spacing, column_spacing, grid_angle_deg) or Polar (center, count including original, fill_angle_deg, rotate_items) pattern.
+    pub pattern: ArrayPattern,
+    /// Optional writable destination layer override (defaults to each source entity's own layer).
+    #[serde(default)]
+    pub target_layer: Option<String>,
+    #[serde(default = "default_true")]
+    pub dry_run: bool,
+    #[serde(default)]
+    pub confirm_high_risk: bool,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct AssignPersistentIdsArgs {
     /// 1..=200 hexadecimal DWG handles to assign durable KTS_DATA_ID UUIDs (ExtensionDictionary Xrecord). May be empty if audit_all_model_space=true.
     #[serde(default)]
@@ -990,6 +1009,31 @@ impl AutoCadMcpServer {
             .mirror_entities(
                 args.drawing_token,
                 args.mirrors,
+                args.dry_run,
+                args.confirm_high_risk,
+                args.idempotency_key,
+            )
+            .await
+            .map(Json)
+            .map_err(to_mcp_error)
+    }
+
+    #[tool(
+        name = "array_entities",
+        description = "Create independent non-associative rectangular or polar arrays of ModelSpace entities via the idempotent transactional pipeline (defaults to dry_run=true; preserves layer/color/block attributes/Vietnamese text, remints KTS_DATA_ID, avoids 360-deg overlap, hard-caps at 500 copies without truncation, verifies WCS positions, supports rollback)."
+    )]
+    async fn array_entities(
+        &self,
+        Parameters(args): Parameters<ArrayEntitiesArgs>,
+    ) -> Result<Json<DirectMutationOutcome>, ErrorData> {
+        self.service
+            .array_entities(
+                args.drawing_token,
+                ArrayEntitiesSpec {
+                    handles: args.handles,
+                    pattern: args.pattern,
+                    target_layer: args.target_layer,
+                },
                 args.dry_run,
                 args.confirm_high_risk,
                 args.idempotency_key,

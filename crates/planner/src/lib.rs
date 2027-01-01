@@ -7,8 +7,8 @@
 
 use chrono::{DateTime, Utc};
 use project_schema::{
-    BoundingBox3D, CadEntity, CadOperation, EntityGeometry, ErrorCode, ExecuteBatchResult, Point3D,
-    StageTimings, StructuredError,
+    ArrayPattern, BoundingBox3D, CadEntity, CadOperation, EntityGeometry, ErrorCode,
+    ExecuteBatchResult, Point3D, StageTimings, StructuredError,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -71,6 +71,8 @@ pub struct PlanPreview {
     pub entities_to_copy: usize,
     #[serde(default)]
     pub entities_to_mirror: usize,
+    #[serde(default)]
+    pub entities_to_array: usize,
     pub entities_to_modify: usize,
     pub entities_to_delete: usize,
     pub target_layers: Vec<String>,
@@ -181,6 +183,14 @@ pub fn collect_referenced_handles(operations: &[CadOperation]) -> Vec<String> {
                     }
                 }
             }
+            CadOperation::ArrayEntities { array } => {
+                for h in &array.handles {
+                    let key = h.to_uppercase();
+                    if set.insert(key) {
+                        ordered.push(h.clone());
+                    }
+                }
+            }
             CadOperation::ModifyEntities { modifications } => {
                 for m in modifications {
                     let key = m.handle.to_uppercase();
@@ -238,6 +248,7 @@ pub fn build_preview(operations: &[CadOperation]) -> PlanPreview {
     let mut layers_to_manage = 0usize;
     let mut entities_to_copy = 0usize;
     let mut entities_to_mirror = 0usize;
+    let mut entities_to_array = 0usize;
     let mut entities_to_modify = 0usize;
     let mut entities_to_delete = 0usize;
     let mut layer_set = HashSet::new();
@@ -368,6 +379,12 @@ pub fn build_preview(operations: &[CadOperation]) -> PlanPreview {
                     }
                 }
             }
+            CadOperation::ArrayEntities { array } => {
+                entities_to_array += array.total_copy_count().unwrap_or(0);
+                if let Some(layer) = &array.target_layer {
+                    layer_set.insert(layer.clone());
+                }
+            }
             CadOperation::ModifyEntities { modifications } => {
                 entities_to_modify += modifications.len();
                 for m in modifications {
@@ -388,7 +405,7 @@ pub fn build_preview(operations: &[CadOperation]) -> PlanPreview {
     let destructive = entities_to_delete > 0;
 
     let summary = format!(
-        "Create {} line(s), {} polyline(s), {} circle(s), {} arc(s), {} spline(s), {} text(s), {} mtext(s), {} mleader(s), {} hatch(es), {} dimension(s), {} table(s), insert {} block(s); manage {} layer(s); modify {} entity(ies); delete {} entity(ies).",
+        "Create {} line(s), {} polyline(s), {} circle(s), {} arc(s), {} spline(s), {} text(s), {} mtext(s), {} mleader(s), {} hatch(es), {} dimension(s), {} table(s), insert {} block(s); manage {} layer(s); copy {} / mirror {} / array {} entity(ies); modify {} entity(ies); delete {} entity(ies).",
         lines_to_create,
         polylines_to_create,
         circles_to_create,
@@ -402,6 +419,9 @@ pub fn build_preview(operations: &[CadOperation]) -> PlanPreview {
         tables_to_create,
         blocks_to_insert,
         layers_to_manage,
+        entities_to_copy,
+        entities_to_mirror,
+        entities_to_array,
         entities_to_modify,
         entities_to_delete
     );
@@ -422,6 +442,7 @@ pub fn build_preview(operations: &[CadOperation]) -> PlanPreview {
         layers_to_manage,
         entities_to_copy,
         entities_to_mirror,
+        entities_to_array,
         entities_to_modify,
         entities_to_delete,
         target_layers,
@@ -744,6 +765,474 @@ pub fn verify_mirrored_entity_positions(
                                     "Mirrored entity '{}' centroid ({:.2}, {:.2}) fell outside expected mirrored source bounds [{:.2}..{:.2}, {:.2}..{:.2}].",
                                     res_ent.handle, rcx, rcy, exp_bb.min.x, exp_bb.max.x, exp_bb.min.y, exp_bb.max.y
                                 ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    discrepancies
+}
+
+fn rotate_point_2d_exact(p: Point3D, center: Point3D, angle_rad: f64) -> Point3D {
+    let dx = p.x - center.x;
+    let dy = p.y - center.y;
+    let (sin_a, cos_a) = angle_rad.sin_cos();
+    Point3D::new(
+        center.x + dx * cos_a - dy * sin_a,
+        center.y + dx * sin_a + dy * cos_a,
+        p.z,
+    )
+}
+
+fn angle_diff_mod_tau(a: f64, b: f64) -> f64 {
+    let tau = std::f64::consts::TAU;
+    let d = (a - b).rem_euclid(tau);
+    d.min(tau - d)
+}
+
+/// Deterministic WCS reference point used for polar array with `rotate_items = false`
+/// (kept 100% consistent between Rust planner/mock_bridge and C# AutoCAD Bridge).
+pub fn array_reference_point_2d(ent: &CadEntity) -> Option<Point3D> {
+    match &ent.geometry {
+        EntityGeometry::Line { start, end } => Some(Point3D::new(
+            0.5 * (start.x + end.x),
+            0.5 * (start.y + end.y),
+            0.5 * (start.z + end.z),
+        )),
+        EntityGeometry::Circle { center, .. } | EntityGeometry::Arc { center, .. } => Some(*center),
+        EntityGeometry::BlockReference { insertion, .. } => Some(*insertion),
+        EntityGeometry::Text { position, .. } => Some(*position),
+        EntityGeometry::Ellipse { center, .. } => Some(*center),
+        EntityGeometry::Polyline { vertices, .. } if !vertices.is_empty() => {
+            let mut min_x = f64::INFINITY;
+            let mut max_x = f64::NEG_INFINITY;
+            let mut min_y = f64::INFINITY;
+            let mut max_y = f64::NEG_INFINITY;
+            for v in vertices {
+                min_x = min_x.min(v.x);
+                max_x = max_x.max(v.x);
+                min_y = min_y.min(v.y);
+                max_y = max_y.max(v.y);
+            }
+            Some(Point3D::xy(0.5 * (min_x + max_x), 0.5 * (min_y + max_y)))
+        }
+        _ => ent.bounds.map(|b| {
+            Point3D::new(
+                0.5 * (b.min.x + b.max.x),
+                0.5 * (b.min.y + b.max.y),
+                0.5 * (b.min.z + b.max.z),
+            )
+        }),
+    }
+}
+
+/// Verify post-execution WCS positions, orientations, properties, attributes, Vietnamese text,
+/// and reminted KTS_DATA_IDs of all entities created by `array_entities` against pre-computed expectations.
+pub fn verify_arrayed_entity_positions(
+    operations: &[CadOperation],
+    batch: &ExecuteBatchResult,
+    pre_entities: &HashMap<String, CadEntity>,
+    reinspected_present: &[CadEntity],
+) -> Vec<String> {
+    let mut discrepancies = Vec::new();
+    let present_by_handle: HashMap<String, &CadEntity> = reinspected_present
+        .iter()
+        .map(|e| (e.handle.to_uppercase(), e))
+        .collect();
+
+    #[derive(Clone, Copy)]
+    enum StepTransform {
+        Translate(f64, f64),
+        RotateAround { center: Point3D, angle_rad: f64 },
+    }
+
+    let mut mapping_cursor = 0usize;
+    for op in operations {
+        let CadOperation::ArrayEntities { array } = op else {
+            continue;
+        };
+        let Some(expected_per_handle) = array.pattern.per_handle_copy_count() else {
+            continue;
+        };
+
+        for src_handle in &array.handles {
+            let src_upper = src_handle.trim().to_uppercase();
+            let Some(src_ent) = pre_entities.get(&src_upper) else {
+                discrepancies.push(format!(
+                    "Array source handle '{}' missing from pre-execution snapshot.",
+                    src_handle
+                ));
+                continue;
+            };
+            let mapped = batch.handle_mappings[mapping_cursor..]
+                .iter()
+                .enumerate()
+                .find(|(_, m)| {
+                    m.operation == "array_entities"
+                        && m.source_handle.trim().eq_ignore_ascii_case(src_handle)
+                });
+            let Some((rel_idx, lineage)) = mapped else {
+                discrepancies.push(format!(
+                    "Missing handle_mappings entry for arrayed source handle '{}'.",
+                    src_handle
+                ));
+                continue;
+            };
+            mapping_cursor += rel_idx + 1;
+
+            if lineage.new_handles.len() != expected_per_handle {
+                discrepancies.push(format!(
+                    "Array source '{}' produced {} copies != expected {}.",
+                    src_handle,
+                    lineage.new_handles.len(),
+                    expected_per_handle
+                ));
+                continue;
+            }
+
+            let step_transforms: Vec<StepTransform> = match &array.pattern {
+                ArrayPattern::Rectangular { .. } => array
+                    .pattern
+                    .rectangular_displacements()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|(dx, dy)| StepTransform::Translate(dx, dy))
+                    .collect(),
+                ArrayPattern::Polar {
+                    center,
+                    rotate_items,
+                    ..
+                } => {
+                    let angles = array.pattern.polar_step_angles_deg().unwrap_or_default();
+                    if *rotate_items {
+                        angles
+                            .into_iter()
+                            .map(|deg| StepTransform::RotateAround {
+                                center: *center,
+                                angle_rad: deg.to_radians(),
+                            })
+                            .collect()
+                    } else {
+                        let ref_pt = array_reference_point_2d(src_ent).unwrap_or(*center);
+                        angles
+                            .into_iter()
+                            .map(|deg| {
+                                let rot = rotate_point_2d_exact(ref_pt, *center, deg.to_radians());
+                                StepTransform::Translate(rot.x - ref_pt.x, rot.y - ref_pt.y)
+                            })
+                            .collect()
+                    }
+                }
+            };
+
+            let expected_layer = array
+                .target_layer
+                .as_deref()
+                .unwrap_or(src_ent.layer.as_str());
+            let mut seen_kts_ids: HashSet<String> = HashSet::new();
+            if let Some(src_kts) = &src_ent.kts_object_id {
+                seen_kts_ids.insert(src_kts.to_lowercase());
+            }
+
+            for (step_idx, (new_h, step_tf)) in lineage
+                .new_handles
+                .iter()
+                .zip(step_transforms.iter())
+                .enumerate()
+            {
+                let Some(res_ent) = present_by_handle.get(&new_h.trim().to_uppercase()) else {
+                    discrepancies.push(format!(
+                        "Array copy '{}' (source '{}', step {}) not found in post-execution inspect.",
+                        new_h, src_handle, step_idx
+                    ));
+                    continue;
+                };
+
+                if !res_ent.layer.eq_ignore_ascii_case(expected_layer) {
+                    discrepancies.push(format!(
+                        "Array copy '{}' layer '{}' != expected '{}'.",
+                        res_ent.handle, res_ent.layer, expected_layer
+                    ));
+                }
+                if let Some(src_aci) = src_ent.color_index {
+                    if res_ent.color_index != Some(src_aci) {
+                        discrepancies.push(format!(
+                            "Array copy '{}' color_index {:?} != source color_index {}.",
+                            res_ent.handle, res_ent.color_index, src_aci
+                        ));
+                    }
+                }
+                if src_ent.kts_object_id.is_some() {
+                    match &res_ent.kts_object_id {
+                        None => discrepancies.push(format!(
+                            "Array copy '{}' missing reminted KTS_DATA_ID (source '{}' had one).",
+                            res_ent.handle, src_handle
+                        )),
+                        Some(copy_kts) => {
+                            if !seen_kts_ids.insert(copy_kts.to_lowercase()) {
+                                discrepancies.push(format!(
+                                    "Array copy '{}' has duplicate KTS_DATA_ID '{}'.",
+                                    res_ent.handle, copy_kts
+                                ));
+                            }
+                        }
+                    }
+                }
+
+                let apply_pt = |p: Point3D| match *step_tf {
+                    StepTransform::Translate(dx, dy) => Point3D::new(p.x + dx, p.y + dy, p.z),
+                    StepTransform::RotateAround { center, angle_rad } => {
+                        rotate_point_2d_exact(p, center, angle_rad)
+                    }
+                };
+                let delta_rot = match *step_tf {
+                    StepTransform::Translate(_, _) => 0.0,
+                    StepTransform::RotateAround { angle_rad, .. } => angle_rad,
+                };
+
+                match (&src_ent.geometry, &res_ent.geometry) {
+                    (
+                        EntityGeometry::Polyline {
+                            vertices: sv,
+                            normal: sn,
+                            ..
+                        },
+                        EntityGeometry::Polyline {
+                            vertices: rv,
+                            normal: _rn,
+                            ..
+                        },
+                    ) if matches!(
+                        geometry_core::classify_ocs_normal(*sn),
+                        geometry_core::OcsNormalKind::PlusZ | geometry_core::OcsNormalKind::MinusZ
+                    ) =>
+                    {
+                        if sv.len() != rv.len() {
+                            discrepancies.push(format!(
+                                "Arrayed polyline '{}' vertex count {} != source '{}' count {}.",
+                                res_ent.handle,
+                                rv.len(),
+                                src_ent.handle,
+                                sv.len()
+                            ));
+                        } else {
+                            for (vi, (s, r)) in sv.iter().zip(rv.iter()).enumerate() {
+                                let exp = apply_pt(Point3D::xy(s.x, s.y));
+                                let dist = (r.x - exp.x).hypot(r.y - exp.y);
+                                if dist > 1.0 {
+                                    discrepancies.push(format!(
+                                        "Arrayed polyline '{}' (step {}) vertex[{vi}] at ({:.2}, {:.2}) != expected WCS ({:.2}, {:.2}) (err={:.2}).",
+                                        res_ent.handle, step_idx, r.x, r.y, exp.x, exp.y, dist
+                                    ));
+                                    break;
+                                }
+                                if (r.bulge - s.bulge).abs() > 1e-3 {
+                                    discrepancies.push(format!(
+                                        "Arrayed polyline '{}' (step {}) vertex[{vi}] bulge {:.4} != expected {:.4}.",
+                                        res_ent.handle, step_idx, r.bulge, s.bulge
+                                    ));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    (
+                        EntityGeometry::Line { start: ss, end: se },
+                        EntityGeometry::Line { start: rs, end: re },
+                    ) => {
+                        let es = apply_pt(*ss);
+                        let ee = apply_pt(*se);
+                        let err = (rs.x - es.x)
+                            .hypot(rs.y - es.y)
+                            .max((re.x - ee.x).hypot(re.y - ee.y));
+                        if err > 1.0 {
+                            discrepancies.push(format!(
+                                "Arrayed line '{}' (step {}) ({:.2},{:.2})->({:.2},{:.2}) != expected ({:.2},{:.2})->({:.2},{:.2}).",
+                                res_ent.handle, step_idx, rs.x, rs.y, re.x, re.y, es.x, es.y, ee.x, ee.y
+                            ));
+                        }
+                    }
+                    (
+                        EntityGeometry::Circle {
+                            center: sc,
+                            radius: sr,
+                            ..
+                        },
+                        EntityGeometry::Circle {
+                            center: rc,
+                            radius: rr,
+                            ..
+                        },
+                    ) => {
+                        let ec = apply_pt(*sc);
+                        let d = (rc.x - ec.x).hypot(rc.y - ec.y);
+                        if d > 1.0 || (rr - sr).abs() > 1.0 {
+                            discrepancies.push(format!(
+                                "Arrayed circle '{}' (step {}) center=({:.2},{:.2}) r={:.2} != expected ({:.2},{:.2}) r={:.2}.",
+                                res_ent.handle, step_idx, rc.x, rc.y, rr, ec.x, ec.y, sr
+                            ));
+                        }
+                    }
+                    (
+                        EntityGeometry::Arc {
+                            center: sc,
+                            radius: sr,
+                            start_angle_rad: s_sa,
+                            end_angle_rad: s_ea,
+                            normal: sn,
+                        },
+                        EntityGeometry::Arc {
+                            center: rc,
+                            radius: rr,
+                            start_angle_rad: r_sa,
+                            end_angle_rad: r_ea,
+                            normal: rn,
+                        },
+                    ) if matches!(
+                        geometry_core::classify_ocs_normal(*sn),
+                        geometry_core::OcsNormalKind::PlusZ | geometry_core::OcsNormalKind::MinusZ
+                    ) =>
+                    {
+                        let ec = apply_pt(*sc);
+                        let d = (rc.x - ec.x).hypot(rc.y - ec.y);
+                        if d > 1.0 || (rr - sr).abs() > 1.0 {
+                            discrepancies.push(format!(
+                                "Arrayed arc '{}' (step {}) center=({:.2},{:.2}) r={:.2} != expected ({:.2},{:.2}) r={:.2}.",
+                                res_ent.handle, step_idx, rc.x, rc.y, rr, ec.x, ec.y, sr
+                            ));
+                        } else {
+                            let tau = std::f64::consts::TAU;
+                            let s_sx = if geometry_core::classify_ocs_normal(*sn)
+                                == geometry_core::OcsNormalKind::MinusZ
+                            {
+                                -1.0
+                            } else {
+                                1.0
+                            };
+                            let r_sx = if geometry_core::classify_ocs_normal(*rn)
+                                == geometry_core::OcsNormalKind::MinusZ
+                            {
+                                -1.0
+                            } else {
+                                1.0
+                            };
+                            let eval = |c: Point3D, r: f64, ang: f64, sx: f64| {
+                                Point3D::new(c.x + r * sx * ang.cos(), c.y + r * ang.sin(), c.z)
+                            };
+                            let s_sw = {
+                                let raw = (*s_ea - *s_sa).rem_euclid(tau);
+                                if raw <= 1e-9 { tau } else { raw }
+                            };
+                            let r_sw = {
+                                let raw = (*r_ea - *r_sa).rem_euclid(tau);
+                                if raw <= 1e-9 { tau } else { raw }
+                            };
+                            let exp_start = apply_pt(eval(*sc, *sr, *s_sa, s_sx));
+                            let exp_mid = apply_pt(eval(*sc, *sr, *s_sa + 0.5 * s_sw, s_sx));
+                            let exp_end = apply_pt(eval(*sc, *sr, *s_ea, s_sx));
+                            let act_start = eval(*rc, *rr, *r_sa, r_sx);
+                            let act_mid = eval(*rc, *rr, *r_sa + 0.5 * r_sw, r_sx);
+                            let act_end = eval(*rc, *rr, *r_ea, r_sx);
+                            let max_err = (act_start.x - exp_start.x)
+                                .hypot(act_start.y - exp_start.y)
+                                .max((act_mid.x - exp_mid.x).hypot(act_mid.y - exp_mid.y))
+                                .max((act_end.x - exp_end.x).hypot(act_end.y - exp_end.y));
+                            if max_err > 1.0 {
+                                discrepancies.push(format!(
+                                    "Arrayed arc '{}' (step {}) endpoints/midpoint error {:.2} > 1.0.",
+                                    res_ent.handle, step_idx, max_err
+                                ));
+                            }
+                        }
+                    }
+                    (
+                        EntityGeometry::BlockReference {
+                            insertion: si,
+                            rotation_rad: srot,
+                            attributes: sattrs,
+                            ..
+                        },
+                        EntityGeometry::BlockReference {
+                            insertion: ri,
+                            rotation_rad: rrot,
+                            attributes: rattrs,
+                            ..
+                        },
+                    ) => {
+                        let ei = apply_pt(*si);
+                        let dist = (ri.x - ei.x).hypot(ri.y - ei.y);
+                        let rot_err = angle_diff_mod_tau(*rrot, *srot + delta_rot);
+                        if dist > 1.0 || rot_err > 1e-2 {
+                            discrepancies.push(format!(
+                                "Arrayed block '{}' (step {}) pos=({:.2},{:.2}) rot={:.4} != expected pos=({:.2},{:.2}) rot={:.4}.",
+                                res_ent.handle, step_idx, ri.x, ri.y, rrot, ei.x, ei.y, srot + delta_rot
+                            ));
+                        }
+                        for (k, v) in sattrs {
+                            let found = rattrs
+                                .iter()
+                                .find(|(rk, _)| rk.eq_ignore_ascii_case(k))
+                                .map(|(_, rv)| rv.as_str());
+                            if found != Some(v.as_str()) {
+                                discrepancies.push(format!(
+                                    "Arrayed block '{}' (step {}) attribute '{}' value {:?} != source '{}'.",
+                                    res_ent.handle, step_idx, k, found, v
+                                ));
+                            }
+                        }
+                    }
+                    (
+                        EntityGeometry::Text {
+                            position: sp,
+                            content: sc,
+                            ..
+                        },
+                        EntityGeometry::Text {
+                            position: rp,
+                            content: rc,
+                            ..
+                        },
+                    ) => {
+                        let ep = apply_pt(*sp);
+                        let dist = (rp.x - ep.x).hypot(rp.y - ep.y);
+                        if dist > 1.0 {
+                            discrepancies.push(format!(
+                                "Arrayed text '{}' (step {}) pos=({:.2},{:.2}) != expected ({:.2},{:.2}).",
+                                res_ent.handle, step_idx, rp.x, rp.y, ep.x, ep.y
+                            ));
+                        }
+                        if rc != sc {
+                            discrepancies.push(format!(
+                                "Arrayed text '{}' (step {}) content '{}' != source '{}'.",
+                                res_ent.handle, step_idx, rc, sc
+                            ));
+                        }
+                    }
+                    _ => {
+                        if let (Some(sb), Some(rb)) = (src_ent.bounds, res_ent.bounds) {
+                            let corners = [
+                                apply_pt(Point3D::xy(sb.min.x, sb.min.y)),
+                                apply_pt(Point3D::xy(sb.max.x, sb.min.y)),
+                                apply_pt(Point3D::xy(sb.max.x, sb.max.y)),
+                                apply_pt(Point3D::xy(sb.min.x, sb.max.y)),
+                            ];
+                            if let Some(exp_bb) = BoundingBox3D::from_points(&corners) {
+                                let rcx = 0.5 * (rb.min.x + rb.max.x);
+                                let rcy = 0.5 * (rb.min.y + rb.max.y);
+                                let diag = (sb.max.x - sb.min.x).hypot(sb.max.y - sb.min.y);
+                                let pad = 5.0_f64.max(0.15 * diag);
+                                if rcx < exp_bb.min.x - pad
+                                    || rcx > exp_bb.max.x + pad
+                                    || rcy < exp_bb.min.y - pad
+                                    || rcy > exp_bb.max.y + pad
+                                {
+                                    discrepancies.push(format!(
+                                        "Arrayed entity '{}' (step {}) centroid ({:.2}, {:.2}) fell outside expected bounds [{:.2}..{:.2}, {:.2}..{:.2}].",
+                                        res_ent.handle, step_idx, rcx, rcy, exp_bb.min.x, exp_bb.max.x, exp_bb.min.y, exp_bb.max.y
+                                    ));
+                                }
                             }
                         }
                     }

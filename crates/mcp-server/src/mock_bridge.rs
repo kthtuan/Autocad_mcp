@@ -6,16 +6,17 @@ use crate::transport::BridgeTransport;
 use async_trait::async_trait;
 use geometry_core::{compute_bounds, distance_2d, rotate_point_z, scale_point};
 use project_schema::{
-    AssignPersistentIdsResult, AssignedPersistentId, BlockInfo, BlocksResult, BridgeRequest,
-    BridgeResponse, CadEntity, CadOperation, CadUnit, CaptureViewResult, CoordinateSystem,
-    DimStyleInfo, DrawingInfo, DrawingSpace, EntityGeometry, EntityKind, EntityQueryFilter,
-    ErrorCode, ExecuteBatchParams, ExecuteBatchResult, ExecutionReceiptLookupResult,
-    GetExecutionReceiptParams, HandleLineageMapping, InspectBlockDefinitionResult,
-    InspectEntitiesResult, LayerInfo, LayerMutationAction, LayersResult, LayoutInfo,
-    LinetypeInfo, ListLayoutsResult, ListStylesResult, OpenDrawingsResult, PermissionMode,
-    PlotMarginsMm, Point3D, QueryEntitiesResult, RemoteStatusResult, RollbackParams,
-    RollbackResult, SaveDrawingResult, SelectionResult, StructuredError, TableStyleInfo,
-    TextStyleInfo, BRIDGE_PROTOCOL_VERSION,
+    ArrayPattern, AssignPersistentIdsResult, AssignedPersistentId, BlockInfo, BlocksResult,
+    BridgeRequest, BridgeResponse, CadEntity, CadOperation, CadUnit, CaptureViewResult,
+    CoordinateSystem, DimStyleInfo, DrawingInfo, DrawingSpace, EntityGeometry, EntityKind,
+    EntityQueryFilter, ErrorCode, ExecuteBatchParams, ExecuteBatchResult,
+    ExecutionReceiptLookupResult, GetExecutionReceiptParams, HandleLineageMapping,
+    InspectBlockDefinitionResult, InspectEntitiesResult, LayerInfo, LayerMutationAction,
+    LayersResult, LayoutInfo, LinetypeInfo, ListLayoutsResult, ListStylesResult,
+    OpenDrawingsResult, PermissionMode, PlotMarginsMm, Point3D, QueryEntitiesResult,
+    RemoteStatusResult, RollbackParams, RollbackResult, SaveDrawingResult, SelectionResult,
+    StructuredError, TableStyleInfo, TextStyleInfo, BRIDGE_PROTOCOL_VERSION,
+    MAX_ARRAY_COPIES_PER_CALL,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::sync::RwLock;
@@ -759,6 +760,145 @@ impl MockAutoCadBridge {
         Ok(())
     }
 
+    fn apply_array_transform(
+        ent: &mut CadEntity,
+        delta: Point3D,
+        rotate_around: Option<(Point3D, f64)>,
+    ) {
+        let rot_rad = rotate_around.map(|(_, deg)| deg.to_radians()).unwrap_or(0.0);
+        let transform_pt = |mut p: Point3D| {
+            if let Some((pivot, deg)) = rotate_around {
+                p = rotate_point_z(p, pivot, deg);
+            }
+            p.x += delta.x;
+            p.y += delta.y;
+            p.z += delta.z;
+            p
+        };
+        let tau = std::f64::consts::TAU;
+
+        match &mut ent.geometry {
+            EntityGeometry::Line { start, end } => {
+                *start = transform_pt(*start);
+                *end = transform_pt(*end);
+            }
+            EntityGeometry::Polyline {
+                vertices,
+                elevation,
+                ..
+            } => {
+                for v in vertices.iter_mut() {
+                    let p = transform_pt(Point3D::new(v.x, v.y, *elevation));
+                    v.x = p.x;
+                    v.y = p.y;
+                }
+                *elevation += delta.z;
+            }
+            EntityGeometry::Circle { center, .. } => {
+                *center = transform_pt(*center);
+            }
+            EntityGeometry::Arc {
+                center,
+                start_angle_rad,
+                end_angle_rad,
+                normal,
+                ..
+            } => {
+                *center = transform_pt(*center);
+                if rotate_around.is_some() {
+                    let sign_x = if geometry_core::classify_ocs_normal(*normal)
+                        == geometry_core::OcsNormalKind::MinusZ
+                    {
+                        -1.0
+                    } else {
+                        1.0
+                    };
+                    *start_angle_rad = (*start_angle_rad + rot_rad * sign_x).rem_euclid(tau);
+                    *end_angle_rad = (*end_angle_rad + rot_rad * sign_x).rem_euclid(tau);
+                }
+            }
+            EntityGeometry::BlockReference {
+                insertion,
+                rotation_rad,
+                ..
+            } => {
+                *insertion = transform_pt(*insertion);
+                if rotate_around.is_some() {
+                    *rotation_rad = (*rotation_rad + rot_rad).rem_euclid(tau);
+                }
+            }
+            EntityGeometry::Text {
+                position,
+                rotation_rad,
+                ..
+            } => {
+                *position = transform_pt(*position);
+                if rotate_around.is_some() {
+                    *rotation_rad = (*rotation_rad + rot_rad).rem_euclid(tau);
+                }
+            }
+            EntityGeometry::Spline {
+                control_points,
+                fit_points,
+                ..
+            } => {
+                for p in control_points.iter_mut() {
+                    *p = transform_pt(*p);
+                }
+                for p in fit_points.iter_mut() {
+                    *p = transform_pt(*p);
+                }
+            }
+            EntityGeometry::Ellipse {
+                center, major_axis, ..
+            } => {
+                *center = transform_pt(*center);
+                if rotate_around.is_some() {
+                    let (sin_a, cos_a) = rot_rad.sin_cos();
+                    let mx = major_axis.x;
+                    let my = major_axis.y;
+                    major_axis.x = mx * cos_a - my * sin_a;
+                    major_axis.y = mx * sin_a + my * cos_a;
+                }
+            }
+            EntityGeometry::Leader { vertices, .. } | EntityGeometry::Solid { vertices } => {
+                for v in vertices.iter_mut() {
+                    *v = transform_pt(*v);
+                }
+            }
+            EntityGeometry::MLeader {
+                text_position,
+                leader_lines,
+                ..
+            } => {
+                if let Some(tp) = text_position {
+                    *tp = transform_pt(*tp);
+                }
+                for seg in leader_lines.iter_mut() {
+                    for p in seg.iter_mut() {
+                        *p = transform_pt(*p);
+                    }
+                }
+            }
+            EntityGeometry::Table { position, .. } => {
+                let old_pos = *position;
+                *position = transform_pt(*position);
+                let dx = position.x - old_pos.x;
+                let dy = position.y - old_pos.y;
+                let dz = position.z - old_pos.z;
+                if let Some(bb) = &mut ent.bounds {
+                    bb.min = Point3D::new(bb.min.x + dx, bb.min.y + dy, bb.min.z + dz);
+                    bb.max = Point3D::new(bb.max.x + dx, bb.max.y + dy, bb.max.z + dz);
+                }
+                return;
+            }
+            EntityGeometry::Hatch { .. }
+            | EntityGeometry::Dimension { .. }
+            | EntityGeometry::Generic { .. } => {}
+        }
+        ent.bounds = compute_bounds(&ent.geometry);
+    }
+
     fn mirror_point_2d(p: Point3D, a: Point3D, b: Point3D) -> Point3D {
         let dx = b.x - a.x;
         let dy = b.y - a.y;
@@ -967,6 +1107,7 @@ impl BridgeTransport for MockAutoCadBridge {
                         "manage_layers.merge_purge".into(),
                         "modify_entities.attributes".into(),
                         "copy_mirror_entities".into(),
+                        "array_entities".into(),
                         "geometry_writeback".into(),
                         "layout_plot_metadata".into(),
                         "placement_guard".into(),
@@ -2218,6 +2359,161 @@ impl BridgeTransport for MockAutoCadBridge {
                                     new_handles: vec![h],
                                     operation: "mirror_entities".into(),
                                     kts_id_reminted: kts_reminted,
+                                });
+                            }
+                        }
+                        CadOperation::ArrayEntities { array } => {
+                            let Some(total_copies) = array.total_copy_count() else {
+                                return Err(StructuredError::new(
+                                    ErrorCode::InvalidParameters,
+                                    format!(
+                                        "array_entities copy count overflowed or exceeded hard limit of {} copies.",
+                                        MAX_ARRAY_COPIES_PER_CALL
+                                    ),
+                                ));
+                            };
+                            if total_copies == 0 || total_copies > MAX_ARRAY_COPIES_PER_CALL {
+                                return Err(StructuredError::new(
+                                    ErrorCode::InvalidParameters,
+                                    format!(
+                                        "array_entities would create {} copies (limit: 1..={}).",
+                                        total_copies, MAX_ARRAY_COPIES_PER_CALL
+                                    ),
+                                ));
+                            }
+                            let explicit_dest_layer = if let Some(tl) = &array.target_layer {
+                                Some(tx_drawing.ensure_layer(tl)?)
+                            } else {
+                                None
+                            };
+                            for raw_h in &array.handles {
+                                let src_key = raw_h.trim().to_uppercase();
+                                let src_ent =
+                                    tx_drawing.entities.get(&src_key).cloned().ok_or_else(|| {
+                                        StructuredError::new(
+                                            ErrorCode::HandleNotFound,
+                                            format!("Handle '{}' not found.", raw_h),
+                                        )
+                                        .with_handle(raw_h.clone())
+                                    })?;
+                                if src_ent.is_from_xref {
+                                    return Err(StructuredError::new(
+                                        ErrorCode::XrefReadOnly,
+                                        format!("Handle '{}' belongs to an Xref.", raw_h),
+                                    )
+                                    .with_handle(raw_h.clone()));
+                                }
+                                if src_ent.space != DrawingSpace::ModelSpace {
+                                    return Err(StructuredError::new(
+                                        ErrorCode::UnsupportedSpace,
+                                        format!(
+                                            "Handle '{}' is not in ModelSpace.",
+                                            raw_h
+                                        ),
+                                    )
+                                    .with_handle(raw_h.clone()));
+                                }
+                                if src_ent.is_on_locked_layer
+                                    || tx_drawing
+                                        .layers
+                                        .get(&src_ent.layer.to_lowercase())
+                                        .is_some_and(|l| l.is_locked)
+                                {
+                                    return Err(StructuredError::new(
+                                        ErrorCode::LayerLocked,
+                                        format!(
+                                            "Handle '{}' is on locked layer '{}'.",
+                                            raw_h, src_ent.layer
+                                        ),
+                                    )
+                                    .with_handle(raw_h.clone())
+                                    .with_layer(src_ent.layer.clone()));
+                                }
+                                let dest_layer = explicit_dest_layer
+                                    .clone()
+                                    .unwrap_or_else(|| src_ent.layer.clone());
+
+                                let mut new_handles = Vec::new();
+                                let mut any_reminted = false;
+
+                                let step_specs: Vec<(Point3D, Option<(Point3D, f64)>)> =
+                                    match &array.pattern {
+                                        ArrayPattern::Rectangular { .. } => array
+                                            .pattern
+                                            .rectangular_displacements()
+                                            .unwrap_or_default()
+                                            .into_iter()
+                                            .map(|(dx, dy)| (Point3D::new(dx, dy, 0.0), None))
+                                            .collect(),
+                                        ArrayPattern::Polar {
+                                            center,
+                                            rotate_items,
+                                            ..
+                                        } => {
+                                            let angles = array
+                                                .pattern
+                                                .polar_step_angles_deg()
+                                                .unwrap_or_default();
+                                            if *rotate_items {
+                                                angles
+                                                    .into_iter()
+                                                    .map(|deg| (Point3D::ORIGIN, Some((*center, deg))))
+                                                    .collect()
+                                            } else {
+                                                let ref_pt =
+                                                    planner::array_reference_point_2d(&src_ent)
+                                                        .unwrap_or(*center);
+                                                angles
+                                                    .into_iter()
+                                                    .map(|deg| {
+                                                        let rot =
+                                                            rotate_point_z(ref_pt, *center, deg);
+                                                        (
+                                                            Point3D::new(
+                                                                rot.x - ref_pt.x,
+                                                                rot.y - ref_pt.y,
+                                                                0.0,
+                                                            ),
+                                                            None,
+                                                        )
+                                                    })
+                                                    .collect()
+                                            }
+                                        }
+                                    };
+
+                                for (delta, rot_opt) in step_specs {
+                                    let mut cloned = src_ent.clone();
+                                    let h = tx_drawing.alloc_handle();
+                                    cloned.handle = h.clone();
+                                    cloned.layer = dest_layer.clone();
+                                    cloned.is_on_locked_layer = false;
+                                    if let Some(old_kts) = src_ent.kts_object_id.clone() {
+                                        let fresh = uuid::Uuid::new_v4().to_string();
+                                        cloned.kts_object_id = Some(fresh.clone());
+                                        cloned.persistent_id = Some(format!("kts:{fresh}"));
+                                        cloned.metadata.insert(
+                                            "kts_parent_id".into(),
+                                            serde_json::Value::String(old_kts),
+                                        );
+                                        any_reminted = true;
+                                    } else {
+                                        cloned.persistent_id = Some(format!(
+                                            "dwg:{}:{}",
+                                            tx_drawing.info.drawing_id, h
+                                        ));
+                                    }
+                                    Self::apply_array_transform(&mut cloned, delta, rot_opt);
+                                    tx_drawing.entities.insert(h.clone(), cloned);
+                                    created_handles.push(h.clone());
+                                    new_handles.push(h);
+                                }
+
+                                handle_mappings.push(HandleLineageMapping {
+                                    source_handle: src_ent.handle,
+                                    new_handles,
+                                    operation: "array_entities".into(),
+                                    kts_id_reminted: any_reminted,
                                 });
                             }
                         }
