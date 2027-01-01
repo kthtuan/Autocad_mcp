@@ -32,6 +32,7 @@ import os
 import sys
 import xml.etree.ElementTree as ET
 import zipfile
+from typing import Optional
 from xml.sax.saxutils import escape
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
