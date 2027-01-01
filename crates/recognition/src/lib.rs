@@ -7,14 +7,28 @@
 pub mod blind;
 pub mod dossier;
 pub mod elements;
+pub mod feasibility;
 pub mod layout;
 pub mod model;
+pub mod plan_adapter;
 pub mod project_context;
 pub mod rough_doors_levels;
 pub mod spaces;
 pub mod spatial_25d;
+pub mod takeoff_summary;
 
+pub use feasibility::{
+    evaluate_non_invasive_furniture_zones, evaluate_partition_feasibility,
+    scan_parallel_feasible_band, VALID_USER_INTENTS,
+};
+pub use plan_adapter::{
+    adapt_mcp_opening, adapt_mcp_walls_for_room, audit_and_adapt_space_from_mcp_plan,
+};
 pub use project_context::{build_project_context, ProjectContext};
+pub use takeoff_summary::{
+    build_takeoff_summary, TakeoffFixtureRow, TakeoffOpeningRow, TakeoffProvenanceSummary,
+    TakeoffSpaceRow, TakeoffSummary, TakeoffWallRow,
+};
 
 pub use dossier::{
     run_full_dossier_search, CrossDrawingAlignmentReport, CrossSheetElementGroup, DossierBlockItem,
@@ -36,6 +50,11 @@ pub use layout::{
     DedicatedScheduleSheetProposal, DedicatedSheetRecommendation, DrawingLayoutConventions,
     NamedPlacementZone, PlanAssociationAssessment, SheetContextReport, SheetFrameInfo,
     SheetLayoutScorecard, SheetPlanView,
+};
+pub use spaces::{
+    classify_space_boundary_kind, disambiguate_lavabo_vs_kitchen_sink,
+    heal_disconnected_wall_endpoints, heal_disconnected_wall_endpoints_excluding_openings,
+    rebuild_spatial_topology, TopologyRebuildAudit,
 };
 pub use model::*;
 
@@ -93,9 +112,10 @@ pub fn recognize_plan(
 
     let mut extracted = extract_elements(&proc_top, &proc_exp, opts);
     let mut spaces = extract_and_infer_spaces(&mut extracted, opts);
-    rough_doors_levels::snap_space_polygons_to_exact_wall_faces(
+    rough_doors_levels::snap_space_polygons_to_exact_wall_faces_with_openings(
         &mut spaces,
         &extracted.wall_segments,
+        &extracted.openings,
     );
     let (micro_gaps, unclassified_strokes, virtual_closure_scenarios, rejected_false_gaps) =
         rough_doors_levels::analyze_rough_plan_features(&proc_top, &mut extracted, &mut spaces, opts);
@@ -609,12 +629,19 @@ pub fn recognize_plan(
             let trace_id = if o.provenance.block_instance_path.is_empty() {
                 format!("{} [{}]", o.provenance.handle, o.opening_id)
             } else {
-                format!(
-                    "{}:{} [{}]",
-                    o.provenance.block_instance_path.join("/"),
-                    o.provenance.handle,
-                    o.opening_id
-                )
+                let bp_slash = o.provenance.block_instance_path.join("/");
+                let bp_colon = o.provenance.block_instance_path.join(":");
+                let h = o.provenance.handle.trim();
+                let hu = h.to_ascii_uppercase();
+                let already_prefixed = h.eq_ignore_ascii_case(&bp_colon)
+                    || h.eq_ignore_ascii_case(&bp_slash)
+                    || hu.starts_with(&format!("{}:", bp_colon.to_ascii_uppercase()))
+                    || hu.starts_with(&format!("{}:", bp_slash.to_ascii_uppercase()));
+                if already_prefixed {
+                    format!("{h} [{}]", o.opening_id)
+                } else {
+                    format!("{bp_slash}:{h} [{}]", o.opening_id)
+                }
             };
             vec![
                 verified_mark_cell,
@@ -663,6 +690,8 @@ pub fn recognize_plan(
     let (layered_elements, sketchup_intermediate) =
         spatial_25d::extract_layered_elements_and_sketchup(&proc_top, &extracted, &spaces, opts);
 
+    let report_grid_cell_mm = spaces.iter().find_map(|s| s.grid_cell_mm);
+
     RecognitionReport {
         data_layer: project_schema::DataLayerKind::RawModel,
         project_context: Some(project_context),
@@ -672,6 +701,7 @@ pub fn recognize_plan(
         floor_label: opts.floor_label.clone(),
         option_label: opts.option_label.clone(),
         units: opts.units,
+        grid_cell_mm: report_grid_cell_mm,
         scope_window: opts.scope_window,
         blind_stats,
         input_top_entity_count: top_entities.len(),
@@ -822,6 +852,79 @@ pub fn derive_door_assembly_spec(op: &RecognizedOpening) -> DoorAssemblySpec {
         fire_rated,
         contradictions,
     }
+}
+
+/// P1.1: Reconcile floor-plan `DoorAssemblySpec` against a construction-detail / schedule spec
+/// (e.g. Corpus-I `Đ4` / `Đ6`): NEVER silently overwrite either source or default unknown doors
+/// to 1 leaf; preserve BOTH sources and record explicit contradictions whenever leaf count,
+/// operation type, fixed glazing, or overall width disagree!
+pub fn reconcile_door_plan_vs_detail_spec(
+    plan_spec: &DoorAssemblySpec,
+    detail_spec: &DoorAssemblySpec,
+    plan_source: &str,
+    detail_source: &str,
+) -> DoorAssemblySpec {
+    let mut merged = plan_spec.clone();
+    let mut contradictions = plan_spec.contradictions.clone();
+
+    if let (Some(pl), Some(dl)) = (plan_spec.leaf_count, detail_spec.leaf_count) {
+        if pl != dl {
+            contradictions.push(format!(
+                "LEAF_COUNT_PLAN_VS_DETAIL_CONFLICT: plan({plan_source})={pl} vs detail({detail_source})={dl}"
+            ));
+        }
+    } else if merged.leaf_count.is_none() {
+        merged.leaf_count = detail_spec.leaf_count;
+    }
+
+    if plan_spec.operation_type != "unknown"
+        && detail_spec.operation_type != "unknown"
+        && plan_spec.operation_type != detail_spec.operation_type
+    {
+        contradictions.push(format!(
+            "OPERATION_TYPE_PLAN_VS_DETAIL_CONFLICT: plan({plan_source})={} vs detail({detail_source})={}",
+            plan_spec.operation_type, detail_spec.operation_type
+        ));
+    } else if merged.operation_type == "unknown" {
+        merged.operation_type = detail_spec.operation_type.clone();
+    }
+
+    if let (Some(pf), Some(df)) = (plan_spec.has_fixed_glazing, detail_spec.has_fixed_glazing) {
+        if pf != df {
+            contradictions.push(format!(
+                "FIXED_GLAZING_PLAN_VS_DETAIL_CONFLICT: plan({plan_source})={pf} vs detail({detail_source})={df}"
+            ));
+        }
+    } else if merged.has_fixed_glazing.is_none() {
+        merged.has_fixed_glazing = detail_spec.has_fixed_glazing;
+    }
+
+    if let (Some(pw), Some(dw)) = (plan_spec.overall_width_mm, detail_spec.overall_width_mm) {
+        if (pw - dw).abs() > 30.0 {
+            contradictions.push(format!(
+                "WIDTH_PLAN_VS_DETAIL_CONFLICT: plan({plan_source})={pw:.0}mm vs detail({detail_source})={dw:.0}mm"
+            ));
+        }
+    } else if merged.overall_width_mm.is_none() {
+        merged.overall_width_mm = detail_spec.overall_width_mm;
+    }
+
+    if merged.fixed_glazing_width_mm.is_none() {
+        merged.fixed_glazing_width_mm = detail_spec.fixed_glazing_width_mm;
+    }
+    if merged.overall_height_mm.is_none() {
+        merged.overall_height_mm = detail_spec.overall_height_mm;
+    }
+    if merged.sill_height_mm.is_none() {
+        merged.sill_height_mm = detail_spec.sill_height_mm;
+    }
+    for c in &detail_spec.contradictions {
+        if !contradictions.contains(c) {
+            contradictions.push(c.clone());
+        }
+    }
+    merged.contradictions = contradictions;
+    merged
 }
 
 /// Alpha.12 P0.4: Infer building typology and flag fixture-vs-typology / fixture-vs-function anomalies

@@ -89,16 +89,30 @@ public sealed class LayerSnapshot
 public sealed class ExecutionJournal
 {
     public string ExecutionId { get; init; } = string.Empty;
+    public string? IdempotencyKey { get; init; }
     public string DrawingId { get; init; } = string.Empty;
     public List<string> CreatedHandles { get; init; } = new();
     public List<EntitySnapshot> ModifiedSnapshots { get; init; } = new();
     public List<string> DeletedHandles { get; init; } = new();
     public List<string> CreatedLayers { get; init; } = new();
     public List<LayerSnapshot> ModifiedLayerSnapshots { get; init; } = new();
+    public List<LayerSnapshot> RemovedLayerSnapshots { get; init; } = new();
+    public List<(ObjectId EntityId, string OldLayer)> MergedEntityLayerSnapshots { get; init; } = new();
     /// <summary>
     /// Canonical post-execution fingerprint per handle (used to detect external edits / ROLLBACK_CONFLICT).
     /// </summary>
     public Dictionary<string, string> PostExecutionFingerprints { get; init; } = new(StringComparer.OrdinalIgnoreCase);
+}
+
+public sealed class BridgeExecutionReceipt
+{
+    public string IdempotencyKey { get; init; } = string.Empty;
+    public string ExecutionId { get; init; } = string.Empty;
+    public string? ContentHash { get; init; }
+    public string DrawingId { get; init; } = string.Empty;
+    public bool RolledBack { get; set; }
+    public bool PersistedToDisk { get; set; }
+    public ExecuteBatchResultDto BatchResult { get; init; } = new();
 }
 
 /// <summary>
@@ -113,6 +127,9 @@ public sealed class DocumentRouter : IDisposable
     private readonly string _sessionId = Guid.NewGuid().ToString("N")[..12];
     private readonly ConcurrentDictionary<IntPtr, RevisionState> _revisions = new();
     private readonly ConcurrentDictionary<string, ExecutionJournal> _journals = new();
+    private readonly ConcurrentDictionary<string, BridgeExecutionReceipt> _receiptsByKey = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, string> _keyByExecutionId = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, byte> _inFlightKeys = new(StringComparer.Ordinal);
     private volatile bool _readOnly;
     private bool _documentManagerHooked;
 
@@ -136,9 +153,11 @@ public sealed class DocumentRouter : IDisposable
         "query_entities",
         "list_layers",
         "list_blocks",
+        "list_styles",
         "inspect_block_definition",
         "list_layouts",
         "execute_batch",
+        "get_execution_receipt",
         "rollback_execution",
         "assign_kts_ids",
         "save_drawing",
@@ -151,11 +170,16 @@ public sealed class DocumentRouter : IDisposable
     public static readonly string[] Capabilities =
     {
         "manage_layers.rename",
+        "manage_layers.merge_purge",
         "modify_entities.attributes",
+        "copy_mirror_entities",
+        "geometry_writeback",
+        "layout_plot_metadata",
         "placement_guard",
         "mleader_waypoints",
         "dossier_multi_floor_stack",
-        "text_style_font_metadata"
+        "text_style_font_metadata",
+        "idempotent_write_recovery"
     };
 
     public DocumentRouter(MainThreadDispatcher dispatcher)
@@ -339,6 +363,66 @@ public sealed class DocumentRouter : IDisposable
     public bool RemoveJournal(string executionId) =>
         _journals.TryRemove(executionId, out _);
 
+    public void EnterInFlightKey(string? idempotencyKey)
+    {
+        if (!string.IsNullOrWhiteSpace(idempotencyKey))
+            _inFlightKeys[idempotencyKey.Trim()] = 1;
+    }
+
+    public void ExitInFlightKey(string? idempotencyKey)
+    {
+        if (!string.IsNullOrWhiteSpace(idempotencyKey))
+            _inFlightKeys.TryRemove(idempotencyKey.Trim(), out _);
+    }
+
+    public bool IsKeyInFlight(string? idempotencyKey) =>
+        !string.IsNullOrWhiteSpace(idempotencyKey) && _inFlightKeys.ContainsKey(idempotencyKey.Trim());
+
+    public void StoreReceipt(BridgeExecutionReceipt receipt)
+    {
+        if (string.IsNullOrWhiteSpace(receipt.IdempotencyKey)) return;
+        _receiptsByKey[receipt.IdempotencyKey] = receipt;
+        if (!string.IsNullOrWhiteSpace(receipt.ExecutionId))
+            _keyByExecutionId[receipt.ExecutionId] = receipt.IdempotencyKey;
+    }
+
+    public bool TryGetReceiptByKey(string? idempotencyKey, out BridgeExecutionReceipt? receipt)
+    {
+        receipt = null;
+        if (string.IsNullOrWhiteSpace(idempotencyKey)) return false;
+        return _receiptsByKey.TryGetValue(idempotencyKey.Trim(), out receipt);
+    }
+
+    public bool TryGetReceiptByExecutionId(string? executionId, out BridgeExecutionReceipt? receipt)
+    {
+        receipt = null;
+        if (string.IsNullOrWhiteSpace(executionId)) return false;
+        if (_keyByExecutionId.TryGetValue(executionId.Trim(), out var key))
+            return _receiptsByKey.TryGetValue(key, out receipt);
+        return false;
+    }
+
+    public void MarkReceiptRolledBack(string executionId)
+    {
+        if (TryGetReceiptByExecutionId(executionId, out var rec) && rec is not null)
+        {
+            rec.RolledBack = true;
+            rec.BatchResult.CommittedInCadSession = false;
+        }
+    }
+
+    public void MarkDrawingPersistedToDisk(string drawingId)
+    {
+        foreach (var rec in _receiptsByKey.Values)
+        {
+            if (string.Equals(rec.DrawingId, drawingId, StringComparison.OrdinalIgnoreCase) && !rec.RolledBack)
+            {
+                rec.PersistedToDisk = true;
+                rec.BatchResult.PersistedToDisk = true;
+            }
+        }
+    }
+
     public Task<object?> DispatchAsync(BridgeRequest request, RequestExecutionContext execCtx)
     {
         return _dispatcher.InvokeAsync<object?>(execCtx, ctx =>
@@ -354,9 +438,11 @@ public sealed class DocumentRouter : IDisposable
                 "query_entities" => ReadHandlers.QueryEntities(this, request.Params, ctx),
                 "list_layers" => ReadHandlers.ListLayers(this, ctx),
                 "list_blocks" => ReadHandlers.ListBlocks(this, ctx),
+                "list_styles" => ReadHandlers.ListStyles(this, ctx),
                 "inspect_block_definition" => ReadHandlers.InspectBlockDefinition(this, request.Params, ctx),
                 "list_layouts" => ReadHandlers.ListLayouts(this, ctx),
                 "execute_batch" => WriteHandlers.ExecuteBatch(this, request.Params, ctx),
+                "get_execution_receipt" => WriteHandlers.GetExecutionReceipt(this, request.Params, ctx),
                 "rollback_execution" => WriteHandlers.RollbackExecution(this, request.Params, ctx),
                 "assign_kts_ids" => WriteHandlers.AssignKtsIds(this, request.Params, ctx),
                 "save_drawing" => WriteHandlers.SaveDrawing(this, request.Params, ctx),

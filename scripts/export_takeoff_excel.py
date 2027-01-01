@@ -32,6 +32,7 @@ import os
 import sys
 import xml.etree.ElementTree as ET
 import zipfile
+from typing import Optional
 from xml.sax.saxutils import escape
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -303,16 +304,67 @@ def space_category_vi(sc: str) -> str:
     }.get(sc, "Chưa phân loại")
 
 
-def measurement_kind_vi(mk: str) -> str:
-    """NEVER default missing/unknown measurement_kind to DirectMeasurement!"""
+def _format_grid_cell_mm(grid_cell_mm) -> Optional[str]:
+    if grid_cell_mm is None or grid_cell_mm == "":
+        return None
+    try:
+        v = float(grid_cell_mm)
+    except Exception:
+        return None
+    if v <= 0.0:
+        return None
+    if abs(v - round(v)) < 1e-6:
+        return f"{int(round(v))}mm"
+    return f"{v:.1f}mm"
+
+
+def _resolve_space_grid_cell_mm(sp: dict, report: dict) -> Optional[float]:
+    raw = sp.get("grid_cell_mm") if sp.get("grid_cell_mm") is not None else report.get("grid_cell_mm")
+    if raw is None or raw == "":
+        return None
+    try:
+        v = float(raw)
+        return v if v > 0.0 else None
+    except Exception:
+        return None
+
+
+def _resolve_report_grid_cell_mm(report: dict) -> Optional[float]:
+    raw = report.get("grid_cell_mm")
+    if raw is not None and raw != "":
+        try:
+            v = float(raw)
+            if v > 0.0:
+                return v
+        except Exception:
+            pass
+    for sp in (report.get("spaces") or []):
+        sg = sp.get("grid_cell_mm")
+        if sg is not None and sg != "":
+            try:
+                v = float(sg)
+                if v > 0.0:
+                    return v
+            except Exception:
+                pass
+    return None
+
+
+def measurement_kind_vi(mk: str, grid_cell_mm=None) -> str:
+    """NEVER default missing/unknown measurement_kind to DirectMeasurement, and NEVER hardcode 25mm!"""
+    key = (mk or "unknown").strip().lower()
+    if key == "grid_estimate":
+        res_str = _format_grid_cell_mm(grid_cell_mm)
+        if res_str:
+            return f"Ước lượng (lưới {res_str})"
+        return "Ước lượng theo lưới, chưa có độ phân giải"
     return {
         "direct_measurement": "Đo trực tiếp",
         "heuristic_estimate": "Ước lượng (suy đoán / giới hạn ngưỡng)",
-        "grid_estimate": "Ước lượng (lưới 25mm)",
         "open_boundary_estimate": "Ước lượng (ranh mở)",
         "bbox_fallback_estimate": "Ước lượng (bbox fallback — chặn BOQ)",
         "unknown": "Chưa rõ nguồn đo (chặn)",
-    }.get(mk or "unknown", "Chưa rõ nguồn đo (chặn)")
+    }.get(key, "Chưa rõ nguồn đo (chặn)")
 
 
 def wall_overlap_vi(status: str) -> str:
@@ -327,9 +379,14 @@ def opening_kind_vi(ok: str) -> str:
     return {
         "single_swing_door": "Cửa đi mở quay 1 cánh",
         "double_swing_door": "Cửa đi mở quay 2 cánh",
+        "sliding_door": "Cửa đi lùa / xếp trượt",
         "sliding_or_folding_door": "Cửa đi lùa / xếp trượt",
+        "glass_sliding_door": "Cửa đi kính lùa",
+        "pocket_door": "Cửa lùa âm tường / Pocket door",
         "glazing_partition": "Vách kính cố định",
+        "sanitary_shower_partition": "Vách kính phòng tắm / Shower",
         "window": "Cửa sổ",
+        "cased_opening": "Ô thông tường / Cased opening",
         "unclassified_opening": "Ô mở chưa xác định",
     }.get(ok, ok or "Ô mở chưa xác định")
 
@@ -377,11 +434,22 @@ def format_wall_segments(w: dict) -> str:
             if tok not in seen:
                 seen.add(tok)
                 parts.append(tok)
-        return ", ".join(parts[:8]) + (f" (+{len(parts)-8})" if len(parts) > 8 else "")
+        return ", ".join(parts)
+    handles = []
+    seen_h = set()
     prov = w.get("provenance") or {}
-    h1 = prov.get("handle", "")
-    h2 = prov.get("source_entity_handle")
-    return f"{h1}, {h2}" if h2 else h1
+    for cand in (
+        w.get("source_handles") or [],
+        prov.get("source_handles") or [],
+        [prov.get("handle"), prov.get("source_entity_handle")],
+        [ev.get("handle") for ev in (w.get("source_evidence") or []) if isinstance(ev, dict)],
+    ):
+        for h in cand:
+            hs = str(h or "").strip()
+            if hs and hs not in seen_h:
+                seen_h.add(hs)
+                handles.append(hs)
+    return ", ".join(handles)
 
 
 def build_takeoff_sheets(payload: dict, meta: dict):
@@ -413,7 +481,10 @@ def build_takeoff_sheets(payload: dict, meta: dict):
     columns = report.get("columns") or []
     needs_conf = report.get("needs_confirmation") or []
 
-    space_name_map = {sp["space_id"]: f'{sp["space_id"]} ({sp["proposed_function"]})' for sp in spaces}
+    space_name_map = {
+        sp["space_id"]: f'{sp["space_id"]} ({sp.get("proposed_function") or sp.get("existing_name") or "Chưa xác định"})'
+        for sp in spaces
+    }
 
     # -------------------------------------------------------------------------
     # Sheet 1: Phong (22 columns A..V)
@@ -472,12 +543,18 @@ def build_takeoff_sheets(payload: dict, meta: dict):
         code = sp.get("proposed_function_code", "")
         bhash = sp.get("boundary_hash") or "nohash"
         sc_vi = space_category_vi(sc)
-        mk_vi = measurement_kind_vi(mk)
+        sp_grid_mm = _resolve_space_grid_cell_mm(sp, report)
+        mk_vi = measurement_kind_vi(mk, sp_grid_mm)
 
         is_merged = (sc == "merged_needs_review" or code == "vung_gop_can_kiem_tra")
         is_open = bk in ("open_plan_bay_subdivision", "semi_open_boundary")
         is_bbox_fb = (sp.get("geometry_source") == "bbox_fallback_estimate" or mk == "bbox_fallback_estimate")
-        if is_merged:
+        has_arch_conflict = bool(sp.get("has_unresolved_conflict") or sp.get("architectural_conflicts") or sp.get("conflict_evidences"))
+        is_design_prop = str(sp.get("data_origin") or "").strip().lower() == "design_proposal"
+        if has_arch_conflict:
+            orig_bstate = "Xung đột kiến trúc — khóa duyệt"
+            lock_key = f"BLK|CONFLICT|{bhash}"
+        elif is_merged:
             orig_bstate = "Vùng gộp / cần kiểm tra"
             lock_key = f"MRG|{bhash}"
         elif is_bbox_fb:
@@ -490,7 +567,7 @@ def build_takeoff_sheets(payload: dict, meta: dict):
             orig_bstate = "Ranh mở giả định"
             lock_key = f"EST|{bhash}"
         elif mk == "direct_measurement" and bk == "wall_enclosed":
-            orig_bstate = "Ranh kín"
+            orig_bstate = "Ranh kín (đề xuất dự thảo)" if is_design_prop else "Ranh kín"
             lock_key = f"DIR|{bhash}"
         else:
             orig_bstate = "Ranh kín (lưới ước lượng)"
@@ -555,29 +632,43 @@ def build_takeoff_sheets(payload: dict, meta: dict):
         src_full = f'{", ".join(sp.get("source_handles") or [])} [{dwg_name}]'
 
         sbk_p06 = sp.get("space_boundary_kind") or ""
-        prov_sum_p03 = sp.get("provenance_summary") or "; ".join(
-            f"{e.get('sheet_id') or ''}:{e.get('handle') or ''}".strip(":")
+        # Always write full lossless source_evidence list (never truncated)
+        prov_sum_p03 = "; ".join(
+            (
+                f"{e.get('sheet_id') or ''}:{(e.get('instance_path') + '/') if (e.get('instance_path') and e.get('instance_path') not in str(e.get('handle') or '')) else ''}{e.get('handle') or ''}"
+            ).strip(":")
             for e in (sp.get("source_evidence") or [])
             if isinstance(e, dict) and (e.get("handle") or e.get("sheet_id"))
-        )
+        ) or (sp.get("provenance_summary") or "")
+        # NEVER emit AI-invented room names into Phong!D ("Tên hiện có") for design_proposal spaces!
+        if is_design_prop:
+            parent_lbl = str(sp.get("parent_existing_label") or "").strip()
+            parent_h = str(sp.get("parent_existing_label_handle") or "").strip()
+            if parent_lbl:
+                existing_name_cell = f"(Đề xuất tách từ: {parent_lbl}" + (f" [{parent_h}]" if parent_h else "") + ")"
+            else:
+                existing_name_cell = "(Đề xuất mới — không có tên hiện trạng)"
+        else:
+            existing_name_cell = sp.get("existing_name") or ""
+        q_default_lbl = "Xung đột kiến trúc — khóa duyệt" if has_arch_conflict else "Chờ duyệt"
         phong_rows.append([
             Cell.text(floor_label, 0),
             Cell.text(option_label, 0),
             Cell.text(sp.get("space_id", ""), 0),
-            Cell.text(sp.get("existing_name") or "", 0),
+            Cell.text(existing_name_cell, 0),
             Cell.text(sp.get("proposed_function", ""), 0),
-            Cell.text(sc_vi, 12 if is_merged else 11),
+            Cell.text(sc_vi, 12 if (is_merged or has_arch_conflict) else 11),
             Cell.text(mk_vi, 9 if mk_vi == "Đo trực tiếp" else 11),
             Cell.num(area, 3),
             Cell.num(perim, 3),
-            Cell.text(lock_key, 11),
-            Cell.text(orig_bstate, 12 if is_merged else 11),
+            Cell.text(lock_key, 12 if has_arch_conflict else 11),
+            Cell.text(orig_bstate, 12 if (is_merged or has_arch_conflict) else 11),
             Cell.blank(10),  # L: verified replacement area
             Cell.blank(10),  # M: boundary/evidence ref
             Cell.blank(10),  # N: unit ("m²")
             Cell.blank(10),  # O: approver
             Cell.blank(10),  # P: timestamp
-            Cell.text("Chờ duyệt", 8),  # Q: approval status
+            Cell.text(q_default_lbl, 12 if has_arch_conflict else 8),  # Q: approval status
             Cell.blank(10),  # R: split/boundary confirmation
             Cell.formula_text(elig_formula, "", 9),  # S: eligible confirmed area
             Cell.num(conf, 3),
@@ -587,9 +678,9 @@ def build_takeoff_sheets(payload: dict, meta: dict):
             Cell.text(prov_sum_p03, 0),
         ])
         phong_csv.append([
-            floor_label, option_label, sp.get("space_id", ""), sp.get("existing_name") or "",
+            floor_label, option_label, sp.get("space_id", ""), existing_name_cell,
             sp.get("proposed_function", ""), sc_vi, mk_vi, f"{area:.2f}", f"{perim:.2f}",
-            lock_key, orig_bstate, "", "", "", "", "", "Chờ duyệt", "", "",
+            lock_key, orig_bstate, "", "", "", "", "", q_default_lbl, "", "",
             f"{conf:.2f}", ev_full, src_full, sbk_p06, prov_sum_p03,
         ])
 
@@ -711,15 +802,31 @@ def build_takeoff_sheets(payload: dict, meta: dict):
         bbox_str = f"{bb_w:.0f}x{bb_d:.0f}"
         h_mm = op.get("height_mm")
         conf = round(float(op.get("confidence", 0.0)), 2)
-        status = "Chờ duyệt (thiếu chiều cao 2D)" if h_mm is None else "Chờ duyệt"
+        verified_door_code, is_verified_mark = format_door_mark_display(op)
+        da = op.get("door_assembly") or {}
+        ms_l = str(op.get("mark_status") or "").strip().lower()
+        ver_l = str(op.get("verification_status") or "").strip().lower()
+        has_conflict = (
+            ms_l == "conflict"
+            or ver_l == "conflict"
+            or bool(da.get("contradictions"))
+            or bool(op.get("has_unresolved_conflict"))
+            or "xung đột" in verified_door_code.lower()
+        )
+        if has_conflict:
+            status = "Xung đột — khóa duyệt (chờ KTS chọn nguồn)"
+        elif h_mm is None:
+            status = "Chờ duyệt (thiếu chiều cao 2D)"
+        else:
+            status = "Chờ duyệt"
         area_formula = (
             f'IF(OR(AND(ISNUMBER(F{r}),F{r}<=0),AND(ISNUMBER(G{r}),G{r}<=0),AND(ISNUMBER(M{r}),M{r}<=0)),'
             f'"LỖI: Kích thước/SL <= 0",'
+            f'IF(AND(OR(Q{r}="Đã duyệt",Q{r}="Đã xác nhận"),OR(LEFT(C{r},8)="Xung đột",ISNUMBER(SEARCH("xung đột",LOWER(C{r}))),ISNUMBER(SEARCH("xung đột",LOWER(V{r}))))),'
+            f'"LỖI: Còn xung đột chưa giải quyết — khóa duyệt",'
             f'IF(AND(OR(Q{r}="Đã duyệt",Q{r}="Đã xác nhận"),E{r}="Đo trực tiếp",ISNUMBER(F{r}),ISNUMBER(G{r}),ISNUMBER(M{r})),'
-            f'F{r}*G{r}*M{r}/1000000,""))'
+            f'F{r}*G{r}*M{r}/1000000,"")))'
         )
-
-        verified_door_code, is_verified_mark = format_door_mark_display(op)
         stid = op.get("stable_target_id") or {}
         op_id = str(op.get("opening_id") or "").strip()
         op_pid = str(op.get("persistent_id") or "").strip()
@@ -735,7 +842,6 @@ def build_takeoff_sheets(payload: dict, meta: dict):
         else:
             stable_str = h_raw or op_id
 
-        da = op.get("door_assembly") or {}
         da_parts = []
         if da.get("assembly_kind") and da.get("assembly_kind") != "unknown":
             da_parts.append(f"loại={da['assembly_kind']}")
@@ -748,6 +854,8 @@ def build_takeoff_sheets(payload: dict, meta: dict):
             if da.get("fixed_glazing_width_mm") is not None:
                 fg_s += f"({da['fixed_glazing_width_mm']:.0f}mm)"
             da_parts.append(f"kính_fix={fg_s}")
+        if da.get("contradictions"):
+            da_parts.append(f"xung đột={len(da['contradictions'])}")
         if da.get("sill_height_mm") is not None:
             da_parts.append(f"bậu={da['sill_height_mm']:.0f}mm")
         if da.get("fire_rated"):
@@ -755,11 +863,13 @@ def build_takeoff_sheets(payload: dict, meta: dict):
         if da.get("spec_consistency_issues"):
             da_parts.append("CẢNH_BÁO=" + ";".join(da["spec_consistency_issues"][:2]))
         da_str = " | ".join(da_parts)
-        op_prov_p03 = op.get("provenance_summary") or "; ".join(
-            f"{e.get('sheet_id') or ''}:{e.get('handle') or ''}".strip(":")
+        op_prov_p03 = "; ".join(
+            (
+                f"{e.get('sheet_id') or ''}:{(e.get('instance_path') + '/') if (e.get('instance_path') and e.get('instance_path') not in str(e.get('handle') or '')) else ''}{e.get('handle') or ''}"
+            ).strip(":")
             for e in (op.get("source_evidence") or [])
             if isinstance(e, dict) and (e.get("handle") or e.get("sheet_id"))
-        )
+        ) or (op.get("provenance_summary") or "")
 
         cua_rows.append([
             Cell.text(floor_label, 0),
@@ -935,6 +1045,8 @@ def build_takeoff_sheets(payload: dict, meta: dict):
     col_fp_direct = 0.0
 
     # Walls
+    wall_thresholds = report.get("wall_thresholds") or []
+    thresh_fp_sum = 0.0
     for w in walls:
         mk = w.get("measurement_kind") or "unknown"
         ov = w.get("overlap_status") or "unique"
@@ -942,9 +1054,18 @@ def build_takeoff_sheets(payload: dict, meta: dict):
         ov_vi = wall_overlap_vi(ov)
         len_m = round(float(w.get("length_mm", 0.0)) / 1000.0, 3)
         thk_m = round(float(w.get("thickness_mm", 0.0)) / 1000.0, 3)
-        fp_m2 = round(float(w.get("footprint_area_m2", 0.0)), 3)
+        raw_fp = w.get("net_footprint_area_m2")
+        if raw_fp is None:
+            raw_fp = w.get("footprint_area_m2")
+        fp_missing = raw_fp is None
+        fp_m2 = round(float(raw_fp), 4) if not fp_missing else None
+        area_basis = str(w.get("area_basis") or ("net_masonry_after_openings" if w.get("net_footprint_area_m2") is not None else "gross_wall_strip"))
+        door_already_deducted = bool(w.get("door_already_deducted", False) or area_basis == "net_masonry_after_openings")
 
-        if ov == "exact_duplicate_excluded":
+        if fp_missing:
+            lock_key = "BLK|MISSING_AREA"
+            row_st = 12
+        elif ov == "exact_duplicate_excluded":
             lock_key = f'BLK|DUPLICATE|{w.get("duplicate_of_wall_id") or ""}'
             wall_len_blocked += len_m
             wall_fp_blocked += fp_m2
@@ -955,7 +1076,7 @@ def build_takeoff_sheets(payload: dict, meta: dict):
             wall_fp_blocked += fp_m2
             row_st = 12
         elif mk == "direct_measurement":
-            lock_key = "DIR|UNIQUE"
+            lock_key = "DIR|UNIQUE|NET" if door_already_deducted else "DIR|UNIQUE"
             wall_len_direct += len_m
             wall_fp_direct += fp_m2
             row_st = 9
@@ -971,19 +1092,27 @@ def build_takeoff_sheets(payload: dict, meta: dict):
         if am:
             attr_note = f' [DT:{am.get("footprint_area","?")}, Dài:{am.get("length","?")}, Dày:{am.get("thickness","?")}, Cao:{am.get("height","?")}]'
 
-        # STRICT WALL VOLUME FORMULA (NO MAX(0, ...)! Explicit error on K<=0, L<0, or L*H > I*K!):
+        # STRICT WALL VOLUME FORMULA (NO MAX(0, ...)! Explicit error on K<=0, L<0, missing I, or L*H > I*K!):
         vol_formula = (
             f'IF(OR(AND(ISNUMBER(K{cur_r}),K{cur_r}<=0),AND(ISNUMBER(L{cur_r}),L{cur_r}<0)),'
             f'"LỖI: Chiều cao <= 0 hoặc trừ ô mở âm",'
             f'IF(AND(ISNUMBER(K{cur_r}),ISNUMBER(L{cur_r}),ISNUMBER(I{cur_r}),ISNUMBER(H{cur_r}),L{cur_r}*H{cur_r}>I{cur_r}*K{cur_r}),'
             f'"LỖI: DT trừ ô mở vượt diện tích tường",'
             f'IF(AND(OR(R{cur_r}="Đã duyệt",R{cur_r}="Đã xác nhận"),LEFT(N{cur_r},10)="DIR|UNIQUE",'
-            f'E{cur_r}="Đo trực tiếp",F{cur_r}="Hợp lệ (duy nhất)",ISNUMBER(I{cur_r}),ISNUMBER(H{cur_r}),ISNUMBER(K{cur_r}),ISNUMBER(L{cur_r})),'
+            f'E{cur_r}="Đo trực tiếp",F{cur_r}="Hợp lệ (duy nhất)",ISNUMBER(I{cur_r}),I{cur_r}>0,ISNUMBER(H{cur_r}),ISNUMBER(K{cur_r}),ISNUMBER(L{cur_r})),'
             f'I{cur_r}*K{cur_r}-L{cur_r}*H{cur_r},"")))'
         )
         segs_txt = format_wall_segments(w)
-        rule_txt = f"V = I*K - L*H (chặn trùng/ước lượng/số âm/trừ quá DT; cho phép L=0){attr_note}"
-        st_label = "Loại trừ (trùng/xung đột)" if lock_key.startswith("BLK|") else "Chờ duyệt"
+        if door_already_deducted:
+            rule_txt = f"V = I*K - L*H [I là DT VÁCH RÒNG đã tách ngưỡng cửa; cột L chỉ nhập DT ô mở bổ sung trên chính đoạn vách này — KHÔNG trừ cửa 2 lần]{attr_note}"
+        else:
+            rule_txt = f"V = I*K - L*H (chặn trùng/ước lượng/thiếu DT/số âm/trừ quá DT; cho phép L=0){attr_note}"
+        if fp_missing:
+            st_label = "Thiếu diện tích tường (chặn)"
+        elif lock_key.startswith("BLK|"):
+            st_label = "Loại trừ (trùng/xung đột)"
+        else:
+            st_label = "Chờ duyệt"
 
         th_rows.append([
             Cell.text(floor_label, 0),
@@ -994,12 +1123,12 @@ def build_takeoff_sheets(payload: dict, meta: dict):
             Cell.text(ov_vi, 12 if lock_key.startswith("BLK|") else 11),
             Cell.num(len_m, 3),
             Cell.num(thk_m, 3),
-            Cell.num(fp_m2, 3),
+            Cell.blank(12) if fp_missing else Cell.num(fp_m2, 3),
             Cell.blank(0),
             Cell.blank(10),  # K: height
             Cell.blank(10),  # L: opening deduction
             Cell.blank(10),  # M: material
-            Cell.text(lock_key, 11),
+            Cell.text(lock_key, 12 if fp_missing else 11),
             Cell.text(rule_txt, 0),
             Cell.text("m³", 0),
             Cell.formula_text(vol_formula, "", 9),
@@ -1010,8 +1139,55 @@ def build_takeoff_sheets(payload: dict, meta: dict):
         ])
         th_csv.append([
             floor_label, option_label, w.get("wall_id", ""), "Tường cắt 2D", mk_vi, ov_vi,
-            f"{len_m:.3f}", f"{thk_m:.3f}", f"{fp_m2:.3f}", "", "", "", "", lock_key,
+            f"{len_m:.3f}", f"{thk_m:.3f}", "" if fp_missing else f"{fp_m2:.3f}", "", "", "", "", lock_key,
             rule_txt, "m³", "", st_label, "", segs_txt, dwg_name
+        ])
+        cur_r += 1
+
+    # Door thresholds (strictly separated from net masonry walls so door strips are NEVER double-counted!)
+    for th_item in wall_thresholds:
+        mk = th_item.get("measurement_kind") or "direct_measurement"
+        mk_vi = measurement_kind_vi(mk)
+        len_m = round(float(th_item.get("length_mm", 0.0)) / 1000.0, 3)
+        thk_m = round(float(th_item.get("thickness_mm", 0.0)) / 1000.0, 3)
+        raw_ta = th_item.get("area_m2")
+        if raw_ta is None:
+            raw_ta = th_item.get("threshold_area_m2")
+        ta_missing = raw_ta is None
+        ta_m2 = round(float(raw_ta), 4) if not ta_missing else None
+        if ta_m2 is not None:
+            thresh_fp_sum += ta_m2
+        t_handles = format_wall_segments(th_item)
+        t_id = str(th_item.get("threshold_id") or th_item.get("opening_id") or "NGUONG-CUA")
+        t_lock = "BLK|MISSING_AREA" if ta_missing else "REF|THRESHOLD"
+        t_rule = "Ngưỡng cửa tách riêng khỏi tường xây ròng (đối chiếu tổng dải vách gộp = Vách ròng + Ngưỡng; KHÔNG cộng vào thể tích xây)"
+        th_rows.append([
+            Cell.text(floor_label, 0),
+            Cell.text(option_label, 0),
+            Cell.text(t_id, 0),
+            Cell.text("Ngưỡng cửa (tách riêng)", 0),
+            Cell.text(mk_vi, 11),
+            Cell.text("Tách khỏi vách ròng", 11),
+            Cell.num(len_m, 3),
+            Cell.num(thk_m, 3),
+            Cell.blank(12) if ta_missing else Cell.num(ta_m2, 3),
+            Cell.blank(0),
+            Cell.blank(0),
+            Cell.blank(0),
+            Cell.blank(0),
+            Cell.text(t_lock, 11),
+            Cell.text(t_rule, 0),
+            Cell.text("m²", 0),
+            Cell.blank(11),
+            Cell.text("Tham khảo đối chiếu — không tính xây", 11),
+            Cell.blank(10),
+            Cell.text(t_handles, 0),
+            Cell.text(dwg_name, 0),
+        ])
+        th_csv.append([
+            floor_label, option_label, t_id, "Ngưỡng cửa (tách riêng)", mk_vi, "Tách khỏi vách ròng",
+            f"{len_m:.3f}", f"{thk_m:.3f}", "" if ta_missing else f"{ta_m2:.3f}", "", "", "", "", t_lock,
+            t_rule, "m²", "", "Tham khảo đối chiếu — không tính xây", "", t_handles, dwg_name
         ])
         cur_r += 1
 
@@ -1071,7 +1247,7 @@ def build_takeoff_sheets(payload: dict, meta: dict):
         zone_area_m2 = round(float(sp.get("area_m2", 0.0)), 2)
         bk = sp.get("boundary_kind", "")
         mk = sp.get("measurement_kind") or "unknown"
-        mk_vi = measurement_kind_vi(mk)
+        mk_vi = measurement_kind_vi(mk, _resolve_space_grid_cell_mm(sp, report))
         is_merged = (sc == "merged_needs_review" or sp.get("proposed_function_code") == "vung_gop_can_kiem_tra")
         if is_merged:
             status_fin = "Vùng gộp / cần kiểm tra"
@@ -1129,10 +1305,10 @@ def build_takeoff_sheets(payload: dict, meta: dict):
             Cell.text("TỔNG ĐO TRỰC TIẾP 2D DUY NHẤT — Tường cắt (LOẠI TRỪ TRÙNG/XUNG ĐỘT/ƯỚC LƯỢNG)", 5),
             Cell.blank(5), Cell.blank(5), Cell.text("Tường cắt 2D", 5),
             Cell.text("Đo trực tiếp", 5), Cell.text("Hợp lệ (duy nhất)", 5),
-            Cell.formula_num(f'SUMIFS(G{th_start}:G{th_end},D{th_start}:D{th_end},"Tường cắt 2D",N{th_start}:N{th_end},"DIR|UNIQUE")', round(wall_len_direct, 3), 6),
+            Cell.formula_num(f'SUMIFS(G{th_start}:G{th_end},D{th_start}:D{th_end},"Tường cắt 2D",N{th_start}:N{th_end},"DIR|UNIQUE*")', round(wall_len_direct, 3), 6),
             Cell.blank(5),
-            Cell.formula_num(f'SUMIFS(I{th_start}:I{th_end},D{th_start}:D{th_end},"Tường cắt 2D",N{th_start}:N{th_end},"DIR|UNIQUE")', round(wall_fp_direct, 3), 6),
-            Cell.blank(5), Cell.blank(5), Cell.blank(5), Cell.blank(5), Cell.text("DIR|UNIQUE", 5),
+            Cell.formula_num(f'SUMIFS(I{th_start}:I{th_end},D{th_start}:D{th_end},"Tường cắt 2D",N{th_start}:N{th_end},"DIR|UNIQUE*")', round(wall_fp_direct, 3), 6),
+            Cell.blank(5), Cell.blank(5), Cell.blank(5), Cell.blank(5), Cell.text("DIR|UNIQUE*", 5),
             Cell.text("Chỉ tính tường đo trực tiếp duy nhất; mỗi phần vật lý tính tối đa 1 lần", 5),
             Cell.text("m | m²", 5), Cell.blank(5), Cell.text("Tham khảo 2D — chưa phải KL 3D", 8),
             Cell.blank(5), Cell.blank(5), Cell.blank(5),
@@ -1238,15 +1414,26 @@ def build_takeoff_sheets(payload: dict, meta: dict):
     )
     dup_walls_cnt = sum(1 for w in walls if w.get("overlap_status") == "exact_duplicate_excluded")
     ov_walls_cnt = sum(1 for w in walls if w.get("overlap_status") == "overlap_conflict_needs_review")
+    rep_grid_mm = _resolve_report_grid_cell_mm(report)
+    rep_grid_str = _format_grid_cell_mm(rep_grid_mm)
+    grid_meta_val = (
+        f"{rep_grid_str} ({rep_grid_mm:g} mm)"
+        if rep_grid_str and rep_grid_mm is not None
+        else "Chưa có thông số độ phân giải lưới (null)"
+    )
+    dwg_id_meta = str(report.get("drawing_id") or "").strip() or "(chưa có)"
+    dwg_rev_meta = str(report.get("drawing_revision") or "").strip() or "(chưa có)"
     nq_entries = [
         ("Lớp dữ liệu (data_layer)", str(let_layer_banner), "Tách biệt 3 lớp: raw_model -> resolved_model -> approved_model"),
         ("Snapshot Revision", str(snap_rev), "Đồng bộ cùng phiên bản giữa JSON, Excel, CAD Table, Overlay và SketchUp intermediate"),
+        ("Định danh bản vẽ & Revision (drawing_id / revision)", f"{dwg_id_meta} | {dwg_rev_meta}", "Khóa truy vết nguồn đồng bộ giữa raw recognition, native export_takeoff_summary và Excel"),
         ("Đối tượng đã loại trừ (excluded)", f"{len(excluded_els)} đối tượng loại khỏi BOQ chính thức ({len(change_log)} mục nhật ký thay đổi)",
          "Đối tượng false positive hoặc trùng Xref được tách khỏi bảng chính và ghi nhận tại sheet NhatKy_ThayDoi"),
         ("File DWG nguồn", dwg_name, "Làm việc trên bản sao độc lập; không sửa đổi file gốc"),
         ("Tầng / Phương án (Phạm vi tính)", f"{floor_label} — {option_label}", "Chỉ tổng hợp trong phạm vi đã chọn; loại trừ phương án/tầng khác"),
         ("Cửa sổ tọa độ WCS phạm vi", win_str, "Khóa phạm vi chống đếm trùng giữa nhiều mặt bằng trong cùng ModelSpace"),
         ("Đơn vị bản vẽ (INSUNITS)", str(report.get("units", "millimeters")), "Chuẩn hóa nội bộ về mm; báo cảnh báo nếu khác mm"),
+        ("Độ phân giải lưới phân khu (grid_cell_mm)", grid_meta_val, "Truyền trực tiếp từ recognition -> adapter -> native summary -> Excel; KHÔNG gán cứng 25mm"),
         ("Trạng thái hệ tọa độ UCS", "WCS" if payload.get("ucs_is_wcs", True) else "UCS khác WCS (Cần lưu ý)", "Tọa độ hình học xuất từ AutoCAD ở WCS"),
         ("Mức bao phủ dữ liệu (Coverage)", "ĐẦY ĐỦ TRONG CỬA SỔ" if not report.get("data_truncated") else "BỊ CẮT BỚT (PARTIAL — data_truncated=true)",
          "; ".join(report.get("warnings") or ["Không có cảnh báo cắt bớt dữ liệu"])),
@@ -1537,12 +1724,16 @@ def verify_takeoff_excel_against_source(
             continue
         bhash = sp.get("boundary_hash") or "nohash"
         mk = sp.get("measurement_kind") or "unknown"
-        expected_mk_vi = measurement_kind_vi(mk)
+        sp_grid_mm = _resolve_space_grid_cell_mm(sp, report)
+        expected_mk_vi = measurement_kind_vi(mk, sp_grid_mm)
         sc = sp.get("space_category", "unknown")
         bk = sp.get("boundary_kind", "")
         is_merged = (sc == "merged_needs_review" or sp.get("proposed_function_code") == "vung_gop_can_kiem_tra")
         is_bbox_fb = (sp.get("geometry_source") == "bbox_fallback_estimate" or mk == "bbox_fallback_estimate")
-        if is_merged:
+        has_arch_conflict = bool(sp.get("has_unresolved_conflict") or sp.get("architectural_conflicts") or sp.get("conflict_evidences"))
+        if has_arch_conflict:
+            expected_lock = f"BLK|CONFLICT|{bhash}"
+        elif is_merged:
             expected_lock = f"MRG|{bhash}"
         elif is_bbox_fb:
             expected_lock = f"EST|BBOX|{bhash}"
@@ -1550,6 +1741,7 @@ def verify_takeoff_excel_against_source(
             expected_prefix = "DIR" if (mk == "direct_measurement" and bk == "wall_enclosed") else "EST"
             expected_lock = f"{expected_prefix}|{bhash}"
 
+        e_val = str(cells.get((r, "E"), "")).strip()
         g_val = cells.get((r, "G"), "")
         h_val = cells.get((r, "H"), "")
         j_val = cells.get((r, "J"), "")
@@ -1557,6 +1749,9 @@ def verify_takeoff_excel_against_source(
         s_val = cells.get((r, "S"), "")
 
         row_issues = []
+        exp_fn = str(sp.get("proposed_function") or sp.get("inferred_function") or "").strip()
+        if exp_fn and (not e_val or e_val == "None"):
+            row_issues.append(f"MISSING_FUNCTION_E: expected '{exp_fn}', found '{e_val}'")
         if g_val != expected_mk_vi:
             row_issues.append(f"TAMPER_READONLY_G: expected '{expected_mk_vi}', found '{g_val}'")
         if j_val != expected_lock:
@@ -1652,10 +1847,27 @@ def verify_takeoff_excel_against_source(
         used_xl_rows.add(r)
 
         xl_mark = cua_cells.get((r, "C"), "")
+        xl_kind = str(cua_cells.get((r, "D"), "")).strip()
         xl_g = cua_cells.get((r, "G"), "")
         xl_j = cua_cells.get((r, "J"), "")
+        xl_o = str(cua_cells.get((r, "O"), "")).strip()
+        xl_q = str(cua_cells.get((r, "Q"), "")).strip()
+        exp_kind_vi = opening_kind_vi(op.get("opening_kind") or op.get("kind", ""))
+        da_chk = op.get("door_assembly") or {}
+        op_has_conflict = (
+            str(op.get("mark_status") or "").strip().lower() == "conflict"
+            or str(op.get("verification_status") or "").strip().lower() == "conflict"
+            or bool(da_chk.get("contradictions"))
+            or "xung đột" in exp_mark.lower()
+        )
+        if op_has_conflict and xl_q in ("Đã duyệt", "Đã xác nhận"):
+            door_sync_issues.append(f"Cua!Q{r} ({op_id or h_key}): Conflicted opening cannot be approved ('{xl_q}') before resolving conflict")
         if xl_mark != exp_mark:
             door_sync_issues.append(f"Cua!C{r} ({op_id or h_key}): Excel mark='{xl_mark}' != canonical JSON mark='{exp_mark}'")
+        if exp_kind_vi and xl_kind != exp_kind_vi:
+            door_sync_issues.append(f"Cua!D{r} ({op_id or h_key}): Excel type='{xl_kind}' != canonical JSON type='{exp_kind_vi}'")
+        if "(None)" in xl_o:
+            door_sync_issues.append(f"Cua!O{r} ({op_id or h_key}): Excel adjacent spaces leaked '(None)': '{xl_o}'")
         if xl_g == "" or abs(float(xl_g) - exp_open_w) > 0.5:
             door_sync_issues.append(f"Cua!G{r} ({op_id or h_key}): Excel='{xl_g}' != JSON opening_width={exp_open_w}")
         if exp_frame_d is None and xl_j != "":
@@ -1664,7 +1876,9 @@ def verify_takeoff_excel_against_source(
             door_sync_issues.append(f"Cua!J{r} ({op_id or h_key}): Excel frame_depth='{xl_j}' != JSON {exp_frame_d}")
 
         if door_cad_tbl is not None:
-            cad_row = cad_by_pid.get(pid) or cad_by_handle.get(h_key)
+            bp_list = prov.get("block_instance_path") or []
+            bp_h_key = f"{'/'.join(str(x).strip() for x in bp_list).upper()}:{h_key}" if bp_list and h_key else ""
+            cad_row = cad_by_pid.get(pid) or cad_by_handle.get(h_key) or (cad_by_handle.get(bp_h_key) if bp_h_key else None)
             if cad_row is None:
                 door_sync_issues.append(f"MISSING_OPENING_IN_CAD_TABLE: id='{op_id}' handle='{h_key}' missing from CAD Table")
             else:
@@ -1717,16 +1931,150 @@ def verify_takeoff_excel_against_source(
     for extra_eid in [k for k in xl_l25_by_id if k not in {str(e.get("element_id") or "").strip() for e in layered_els}]:
         layered_sync_issues.append(f"EXTRA_LAYERED_25D_IN_EXCEL: '{extra_eid}'")
 
+    # Audit Tuong_HoanThien sheet (Group A: wall net areas, source handles, duplicates, missing/extra rows & thresholds!)
+    walls_src = report.get("walls") or []
+    thresholds_src = report.get("wall_thresholds") or []
+    th_cells = _read_xlsx_sheet_cells(xlsx_path, "Tuong_HoanThien")
+    max_th_r = max((r for (r, _c) in th_cells.keys()), default=2)
+    xl_walls_rows = []
+    xl_thresh_rows = []
+    for r in range(3, max_th_r + 1):
+        col_a = str(th_cells.get((r, "A"), "")).strip()
+        if col_a.startswith("TỔNG "):
+            break
+        col_c = str(th_cells.get((r, "C"), "")).strip()
+        col_d = str(th_cells.get((r, "D"), "")).strip()
+        if not col_c:
+            continue
+        if col_d == "Tường cắt 2D":
+            xl_walls_rows.append((col_c, r))
+        elif col_d.startswith("Ngưỡng cửa"):
+            xl_thresh_rows.append((col_c, r))
+
+    wall_sync_issues = []
+    xl_walls_by_id = {}
+    for wid, r in xl_walls_rows:
+        if wid in xl_walls_by_id:
+            wall_sync_issues.append(f"DUPLICATE_WALL_IN_EXCEL: Tuong_HoanThien!C{r} duplicate wall_id '{wid}' (first at row {xl_walls_by_id[wid]})")
+        else:
+            xl_walls_by_id[wid] = r
+
+    src_wall_ids = []
+    wall_net_area_sum = 0.0
+    for w in walls_src:
+        wid = str(w.get("wall_id") or "").strip()
+        src_wall_ids.append(wid)
+        r = xl_walls_by_id.get(wid)
+        if r is None:
+            wall_sync_issues.append(f"MISSING_WALL_IN_EXCEL: wall_id '{wid}' missing from Tuong_HoanThien sheet")
+            continue
+        raw_fp = w.get("net_footprint_area_m2")
+        if raw_fp is None:
+            raw_fp = w.get("footprint_area_m2")
+        xl_i = str(th_cells.get((r, "I"), "")).strip()
+        xl_t = str(th_cells.get((r, "T"), "")).strip()
+        if raw_fp is None:
+            if xl_i != "":
+                wall_sync_issues.append(f"Tuong_HoanThien!I{r} ({wid}): expected blank when JSON area missing, found '{xl_i}'")
+        else:
+            exp_fp = round(float(raw_fp), 4)
+            if xl_i == "":
+                wall_sync_issues.append(f"Tuong_HoanThien!I{r} ({wid}): Excel wall area is BLANK != JSON {exp_fp:.4f} m²")
+            else:
+                try:
+                    got_fp = float(xl_i)
+                    if abs(got_fp - exp_fp) > 0.01:
+                        wall_sync_issues.append(f"Tuong_HoanThien!I{r} ({wid}): Excel wall area={got_fp:.4f} != JSON {exp_fp:.4f} m²")
+                    else:
+                        wall_net_area_sum += got_fp
+                except Exception:
+                    wall_sync_issues.append(f"Tuong_HoanThien!I{r} ({wid}): non-numeric wall area '{xl_i}'")
+        exp_segs = format_wall_segments(w)
+        exp_handles = [h.strip().upper() for h in exp_segs.split(",") if h.strip()]
+        if exp_handles:
+            if not xl_t:
+                wall_sync_issues.append(f"Tuong_HoanThien!T{r} ({wid}): Excel source handle cell is BLANK (expected '{exp_segs}')")
+            else:
+                xl_t_u = xl_t.upper()
+                missing_hs = [h for h in exp_handles if h not in xl_t_u]
+                if missing_hs:
+                    wall_sync_issues.append(f"Tuong_HoanThien!T{r} ({wid}): Excel source handles='{xl_t}' missing/swapped expected {missing_hs} (expected '{exp_segs}')")
+
+    for wid, r in xl_walls_rows:
+        if wid not in set(src_wall_ids):
+            wall_sync_issues.append(f"EXTRA_WALL_IN_EXCEL: Tuong_HoanThien!C{r} wall_id '{wid}' not present in source JSON")
+
+    # Audit threshold rows if present
+    xl_thresh_by_id = {}
+    for tid, r in xl_thresh_rows:
+        if tid in xl_thresh_by_id:
+            wall_sync_issues.append(f"DUPLICATE_THRESHOLD_IN_EXCEL: Tuong_HoanThien!C{r} duplicate threshold_id '{tid}'")
+        else:
+            xl_thresh_by_id[tid] = r
+    threshold_area_sum = 0.0
+    for th_item in thresholds_src:
+        tid = str(th_item.get("threshold_id") or th_item.get("opening_id") or "NGUONG-CUA").strip()
+        r = xl_thresh_by_id.get(tid)
+        if r is None:
+            wall_sync_issues.append(f"MISSING_THRESHOLD_IN_EXCEL: threshold_id '{tid}' missing from Tuong_HoanThien")
+            continue
+        raw_ta = th_item.get("area_m2") if th_item.get("area_m2") is not None else th_item.get("threshold_area_m2")
+        xl_i = str(th_cells.get((r, "I"), "")).strip()
+        xl_t = str(th_cells.get((r, "T"), "")).strip()
+        if raw_ta is not None:
+            exp_ta = round(float(raw_ta), 4)
+            try:
+                got_ta = float(xl_i)
+                if abs(got_ta - exp_ta) > 0.01:
+                    wall_sync_issues.append(f"Tuong_HoanThien!I{r} ({tid}): Excel threshold={got_ta:.4f} != JSON {exp_ta:.4f} m²")
+                else:
+                    threshold_area_sum += got_ta
+            except Exception:
+                wall_sync_issues.append(f"Tuong_HoanThien!I{r} ({tid}): invalid threshold area '{xl_i}'")
+        exp_t_segs = format_wall_segments(th_item)
+        if exp_t_segs and exp_t_segs.upper() not in xl_t.upper():
+            wall_sync_issues.append(f"Tuong_HoanThien!T{r} ({tid}): threshold handle '{xl_t}' != expected '{exp_t_segs}'")
+
+    # Audit Nguon_QuyTac metadata (units, drawing_id/revision, and real grid_cell_mm — NO hardcoded 25mm!)
+    nq_cells = _read_xlsx_sheet_cells(xlsx_path, "Nguon_QuyTac")
+    nq_map = {}
+    max_nq_r = max((r for (r, _c) in nq_cells.keys()), default=2)
+    for r in range(3, max_nq_r + 1):
+        k_txt = str(nq_cells.get((r, "A"), "")).strip()
+        v_txt = str(nq_cells.get((r, "B"), "")).strip()
+        if k_txt:
+            nq_map[k_txt] = v_txt
+    metadata_sync_issues = []
+    exp_units = str(report.get("units", "millimeters")).strip()
+    got_units = nq_map.get("Đơn vị bản vẽ (INSUNITS)", "")
+    if got_units and got_units.lower() != exp_units.lower():
+        metadata_sync_issues.append(f"METADATA_UNITS_MISMATCH: Nguon_QuyTac='{got_units}' != source='{exp_units}'")
+    rep_grid_mm = _resolve_report_grid_cell_mm(report)
+    rep_grid_str = _format_grid_cell_mm(rep_grid_mm)
+    exp_grid_val = (
+        f"{rep_grid_str} ({rep_grid_mm:g} mm)"
+        if rep_grid_str and rep_grid_mm is not None
+        else "Chưa có thông số độ phân giải lưới (null)"
+    )
+    if "Độ phân giải lưới phân khu (grid_cell_mm)" in nq_map:
+        got_grid_val = nq_map["Độ phân giải lưới phân khu (grid_cell_mm)"]
+        if got_grid_val != exp_grid_val:
+            metadata_sync_issues.append(
+                f"METADATA_GRID_CELL_MM_MISMATCH: Nguon_QuyTac='{got_grid_val}' != expected='{exp_grid_val}'"
+            )
+    else:
+        metadata_sync_issues.append("MISSING_METADATA_GRID_CELL_MM_IN_NGUON_QUYTAC")
+
     # Item 2 Zero-Object Guard: NEVER return PASS on 0 checked objects!
-    total_checked = len(spaces) + len(openings) + len(layered_els)
+    total_checked = len(spaces) + len(openings) + len(layered_els) + len(walls_src)
     zero_object_issues = []
     if total_checked == 0 and not allow_empty_approved:
         zero_object_issues.append(
-            "ZERO_OBJECTS_CHECKED_INVALID_SYNC: source JSON contains 0 spaces, 0 openings, and 0 layered elements — vacuous PASS forbidden"
+            "ZERO_OBJECTS_CHECKED_INVALID_SYNC: source JSON contains 0 spaces, 0 openings, 0 walls, and 0 layered elements — vacuous PASS forbidden"
         )
     zero_object_guard_passed = len(zero_object_issues) == 0
 
-    all_sync_issues = zero_object_issues + space_sync_issues + door_sync_issues + layered_sync_issues
+    all_sync_issues = zero_object_issues + metadata_sync_issues + space_sync_issues + door_sync_issues + layered_sync_issues + wall_sync_issues
     sync_ok = (len(all_sync_issues) == 0) and zero_object_guard_passed
     gov_ok = (len(findings) == 0) and sync_ok
     return {
@@ -1737,10 +2085,17 @@ def verify_takeoff_excel_against_source(
         "accepted_approved_rows": accepted_rows,
         "rejected_rows": rejected_rows,
         "findings": findings,
+        "metadata_sync_issues": metadata_sync_issues,
+        "report_grid_cell_mm": rep_grid_mm,
         "space_sync_checked": len(spaces),
         "space_sync_issues": space_sync_issues,
         "door_sync_checked": len(openings),
         "door_sync_issues": door_sync_issues,
+        "wall_sync_checked": len(walls_src),
+        "wall_sync_issues": wall_sync_issues,
+        "wall_net_area_sum_m2": round(wall_net_area_sum, 4),
+        "threshold_sync_checked": len(thresholds_src),
+        "threshold_area_sum_m2": round(threshold_area_sum, 4),
         "layered_25d_sync_checked": len(layered_els),
         "layered_25d_sync_issues": layered_sync_issues,
         "zero_object_guard_passed": zero_object_guard_passed,
@@ -1754,9 +2109,551 @@ def verify_takeoff_excel_against_source(
             "zero_object_guard_passed": zero_object_guard_passed,
             "spaces_checked": len(spaces),
             "openings_checked": len(openings),
+            "walls_checked": len(walls_src),
             "layered_25d_checked": len(layered_els),
             "total_sync_issues": len(all_sync_issues),
         },
+    }
+
+
+def _collect_unique_ids(
+    items: list,
+    get_id,
+    *,
+    source_tag: str,
+    entity_tag: str,
+    issues: list,
+) -> tuple[list[str], dict]:
+    """Enforce non-empty and unique IDs across raw, summary, and Excel tables."""
+    ordered: list[str] = []
+    by_id: dict = {}
+    dup_seen: set[str] = set()
+    for idx, item in enumerate(items):
+        eid = str(get_id(item) or "").strip()
+        if not eid:
+            issues.append(f"{source_tag}_{entity_tag}_EMPTY_ID (index={idx})")
+            continue
+        ordered.append(eid)
+        if eid in by_id:
+            if eid not in dup_seen:
+                issues.append(f"{source_tag}_{entity_tag}_DUPLICATE_ID ({eid})")
+                dup_seen.add(eid)
+        else:
+            by_id[eid] = item
+    return ordered, by_id
+
+
+def _check_id_set_equality(
+    expected_ids: set[str],
+    actual_ids: set[str],
+    *,
+    prefix: str,
+    issues: list,
+) -> None:
+    missing = sorted(expected_ids - actual_ids)
+    extra = sorted(actual_ids - expected_ids)
+    if missing:
+        issues.append(f"{prefix}_MISSING_IDS: {missing}")
+    if extra:
+        issues.append(f"{prefix}_UNEXPECTED_IDS: {extra}")
+
+
+def reconcile_native_summary_against_raw_and_excel(
+    summary_json_path: str,
+    source_json_path: str,
+    xlsx_path: str,
+    *,
+    is_filtered_subset: bool = False,
+    expected_space_id_filter: str = "",
+) -> dict:
+    """Field-by-field 3-way reconciliation: Native MCP `export_takeoff_summary` <-> Raw Recognition <-> Excel (.xlsx).
+
+    Enforces:
+      - Non-empty & unique IDs in raw, summary, and Excel (Spaces, Openings, Walls, Fixtures).
+      - Exact ID set equality (NOT just row count!) for full-floor summaries.
+      - Explicit scope (`provenance_summary.space_id_filter` or `--filtered-space-id`) and exact expected subset
+        computation using the native `build_takeoff_summary` filtering rules for filtered summaries.
+      - Exact header count parity (`provenance_summary.total_*`, space/wall breakdowns, `needs_confirmation_count`)
+        against actual summary rows.
+    Tampering a single value, duplicating one row to replace another, dropping a row from a filtered subset,
+    dropping a handle, swapping two entity IDs, or mismatching `grid_cell_mm` ALL FAIL!
+    """
+    with open(summary_json_path, "r", encoding="utf-8-sig") as sf:
+        sum_payload = json.load(sf)
+    summary = sum_payload.get("summary") if isinstance(sum_payload.get("summary"), dict) else sum_payload
+    ps = summary.get("provenance_summary") or {}
+
+    with open(source_json_path, "r", encoding="utf-8-sig") as rf:
+        raw_payload = json.load(rf)
+    raw = raw_payload.get("report") if isinstance(raw_payload.get("report"), dict) else raw_payload
+
+    issues: list = []
+
+    # 1. Header governance, scope & metadata
+    if ps.get("boq_release_allowed") is not False:
+        issues.append(f"SUMMARY_BOQ_LOCK_VIOLATED: boq_release_allowed={ps.get('boq_release_allowed')!r}")
+    if ps.get("approved_model") != 0:
+        issues.append(f"SUMMARY_APPROVED_MODEL_NONZERO: approved_model={ps.get('approved_model')!r}")
+
+    ps_scope_kind = str(ps.get("scope_kind") or "").strip().lower()
+    ps_space_filter = str(ps.get("space_id_filter") or "").strip()
+    cli_space_filter = str(expected_space_id_filter or "").strip()
+    resolved_space_filter = ""
+
+    if is_filtered_subset:
+        if ps_scope_kind and ps_scope_kind != "filtered_space":
+            issues.append(f"SUMMARY_SCOPE_MISMATCH_EXPECTED_FILTERED: scope_kind='{ps_scope_kind}'")
+        if ps_space_filter and cli_space_filter and ps_space_filter.upper() != cli_space_filter.upper():
+            issues.append(
+                f"SUMMARY_FILTERED_SCOPE_CONFLICT: summary space_id_filter='{ps_space_filter}' != cli='{cli_space_filter}'"
+            )
+        resolved_space_filter = ps_space_filter or cli_space_filter
+        if not resolved_space_filter:
+            issues.append(
+                "SUMMARY_FILTERED_SCOPE_MISSING: filtered summary requires explicit provenance_summary.space_id_filter or --filtered-space-id"
+            )
+    else:
+        if ps_scope_kind and ps_scope_kind != "full_floor":
+            issues.append(f"SUMMARY_SCOPE_MISMATCH_EXPECTED_FULL_FLOOR: scope_kind='{ps_scope_kind}'")
+        if ps_space_filter:
+            issues.append(f"SUMMARY_UNEXPECTED_SPACE_FILTER_ON_FULL_FLOOR: space_id_filter='{ps_space_filter}'")
+
+    sum_dwg_id = str(ps.get("drawing_id") or "").strip()
+    raw_dwg_id = str(raw.get("drawing_id") or "").strip()
+    if not sum_dwg_id:
+        issues.append("SUMMARY_MISSING_DRAWING_ID")
+    elif raw_dwg_id and sum_dwg_id != raw_dwg_id:
+        issues.append(f"SUMMARY_DRAWING_ID_MISMATCH: summary='{sum_dwg_id}' != raw='{raw_dwg_id}'")
+
+    sum_rev = str(ps.get("drawing_revision") or "").strip()
+    raw_rev = str(raw.get("drawing_revision") or "").strip()
+    if not sum_rev:
+        issues.append("SUMMARY_MISSING_DRAWING_REVISION")
+    elif raw_rev and sum_rev != raw_rev:
+        issues.append(f"SUMMARY_REVISION_MISMATCH: summary='{sum_rev}' != raw='{raw_rev}'")
+
+    sum_units = str(ps.get("units") or "").strip().lower()
+    raw_units = str(raw.get("units") or "").strip().lower()
+    if raw_units and sum_units != raw_units:
+        issues.append(f"SUMMARY_UNITS_MISMATCH: summary='{sum_units}' != raw='{raw_units}'")
+
+    sum_grid = ps.get("grid_cell_mm")
+    raw_grid = _resolve_report_grid_cell_mm(raw)
+    if (sum_grid is None) != (raw_grid is None):
+        issues.append(f"SUMMARY_GRID_CELL_MM_MISMATCH: summary={sum_grid!r} != raw={raw_grid!r}")
+    elif sum_grid is not None and raw_grid is not None and abs(float(sum_grid) - float(raw_grid)) > 0.01:
+        issues.append(f"SUMMARY_GRID_CELL_MM_MISMATCH: summary={sum_grid} != raw={raw_grid}")
+
+    # Verify Nguon_QuyTac sheet matches summary header metadata
+    nq_cells = _read_xlsx_sheet_cells(xlsx_path, "Nguon_QuyTac")
+    nq_map = {
+        str(nq_cells.get((r, "A"), "")).strip(): str(nq_cells.get((r, "B"), "")).strip()
+        for r in range(3, max((r for (r, _c) in nq_cells.keys()), default=2) + 1)
+        if str(nq_cells.get((r, "A"), "")).strip()
+    }
+    xl_units = nq_map.get("Đơn vị bản vẽ (INSUNITS)", "").strip().lower()
+    if sum_units and xl_units and xl_units != sum_units:
+        issues.append(f"EXCEL_UNITS_MISMATCH_VS_SUMMARY: excel='{xl_units}' != summary='{sum_units}'")
+    xl_dwg_rev = nq_map.get("Định danh bản vẽ & Revision (drawing_id / revision)", "")
+    if sum_dwg_id and sum_dwg_id not in xl_dwg_rev:
+        issues.append(f"EXCEL_MISSING_DRAWING_ID_VS_SUMMARY: '{sum_dwg_id}' not in '{xl_dwg_rev}'")
+    if sum_rev and sum_rev not in xl_dwg_rev:
+        issues.append(f"EXCEL_MISSING_REVISION_VS_SUMMARY: '{sum_rev}' not in '{xl_dwg_rev}'")
+    exp_grid_str = _format_grid_cell_mm(sum_grid)
+    exp_grid_meta = (
+        f"{exp_grid_str} ({float(sum_grid):g} mm)"
+        if exp_grid_str and sum_grid is not None
+        else "Chưa có thông số độ phân giải lưới (null)"
+    )
+    if nq_map.get("Độ phân giải lưới phân khu (grid_cell_mm)") != exp_grid_meta:
+        issues.append(
+            f"EXCEL_GRID_CELL_MM_MISMATCH_VS_SUMMARY: excel='{nq_map.get('Độ phân giải lưới phân khu (grid_cell_mm)')}' != summary_expected='{exp_grid_meta}'"
+        )
+
+    # Index Excel sheets by stable ID — enforcing non-empty & unique IDs across all 4 sheets!
+    phong_cells = _read_xlsx_sheet_cells(xlsx_path, "Phong")
+    xl_phong_rows = []
+    for r in range(3, max((r for (r, _c) in phong_cells.keys()), default=2) + 1):
+        col_a = str(phong_cells.get((r, "A"), "")).strip()
+        if col_a.startswith(("TỔNG ", "PHÂN TÁCH ")):
+            break
+        if any(str(phong_cells.get((r, c), "")).strip() for c in ("A", "C", "D", "H")):
+            xl_phong_rows.append((r, str(phong_cells.get((r, "C"), "")).strip()))
+    _, xl_phong_map = _collect_unique_ids(
+        xl_phong_rows, lambda t: t[1], source_tag="EXCEL", entity_tag="SPACE", issues=issues
+    )
+    xl_phong = {sid: item[0] for sid, item in xl_phong_map.items()}
+
+    cua_cells = _read_xlsx_sheet_cells(xlsx_path, "Cua")
+    xl_cua_rows = []
+    for r in range(3, max((r for (r, _c) in cua_cells.keys()), default=2) + 1):
+        col_a = str(cua_cells.get((r, "A"), "")).strip()
+        if col_a.startswith("TỔNG "):
+            break
+        if any(str(cua_cells.get((r, c), "")).strip() for c in ("A", "C", "D", "S")):
+            col_s = str(cua_cells.get((r, "S"), "")).strip()
+            xl_cua_rows.append((r, _extract_id_from_stable(col_s)))
+    _, xl_cua_map = _collect_unique_ids(
+        xl_cua_rows, lambda t: t[1], source_tag="EXCEL", entity_tag="OPENING", issues=issues
+    )
+    xl_cua_by_id = {oid: item[0] for oid, item in xl_cua_map.items()}
+
+    th_cells = _read_xlsx_sheet_cells(xlsx_path, "Tuong_HoanThien")
+    xl_wall_rows = []
+    for r in range(3, max((r for (r, _c) in th_cells.keys()), default=2) + 1):
+        col_a = str(th_cells.get((r, "A"), "")).strip()
+        if col_a.startswith("TỔNG "):
+            break
+        if str(th_cells.get((r, "D"), "")).strip() == "Tường cắt 2D":
+            xl_wall_rows.append((r, str(th_cells.get((r, "C"), "")).strip()))
+    _, xl_wall_map = _collect_unique_ids(
+        xl_wall_rows, lambda t: t[1], source_tag="EXCEL", entity_tag="WALL", issues=issues
+    )
+    xl_walls = {wid: item[0] for wid, item in xl_wall_map.items()}
+
+    vd_cells = _read_xlsx_sheet_cells(xlsx_path, "VatDung")
+    xl_fx_rows = []
+    for r in range(3, max((r for (r, _c) in vd_cells.keys()), default=2) + 1):
+        col_a = str(vd_cells.get((r, "A"), "")).strip()
+        if col_a.startswith("TỔNG "):
+            break
+        if any(str(vd_cells.get((r, c), "")).strip() for c in ("A", "C", "D", "N")):
+            xl_fx_rows.append((r, str(vd_cells.get((r, "C"), "")).strip()))
+    _, xl_fx_map = _collect_unique_ids(
+        xl_fx_rows, lambda t: t[1], source_tag="EXCEL", entity_tag="FIXTURE", issues=issues
+    )
+    xl_fixtures = {fid: item[0] for fid, item in xl_fx_map.items()}
+
+    # Validate non-empty & unique IDs in raw JSON
+    raw_space_list = raw.get("spaces") or []
+    raw_opening_list = raw.get("openings") or []
+    raw_wall_list = raw.get("walls") or []
+    raw_fixture_list = raw.get("fixtures") or []
+    _, raw_spaces = _collect_unique_ids(
+        raw_space_list, lambda x: x.get("space_id"), source_tag="RAW", entity_tag="SPACE", issues=issues
+    )
+    _, raw_openings = _collect_unique_ids(
+        raw_opening_list, lambda x: x.get("opening_id"), source_tag="RAW", entity_tag="OPENING", issues=issues
+    )
+    _, raw_walls = _collect_unique_ids(
+        raw_wall_list, lambda x: x.get("wall_id"), source_tag="RAW", entity_tag="WALL", issues=issues
+    )
+    _, raw_fixtures = _collect_unique_ids(
+        raw_fixture_list, lambda x: x.get("fixture_id"), source_tag="RAW", entity_tag="FIXTURE", issues=issues
+    )
+
+    # Validate non-empty & unique IDs in summary JSON
+    sum_spaces = summary.get("spaces") or []
+    sum_openings = summary.get("openings") or []
+    sum_walls = summary.get("walls") or []
+    sum_fixtures = summary.get("fixtures") or []
+    _, sum_spaces_by_id = _collect_unique_ids(
+        sum_spaces, lambda x: x.get("space_id"), source_tag="SUMMARY", entity_tag="SPACE", issues=issues
+    )
+    _, sum_openings_by_id = _collect_unique_ids(
+        sum_openings, lambda x: x.get("opening_id"), source_tag="SUMMARY", entity_tag="OPENING", issues=issues
+    )
+    _, sum_walls_by_id = _collect_unique_ids(
+        sum_walls, lambda x: x.get("wall_id"), source_tag="SUMMARY", entity_tag="WALL", issues=issues
+    )
+    _, sum_fixtures_by_id = _collect_unique_ids(
+        sum_fixtures, lambda x: x.get("fixture_id"), source_tag="SUMMARY", entity_tag="FIXTURE", issues=issues
+    )
+
+    # Derive exact expected ID sets (full floor OR exact native filtered-space rule from takeoff_summary.rs!)
+    if is_filtered_subset:
+        if resolved_space_filter:
+            f_up = resolved_space_filter.upper()
+            exp_spaces_objs = [s for s in raw_space_list if str(s.get("space_id") or "").strip().upper() == f_up]
+            if not exp_spaces_objs:
+                issues.append(f"SUMMARY_FILTERED_SPACE_NOT_IN_RAW: space_id_filter='{resolved_space_filter}'")
+            exp_space_ids = {str(s.get("space_id") or "").strip() for s in exp_spaces_objs if str(s.get("space_id") or "").strip()}
+            exp_space_handles = {
+                str(h).strip().upper()
+                for s in exp_spaces_objs
+                for h in (s.get("source_handles") or [])
+                if str(h).strip()
+            }
+            exp_opening_ids = {
+                str(o.get("opening_id") or "").strip()
+                for o in raw_opening_list
+                if str(o.get("opening_id") or "").strip()
+                and any(sid in exp_space_ids for sid in (o.get("adjacent_space_ids") or []))
+            }
+            exp_wall_ids = {
+                str(w.get("wall_id") or "").strip()
+                for w in raw_wall_list
+                if str(w.get("wall_id") or "").strip()
+                and str((w.get("provenance") or {}).get("handle") or "").strip().upper() in exp_space_handles
+            }
+            exp_fixture_ids = {
+                str(fx.get("fixture_id") or "").strip()
+                for fx in raw_fixture_list
+                if str(fx.get("fixture_id") or "").strip() and fx.get("space_id") in exp_space_ids
+            }
+        else:
+            exp_space_ids = set()
+            exp_opening_ids = set()
+            exp_wall_ids = set()
+            exp_fixture_ids = set()
+    else:
+        exp_space_ids = set(raw_spaces.keys())
+        exp_opening_ids = set(raw_openings.keys())
+        exp_wall_ids = set(raw_walls.keys())
+        exp_fixture_ids = set(raw_fixtures.keys())
+
+    # Exact ID set checks: summary vs expected (BOTH full floor AND filtered subset!)
+    if not is_filtered_subset or resolved_space_filter:
+        _check_id_set_equality(exp_space_ids, set(sum_spaces_by_id.keys()), prefix="SUMMARY_SPACE_VS_EXPECTED", issues=issues)
+        _check_id_set_equality(exp_opening_ids, set(sum_openings_by_id.keys()), prefix="SUMMARY_OPENING_VS_EXPECTED", issues=issues)
+        _check_id_set_equality(exp_wall_ids, set(sum_walls_by_id.keys()), prefix="SUMMARY_WALL_VS_EXPECTED", issues=issues)
+        _check_id_set_equality(exp_fixture_ids, set(sum_fixtures_by_id.keys()), prefix="SUMMARY_FIXTURE_VS_EXPECTED", issues=issues)
+
+    # Exact ID set checks: Excel vs raw (full floor) or expected subset contained in Excel (filtered)
+    if not is_filtered_subset:
+        _check_id_set_equality(set(raw_spaces.keys()), set(xl_phong.keys()), prefix="EXCEL_SPACE_VS_RAW", issues=issues)
+        _check_id_set_equality(set(raw_openings.keys()), set(xl_cua_by_id.keys()), prefix="EXCEL_OPENING_VS_RAW", issues=issues)
+        _check_id_set_equality(set(raw_walls.keys()), set(xl_walls.keys()), prefix="EXCEL_WALL_VS_RAW", issues=issues)
+        _check_id_set_equality(set(raw_fixtures.keys()), set(xl_fixtures.keys()), prefix="EXCEL_FIXTURE_VS_RAW", issues=issues)
+    elif resolved_space_filter:
+        for lbl, exp_s, xl_s in (
+            ("EXCEL_FILTERED_SPACE", exp_space_ids, set(xl_phong.keys())),
+            ("EXCEL_FILTERED_OPENING", exp_opening_ids, set(xl_cua_by_id.keys())),
+            ("EXCEL_FILTERED_WALL", exp_wall_ids, set(xl_walls.keys())),
+            ("EXCEL_FILTERED_FIXTURE", exp_fixture_ids, set(xl_fixtures.keys())),
+        ):
+            missing_xl = sorted(exp_s - xl_s)
+            if missing_xl:
+                issues.append(f"{lbl}_MISSING_IDS: {missing_xl}")
+
+    # Reconcile provenance_summary header counts against actual summary row lists!
+    actual_confirmed_sp = sum(
+        1
+        for s in sum_spaces
+        if (not bool(s.get("needs_confirmation"))) and str(s.get("measurement_kind") or "") == "direct_measurement"
+    )
+    actual_pending_sp = len(sum_spaces) - actual_confirmed_sp
+    actual_unique_direct_w = sum(
+        1
+        for w in sum_walls
+        if str(w.get("overlap_status") or "") == "unique" and str(w.get("measurement_kind") or "") == "direct_measurement"
+    )
+    actual_pending_w = len(sum_walls) - actual_unique_direct_w
+    actual_nc = len(summary.get("needs_confirmation") or [])
+    header_checks = [
+        ("total_spaces", len(sum_spaces), "SUMMARY_HEADER_TOTAL_SPACES_MISMATCH"),
+        ("confirmed_eligible_space_count", actual_confirmed_sp, "SUMMARY_HEADER_CONFIRMED_SPACES_MISMATCH"),
+        ("pending_review_space_count", actual_pending_sp, "SUMMARY_HEADER_PENDING_SPACES_MISMATCH"),
+        ("total_openings", len(sum_openings), "SUMMARY_HEADER_TOTAL_OPENINGS_MISMATCH"),
+        ("total_walls", len(sum_walls), "SUMMARY_HEADER_TOTAL_WALLS_MISMATCH"),
+        ("unique_direct_wall_count", actual_unique_direct_w, "SUMMARY_HEADER_UNIQUE_DIRECT_WALLS_MISMATCH"),
+        ("pending_review_wall_count", actual_pending_w, "SUMMARY_HEADER_PENDING_WALLS_MISMATCH"),
+        ("total_fixtures", len(sum_fixtures), "SUMMARY_HEADER_TOTAL_FIXTURES_MISMATCH"),
+        ("needs_confirmation_count", actual_nc, "SUMMARY_HEADER_NEEDS_CONFIRMATION_MISMATCH"),
+    ]
+    for hkey, actual_val, err_code in header_checks:
+        hdr_val = ps.get(hkey)
+        if hdr_val is None:
+            issues.append(f"{err_code}: header missing '{hkey}' (actual={actual_val})")
+        elif int(hdr_val) != int(actual_val):
+            issues.append(f"{err_code}: header {hkey}={hdr_val} != actual={actual_val}")
+
+    # 2. Spaces field-by-field reconciliation
+    for srow in sum_spaces:
+        sid = str(srow.get("space_id") or "").strip()
+        if not sid:
+            continue
+        if srow.get("drawing_id") != sum_dwg_id or srow.get("revision") != sum_rev:
+            issues.append(f"SUMMARY_SPACE_PROVENANCE_HEADER_MISMATCH ({sid})")
+        sh = [str(h).strip().upper() for h in (srow.get("source_handles") or []) if str(h).strip()]
+        if not sh:
+            issues.append(f"SUMMARY_SPACE_MISSING_HANDLES ({sid})")
+        rsp = raw_spaces.get(sid)
+        if rsp is None:
+            issues.append(f"SUMMARY_SPACE_NOT_IN_RAW ({sid})")
+            continue
+        r = xl_phong.get(sid)
+        if r is None:
+            issues.append(f"SUMMARY_SPACE_NOT_IN_EXCEL ({sid})")
+            continue
+        # Handle parity (detect dropped or swapped handles!)
+        raw_sh = {str(h).strip().upper() for h in (rsp.get("source_handles") or []) if str(h).strip()}
+        xl_src = str(phong_cells.get((r, "V"), "")).upper()
+        for h in sh:
+            if h not in raw_sh:
+                issues.append(f"SUMMARY_SPACE_HANDLE_MISMATCH_RAW ({sid}): handle '{h}' not in raw {sorted(raw_sh)}")
+            if h not in xl_src:
+                issues.append(f"SUMMARY_SPACE_HANDLE_MISSING_EXCEL ({sid}): handle '{h}' not in Phong!V{r}='{xl_src}'")
+        if raw_sh and not raw_sh.issubset(set(sh)):
+            issues.append(f"SUMMARY_SPACE_DROPPED_RAW_HANDLES ({sid}): missing {sorted(raw_sh - set(sh))}")
+        # Boundary hash parity (catches ID-swapped spaces!)
+        sbhash = str(srow.get("boundary_hash") or "").strip()
+        if sbhash != str(rsp.get("boundary_hash") or "").strip():
+            issues.append(f"SUMMARY_SPACE_HASH_MISMATCH_RAW ({sid}): '{sbhash}' != '{rsp.get('boundary_hash')}'")
+        if sbhash and sbhash not in str(phong_cells.get((r, "J"), "")):
+            issues.append(f"SUMMARY_SPACE_HASH_MISMATCH_EXCEL ({sid}): '{sbhash}' not in Phong!J{r}='{phong_cells.get((r, 'J'), '')}'")
+        # Area & perimeter parity
+        sa = float(srow.get("area_m2", 0.0))
+        ra = float(rsp.get("area_m2", 0.0))
+        if abs(sa - ra) > 0.02:
+            issues.append(f"SUMMARY_SPACE_AREA_MISMATCH_RAW ({sid}): summary={sa} != raw={ra}")
+        try:
+            xa = float(phong_cells.get((r, "H"), ""))
+            if abs(sa - xa) > 0.02:
+                issues.append(f"SUMMARY_SPACE_AREA_MISMATCH_EXCEL ({sid}): summary={sa} != Phong!H{r}={xa}")
+        except Exception:
+            issues.append(f"SUMMARY_SPACE_EXCEL_AREA_INVALID ({sid}): Phong!H{r}='{phong_cells.get((r, 'H'), '')}'")
+        # Measurement kind & grid_cell_mm parity
+        smk = str(srow.get("measurement_kind") or "unknown")
+        sgc = srow.get("grid_cell_mm")
+        rmk = str(rsp.get("measurement_kind") or "unknown")
+        rgc = _resolve_space_grid_cell_mm(rsp, raw)
+        if smk != rmk:
+            issues.append(f"SUMMARY_SPACE_MEAS_KIND_MISMATCH_RAW ({sid}): '{smk}' != '{rmk}'")
+        if (sgc is None) != (rgc is None) or (sgc is not None and rgc is not None and abs(float(sgc) - float(rgc)) > 0.01):
+            issues.append(f"SUMMARY_SPACE_GRID_CELL_MISMATCH_RAW ({sid}): summary={sgc!r} != raw={rgc!r}")
+        exp_mk_vi = measurement_kind_vi(smk, sgc)
+        got_mk_vi = str(phong_cells.get((r, "G"), ""))
+        if got_mk_vi != exp_mk_vi:
+            issues.append(f"SUMMARY_SPACE_MEAS_KIND_MISMATCH_EXCEL ({sid}): Phong!G{r}='{got_mk_vi}' != expected='{exp_mk_vi}'")
+        # Approval status governance
+        xl_q = str(phong_cells.get((r, "Q"), "")).strip()
+        if srow.get("needs_confirmation") and xl_q == "Đã duyệt":
+            issues.append(f"SUMMARY_SPACE_UNCONFIRMED_APPROVED_IN_EXCEL ({sid}): Phong!Q{r}='{xl_q}'")
+
+    # 3. Openings field-by-field reconciliation
+    for orow in sum_openings:
+        oid = str(orow.get("opening_id") or "").strip()
+        if not oid:
+            continue
+        oh = str(orow.get("handle") or "").strip().upper()
+        if not oh:
+            issues.append(f"SUMMARY_OPENING_MISSING_HANDLE ({oid})")
+        rop = raw_openings.get(oid)
+        if rop is None:
+            issues.append(f"SUMMARY_OPENING_NOT_IN_RAW ({oid})")
+            continue
+        r = xl_cua_by_id.get(oid)
+        if r is None:
+            issues.append(f"SUMMARY_OPENING_NOT_IN_EXCEL ({oid})")
+            continue
+        raw_h = str((rop.get("provenance") or {}).get("handle") or "").strip().upper()
+        if oh != raw_h:
+            issues.append(f"SUMMARY_OPENING_HANDLE_MISMATCH_RAW ({oid}): summary='{oh}' != raw='{raw_h}'")
+        xl_s = str(cua_cells.get((r, "S"), ""))
+        xl_h = _extract_handle_from_stable(xl_s)
+        if oh != xl_h:
+            issues.append(f"SUMMARY_OPENING_HANDLE_MISMATCH_EXCEL ({oid}): summary='{oh}' != Cua!S{r} handle='{xl_h}'")
+        sw = float(orow.get("width_mm", 0.0))
+        rw = float(rop.get("width_mm", 0.0))
+        if abs(sw - rw) > 0.5:
+            issues.append(f"SUMMARY_OPENING_WIDTH_MISMATCH_RAW ({oid}): summary={sw} != raw={rw}")
+        try:
+            xw = float(cua_cells.get((r, "G"), ""))
+            if abs(sw - xw) > 0.5:
+                issues.append(f"SUMMARY_OPENING_WIDTH_MISMATCH_EXCEL ({oid}): summary={sw} != Cua!G{r}={xw}")
+        except Exception:
+            issues.append(f"SUMMARY_OPENING_EXCEL_WIDTH_INVALID ({oid}): Cua!G{r}='{cua_cells.get((r, 'G'), '')}'")
+        exp_k_vi = opening_kind_vi(str(orow.get("opening_kind") or ""))
+        got_k_vi = str(cua_cells.get((r, "D"), "")).strip()
+        if exp_k_vi and got_k_vi != exp_k_vi:
+            issues.append(f"SUMMARY_OPENING_KIND_MISMATCH_EXCEL ({oid}): Cua!D{r}='{got_k_vi}' != expected='{exp_k_vi}'")
+
+    # 4. Walls field-by-field reconciliation
+    for wrow in sum_walls:
+        wid = str(wrow.get("wall_id") or "").strip()
+        if not wid:
+            continue
+        wh = str(wrow.get("handle") or "").strip().upper()
+        if not wh:
+            issues.append(f"SUMMARY_WALL_MISSING_HANDLE ({wid})")
+        rw = raw_walls.get(wid)
+        if rw is None:
+            issues.append(f"SUMMARY_WALL_NOT_IN_RAW ({wid})")
+            continue
+        r = xl_walls.get(wid)
+        if r is None:
+            issues.append(f"SUMMARY_WALL_NOT_IN_EXCEL ({wid})")
+            continue
+        raw_h = str((rw.get("provenance") or {}).get("handle") or "").strip().upper()
+        if wh != raw_h:
+            issues.append(f"SUMMARY_WALL_HANDLE_MISMATCH_RAW ({wid}): summary='{wh}' != raw='{raw_h}'")
+        xl_t = str(th_cells.get((r, "T"), "")).upper()
+        if wh not in xl_t:
+            issues.append(f"SUMMARY_WALL_HANDLE_MISSING_EXCEL ({wid}): '{wh}' not in Tuong_HoanThien!T{r}='{xl_t}'")
+        sfp = float(wrow.get("footprint_area_m2", 0.0))
+        try:
+            xfp = float(th_cells.get((r, "I"), ""))
+            if abs(sfp - xfp) > 0.01:
+                issues.append(f"SUMMARY_WALL_AREA_MISMATCH_EXCEL ({wid}): summary={sfp} != Tuong_HoanThien!I{r}={xfp}")
+        except Exception:
+            issues.append(f"SUMMARY_WALL_EXCEL_AREA_INVALID ({wid})")
+        exp_wmk = measurement_kind_vi(str(wrow.get("measurement_kind") or "unknown"))
+        if str(th_cells.get((r, "E"), "")).strip() != exp_wmk:
+            issues.append(f"SUMMARY_WALL_MEAS_KIND_MISMATCH_EXCEL ({wid}): Tuong_HoanThien!E{r}='{th_cells.get((r, 'E'), '')}' != '{exp_wmk}'")
+        exp_wov = wall_overlap_vi(str(wrow.get("overlap_status") or "unknown"))
+        if str(th_cells.get((r, "F"), "")).strip() != exp_wov:
+            issues.append(f"SUMMARY_WALL_OVERLAP_MISMATCH_EXCEL ({wid}): Tuong_HoanThien!F{r}='{th_cells.get((r, 'F'), '')}' != '{exp_wov}'")
+
+    # 5. Fixtures field-by-field reconciliation
+    for frow in sum_fixtures:
+        fid = str(frow.get("fixture_id") or "").strip()
+        if not fid:
+            continue
+        fh = str(frow.get("handle") or "").strip().upper()
+        if not fh:
+            issues.append(f"SUMMARY_FIXTURE_MISSING_HANDLE ({fid})")
+        rfx = raw_fixtures.get(fid)
+        if rfx is None:
+            issues.append(f"SUMMARY_FIXTURE_NOT_IN_RAW ({fid})")
+            continue
+        r = xl_fixtures.get(fid)
+        if r is None:
+            issues.append(f"SUMMARY_FIXTURE_NOT_IN_EXCEL ({fid})")
+            continue
+        raw_h = str((rfx.get("provenance") or {}).get("handle") or "").strip().upper()
+        if fh != raw_h:
+            issues.append(f"SUMMARY_FIXTURE_HANDLE_MISMATCH_RAW ({fid}): summary='{fh}' != raw='{raw_h}'")
+        xl_n = str(vd_cells.get((r, "N"), "")).strip().upper()
+        if fh != xl_n:
+            issues.append(f"SUMMARY_FIXTURE_HANDLE_MISMATCH_EXCEL ({fid}): summary='{fh}' != VatDung!N{r}='{xl_n}'")
+        if frow.get("space_id") != rfx.get("space_id"):
+            issues.append(f"SUMMARY_FIXTURE_SPACE_MISMATCH_RAW ({fid}): summary={frow.get('space_id')!r} != raw={rfx.get('space_id')!r}")
+
+    total_rows = len(sum_spaces) + len(sum_openings) + len(sum_walls) + len(sum_fixtures)
+    if total_rows == 0:
+        issues.append("SUMMARY_ZERO_ROWS_CHECKED_VACUOUS_PASS_FORBIDDEN")
+
+    return {
+        "summary_json_path": summary_json_path,
+        "scope": "filtered_subset" if is_filtered_subset else "full_floor",
+        "space_id_filter": resolved_space_filter or None,
+        "reconcile_pass": len(issues) == 0,
+        "checked_counts": {
+            "spaces": len(sum_spaces),
+            "unique_spaces": len(sum_spaces_by_id),
+            "expected_spaces": len(exp_space_ids),
+            "openings": len(sum_openings),
+            "unique_openings": len(sum_openings_by_id),
+            "expected_openings": len(exp_opening_ids),
+            "walls": len(sum_walls),
+            "unique_walls": len(sum_walls_by_id),
+            "expected_walls": len(exp_wall_ids),
+            "fixtures": len(sum_fixtures),
+            "unique_fixtures": len(sum_fixtures_by_id),
+            "expected_fixtures": len(exp_fixture_ids),
+        },
+        "header_verified": {
+            "drawing_id": sum_dwg_id,
+            "drawing_revision": sum_rev,
+            "units": sum_units,
+            "grid_cell_mm": sum_grid,
+            "scope_kind": ps_scope_kind or ("filtered_space" if is_filtered_subset else "full_floor"),
+            "space_id_filter": resolved_space_filter or None,
+            "boq_release_allowed": ps.get("boq_release_allowed"),
+            "approved_model": ps.get("approved_model"),
+        },
+        "issues": issues,
     }
 
 
@@ -1770,6 +2667,9 @@ def main():
     ap.add_argument("--binary-info", default="", help="Binary hash/version metadata for Nguon_QuyTac")
     ap.add_argument("--verify-excel", default="", help="Run P0.1 MCP re-import governance audit on an edited .xlsx")
     ap.add_argument("--source-json", default="", help="Original recognition JSON for --verify-excel comparison")
+    ap.add_argument("--summary-json", default="", help="Native MCP export_takeoff_summary (full floor) JSON for 3-way field-by-field reconciliation")
+    ap.add_argument("--filtered-summary-json", action="append", default=[], help="Optional filtered native MCP export_takeoff_summary JSON (e.g. SP-06 subset) for 3-way reconciliation")
+    ap.add_argument("--filtered-space-id", action="append", default=[], help="Explicit space_id scope matching each --filtered-summary-json (required when summary lacks provenance_summary.space_id_filter)")
     ap.add_argument("--prediction-json", default="", help="Optional upstream prediction JSON for 5-stage sync integrity audit")
     ap.add_argument("--overlay-json", default="", help="Optional overlay_data.json for 5-stage sync integrity audit")
     ap.add_argument("--allow-empty-approved", action="store_true", help="Explicitly allow 0-object check only for empty approved_model verification")
@@ -1783,6 +2683,35 @@ def main():
             args.source_json,
             allow_empty_approved=args.allow_empty_approved,
         )
+        summary_reconciliations = []
+        if args.summary_json:
+            sr = reconcile_native_summary_against_raw_and_excel(
+                args.summary_json,
+                args.source_json,
+                args.verify_excel,
+                is_filtered_subset=False,
+            )
+            summary_reconciliations.append(sr)
+            if not sr["reconcile_pass"]:
+                res["sync_pass"] = False
+                res["governance_pass"] = False
+        f_spaces = list(args.filtered_space_id or [])
+        for idx_f, fsum_path in enumerate(args.filtered_summary_json or []):
+            cli_sid = f_spaces[idx_f] if idx_f < len(f_spaces) else ""
+            fsr = reconcile_native_summary_against_raw_and_excel(
+                fsum_path,
+                args.source_json,
+                args.verify_excel,
+                is_filtered_subset=True,
+                expected_space_id_filter=cli_sid,
+            )
+            summary_reconciliations.append(fsr)
+            if not fsr["reconcile_pass"]:
+                res["sync_pass"] = False
+                res["governance_pass"] = False
+        if summary_reconciliations:
+            res["native_summary_reconciliations"] = summary_reconciliations
+            res["native_summary_reconciliation_pass"] = all(x["reconcile_pass"] for x in summary_reconciliations)
         if args.prediction_json:
             import sync_resolved_model as _sync_mod
             pred_j = json.load(open(args.prediction_json, "r", encoding="utf-8-sig"))

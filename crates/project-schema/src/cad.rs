@@ -657,9 +657,14 @@ pub enum LayerMutationAction {
     Create,
     Modify,
     Rename,
+    /// Move all entities (ModelSpace, PaperSpace, and non-Xref BlockTableRecords) from `name`
+    /// onto existing writable `target_layer`, then remove `name` if unreferenced (rollback-capable).
+    Merge,
+    /// Explicitly remove a single named unreferenced non-protected layer (NEVER purges unlisted layers).
+    Purge,
 }
 
-/// Specification for creating, modifying, or renaming a single non-Xref AutoCAD layer.
+/// Specification for creating, modifying, renaming, merging, or purging a single non-Xref AutoCAD layer.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct LayerMutationSpec {
     pub action: LayerMutationAction,
@@ -668,6 +673,9 @@ pub struct LayerMutationSpec {
     /// both top-level entities and entities nested inside block definitions atomically.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub new_name: Option<String>,
+    /// Required existing writable destination layer when `action == "merge"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_layer: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color_index: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -682,6 +690,51 @@ pub struct LayerMutationSpec {
     pub is_locked: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub is_plottable: Option<bool>,
+}
+
+/// Specification for copying an existing entity by handle (preserves original, remints KTS_DATA_ID on clones).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct CopyEntitySpec {
+    pub handle: String,
+    /// Translation vector applied per step (clone `k` is displaced by `k * displacement`, for `k = 1..=copy_count`).
+    pub displacement: Point3D,
+    /// Optional writable destination layer (defaults to source entity's layer).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_layer: Option<String>,
+    /// Number of sequential copies to create (`1..=20`, default `1`).
+    #[serde(default = "default_copy_count")]
+    pub copy_count: u8,
+}
+
+fn default_copy_count() -> u8 {
+    1
+}
+
+/// Specification for mirroring an existing entity across a 2D WCS axis line (`axis_point1` -> `axis_point2`).
+/// Preserves the original entity by default (`erase_source = false`) and preserves readable text orientation (`mirrtext = false`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct MirrorEntitySpec {
+    pub handle: String,
+    pub axis_point1: Point3D,
+    pub axis_point2: Point3D,
+    /// When false (default), preserves the original entity; when true, erases the original inside the same rollback-capable transaction.
+    #[serde(default)]
+    pub erase_source: bool,
+    /// When false (default), keeps DBText/MText/Block attributes upright and readable instead of mirrored backwards.
+    #[serde(default)]
+    pub mirrtext: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_layer: Option<String>,
+}
+
+/// Explicit source-to-new handle mapping reported whenever entities are copied, mirrored, or split.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct HandleLineageMapping {
+    pub source_handle: String,
+    pub new_handles: Vec<String>,
+    pub operation: String,
+    #[serde(default)]
+    pub kts_id_reminted: bool,
 }
 
 /// In-place vertex coordinate update for an existing `LWPOLYLINE` (preserves Handle, XDATA, and KTS_DATA_ID).
@@ -729,6 +782,12 @@ pub struct EntityModification {
     /// In-place Polyline full vertex replacement (preserves Handle, XDATA, KTS_DATA_ID, and rollback).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub set_vertices: Option<Vec<PolylineVertex>>,
+    /// In-place LINE start point update (preserves Handle, XDATA, and KTS_DATA_ID; used by Trim/Extend/Fillet).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set_start_point: Option<Point3D>,
+    /// In-place LINE end point update (preserves Handle, XDATA, and KTS_DATA_ID; used by Trim/Extend/Fillet).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set_end_point: Option<Point3D>,
     /// Optional in-place AcDbTable content/formatting update (preserves exact Handle, XDATA, and full rollback).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub table_update: Option<TableContentUpdateSpec>,
@@ -965,6 +1024,8 @@ pub enum CadOperation {
     CreateTables { tables: Vec<TableSpec> },
     InsertBlocks { blocks: Vec<BlockInsertSpec> },
     ManageLayers { layers: Vec<LayerMutationSpec> },
+    CopyEntities { copies: Vec<CopyEntitySpec> },
+    MirrorEntities { mirrors: Vec<MirrorEntitySpec> },
     ModifyEntities { modifications: Vec<EntityModification> },
     DeleteEntities { handles: Vec<String> },
 }

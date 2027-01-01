@@ -480,15 +480,73 @@ def build_known_entity_records(
                     meas = None
 
             tmeta = cell_index.get(h) or {}
+            geom_class = (
+                "annotation" if et in ("text", "m_text", "m_leader", "leader") else (
+                    "dimension" if "dimension" in et else (
+                        "block" if et == "block_reference" else "geometry"
+                    )
+                )
+            )
+            # Compute compact geometry metrics (length/radius/area) for LINE/ARC/POLYLINE/CIRCLE/HATCH verification
+            length_mm = None
+            radius_mm = None
+            area_m2 = None
+            if et == "line":
+                p1, p2 = _pt_xy(g.get("start")), _pt_xy(g.get("end"))
+                if p1 and p2:
+                    length_mm = round(math.hypot(p2[0] - p1[0], p2[1] - p1[1]), 2)
+                    if pos is None:
+                        pos = (0.5 * (p1[0] + p2[0]), 0.5 * (p1[1] + p2[1]))
+                    if bb is None:
+                        bb = [round(min(p1[0], p2[0]), 2), round(min(p1[1], p2[1]), 2), round(max(p1[0], p2[0]), 2), round(max(p1[1], p2[1]), 2)]
+            elif et in ("arc", "circle"):
+                if g.get("radius") is not None:
+                    radius_mm = round(float(g["radius"]), 2)
+                c_pt = _pt_xy(g.get("center"))
+                if c_pt and pos is None:
+                    pos = c_pt
+                if c_pt and radius_mm is not None and bb is None:
+                    bb = [round(c_pt[0] - radius_mm, 2), round(c_pt[1] - radius_mm, 2), round(c_pt[0] + radius_mm, 2), round(c_pt[1] + radius_mm, 2)]
+            elif et in ("polyline", "lwpolyline"):
+                verts = g.get("vertices") or []
+                pts = [_pt_xy(v) for v in verts]
+                pts = [p for p in pts if p is not None]
+                if len(pts) >= 2:
+                    seg_len = sum(math.hypot(pts[i + 1][0] - pts[i][0], pts[i + 1][1] - pts[i][1]) for i in range(len(pts) - 1))
+                    if g.get("closed"):
+                        seg_len += math.hypot(pts[0][0] - pts[-1][0], pts[0][1] - pts[-1][1])
+                    length_mm = round(seg_len, 2)
+                    xs_p = [p[0] for p in pts]
+                    ys_p = [p[1] for p in pts]
+                    if bb is None:
+                        bb = [round(min(xs_p), 2), round(min(ys_p), 2), round(max(xs_p), 2), round(max(ys_p), 2)]
+                    if pos is None:
+                        pos = (0.5 * (min(xs_p) + max(xs_p)), 0.5 * (min(ys_p) + max(ys_p)))
+            elif et == "hatch" and g.get("area") is not None:
+                try:
+                    area_m2 = round(abs(float(g["area"])) / 1_000_000.0, 4)
+                except Exception:
+                    pass
+
+            bip = e.get("block_instance_path") or []
+            bnp = e.get("block_name_path") or []
             rec = {
                 "sheet_id": sid,
                 "handle": h,
+                "source_entity_handle": str(e.get("source_entity_handle") or "").strip().upper() or None,
                 "entity_type": et,
+                "geometry_class": geom_class,
                 "layer": str(e.get("layer") or ""),
                 "text": clean_txt if clean_txt else None,
                 "raw_text": raw_txt if raw_txt else None,
                 "block_name": str(bname) if bname else None,
+                "block_instance_path": [str(x).strip().upper() for x in bip if str(x).strip()] if isinstance(bip, list) else [],
+                "block_name_path": [str(x).strip() for x in bnp if str(x).strip()] if isinstance(bnp, list) else [],
+                "is_from_xref": bool(e.get("is_from_xref", False)),
                 "measurement": meas,
+                "length_mm": length_mm,
+                "radius_mm": radius_mm,
+                "area_m2": area_m2,
                 "position": [round(pos[0], 2), round(pos[1], 2)] if pos else None,
                 "bounds": bb,
                 "is_header_cell": bool(tmeta.get("is_header_cell", _is_header_like_text(clean_txt) if clean_txt else False)),

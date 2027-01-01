@@ -501,14 +501,87 @@ fn rdp_simplify_ring(pts: &[Point3D], eps_mm: f64) -> Vec<Point3D> {
     }
 }
 
-/// Snap 25 mm rasterized orthogonal room polygon edges back onto exact parallel CAD wall-face coordinates
-/// AND apply bounded Douglas-Peucker simplification (`<= 28 mm`) on oblique/curved polygons (L07/L08)
-/// to eliminate 25 mm raster staircase perimeter inflation while keeping exact shoelace area consistency!
+/// Collapse short orthogonal raster stair-step jogs (<= `max_jog_mm`, e.g. 1-cell window/door transitions)
+/// on an axis-aligned closed polygon while preserving exact orthogonal geometry and bounded area drift.
+fn collapse_orthogonal_raster_jogs(poly: &[Point3D], max_jog_mm: f64) -> Vec<Point3D> {
+    let mut cur = simplify_orthogonal_vertices(poly);
+    let (orig_area, _) = shoelace_area_and_perim(&cur);
+    if cur.len() < 6 || orig_area <= 0.1 {
+        return cur;
+    }
+    for _pass in 0..8 {
+        let mut changed = false;
+        let n = cur.len();
+        if n < 6 {
+            break;
+        }
+        // Look for a 3-edge orthogonal notch/protrusion (U-jog) or Z-step where the short transverse step <= max_jog_mm:
+        // Pattern: e0 (long) -> e1 (short step <= max_jog) -> e2 (short tab <= 3*max_jog) -> e3 (return step <= max_jog) -> e4 (collinear with e0)
+        // OR single short corner step: e0 (long) -> e1 (short <= max_jog) -> e2 (long parallel to e0) -> shift short step!
+        for i in 0..n {
+            let p0 = cur[i];
+            let p1 = cur[(i + 1) % n];
+            let p2 = cur[(i + 2) % n];
+            let p3 = cur[(i + 3) % n];
+            let p4 = cur[(i + 4) % n];
+            let e1_h = (p1.y - p2.y).abs() <= 0.5;
+            let e1_v = (p1.x - p2.x).abs() <= 0.5;
+            let e2_h = (p2.y - p3.y).abs() <= 0.5;
+            let e2_v = (p2.x - p3.x).abs() <= 0.5;
+            let e3_h = (p3.y - p4.y).abs() <= 0.5;
+            let e3_v = (p3.x - p4.x).abs() <= 0.5;
+
+            // Case A: U-notch / U-tooth (e1 & e3 parallel opposite <= max_jog_mm, e2 perpendicular <= 800 mm)
+            if ((e1_h && e2_v && e3_h) || (e1_v && e2_h && e3_v))
+                && distance_2d(p1, p2) <= max_jog_mm
+                && distance_2d(p3, p4) <= max_jog_mm
+                && distance_2d(p2, p3) <= 850.0
+            {
+                let mut cand = cur.clone();
+                if e1_h {
+                    // p1->p2 horizontal jog, p2->p3 vertical tab, p3->p4 horizontal return: snap p2.x, p3.x to p1.x (or p4.x if closer to p0)
+                    let target_x = if (p0.x - p1.x).abs() <= 0.5 { p1.x } else { p4.x };
+                    cand[(i + 2) % n].x = target_x;
+                    cand[(i + 3) % n].x = target_x;
+                } else {
+                    let target_y = if (p0.y - p1.y).abs() <= 0.5 { p1.y } else { p4.y };
+                    cand[(i + 2) % n].y = target_y;
+                    cand[(i + 3) % n].y = target_y;
+                }
+                let simp = simplify_orthogonal_vertices(&cand);
+                if simp.len() >= 4 && simp.len() < cur.len() {
+                    let (a_new, _) = shoelace_area_and_perim(&simp);
+                    if (a_new - orig_area).abs() / orig_area <= 0.025 {
+                        cur = simp;
+                        changed = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    cur
+}
+
+/// Snap rasterized orthogonal room polygon edges back onto exact parallel CAD wall-face and opening
+/// closure coordinates, collapse 1-cell raster quantization jogs, and apply bounded Douglas-Peucker
+/// simplification on truly oblique/curved rooms (L07/L08).
 pub fn snap_space_polygons_to_exact_wall_faces(
     spaces: &mut [RecognizedSpace],
     wall_segments: &[(Point3D, Point3D)],
 ) {
-    // Collect axis-aligned wall-face lines: vertical `(x, y_min, y_max)` and horizontal `(y, x_min, x_max)`
+    snap_space_polygons_to_exact_wall_faces_with_openings(spaces, wall_segments, &[]);
+}
+
+pub fn snap_space_polygons_to_exact_wall_faces_with_openings(
+    spaces: &mut [RecognizedSpace],
+    wall_segments: &[(Point3D, Point3D)],
+    openings: &[crate::model::RecognizedOpening],
+) {
+    // Collect axis-aligned wall-face & opening-closure lines: vertical `(x, y_min, y_max)` and horizontal `(y, x_min, x_max)`
     let mut v_walls: Vec<(f64, f64, f64)> = Vec::new();
     let mut h_walls: Vec<(f64, f64, f64)> = Vec::new();
     let mut has_oblique_or_curved_walls = false;
@@ -523,15 +596,34 @@ pub fn snap_space_polygons_to_exact_wall_faces(
             has_oblique_or_curved_walls = true;
         }
     }
+    for op in openings {
+        if let Some((a, b)) = op.closure_line {
+            let dx = (b.x - a.x).abs();
+            let dy = (b.y - a.y).abs();
+            if dx <= 15.0 && dy >= 200.0 {
+                v_walls.push((0.5 * (a.x + b.x), a.y.min(b.y), a.y.max(b.y)));
+            } else if dy <= 15.0 && dx >= 200.0 {
+                h_walls.push((0.5 * (a.y + b.y), a.x.min(b.x), a.x.max(b.x)));
+            }
+        }
+    }
 
     for sp in spaces.iter_mut() {
         if sp.boundary_polygon.len() < 4 {
             continue;
         }
-        // On oblique/curved wall plans (L07/L08), rasterization creates 25mm zig-zag staircase edges;
-        // simplify stair-stepped runs (> 12 vertices) via Douglas-Peucker (`26 mm`) so diagonal & curved
-        // perimeter and vertices track the true CAD wall faces!
-        if has_oblique_or_curved_walls && sp.boundary_polygon.len() >= 12 {
+        // Check per-space orthogonality FIRST so an oblique wall in another part of the floor plan
+        // NEVER disables exact orthogonal wall-face snapping on rectangular rooms!
+        let n_init = sp.boundary_polygon.len();
+        let is_ortho = (0..n_init).all(|i| {
+            let p1 = sp.boundary_polygon[i];
+            let p2 = sp.boundary_polygon[(i + 1) % n_init];
+            (p1.x - p2.x).abs() <= 0.5 || (p1.y - p2.y).abs() <= 0.5
+        });
+
+        // For oblique/curved polygons (L07/L08) whose rasterized ring has >= 12 vertices and non-ortho stairs,
+        // apply bounded RDP simplification (`42 mm`) when the polygon is NOT strictly orthogonal or has staircase runs.
+        if !is_ortho && has_oblique_or_curved_walls && sp.boundary_polygon.len() >= 12 {
             let simp = rdp_simplify_ring(&sp.boundary_polygon, 42.0);
             if simp.len() >= 3 && simp.len() < sp.boundary_polygon.len() {
                 let (outer_a, new_perim) = shoelace_area_and_perim(&simp);
@@ -550,22 +642,56 @@ pub fn snap_space_polygons_to_exact_wall_faces(
                 }
             }
         }
-        if v_walls.is_empty() && h_walls.is_empty() {
-            continue;
-        }
-        // Only snap purely orthogonal outer polygons (every edge axis-aligned)
-        let n = sp.boundary_polygon.len();
-        let is_ortho = (0..n).all(|i| {
-            let p1 = sp.boundary_polygon[i];
-            let p2 = sp.boundary_polygon[(i + 1) % n];
-            (p1.x - p2.x).abs() <= 0.5 || (p1.y - p2.y).abs() <= 0.5
-        });
         if !is_ortho {
             continue;
         }
+        // Detect rasterized staircase on oblique/curved plans (all edges ortho, >= 16 vertices, many short <= 130 mm steps)
+        if has_oblique_or_curved_walls && sp.boundary_polygon.len() >= 16 {
+            let short_steps = (0..n_init)
+                .filter(|&i| {
+                    distance_2d(sp.boundary_polygon[i], sp.boundary_polygon[(i + 1) % n_init]) <= 90.0
+                })
+                .count();
+            if short_steps * 2 >= n_init {
+                let simp = rdp_simplify_ring(&sp.boundary_polygon, 42.0);
+                if simp.len() >= 3 && simp.len() < sp.boundary_polygon.len() {
+                    let (outer_a, new_perim) = shoelace_area_and_perim(&simp);
+                    let holes_a: f64 = sp.boundary_holes.iter().map(|h| shoelace_area_and_perim(h).0).sum();
+                    let new_area = (outer_a - holes_a).max(0.0);
+                    let old_area = sp.polygon_area_m2.max(sp.area_m2);
+                    if old_area > 0.1 && (new_area - old_area).abs() / old_area <= 0.05 {
+                        sp.boundary_polygon = simp;
+                        sp.polygon_area_m2 = (new_area * 10_000.0).round() / 10_000.0;
+                        sp.area_m2 = (new_area * 100.0).round() / 100.0;
+                        sp.perimeter_m = (new_perim * 100.0).round() / 100.0;
+                        if let Some(bb) = BoundingBox3D::from_points(&sp.boundary_polygon) {
+                            sp.bounds = bb;
+                        }
+                        continue;
+                    }
+                }
+            }
+        }
+        if v_walls.is_empty() && h_walls.is_empty() {
+            continue;
+        }
 
-        let mut poly = sp.boundary_polygon.clone();
-        // Snap each axis-aligned edge to the nearest covering CAD wall face within 26 mm
+        // Infer adaptive snap tolerance from the polygon's smallest orthogonal raster step (25 mm -> 55 mm; 105 mm -> 130 mm)
+        let min_step_mm = (0..n_init)
+            .map(|i| distance_2d(sp.boundary_polygon[i], sp.boundary_polygon[(i + 1) % n_init]))
+            .filter(|&d| d >= 20.0)
+            .fold(f64::INFINITY, f64::min);
+        let snap_tol_mm = if min_step_mm.is_finite() && min_step_mm <= 160.0 {
+            (min_step_mm * 1.20).clamp(55.0, 145.0)
+        } else {
+            65.0
+        };
+
+        // Pre-clean 1-cell orthogonal raster U-jogs before wall-face snapping
+        let mut poly = collapse_orthogonal_raster_jogs(&sp.boundary_polygon, snap_tol_mm);
+        let n = poly.len();
+
+        // Snap each axis-aligned edge to the nearest covering CAD wall face or opening closure within `snap_tol_mm`
         for i in 0..n {
             let j = (i + 1) % n;
             let p1 = poly[i];
@@ -575,20 +701,19 @@ pub fn snap_space_polygons_to_exact_wall_faces(
                 let ymin = p1.y.min(p2.y);
                 let ymax = p1.y.max(p2.y);
                 let span = (ymax - ymin).max(1.0);
-                // Sum coverage of collinear v_walls at each candidate x within 26 mm
                 let going_up = p2.y > p1.y;
                 let mut best_x: Option<(f64, f64)> = None;
                 for &(wx, _wy1, _wy2) in &v_walls {
                     let dist = (wx - x0).abs();
-                    if dist <= 55.0 {
+                    if dist <= snap_tol_mm {
                         let cov: f64 = v_walls
                             .iter()
-                            .filter(|&&(wx2, _, _)| (wx2 - wx).abs() <= 0.5)
+                            .filter(|&&(wx2, _, _)| (wx2 - wx).abs() <= 1.0)
                             .map(|&(_, a, b)| (b.min(ymax) - a.max(ymin)).max(0.0))
                             .sum();
                         // Tie-break equidistant parallel wall faces toward the CCW interior side!
                         let eff_dist = dist + if (going_up && wx > x0) || (!going_up && wx < x0) { 2.0 } else { 0.0 };
-                        if cov >= 0.45 * span
+                        if cov >= 0.40 * span
                             && best_x.is_none_or(|(_, bd)| eff_dist < bd)
                         {
                             best_x = Some((wx, eff_dist));
@@ -608,14 +733,14 @@ pub fn snap_space_polygons_to_exact_wall_faces(
                 let mut best_y: Option<(f64, f64)> = None;
                 for &(hy, _hx1, _hx2) in &h_walls {
                     let dist = (hy - y0).abs();
-                    if dist <= 55.0 {
+                    if dist <= snap_tol_mm {
                         let cov: f64 = h_walls
                             .iter()
-                            .filter(|&&(hy2, _, _)| (hy2 - hy).abs() <= 0.5)
+                            .filter(|&&(hy2, _, _)| (hy2 - hy).abs() <= 1.0)
                             .map(|&(_, a, b)| (b.min(xmax) - a.max(xmin)).max(0.0))
                             .sum();
                         let eff_dist = dist + if (going_right && hy < y0) || (!going_right && hy > y0) { 2.0 } else { 0.0 };
-                        if cov >= 0.45 * span
+                        if cov >= 0.40 * span
                             && best_y.is_none_or(|(_, bd)| eff_dist < bd)
                         {
                             best_y = Some((hy, eff_dist));
@@ -629,7 +754,7 @@ pub fn snap_space_polygons_to_exact_wall_faces(
             }
         }
 
-        let simplified = simplify_orthogonal_vertices(&poly);
+        let simplified = collapse_orthogonal_raster_jogs(&poly, snap_tol_mm);
         if simplified.len() >= 4 {
             let (outer_area, new_perim) = shoelace_area_and_perim(&simplified);
             let holes_area: f64 = sp
@@ -639,7 +764,7 @@ pub fn snap_space_polygons_to_exact_wall_faces(
                 .sum();
             let new_area = (outer_area - holes_area).max(0.0);
             let old_area = sp.polygon_area_m2.max(sp.area_m2);
-            if old_area > 0.1 && (new_area - old_area).abs() / old_area <= 0.08 {
+            if old_area > 0.1 && (new_area - old_area).abs() / old_area <= 0.10 {
                 sp.boundary_polygon = simplified;
                 sp.polygon_area_m2 = (new_area * 10_000.0).round() / 10_000.0;
                 sp.area_m2 = (new_area * 100.0).round() / 100.0;
@@ -756,9 +881,58 @@ pub fn analyze_rough_plan_features(
         uy: f64,
         width_mm: f64,
     }
+    // Pre-identify generic periodic collinear louver/slat chains (>= 4 short collinear segments
+    // of length <= 350 mm arranged sequentially along the same line) so slatted screens NEVER
+    // spawn combinatorial fake wall openings.
+    let mut periodic_slat_indices: HashSet<usize> = HashSet::new();
+    {
+        let mut checked_slat = vec![false; segs.len()];
+        for i in 0..segs.len() {
+            if checked_slat[i] || segs[i].len > 350.0 {
+                continue;
+            }
+            let s0 = &segs[i];
+            let mut chain: Vec<(f64, usize)> = vec![(0.5 * s0.len, i)];
+            for j in (i + 1)..segs.len() {
+                let sj = &segs[j];
+                if sj.len > 350.0 || (s0.ux * sj.uy - s0.uy * sj.ux).abs() > 0.02 {
+                    continue;
+                }
+                let perp = ((sj.a.x - s0.a.x) * (-s0.uy) + (sj.a.y - s0.a.y) * s0.ux).abs();
+                if perp <= 8.0 {
+                    let mid_j = Point3D::xy(0.5 * (sj.a.x + sj.b.x), 0.5 * (sj.a.y + sj.b.y));
+                    let t_j = (mid_j.x - s0.a.x) * s0.ux + (mid_j.y - s0.a.y) * s0.uy;
+                    chain.push((t_j, j));
+                }
+            }
+            if chain.len() >= 4 {
+                chain.sort_by(|a, b| a.0.total_cmp(&b.0));
+                let mut run_start = 0usize;
+                for k in 0..chain.len() {
+                    let is_adj = k + 1 < chain.len() && (chain[k + 1].0 - chain[k].0) <= 450.0;
+                    if !is_adj {
+                        if k - run_start + 1 >= 4 {
+                            for &(_, idx) in &chain[run_start..=k] {
+                                periodic_slat_indices.insert(idx);
+                                checked_slat[idx] = true;
+                            }
+                        }
+                        run_start = k + 1;
+                    }
+                }
+            }
+        }
+    }
+
     let mut face_breaks: Vec<CollinearBreak> = Vec::new();
     for i in 0..segs.len() {
+        if periodic_slat_indices.contains(&i) {
+            continue;
+        }
         for j in (i + 1)..segs.len() {
+            if periodic_slat_indices.contains(&j) {
+                continue;
+            }
             let sa = &segs[i];
             let sb = &segs[j];
             if sa.handle == sb.handle || (sa.ux * sb.uy - sa.uy * sb.ux).abs() > 0.015 {
@@ -788,8 +962,11 @@ pub fn analyze_rough_plan_features(
             if !(450.0..=3600.0).contains(&gap_w) {
                 continue;
             }
-            // Ensure no other collinear segment bridges across the middle of this gap
-            let mid = Point3D::xy(0.5 * (gp1.x + gp2.x), 0.5 * (gp1.y + gp2.y));
+            // Strict adjacency check (alpha.13.1): reject ANY pair if ANY other collinear segment
+            // intrudes ANYWHERE inside the open gap interval (15 mm .. gap_w - 15 mm), NOT only at
+            // the exact midpoint! Eliminates combinatorial multi-span false gaps across slatted/segmented walls.
+            let g_ux = (gp2.x - gp1.x) / gap_w;
+            let g_uy = (gp2.y - gp1.y) / gap_w;
             let bridged = segs.iter().any(|sc| {
                 if sc.handle == sa.handle || sc.handle == sb.handle {
                     return false;
@@ -797,12 +974,15 @@ pub fn analyze_rough_plan_features(
                 if (sa.ux * sc.uy - sa.uy * sc.ux).abs() > 0.02 {
                     return false;
                 }
-                let p_d = ((sc.a.x - sa.a.x) * (-sa.uy) + (sc.a.y - sa.a.y) * sa.ux).abs();
-                if p_d > 3.0 {
+                let p_d = ((sc.a.x - gp1.x) * (-g_uy) + (sc.a.y - gp1.y) * g_ux).abs();
+                if p_d > 5.0 {
                     return false;
                 }
-                let tm = (mid.x - sc.a.x) * sc.ux + (mid.y - sc.a.y) * sc.uy;
-                tm >= 10.0 && tm <= sc.len - 10.0
+                let tc1 = (sc.a.x - gp1.x) * g_ux + (sc.a.y - gp1.y) * g_uy;
+                let tc2 = (sc.b.x - gp1.x) * g_ux + (sc.b.y - gp1.y) * g_uy;
+                let c_min = tc1.min(tc2);
+                let c_max = tc1.max(tc2);
+                c_min.max(15.0) < c_max.min(gap_w - 15.0)
             });
             if !bridged {
                 face_breaks.push(CollinearBreak {
@@ -908,6 +1088,53 @@ pub fn analyze_rough_plan_features(
                     center: ctr,
                     width_mm: (0.5 * (ba.width_mm + bb.width_mm) * 10.0).round() / 10.0,
                     reason: "Loại bỏ khoảng hở giả: có đoạn tường đặc nằm chắn giữa khoảng đứt".into(),
+                });
+                break;
+            }
+
+            // Alpha.13.1 Generic Louver / Stair-Tread Array Exclusion:
+            // Reject if >= 2 interior perpendicular louver slats or stair treads cross across this gap
+            // (strictly inside the break interval, excluding the 2 end jambs), OR if the break falls
+            // inside an already-recognized staircase flight bounds!
+            let in_staircase_bounds = extracted.fixtures.iter().any(|f| {
+                f.category == crate::model::FixtureCategory::Staircase
+                    && ctr.x >= f.bounds.min.x - 150.0
+                    && ctr.x <= f.bounds.max.x + 150.0
+                    && ctr.y >= f.bounds.min.y - 150.0
+                    && ctr.y <= f.bounds.max.y + 150.0
+            });
+            let inner_cross_bars = segs
+                .iter()
+                .filter(|sc| {
+                    if sc.handle == ba.h1 || sc.handle == ba.h2 || sc.handle == bb.h1 || sc.handle == bb.h2 {
+                        return false;
+                    }
+                    let dot = (sc.ux * ba.ux + sc.uy * ba.uy).abs();
+                    if dot > 0.12 {
+                        return false;
+                    }
+                    let smid = Point3D::xy(0.5 * (sc.a.x + sc.b.x), 0.5 * (sc.a.y + sc.b.y));
+                    let perp_d = ((smid.x - ctr.x) * (-ba.uy) + (smid.y - ctr.y) * ba.ux).abs();
+                    let along_d = ((smid.x - ctr.x) * ba.ux + (smid.y - ctr.y) * ba.uy).abs();
+                    perp_d <= wall_th * 1.1 + sc.len * 0.5
+                        && along_d <= 0.5 * ba.width_mm - 45.0
+                })
+                .count();
+            if in_staircase_bounds || inner_cross_bars >= 2 {
+                used_break[i] = true;
+                used_break[j] = true;
+                rejected_false_gaps.push(RejectedFalseGap {
+                    gap_id: format!("FGAP-{:02}", rejected_false_gaps.len() + 1),
+                    handles: vec![ba.h1.clone(), ba.h2.clone(), bb.h1.clone(), bb.h2.clone()],
+                    center: ctr,
+                    width_mm: (0.5 * (ba.width_mm + bb.width_mm) * 10.0).round() / 10.0,
+                    reason: if in_staircase_bounds {
+                        "Loại bỏ khoảng hở giả: nằm trong phạm vi bậc cầu thang".into()
+                    } else {
+                        format!(
+                            "Loại bỏ khoảng hở giả: có {inner_cross_bars} thanh nan lam / bậc thang cắt ngang bên trong khoảng đứt"
+                        )
+                    },
                 });
                 break;
             }
@@ -3057,5 +3284,83 @@ mod tests {
         );
         assert!(act2.is_empty(), "expected 0 duplicate actions, got {act2:?}");
         assert_eq!(skipped2.len(), 4);
+    }
+
+    #[test]
+    fn alpha13_1_louver_slat_screen_emits_zero_false_rough_openings_while_real_gap_preserved() {
+        use crate::recognize_plan;
+        use project_schema::DrawingSpace;
+
+        let mk_line = |h: &str, lyr: &str, x1: f64, y1: f64, x2: f64, y2: f64| CadEntity {
+            handle: h.into(),
+            persistent_id: None,
+            kts_object_id: None,
+            entity_type: EntityKind::Line,
+            layer: lyr.into(),
+            color_index: None,
+            linetype: None,
+            lineweight: None,
+            space: DrawingSpace::ModelSpace,
+            is_from_xref: false,
+            is_on_locked_layer: false,
+            bounds: Some(BoundingBox3D {
+                min: Point3D::xy(x1.min(x2), y1.min(y2)),
+                max: Point3D::xy(x1.max(x2), y1.max(y2)),
+            }),
+            geometry: EntityGeometry::Line {
+                start: Point3D::xy(x1, y1),
+                end: Point3D::xy(x2, y2),
+            },
+            source_entity_handle: None,
+            parent_block_handle: None,
+            parent_block_name: None,
+            block_instance_path: vec![],
+            block_name_path: vec![],
+            block_depth: None,
+            metadata: BTreeMap::new(),
+        };
+
+        // 1) A 10-slat periodic double-face louver screen along X=[0, 100], Y=0..3000 (pitch 300 mm, slat 75 mm)
+        //    Previously generated ~25 combinatorial false rough openings across non-adjacent slats!
+        let mut ents: Vec<CadEntity> = Vec::new();
+        for k in 0..10 {
+            let y0 = (k as f64) * 300.0;
+            let y1 = y0 + 75.0;
+            ents.push(mk_line(&format!("SL_L{k}"), "A-WALL", 0.0, y0, 0.0, y1));
+            ents.push(mk_line(&format!("SL_R{k}"), "A-WALL", 100.0, y0, 100.0, y1));
+            ents.push(mk_line(&format!("SL_B{k}"), "A-WALL", 0.0, y0, 100.0, y0));
+            ents.push(mk_line(&format!("SL_T{k}"), "A-WALL", 0.0, y1, 100.0, y1));
+        }
+
+        // 2) One genuine double-wall 910 mm rough door opening at X=5000..5100, Y=0..1500 & Y=2410..4000
+        ents.push(mk_line("W_L1", "A-WALL", 5000.0, 0.0, 5000.0, 1500.0));
+        ents.push(mk_line("W_R1", "A-WALL", 5100.0, 0.0, 5100.0, 1500.0));
+        ents.push(mk_line("W_L2", "A-WALL", 5000.0, 2410.0, 5000.0, 4000.0));
+        ents.push(mk_line("W_R2", "A-WALL", 5100.0, 2410.0, 5100.0, 4000.0));
+        ents.push(mk_line("J_1", "A-WALL", 5000.0, 1500.0, 5100.0, 1500.0));
+        ents.push(mk_line("J_2", "A-WALL", 5000.0, 2410.0, 5100.0, 2410.0));
+
+        let opts = RecognitionOptions::default();
+        let rep = recognize_plan(&ents, &ents, &opts, false, vec![]);
+        let rough_ops: Vec<_> = rep
+            .openings
+            .iter()
+            .filter(|o| o.is_rough_candidate)
+            .collect();
+        assert_eq!(
+            rough_ops.len(),
+            1,
+            "Periodic 10-slat louver screen must yield 0 false gaps, preserving ONLY the real 910 mm gap; got: {rough_ops:?}"
+        );
+        assert!(
+            (rough_ops[0].width_mm - 910.0).abs() < 2.0,
+            "Expected real 910 mm opening, got {}",
+            rough_ops[0].width_mm
+        );
+        assert!(
+            (rough_ops[0].center.x - 5050.0).abs() < 20.0,
+            "Expected opening on the real wall at X=5050, got {}",
+            rough_ops[0].center.x
+        );
     }
 }

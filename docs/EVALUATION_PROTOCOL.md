@@ -1,12 +1,25 @@
-# Evaluation Protocol (`v0.3.0-alpha.11.1`)
+# Evaluation Protocol (`v0.3.0-alpha.13.1`)
 
-This document specifies the independent, reproducible, zero-hardcode evaluation protocol used to measure `MCP_AutoCAD` and `Skill_autocad` across synthetic suites (`L01–L12`, `GEN-01..GEN-15`) and real anonymized architectural corpora (`Corpus-A` through `Corpus-G`).
+This document specifies the independent, reproducible, zero-hardcode evaluation protocol used to measure `MCP_AutoCAD` and `Skill_autocad` across synthetic suites (`L01–L12`, `GEN-01..GEN-15`, `P0.1–P0.3`, `P1.3`) and real anonymized architectural corpora (`Corpus-A` through frozen holdout **`Corpus-K`**).
 
 ---
 
 ## 1. Zero-Hardcode Independent Evaluator (`scripts/evaluate_architectural_predictions.py`)
 
-All accuracy scores in `v0.3.0-alpha.11.1` are computed strictly by an external deterministic Python evaluator (`SHA-256: 1BBBBB20B08001E24B73F2998F8543F05567BCA7C31A137CB2F964FE395EB829`) taking **three inputs only**:
+All accuracy scores in `v0.3.0-alpha.13.1` are computed strictly by an external deterministic Python evaluator taking **three inputs only** (plus optional read-only geometry/Xref manifest overlay that never mutates frozen GT):
+
+### `v0.3.0-alpha.13.1` Remediation & Honest Evaluation Guarantees
+- **3-Way Separated Reporting (Mandatory):** Every post-review remediation report strictly separates (1) **Evaluator-only replay** on unchanged predictions (`SHA-256` verified), (2) **Data-sync-only replay** on unchanged predictions, and (3) **Fresh live recognition** from updated clean binaries (`post_review_remediation_fresh_recognition_change`).
+- **Field & 2.5D Evaluator Fixes:** Reads `official_mark` fallback on predictions (`Corpus-K` Mode 3/4: `0/7 → 7/7`), evaluates Z interval and floor level **before** XY overlap in 2.5D split/duplicate grouping (preventing stacked upper/roof slabs from being grouped as ground-slab duplicates), and normalizes window `casement ↔ swing` operation types (`Corpus-K` Mode 4: `2/7 → 6/7`, keeping conflicted `W3` open).
+- **Honest Regression Gate (`scripts/semantic_integrity.py:evaluate_semantic_regression_snapshot`):** Hardcoded `PASS` is prohibited. Missing snapshots return **`BLOCKED`**, zero-polygon or zero-eligible-fixture inputs return **`NOT_RUN`**, unexplained orphan openings, unexempted out-of-space fixtures, or high-severity wrong-room fixtures return **`FAIL`**, explicit evidence-backed pending-review fixtures return **`PARTIAL`**, and **`PASS`** requires verified full polygons with zero unexplained orphans, zero unexempted out-of-space fixtures, and zero wrong-room anomalies.
+- **Strict Multi-Level Completeness (`load_corpus_j_three_level_summary`):** Multi-level summaries MUST return `status="INCOMPLETE"` + `missing_levels[]` whenever any expected level file is absent (never silently dropping missing levels) and strictly separate historical baseline runs from fresh remediation runs.
+- **Full Holdout Session Provenance Rule (Required Before Opening Any Future `Corpus-L`):** Every multi-mode AI holdout evaluation must archive exact model ID, parameters, isolated session transcripts, and raw tool/model responses alongside frozen binary hashes so external auditors can independently reproduce zero-shot isolation.
+
+### `v0.3.0-alpha.13` Evaluator Upgrades (`10/10` P0.1/P0.2 Automated Tests PASS)
+- **Order-invariant multi-conflict matching per `target_id`:** Supports multiple distinct conflict events sharing a single door/floor target, preserving `D != Đ` and requiring two-sided evidence (`Corpus-J` Col 2: `2/4 → 4/4`).
+- **Geometry/Xref Provenance Indexing:** Optional non-destructive `extra_manifest` (`known_source_handles`, `known_sheet_ids`, `known_sheet_handle_pairs` `[sheet, handle]` tuples, `known_entity_records`) verifies pure geometry handles alongside text/dim records (`Corpus-J` `11/29 → 31/31`; `Corpus-K` `0` invalid handles across all 5 runs).
+- **2.5D Z-Aware Matching, XY-Only Guard & Transform Invariance:** Matches stacked slabs by Z interval + XY IoU, catches direction inversions (`above` vs `below`), rejects XY-only vertical claims lacking Z/section evidence, and verifies `axis_swap`, `mirror_x`, `rotate_90`, and `origin_shift` invariance.
+- **3-Column Comparison Protocol:** Whenever evaluator rules change, reports present `Col 1 (Old Eval + Old Pred)` vs `Col 2 (New Eval + Old Pred)` vs `Col 3 (New Eval + New Rec)` separately so rule changes are never conflated with model improvements.
 
 1. `ground_truth.json` (locked prior to running predictions; tagged `provisional_ground_truth` until signed off by a licensed architect, or `confirmed_ground_truth` once signed off).
 2. `prediction.json` (output of Raw MCP or one of the 4 AI evaluation modes).

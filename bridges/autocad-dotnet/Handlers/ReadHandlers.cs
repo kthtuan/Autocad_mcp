@@ -576,6 +576,126 @@ public static class ReadHandlers
         };
     }
 
+    public static ListStylesResultDto ListStyles(DocumentRouter router, RequestExecutionContext ctx)
+    {
+        var sw = Stopwatch.StartNew();
+        var doc = router.RequireActiveDocument();
+        var db = doc.Database;
+        var textStyles = new List<TextStyleInfoDto>();
+        var dimStyles = new List<DimStyleInfoDto>();
+        var tableStyles = new List<TableStyleInfoDto>();
+        var linetypes = new List<LinetypeInfoDto>();
+        string? curTextStyle = null;
+        string? curDimStyle = null;
+        string? curTableStyle = null;
+        string? curLinetype = null;
+
+        using var tr = db.TransactionManager.StartTransaction();
+
+        var tst = (TextStyleTable)tr.GetObject(db.TextStyleTableId, OpenMode.ForRead);
+        var textStyleIdToName = new Dictionary<ObjectId, string>();
+        foreach (ObjectId id in tst)
+        {
+            if (id.IsErased) continue;
+            if (tr.GetObject(id, OpenMode.ForRead, false) is not TextStyleTableRecord rec) continue;
+            if (string.IsNullOrWhiteSpace(rec.Name)) continue;
+            textStyleIdToName[id] = rec.Name;
+            bool isCur = id == db.Textstyle;
+            if (isCur) curTextStyle = rec.Name;
+            string fontName = rec.FileName ?? string.Empty;
+            if (string.IsNullOrWhiteSpace(fontName))
+            {
+                try { fontName = rec.Font.TypeFace ?? string.Empty; } catch { }
+            }
+            string? bigFont = string.IsNullOrWhiteSpace(rec.BigFontFileName) ? null : rec.BigFontFileName;
+            bool isAnnot = false;
+            try { isAnnot = rec.Annotative == AnnotativeStates.True; } catch { }
+            textStyles.Add(new TextStyleInfoDto
+            {
+                Name = rec.Name,
+                FontName = fontName,
+                BigFontName = bigFont,
+                TextSize = rec.TextSize,
+                WidthFactor = rec.XScale,
+                IsAnnotative = isAnnot,
+                IsCurrent = isCur
+            });
+        }
+
+        var dst = (DimStyleTable)tr.GetObject(db.DimStyleTableId, OpenMode.ForRead);
+        foreach (ObjectId id in dst)
+        {
+            if (id.IsErased) continue;
+            if (tr.GetObject(id, OpenMode.ForRead, false) is not DimStyleTableRecord rec) continue;
+            bool isCur = id == db.Dimstyle;
+            if (isCur) curDimStyle = rec.Name;
+            textStyleIdToName.TryGetValue(rec.Dimtxsty, out var tsName);
+            dimStyles.Add(new DimStyleInfoDto
+            {
+                Name = rec.Name,
+                TextStyle = tsName,
+                TextHeight = rec.Dimtxt,
+                ArrowSize = rec.Dimasz,
+                DimScale = rec.Dimscale,
+                IsCurrent = isCur
+            });
+        }
+
+        if (!db.TableStyleDictionaryId.IsNull && !db.TableStyleDictionaryId.IsErased)
+        {
+            var tsd = (DBDictionary)tr.GetObject(db.TableStyleDictionaryId, OpenMode.ForRead);
+            foreach (DBDictionaryEntry entry in tsd)
+            {
+                if (entry.Value.IsErased) continue;
+                bool isCur = entry.Value == db.Tablestyle;
+                if (isCur) curTableStyle = entry.Key;
+                tableStyles.Add(new TableStyleInfoDto
+                {
+                    Name = entry.Key,
+                    IsCurrent = isCur
+                });
+            }
+        }
+
+        var ltt = (LinetypeTable)tr.GetObject(db.LinetypeTableId, OpenMode.ForRead);
+        foreach (ObjectId id in ltt)
+        {
+            if (id.IsErased) continue;
+            if (tr.GetObject(id, OpenMode.ForRead, false) is not LinetypeTableRecord rec) continue;
+            bool isCur = id == db.Celtype;
+            if (isCur) curLinetype = rec.Name;
+            linetypes.Add(new LinetypeInfoDto
+            {
+                Name = rec.Name,
+                Description = rec.AsciiDescription ?? string.Empty,
+                PatternLength = rec.PatternLength,
+                IsCurrent = isCur
+            });
+        }
+
+        tr.Commit();
+        textStyles.Sort((a, b) => string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase));
+        dimStyles.Sort((a, b) => string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase));
+        tableStyles.Sort((a, b) => string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase));
+        linetypes.Sort((a, b) => string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase));
+
+        sw.Stop();
+        ctx.Timings.AutocadReadMs = sw.Elapsed.TotalMilliseconds;
+
+        return new ListStylesResultDto
+        {
+            DrawingToken = router.GetDrawingToken(db),
+            CurrentTextStyle = curTextStyle,
+            CurrentDimStyle = curDimStyle,
+            CurrentTableStyle = curTableStyle,
+            CurrentLinetype = curLinetype,
+            TextStyles = textStyles,
+            DimStyles = dimStyles,
+            TableStyles = tableStyles,
+            Linetypes = linetypes
+        };
+    }
+
     public static object InspectBlockDefinition(DocumentRouter router, JsonElement paramsElem, RequestExecutionContext ctx)
     {
         var sw = Stopwatch.StartNew();
@@ -722,6 +842,11 @@ public static class ReadHandlers
                         && tr.GetObject(eid, OpenMode.ForRead, false) is Viewport vp
                         && vp.Number != 1)
                     {
+                        var vpBounds = new BoundingBox3DDto
+                        {
+                            Min = new Point3DDto { X = vp.CenterPoint.X - vp.Width * 0.5, Y = vp.CenterPoint.Y - vp.Height * 0.5, Z = 0.0 },
+                            Max = new Point3DDto { X = vp.CenterPoint.X + vp.Width * 0.5, Y = vp.CenterPoint.Y + vp.Height * 0.5, Z = 0.0 }
+                        };
                         viewports.Add(new ViewportInfoDto
                         {
                             Handle = vp.Handle.ToString(),
@@ -732,11 +857,99 @@ public static class ReadHandlers
                             ViewCenter = new Point3DDto { X = vp.ViewCenter.X, Y = vp.ViewCenter.Y, Z = 0.0 },
                             ViewHeight = vp.ViewHeight,
                             CustomScale = vp.CustomScale,
-                            Locked = vp.Locked
+                            Locked = vp.Locked,
+                            StandardScale = vp.StandardScale.ToString(),
+                            IsOn = vp.On,
+                            Layer = vp.Layer,
+                            Bounds = vpBounds
                         });
                     }
                 }
             }
+
+            string? mediaName = null;
+            double? paperW = null;
+            double? paperH = null;
+            string? paperUnits = null;
+            PlotMarginsMmDto? marginsDto = null;
+            BoundingBox3DDto? printableBounds = null;
+            string? plotRot = null;
+            string? styleSheet = null;
+            double? scaleNum = null;
+            double? scaleDen = null;
+            BoundingBox3DDto? suggestedZone = null;
+
+            try
+            {
+                mediaName = string.IsNullOrWhiteSpace(layout.CanonicalMediaName) ? null : layout.CanonicalMediaName;
+                paperUnits = layout.PlotPaperUnits switch
+                {
+                    PlotPaperUnit.Inches => "inches",
+                    PlotPaperUnit.Millimeters => "millimeters",
+                    PlotPaperUnit.Pixels => "pixels",
+                    _ => "unknown"
+                };
+                plotRot = layout.PlotRotation switch
+                {
+                    PlotRotation.Degrees000 => "degrees_000",
+                    PlotRotation.Degrees090 => "degrees_090",
+                    PlotRotation.Degrees180 => "degrees_180",
+                    PlotRotation.Degrees270 => "degrees_270",
+                    _ => layout.PlotRotation.ToString()
+                };
+                styleSheet = string.IsNullOrWhiteSpace(layout.CurrentStyleSheet) ? null : layout.CurrentStyleSheet;
+                var psSize = layout.PlotPaperSize;
+                if (double.IsFinite(psSize.X) && double.IsFinite(psSize.Y) && psSize.X > 0 && psSize.Y > 0)
+                {
+                    double factor = layout.PlotPaperUnits == PlotPaperUnit.Inches ? 25.4 : 1.0;
+                    bool rot90 = layout.PlotRotation == PlotRotation.Degrees090 || layout.PlotRotation == PlotRotation.Degrees270;
+                    paperW = Math.Round((rot90 ? psSize.Y : psSize.X) * factor, 3);
+                    paperH = Math.Round((rot90 ? psSize.X : psSize.Y) * factor, 3);
+                    var mg = layout.PlotPaperMargins;
+                    marginsDto = new PlotMarginsMmDto
+                    {
+                        Left = Math.Round(mg.MinPoint.X * factor, 3),
+                        Bottom = Math.Round(mg.MinPoint.Y * factor, 3),
+                        Right = Math.Round(mg.MaxPoint.X * factor, 3),
+                        Top = Math.Round(mg.MaxPoint.Y * factor, 3)
+                    };
+                    if (!layout.ModelType)
+                    {
+                        double pMinX = marginsDto.Left;
+                        double pMinY = marginsDto.Bottom;
+                        double pMaxX = Math.Max(pMinX, paperW.Value - marginsDto.Right);
+                        double pMaxY = Math.Max(pMinY, paperH.Value - marginsDto.Top);
+                        printableBounds = new BoundingBox3DDto
+                        {
+                            Min = new Point3DDto { X = pMinX, Y = pMinY, Z = 0.0 },
+                            Max = new Point3DDto { X = pMaxX, Y = pMaxY, Z = 0.0 }
+                        };
+                        // Suggest a read-only candidate table strip inside printable bounds to the right of active viewports if >= 45mm wide
+                        double maxVpRight = pMinX;
+                        foreach (var vp in viewports)
+                        {
+                            if (vp.Bounds is not null && vp.Bounds.Max.X > maxVpRight)
+                                maxVpRight = vp.Bounds.Max.X;
+                        }
+                        double stripMinX = maxVpRight > pMinX ? maxVpRight + 5.0 : pMinX + (pMaxX - pMinX) * 0.68;
+                        if (pMaxX - stripMinX >= 45.0 && pMaxY - pMinY >= 40.0)
+                        {
+                            suggestedZone = new BoundingBox3DDto
+                            {
+                                Min = new Point3DDto { X = Math.Round(stripMinX, 2), Y = Math.Round(pMinY + 5.0, 2), Z = 0.0 },
+                                Max = new Point3DDto { X = Math.Round(pMaxX - 5.0, 2), Y = Math.Round(pMaxY - 5.0, 2), Z = 0.0 }
+                            };
+                        }
+                    }
+                }
+                var cs = layout.CustomPrintScale;
+                if (double.IsFinite(cs.Numerator) && double.IsFinite(cs.Denominator) && cs.Denominator > 0)
+                {
+                    scaleNum = cs.Numerator;
+                    scaleDen = cs.Denominator;
+                }
+            }
+            catch { /* Some minimal DXF files leave PlotSettings partially initialized */ }
 
             layouts.Add(new LayoutInfoDto
             {
@@ -745,7 +958,19 @@ public static class ReadHandlers
                 IsActive = string.Equals(layout.LayoutName, activeLayout, StringComparison.OrdinalIgnoreCase),
                 TabOrder = layout.TabOrder,
                 EntityCount = entCount,
-                Viewports = viewports
+                Viewports = viewports,
+                CanonicalMediaName = mediaName,
+                PaperWidthMm = paperW,
+                PaperHeightMm = paperH,
+                PlotPaperUnits = paperUnits,
+                PlotMarginsMm = marginsDto,
+                PrintableBounds = printableBounds,
+                PlotRotation = plotRot,
+                PlotStyleSheet = styleSheet,
+                PlotScaleNumerator = scaleNum,
+                PlotScaleDenominator = scaleDen,
+                SuggestedTableZone = suggestedZone,
+                PaperSpaceWriteEnabled = false
             });
         }
         tr.Commit();

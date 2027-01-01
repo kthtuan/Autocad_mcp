@@ -509,6 +509,9 @@ pub struct RecognizedSpace {
     pub space_boundary_kind: String,
     #[serde(default = "default_grid_estimate")]
     pub measurement_kind: MeasurementKind,
+    /// Adaptive flood-fill grid cell size (mm) when `measurement_kind == GridEstimate`; `None` if not grid-derived.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grid_cell_mm: Option<f64>,
     /// Reported zone area (m²), mathematically consistent with `polygon_area_m2` (within 0.01 m² rounding).
     pub area_m2: f64,
     /// Exact net shoelace area (m²) computed directly from `boundary_polygon` minus `boundary_holes`.
@@ -872,6 +875,9 @@ pub struct RecognitionReport {
     pub floor_label: String,
     pub option_label: String,
     pub units: CadUnit,
+    /// Adaptive flood-fill grid resolution (mm) used during space extraction (`None` if no grid spaces were extracted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grid_cell_mm: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope_window: Option<BoundingBox3D>,
     pub blind_stats: BlindFilterStats,

@@ -398,6 +398,172 @@ pub fn extend_line_2d(
     })
 }
 
+/// Concentric 2D offset of an `ARC` (`new_radius = radius + distance`).
+/// Returns `None` if `new_radius <= DEFAULT_EPSILON` or coordinates are non-finite.
+pub fn offset_arc_2d(
+    center: Point3D,
+    radius: f64,
+    start_angle_rad: f64,
+    end_angle_rad: f64,
+    distance: f64,
+) -> Option<(Point3D, f64, f64, f64)> {
+    if !radius.is_finite() || !distance.is_finite() {
+        return None;
+    }
+    let new_r = radius + distance;
+    if new_r <= DEFAULT_EPSILON {
+        return None;
+    }
+    Some((center, new_r, start_angle_rad, end_angle_rad))
+}
+
+/// True when any polyline vertex has non-zero arc bulge (used to enforce honest geometry support matrix).
+pub fn polyline_has_bulge(vertices: &[PolylineVertex]) -> bool {
+    vertices.iter().any(|v| v.bulge.abs() > 1e-6)
+}
+
+/// Result of filleting two non-parallel 2D LINE segments (`radius == 0.0` produces a sharp corner with `arc: None`).
+#[derive(Debug, Clone, Copy)]
+pub struct FilletLinesResult {
+    pub line_a: (Point3D, Point3D),
+    pub line_b: (Point3D, Point3D),
+    /// Optional tangent fillet arc `(center, radius, start_angle_rad, end_angle_rad)` (CCW).
+    pub arc: Option<(Point3D, f64, f64, f64)>,
+}
+
+/// Compute an exact 2D fillet between two non-parallel LINE segments `(a1, a2)` and `(b1, b2)`.
+/// - `radius == 0.0`: trims/extends both lines to meet cleanly at their intersection corner (`arc = None`).
+/// - `radius > 0.0`: trims/extends both lines to tangent points and returns exact CCW tangent fillet `ARC`.
+/// - `pick_a`, `pick_b`: optional points indicating which half of each line to keep (defaults to midpoints).
+/// Returns `None` for parallel/collinear lines, degenerate lines, or radii that exceed segment reach.
+pub fn fillet_lines_2d(
+    a1: Point3D,
+    a2: Point3D,
+    b1: Point3D,
+    b2: Point3D,
+    radius: f64,
+    pick_a: Option<Point3D>,
+    pick_b: Option<Point3D>,
+) -> Option<FilletLinesResult> {
+    if !radius.is_finite() || radius < 0.0 {
+        return None;
+    }
+    let da_x = a2.x - a1.x;
+    let da_y = a2.y - a1.y;
+    let len_a = da_x.hypot(da_y);
+    let db_x = b2.x - b1.x;
+    let db_y = b2.y - b1.y;
+    let len_b = db_x.hypot(db_y);
+    if len_a <= DEFAULT_EPSILON || len_b <= DEFAULT_EPSILON {
+        return None;
+    }
+
+    // Infinite line intersection P = a1 + t * da = b1 + u * db
+    let denom = da_x * db_y - da_y * db_x;
+    if denom.abs() <= 1e-6 * len_a * len_b {
+        return None; // Parallel or collinear
+    }
+    let t_int = ((b1.x - a1.x) * db_y - (b1.y - a1.y) * db_x) / denom;
+    let corner = Point3D::new(a1.x + t_int * da_x, a1.y + t_int * da_y, a1.z);
+
+    // Choose which endpoint of each line stays fixed (the one on the same side of corner as pick point,
+    // or farthest from corner when pick lies right on corner)
+    let pick_keep = |p1: Point3D, p2: Point3D, pick: Option<Point3D>| -> (Point3D, bool) {
+        let ref_pt = pick.unwrap_or_else(|| Point3D::xy(0.5 * (p1.x + p2.x), 0.5 * (p1.y + p2.y)));
+        let vx = ref_pt.x - corner.x;
+        let vy = ref_pt.y - corner.y;
+        let d1 = (p1.x - corner.x) * vx + (p1.y - corner.y) * vy;
+        let d2 = (p2.x - corner.x) * vx + (p2.y - corner.y) * vy;
+        if d1 > d2 {
+            (p1, true) // keep p1, move p2
+        } else if d2 > d1 {
+            (p2, false) // keep p2, move p1
+        } else if distance_2d(p1, corner) >= distance_2d(p2, corner) {
+            (p1, true)
+        } else {
+            (p2, false)
+        }
+    };
+
+    let (keep_a, move_a2) = pick_keep(a1, a2, pick_a);
+    let (keep_b, move_b2) = pick_keep(b1, b2, pick_b);
+
+    let dist_keep_a = distance_2d(keep_a, corner);
+    let dist_keep_b = distance_2d(keep_b, corner);
+    if dist_keep_a <= DEFAULT_EPSILON || dist_keep_b <= DEFAULT_EPSILON {
+        return None;
+    }
+
+    if radius <= DEFAULT_EPSILON {
+        let new_a = if move_a2 { (keep_a, corner) } else { (corner, keep_a) };
+        let new_b = if move_b2 { (keep_b, corner) } else { (corner, keep_b) };
+        return Some(FilletLinesResult {
+            line_a: new_a,
+            line_b: new_b,
+            arc: None,
+        });
+    }
+
+    // Unit rays pointing FROM corner TOWARD kept endpoints
+    let ua_x = (keep_a.x - corner.x) / dist_keep_a;
+    let ua_y = (keep_a.y - corner.y) / dist_keep_a;
+    let ub_x = (keep_b.x - corner.x) / dist_keep_b;
+    let ub_y = (keep_b.y - corner.y) / dist_keep_b;
+
+    let cos_theta = (ua_x * ub_x + ua_y * ub_y).clamp(-1.0, 1.0);
+    let theta = cos_theta.acos();
+    if theta <= 1e-4 || (std::f64::consts::PI - theta) <= 1e-4 {
+        return None;
+    }
+    let half = 0.5 * theta;
+    let tangent_dist = radius / half.tan();
+    if tangent_dist >= dist_keep_a - DEFAULT_EPSILON || tangent_dist >= dist_keep_b - DEFAULT_EPSILON {
+        return None; // Radius too large to fit on kept segments
+    }
+
+    let tan_a = Point3D::new(
+        corner.x + ua_x * tangent_dist,
+        corner.y + ua_y * tangent_dist,
+        a1.z,
+    );
+    let tan_b = Point3D::new(
+        corner.x + ub_x * tangent_dist,
+        corner.y + ub_y * tangent_dist,
+        b1.z,
+    );
+
+    // Bisector unit vector -> arc center at distance `radius / sin(theta/2)` along bisector
+    let bx = ua_x + ub_x;
+    let by = ua_y + ub_y;
+    let blen = bx.hypot(by);
+    if blen <= DEFAULT_EPSILON {
+        return None;
+    }
+    let center_dist = radius / half.sin();
+    let center = Point3D::new(
+        corner.x + (bx / blen) * center_dist,
+        corner.y + (by / blen) * center_dist,
+        a1.z,
+    );
+
+    let ang_a = (tan_a.y - center.y).atan2(tan_a.x - center.x).rem_euclid(std::f64::consts::TAU);
+    let ang_b = (tan_b.y - center.y).atan2(tan_b.x - center.x).rem_euclid(std::f64::consts::TAU);
+    let sweep_ab = (ang_b - ang_a).rem_euclid(std::f64::consts::TAU);
+    let (start_ang, end_ang) = if sweep_ab <= std::f64::consts::PI + 1e-6 {
+        (ang_a, ang_b)
+    } else {
+        (ang_b, ang_a)
+    };
+
+    let new_a = if move_a2 { (keep_a, tan_a) } else { (tan_a, keep_a) };
+    let new_b = if move_b2 { (keep_b, tan_b) } else { (tan_b, keep_b) };
+    Some(FilletLinesResult {
+        line_a: new_a,
+        line_b: new_b,
+        arc: Some((center, radius, start_ang, end_ang)),
+    })
+}
+
 /// Join connected 2D line segments (whose endpoints touch within `tolerance`) into `PolylineSpec` chains.
 pub fn join_connected_lines_to_polylines(
     lines: &[LineSpec],

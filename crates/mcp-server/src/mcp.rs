@@ -9,11 +9,12 @@ use crate::service::{
 use planner::{ExecutionReport, OperationPlan};
 use project_schema::{
     ArcSpec, AssignPersistentIdsResult, BlockInsertSpec, BlocksResult, BoundingBox3D, CadOperation,
-    CaptureViewResult, CircleSpec, DimensionSpec, DrawingInfo, EntityModification,
+    CaptureViewResult, CircleSpec, CopyEntitySpec, DimensionSpec, DrawingInfo, EntityModification,
     EntityQueryFilter, HatchSpec, InspectBlockDefinitionResult, InspectEntitiesResult,
-    LayerMutationSpec, LayersResult, LineSpec, ListLayoutsResult, MTextSpec, OpenDrawingsResult,
-    Point3D, PolylineSpec, QueryEntitiesResult, RemoteStatusResult, RollbackResult,
-    SaveDrawingResult, SelectionResult, SplineSpec, StructuredError, TableSpec, TextSpec,
+    LayerMutationSpec, LayersResult, LineSpec, ListLayoutsResult, ListStylesResult, MTextSpec,
+    MirrorEntitySpec, OpenDrawingsResult, Point3D, PolylineSpec, QueryEntitiesResult,
+    RemoteStatusResult, RollbackResult, SaveDrawingResult, SelectionResult, SplineSpec,
+    StructuredError, TableSpec, TextSpec,
 };
 use rmcp::{
     handler::server::{
@@ -58,6 +59,9 @@ pub struct CreateLinesArgs {
     /// Required true when the batch exceeds the high-risk entity threshold.
     #[serde(default)]
     pub confirm_high_risk: bool,
+    /// Optional stable client idempotency key preventing duplicate entities on retry after timeout/lost response.
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -70,6 +74,8 @@ pub struct CreatePolylinesArgs {
     pub dry_run: bool,
     #[serde(default)]
     pub confirm_high_risk: bool,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -82,6 +88,8 @@ pub struct CreateCirclesArgs {
     pub dry_run: bool,
     #[serde(default)]
     pub confirm_high_risk: bool,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -94,6 +102,8 @@ pub struct ModifyEntitiesArgs {
     pub dry_run: bool,
     #[serde(default)]
     pub confirm_high_risk: bool,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -107,6 +117,8 @@ pub struct DeleteEntitiesArgs {
     /// Required true when deleting more than 5 entities or across >= 3 layers.
     #[serde(default)]
     pub confirm_high_risk: bool,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -145,6 +157,9 @@ pub struct ExecuteOperationsArgs {
     /// Set true to confirm execution of a plan classified as HIGH RISK.
     #[serde(default)]
     pub confirm_high_risk: bool,
+    /// Optional stable idempotency key (defaults to `plan:<plan_id>`). Reusing a key with different content is rejected.
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -168,6 +183,8 @@ pub struct CreateArcsArgs {
     pub dry_run: bool,
     #[serde(default)]
     pub confirm_high_risk: bool,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -180,6 +197,8 @@ pub struct CreateSplinesArgs {
     pub dry_run: bool,
     #[serde(default)]
     pub confirm_high_risk: bool,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -348,6 +367,8 @@ pub struct CreateMLeadersArgs {
     pub dry_run: bool,
     #[serde(default)]
     pub confirm_high_risk: bool,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -397,6 +418,8 @@ pub struct CreateTextsArgs {
     pub dry_run: bool,
     #[serde(default)]
     pub confirm_high_risk: bool,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -409,6 +432,8 @@ pub struct CreateMTextsArgs {
     pub dry_run: bool,
     #[serde(default)]
     pub confirm_high_risk: bool,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -421,6 +446,8 @@ pub struct CreateHatchesArgs {
     pub dry_run: bool,
     #[serde(default)]
     pub confirm_high_risk: bool,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -433,6 +460,8 @@ pub struct CreateDimensionsArgs {
     pub dry_run: bool,
     #[serde(default)]
     pub confirm_high_risk: bool,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -445,6 +474,8 @@ pub struct InsertBlocksArgs {
     pub dry_run: bool,
     #[serde(default)]
     pub confirm_high_risk: bool,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -457,6 +488,8 @@ pub struct ManageLayersArgs {
     pub dry_run: bool,
     #[serde(default)]
     pub confirm_high_risk: bool,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -495,6 +528,8 @@ pub struct CreateTablesArgs {
     pub dry_run: bool,
     #[serde(default)]
     pub confirm_high_risk: bool,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -572,9 +607,53 @@ fn default_recognition_max_entities() -> usize {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ComputeGeometryOpArgs {
-    /// Deterministic CAD geometry calculation (offset, trim, extend, split, join).
+    /// Deterministic CAD geometry calculation (offset, trim, extend, fillet, split, join).
     #[serde(flatten)]
     pub request: GeometryOperationRequest,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ApplyGeometryOpArgs {
+    #[serde(default)]
+    pub drawing_token: Option<String>,
+    /// Deterministic CAD geometry operation to compute & apply (offset, trim, extend, fillet, split, join).
+    #[serde(flatten)]
+    pub request: GeometryOperationRequest,
+    /// Preview-first default (`true`): returns OperationPlan preview without mutating DWG unless explicitly set `false`.
+    #[serde(default = "default_true")]
+    pub dry_run: bool,
+    #[serde(default)]
+    pub confirm_high_risk: bool,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct CopyEntitiesArgs {
+    #[serde(default)]
+    pub drawing_token: Option<String>,
+    /// 1..=500 entity copy specs (preserves originals, remints KTS_DATA_ID on every clone, reports source-to-new handle mapping).
+    pub copies: Vec<CopyEntitySpec>,
+    #[serde(default = "default_true")]
+    pub dry_run: bool,
+    #[serde(default)]
+    pub confirm_high_risk: bool,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct MirrorEntitiesArgs {
+    #[serde(default)]
+    pub drawing_token: Option<String>,
+    /// 1..=500 entity mirror specs (preserves originals by default, keeps text readable when mirrtext=false, remints KTS_DATA_ID).
+    pub mirrors: Vec<MirrorEntitySpec>,
+    #[serde(default = "default_true")]
+    pub dry_run: bool,
+    #[serde(default)]
+    pub confirm_high_risk: bool,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -588,6 +667,152 @@ pub struct AssignPersistentIdsArgs {
     /// When true, audits all ModelSpace entities for duplicate KTS_DATA_ID values across the drawing.
     #[serde(default)]
     pub audit_all_model_space: bool,
+}
+
+fn default_boundary_proximity_mm() -> f64 {
+    350.0
+}
+
+fn default_chair_clearance_mm() -> f64 {
+    750.0
+}
+
+/// Arguments for `normalize_plan_for_audit` (read-only schema-preserving room & opening audit adapter).
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct NormalizePlanForAuditArgs {
+    /// Target recognized space ID to normalize and audit (e.g. `"SP-06"`).
+    pub space_id: String,
+    /// Optional raw `recognize_architectural_plan` JSON report (either full tool response or inner `report` object).
+    /// When omitted, the server runs a read-only live AutoCAD recognition scan in `window`.
+    #[serde(default)]
+    pub raw_plan: Option<serde_json::Value>,
+    /// Optional 2D WCS bounding window when scanning live AutoCAD (`raw_plan` omitted).
+    #[serde(default)]
+    pub window: Option<BoundingBox3D>,
+    /// Optional layer filter when scanning live AutoCAD.
+    #[serde(default)]
+    pub layers: Option<Vec<String>>,
+    /// Optional floor label metadata when scanning live AutoCAD (e.g. `"Tầng 2"`).
+    #[serde(default)]
+    pub floor_label: Option<String>,
+    /// Optional design option label when scanning live AutoCAD (e.g. `"PA1"`).
+    #[serde(default)]
+    pub option_label: Option<String>,
+    /// Blind mode (strips room labels) when scanning live AutoCAD.
+    #[serde(default)]
+    pub blind_mode: bool,
+    /// Strip block names in blind mode when scanning live AutoCAD.
+    #[serde(default)]
+    pub strip_block_names: bool,
+    /// Subdivide open-plan bays by column grid when scanning live AutoCAD.
+    #[serde(default)]
+    pub subdivide_open_plan_by_columns: bool,
+    /// Maximum entities to fetch when scanning live AutoCAD (default 20000).
+    #[serde(default = "default_recognition_max_entities")]
+    pub max_entities: usize,
+    /// Maximum nested block expansion depth (1..=5, default 3) when scanning live AutoCAD.
+    #[serde(default)]
+    pub max_block_depth: Option<u8>,
+    /// Maximum opening-to-room-boundary distance in mm (default 350.0).
+    #[serde(default = "default_boundary_proximity_mm")]
+    pub boundary_proximity_mm: f64,
+    /// Set true ONLY if full cross-sheet dossier (elevations/sections/schedules) has already been verified.
+    #[serde(default)]
+    pub dossier_checked: bool,
+}
+
+/// Arguments for `evaluate_architectural_feasibility` (read-only fail-closed architectural pre-write gate).
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct EvaluateArchitecturalFeasibilityArgs {
+    /// Explicit user intent governing allowed actions. Allowed values:
+    /// `"read_audit_only"`, `"fix_cad_error"`, `"add_secondary_function_same_room"`,
+    /// `"split_enclosed_rooms"`, `"full_redesign"`.
+    /// Missing or unknown values FAIL CLOSED (`USER_INTENT_MISSING_OR_UNKNOWN`, zero design proposals, `allow_write=false`).
+    #[serde(default)]
+    pub user_intent: Option<String>,
+    /// Existing primary function of the room (e.g. `"bedroom"`, `"living"`, `"office"`, or `"unspecified"`).
+    #[serde(default)]
+    pub existing_room_function: Option<String>,
+    /// Closed room boundary polygon as `[[x, y], ...]` in mm.
+    pub room_polygon: Vec<[f64; 2]>,
+    /// Host wall segments bordering the room (each with `id`, `segment: [[x1,y1],[x2,y2]]`,
+    /// `wall_provenance: "verified_cad_wall_entity" | "derived_from_room_boundary"`,
+    /// `structural_support_verified: bool`, and `source_handles`).
+    #[serde(default)]
+    pub host_solid_walls: Vec<serde_json::Value>,
+    /// Host openings on the room boundary (from `normalize_plan_for_audit.normalized_scenario.accepted_openings`,
+    /// preserving `kind`, `role`, `is_exterior`, `operable`, `provides_daylight`, `provides_ventilation`, `segment`, `source_handles`).
+    #[serde(default)]
+    pub host_openings: Vec<serde_json::Value>,
+    /// Furniture/fixtures inside the room with expanded `visible_polygons` / `visible_segments` and `source_handles`.
+    #[serde(default)]
+    pub furniture: Vec<serde_json::Value>,
+    /// Optional adjacent environmental features (balcony, courtyard, void, atrium, skylight) with provenance.
+    #[serde(default)]
+    pub environmental_features: Vec<serde_json::Value>,
+    /// Optional scan completeness & evidence state (`openings_scan_status`, `unrecognized_wall_gaps_count`,
+    /// `dossier_checked`, `boundary_verified`, `no_exterior_opening_verified`).
+    #[serde(default)]
+    pub scan_completeness: Option<serde_json::Value>,
+    /// Optional explicit room boundary verification flag (overrides `scan_completeness.boundary_verified`).
+    #[serde(default)]
+    pub boundary_verified: Option<bool>,
+    /// Optional partition wall proposal (`wall_axis_segment`, `wall_thickness_mm`, `door_opening_segment`,
+    /// `door_spec`, `door_swing_target_point`, `secondary_space_function`, `pass_through_privacy_confirmed`,
+    /// `max_functional_loss_ratio_pct`). Required only for `"partition_feasibility"` with split intents.
+    #[serde(default)]
+    pub proposal: Option<serde_json::Value>,
+    /// Evaluation mode: `"partition_feasibility"` (default) or `"non_invasive_furniture_only"`.
+    #[serde(default)]
+    pub mode: Option<String>,
+    /// Target non-invasive desk footprint `[width_mm, depth_mm]` (default `[1050.0, 550.0]`).
+    #[serde(default)]
+    pub target_desk_size_mm: Option<[f64; 2]>,
+    /// Required ergonomic chair pull-out clearance depth in mm (default `750.0`).
+    #[serde(default = "default_chair_clearance_mm")]
+    pub chair_clearance_mm: f64,
+    /// When true (default), rejects chair pull-out zones overlapping operable sliding/window glazing strips.
+    #[serde(default = "default_true")]
+    pub enforce_chair_glazing_clearance: bool,
+}
+
+/// Arguments for `export_takeoff_summary` (read-only source-traced architectural quantity takeoff summary).
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ExportTakeoffSummaryArgs {
+    /// Optional raw `recognize_architectural_plan` JSON report (either full tool response or inner `report` object).
+    /// When omitted, the server runs a read-only live AutoCAD recognition scan in `window`.
+    #[serde(default)]
+    pub raw_plan: Option<serde_json::Value>,
+    /// Optional 2D WCS bounding window when scanning live AutoCAD (`raw_plan` omitted).
+    #[serde(default)]
+    pub window: Option<BoundingBox3D>,
+    /// Optional layer filter when scanning live AutoCAD.
+    #[serde(default)]
+    pub layers: Option<Vec<String>>,
+    /// Optional floor label metadata when scanning live AutoCAD.
+    #[serde(default)]
+    pub floor_label: Option<String>,
+    /// Optional option label metadata when scanning live AutoCAD.
+    #[serde(default)]
+    pub option_label: Option<String>,
+    /// Blind mode (strips room labels) when scanning live AutoCAD.
+    #[serde(default)]
+    pub blind_mode: bool,
+    /// Strip block names in blind mode when scanning live AutoCAD.
+    #[serde(default)]
+    pub strip_block_names: bool,
+    /// Subdivide open-plan bays by column grid when scanning live AutoCAD.
+    #[serde(default)]
+    pub subdivide_open_plan_by_columns: bool,
+    /// Maximum entities to fetch when scanning live AutoCAD (default 20000).
+    #[serde(default = "default_recognition_max_entities")]
+    pub max_entities: usize,
+    /// Maximum nested block expansion depth (1..=5, default 3) when scanning live AutoCAD.
+    #[serde(default)]
+    pub max_block_depth: Option<u8>,
+    /// Optional `space_id` filter (e.g. `"SP-06"`) to export rows linked to one target room while keeping full provenance.
+    #[serde(default)]
+    pub space_id_filter: Option<String>,
 }
 
 /// MCP Server handler exposing AutoCAD tools over stdio (or future remote transport).
@@ -608,6 +833,14 @@ impl AutoCadMcpServer {
 
     pub fn service(&self) -> &AutoCadMcpService {
         &self.service
+    }
+
+    pub fn list_tool_names(&self) -> Vec<String> {
+        self.tool_router
+            .list_all()
+            .into_iter()
+            .map(|t| t.name.into_owned())
+            .collect()
     }
 
     #[tool(
@@ -713,19 +946,96 @@ impl AutoCadMcpServer {
     }
 
     #[tool(
+        name = "list_styles",
+        description = "Read-only enumeration of active drawing TextStyles, DimStyles, TableStyles, and Linetypes including current active style flags."
+    )]
+    async fn list_styles(&self) -> Result<Json<ListStylesResult>, ErrorData> {
+        self.service
+            .list_styles()
+            .await
+            .map(Json)
+            .map_err(to_mcp_error)
+    }
+
+    #[tool(
+        name = "copy_entities",
+        description = "Copy existing entities by DWG handle with displacement and optional target layer via the idempotent transactional pipeline (defaults to dry_run=true preview; preserves originals, remints KTS_DATA_ID to avoid duplicate IDs, reports source->new handle mapping, supports rollback)."
+    )]
+    async fn copy_entities(
+        &self,
+        Parameters(args): Parameters<CopyEntitiesArgs>,
+    ) -> Result<Json<DirectMutationOutcome>, ErrorData> {
+        self.service
+            .copy_entities(
+                args.drawing_token,
+                args.copies,
+                args.dry_run,
+                args.confirm_high_risk,
+                args.idempotency_key,
+            )
+            .await
+            .map(Json)
+            .map_err(to_mcp_error)
+    }
+
+    #[tool(
+        name = "mirror_entities",
+        description = "Mirror existing entities across a 2D WCS axis via the idempotent transactional pipeline (defaults to dry_run=true preview, erase_source=false preserving originals, mirrtext=false keeping text readable, remints KTS_DATA_ID, reports handle mapping, supports rollback)."
+    )]
+    async fn mirror_entities(
+        &self,
+        Parameters(args): Parameters<MirrorEntitiesArgs>,
+    ) -> Result<Json<DirectMutationOutcome>, ErrorData> {
+        self.service
+            .mirror_entities(
+                args.drawing_token,
+                args.mirrors,
+                args.dry_run,
+                args.confirm_high_risk,
+                args.idempotency_key,
+            )
+            .await
+            .map(Json)
+            .map_err(to_mcp_error)
+    }
+
+    #[tool(
+        name = "apply_geometry_operation",
+        description = "Preview-first transactional CAD geometry write-back reusing compute_geometry_operation for Offset (LINE/ARC/straight LWPOLYLINE), Trim (LINE in-place), Extend (LINE in-place), and Fillet (LINE+LINE radius>=0 in-place + optional tangent ARC). Preserves Handle/XDATA/KTS_DATA_ID on in-place edits, rejects out-of-scope bulge/ambiguous cases, and supports idempotent retry and rollback."
+    )]
+    async fn apply_geometry_operation(
+        &self,
+        Parameters(args): Parameters<ApplyGeometryOpArgs>,
+    ) -> Result<Json<DirectMutationOutcome>, ErrorData> {
+        self.service
+            .apply_geometry_operation(
+                args.drawing_token,
+                args.request,
+                args.dry_run,
+                args.confirm_high_risk,
+                args.idempotency_key,
+            )
+            .await
+            .map(Json)
+            .map_err(to_mcp_error)
+    }
+
+    #[tool(
         name = "create_lines",
-        description = "Create 1..=500 LINE entities via the validated transactional pipeline (supports dry_run preview and rollback)."
+        description = "Create 1..=500 LINE entities via the validated transactional pipeline (supports dry_run preview, idempotency_key retry safety, and rollback)."
     )]
     async fn create_lines(
         &self,
         Parameters(args): Parameters<CreateLinesArgs>,
     ) -> Result<Json<DirectMutationOutcome>, ErrorData> {
         self.service
-            .create_lines(
+            .run_direct_mutation_idempotent(
                 args.drawing_token,
-                args.lines,
+                "Direct create_lines",
+                CadOperation::CreateLines { lines: args.lines },
                 args.dry_run,
                 args.confirm_high_risk,
+                args.idempotency_key,
             )
             .await
             .map(Json)
@@ -741,11 +1051,15 @@ impl AutoCadMcpServer {
         Parameters(args): Parameters<CreatePolylinesArgs>,
     ) -> Result<Json<DirectMutationOutcome>, ErrorData> {
         self.service
-            .create_polylines(
+            .run_direct_mutation_idempotent(
                 args.drawing_token,
-                args.polylines,
+                "Direct create_polylines",
+                CadOperation::CreatePolylines {
+                    polylines: args.polylines,
+                },
                 args.dry_run,
                 args.confirm_high_risk,
+                args.idempotency_key,
             )
             .await
             .map(Json)
@@ -761,11 +1075,15 @@ impl AutoCadMcpServer {
         Parameters(args): Parameters<CreateCirclesArgs>,
     ) -> Result<Json<DirectMutationOutcome>, ErrorData> {
         self.service
-            .create_circles(
+            .run_direct_mutation_idempotent(
                 args.drawing_token,
-                args.circles,
+                "Direct create_circles",
+                CadOperation::CreateCircles {
+                    circles: args.circles,
+                },
                 args.dry_run,
                 args.confirm_high_risk,
+                args.idempotency_key,
             )
             .await
             .map(Json)
@@ -781,11 +1099,15 @@ impl AutoCadMcpServer {
         Parameters(args): Parameters<ModifyEntitiesArgs>,
     ) -> Result<Json<DirectMutationOutcome>, ErrorData> {
         self.service
-            .modify_entities(
+            .run_direct_mutation_idempotent(
                 args.drawing_token,
-                args.modifications,
+                "Direct modify_entities",
+                CadOperation::ModifyEntities {
+                    modifications: args.modifications,
+                },
                 args.dry_run,
                 args.confirm_high_risk,
+                args.idempotency_key,
             )
             .await
             .map(Json)
@@ -801,11 +1123,15 @@ impl AutoCadMcpServer {
         Parameters(args): Parameters<DeleteEntitiesArgs>,
     ) -> Result<Json<DirectMutationOutcome>, ErrorData> {
         self.service
-            .delete_entities(
+            .run_direct_mutation_idempotent(
                 args.drawing_token,
-                args.handles,
+                "Direct delete_entities",
+                CadOperation::DeleteEntities {
+                    handles: args.handles,
+                },
                 args.dry_run,
                 args.confirm_high_risk,
+                args.idempotency_key,
             )
             .await
             .map(Json)
@@ -844,14 +1170,18 @@ impl AutoCadMcpServer {
 
     #[tool(
         name = "execute_operations",
-        description = "Stage 6-8: Atomically execute a validated plan_id inside an AutoCAD Transaction, re-read affected handles to verify actual state, and return a rollback-capable report."
+        description = "Stage 6-8: Atomically execute a validated plan_id inside an AutoCAD Transaction, re-read affected handles to verify actual state, and return an idempotent, rollback-capable report."
     )]
     async fn execute_operations(
         &self,
         Parameters(args): Parameters<ExecuteOperationsArgs>,
     ) -> Result<Json<ExecutionReport>, ErrorData> {
         self.service
-            .execute_operations(&args.plan_id, args.confirm_high_risk)
+            .execute_operations_idempotent(
+                &args.plan_id,
+                args.confirm_high_risk,
+                args.idempotency_key,
+            )
             .await
             .map(Json)
             .map_err(to_mcp_error)
@@ -881,11 +1211,13 @@ impl AutoCadMcpServer {
         Parameters(args): Parameters<CreateArcsArgs>,
     ) -> Result<Json<DirectMutationOutcome>, ErrorData> {
         self.service
-            .create_arcs(
+            .run_direct_mutation_idempotent(
                 args.drawing_token,
-                args.arcs,
+                "Direct create_arcs",
+                CadOperation::CreateArcs { arcs: args.arcs },
                 args.dry_run,
                 args.confirm_high_risk,
+                args.idempotency_key,
             )
             .await
             .map(Json)
@@ -901,11 +1233,15 @@ impl AutoCadMcpServer {
         Parameters(args): Parameters<CreateSplinesArgs>,
     ) -> Result<Json<DirectMutationOutcome>, ErrorData> {
         self.service
-            .create_splines(
+            .run_direct_mutation_idempotent(
                 args.drawing_token,
-                args.splines,
+                "Direct create_splines",
+                CadOperation::CreateSplines {
+                    splines: args.splines,
+                },
                 args.dry_run,
                 args.confirm_high_risk,
+                args.idempotency_key,
             )
             .await
             .map(Json)
@@ -1088,11 +1424,13 @@ impl AutoCadMcpServer {
         Parameters(args): Parameters<CreateTextsArgs>,
     ) -> Result<Json<DirectMutationOutcome>, ErrorData> {
         self.service
-            .create_texts(
+            .run_direct_mutation_idempotent(
                 args.drawing_token,
-                args.texts,
+                "Direct create_texts",
+                CadOperation::CreateTexts { texts: args.texts },
                 args.dry_run,
                 args.confirm_high_risk,
+                args.idempotency_key,
             )
             .await
             .map(Json)
@@ -1108,11 +1446,15 @@ impl AutoCadMcpServer {
         Parameters(args): Parameters<CreateMTextsArgs>,
     ) -> Result<Json<DirectMutationOutcome>, ErrorData> {
         self.service
-            .create_mtexts(
+            .run_direct_mutation_idempotent(
                 args.drawing_token,
-                args.mtexts,
+                "Direct create_mtexts",
+                CadOperation::CreateMTexts {
+                    mtexts: args.mtexts,
+                },
                 args.dry_run,
                 args.confirm_high_risk,
+                args.idempotency_key,
             )
             .await
             .map(Json)
@@ -1128,11 +1470,15 @@ impl AutoCadMcpServer {
         Parameters(args): Parameters<CreateHatchesArgs>,
     ) -> Result<Json<DirectMutationOutcome>, ErrorData> {
         self.service
-            .create_hatches(
+            .run_direct_mutation_idempotent(
                 args.drawing_token,
-                args.hatches,
+                "Direct create_hatches",
+                CadOperation::CreateHatches {
+                    hatches: args.hatches,
+                },
                 args.dry_run,
                 args.confirm_high_risk,
+                args.idempotency_key,
             )
             .await
             .map(Json)
@@ -1148,11 +1494,15 @@ impl AutoCadMcpServer {
         Parameters(args): Parameters<CreateDimensionsArgs>,
     ) -> Result<Json<DirectMutationOutcome>, ErrorData> {
         self.service
-            .create_dimensions(
+            .run_direct_mutation_idempotent(
                 args.drawing_token,
-                args.dimensions,
+                "Direct create_dimensions",
+                CadOperation::CreateDimensions {
+                    dimensions: args.dimensions,
+                },
                 args.dry_run,
                 args.confirm_high_risk,
+                args.idempotency_key,
             )
             .await
             .map(Json)
@@ -1161,18 +1511,22 @@ impl AutoCadMcpServer {
 
     #[tool(
         name = "insert_blocks",
-        description = "Insert 1..=500 BlockReference instances from existing block definitions with insertion point, scale, rotation, attributes, and layer."
+        description = "Insert 1..=500 BlockReference instances from existing block definitions with insertion point, scale, rotation, attributes, layer, and idempotent retry safety."
     )]
     async fn insert_blocks(
         &self,
         Parameters(args): Parameters<InsertBlocksArgs>,
     ) -> Result<Json<DirectMutationOutcome>, ErrorData> {
         self.service
-            .insert_blocks(
+            .run_direct_mutation_idempotent(
                 args.drawing_token,
-                args.blocks,
+                "Direct insert_blocks",
+                CadOperation::InsertBlocks {
+                    blocks: args.blocks,
+                },
                 args.dry_run,
                 args.confirm_high_risk,
+                args.idempotency_key,
             )
             .await
             .map(Json)
@@ -1188,11 +1542,15 @@ impl AutoCadMcpServer {
         Parameters(args): Parameters<ManageLayersArgs>,
     ) -> Result<Json<DirectMutationOutcome>, ErrorData> {
         self.service
-            .manage_layers(
+            .run_direct_mutation_idempotent(
                 args.drawing_token,
-                args.layers,
+                "Direct manage_layers",
+                CadOperation::ManageLayers {
+                    layers: args.layers,
+                },
                 args.dry_run,
                 args.confirm_high_risk,
+                args.idempotency_key,
             )
             .await
             .map(Json)
@@ -1257,11 +1615,15 @@ impl AutoCadMcpServer {
         Parameters(args): Parameters<CreateTablesArgs>,
     ) -> Result<Json<DirectMutationOutcome>, ErrorData> {
         self.service
-            .create_tables(
+            .run_direct_mutation_idempotent(
                 args.drawing_token,
-                args.tables,
+                "Direct create_tables",
+                CadOperation::CreateTables {
+                    tables: args.tables,
+                },
                 args.dry_run,
                 args.confirm_high_risk,
+                args.idempotency_key,
             )
             .await
             .map(Json)
@@ -1332,11 +1694,15 @@ impl AutoCadMcpServer {
         Parameters(args): Parameters<CreateMLeadersArgs>,
     ) -> Result<Json<DirectMutationOutcome>, ErrorData> {
         self.service
-            .create_mleaders(
+            .run_direct_mutation_idempotent(
                 args.drawing_token,
-                args.mleaders,
+                "Direct create_mleaders",
+                CadOperation::CreateMLeaders {
+                    mleaders: args.mleaders,
+                },
                 args.dry_run,
                 args.confirm_high_risk,
+                args.idempotency_key,
             )
             .await
             .map(Json)
@@ -1360,6 +1726,101 @@ impl AutoCadMcpServer {
                 args.reference_dwg_paths,
                 args.requested_mark_prefixes,
                 args.max_items_per_drawing,
+            )
+            .await
+            .map(Json)
+            .map_err(to_mcp_error)
+    }
+
+    #[tool(
+        name = "normalize_plan_for_audit",
+        description = "Read-only schema-preserving architectural plan adapter for a target space_id (works on either a live AutoCAD scan or a provided recognize_architectural_plan JSON). Preserves opening_kind, opening_role, closure_line, bounds, and CAD provenance handles without fabricating swing_door/0-deg/interior defaults; separates verified_cad_wall_entity from derived_from_room_boundary; audits every opening against wall barriers (opening_audit_ledger); and reports boundary_integrity_audit & scan_completeness."
+    )]
+    async fn normalize_plan_for_audit(
+        &self,
+        Parameters(args): Parameters<NormalizePlanForAuditArgs>,
+    ) -> Result<Json<crate::service::NormalizePlanForAuditResult>, ErrorData> {
+        self.service
+            .normalize_plan_for_audit(
+                args.space_id,
+                args.raw_plan,
+                args.window,
+                args.layers,
+                args.floor_label,
+                args.option_label,
+                args.blind_mode,
+                args.strip_block_names,
+                args.subdivide_open_plan_by_columns,
+                args.max_entities,
+                args.max_block_depth,
+                args.boundary_proximity_mm,
+                args.dossier_checked,
+            )
+            .await
+            .map(Json)
+            .map_err(to_mcp_error)
+    }
+
+    #[tool(
+        name = "evaluate_architectural_feasibility",
+        description = "Read-only fail-closed architectural feasibility & pre-write guard (6 pillars: User Intent, Design Intent, Functional Area, Environmental Daylight/Ventilation/View with 4-state present/absent/unknown/not_checked, Furniture Planning, Minimal Intervention). Never mutates DWG; fails closed on missing/unknown user_intent, forbids unsolicited design proposals on read_audit_only/fix_cad_error, rejects derived-only wall support and unverified room/environmental data, and returns separated geometric_feasibility, design_proposal_allowed, and cad_write_allowed verdicts."
+    )]
+    async fn evaluate_architectural_feasibility(
+        &self,
+        Parameters(args): Parameters<EvaluateArchitecturalFeasibilityArgs>,
+    ) -> Result<Json<crate::service::EvaluateArchitecturalFeasibilityResult>, ErrorData> {
+        let mut scenario = serde_json::json!({
+            "user_intent": args.user_intent,
+            "existing_room_function": args.existing_room_function,
+            "room_polygon": args.room_polygon,
+            "host_solid_walls": args.host_solid_walls,
+            "host_openings": args.host_openings,
+            "furniture": args.furniture,
+            "environmental_features": args.environmental_features,
+        });
+        if let Some(sc) = args.scan_completeness {
+            scenario["scan_completeness"] = sc;
+        }
+        if let Some(bv) = args.boundary_verified {
+            scenario["boundary_verified"] = serde_json::json!(bv);
+        }
+        if let Some(prop) = args.proposal {
+            scenario["proposal"] = prop;
+        }
+        self.service
+            .evaluate_architectural_feasibility(
+                scenario,
+                args.mode,
+                args.target_desk_size_mm,
+                Some(args.chair_clearance_mm),
+                args.enforce_chair_glazing_clearance,
+            )
+            .await
+            .map(Json)
+            .map_err(to_mcp_error)
+    }
+
+    #[tool(
+        name = "export_takeoff_summary",
+        description = "Read-only source-traced architectural takeoff packager (spaces, openings, walls, fixtures, needs_confirmation, and AcDbTable previews) callable on live AutoCAD or a provided recognize_architectural_plan report. Every row carries drawing_id, revision, CAD handle, block_instance_path, measurement_kind, and verification_status with boq_release_allowed=false and approved_model=0 until architect sign-off."
+    )]
+    async fn export_takeoff_summary(
+        &self,
+        Parameters(args): Parameters<ExportTakeoffSummaryArgs>,
+    ) -> Result<Json<crate::service::ExportTakeoffSummaryResult>, ErrorData> {
+        self.service
+            .export_takeoff_summary(
+                args.raw_plan,
+                args.window,
+                args.layers,
+                args.floor_label,
+                args.option_label,
+                args.blind_mode,
+                args.strip_block_names,
+                args.subdivide_open_plan_by_columns,
+                args.max_entities,
+                args.max_block_depth,
+                args.space_id_filter,
             )
             .await
             .map(Json)

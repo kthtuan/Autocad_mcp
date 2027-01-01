@@ -66,6 +66,10 @@ pub struct PlanPreview {
     pub blocks_to_insert: usize,
     #[serde(default)]
     pub layers_to_manage: usize,
+    #[serde(default)]
+    pub entities_to_copy: usize,
+    #[serde(default)]
+    pub entities_to_mirror: usize,
     pub entities_to_modify: usize,
     pub entities_to_delete: usize,
     pub target_layers: Vec<String>,
@@ -124,6 +128,10 @@ pub struct ExecutionReport {
     pub created_layers: Vec<String>,
     #[serde(default)]
     pub modified_layers: Vec<String>,
+    #[serde(default)]
+    pub removed_layers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub handle_mappings: Vec<project_schema::HandleLineageMapping>,
     pub verification: VerificationSummary,
     #[serde(default)]
     pub verified_entities: Vec<CadEntity>,
@@ -131,6 +139,23 @@ pub struct ExecutionReport {
     pub warnings: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timings: Option<StageTimings>,
+    /// Stable write operation idempotency key decoupled from per-attempt IPC request_id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
+    /// Canonical SHA-256 content hash binding drawing_id, input token, and operations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_hash: Option<String>,
+    /// True when returned from verified reconciliation/replay without duplicating CAD mutations.
+    #[serde(default)]
+    pub idempotent_replay: bool,
+    /// True once committed inside the live AutoCAD session (distinct from disk save).
+    #[serde(default)]
+    pub committed_in_cad_session: bool,
+    /// False until verified written to disk by `save_drawing`; journal alone never proves disk persistence.
+    #[serde(default)]
+    pub persisted_to_disk: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persisted_path: Option<String>,
 }
 
 /// Collect all target handles referenced by Modify/Delete operations.
@@ -139,6 +164,22 @@ pub fn collect_referenced_handles(operations: &[CadOperation]) -> Vec<String> {
     let mut ordered = Vec::new();
     for op in operations {
         match op {
+            CadOperation::CopyEntities { copies } => {
+                for c in copies {
+                    let key = c.handle.to_uppercase();
+                    if set.insert(key) {
+                        ordered.push(c.handle.clone());
+                    }
+                }
+            }
+            CadOperation::MirrorEntities { mirrors } => {
+                for m in mirrors {
+                    let key = m.handle.to_uppercase();
+                    if set.insert(key) {
+                        ordered.push(m.handle.clone());
+                    }
+                }
+            }
             CadOperation::ModifyEntities { modifications } => {
                 for m in modifications {
                     let key = m.handle.to_uppercase();
@@ -194,6 +235,8 @@ pub fn build_preview(operations: &[CadOperation]) -> PlanPreview {
     let mut tables_to_create = 0usize;
     let mut blocks_to_insert = 0usize;
     let mut layers_to_manage = 0usize;
+    let mut entities_to_copy = 0usize;
+    let mut entities_to_mirror = 0usize;
     let mut entities_to_modify = 0usize;
     let mut entities_to_delete = 0usize;
     let mut layer_set = HashSet::new();
@@ -300,6 +343,28 @@ pub fn build_preview(operations: &[CadOperation]) -> PlanPreview {
                 layers_to_manage += layers.len();
                 for l in layers {
                     layer_set.insert(l.name.clone());
+                    if let Some(tl) = &l.target_layer {
+                        layer_set.insert(tl.clone());
+                    }
+                }
+            }
+            CadOperation::CopyEntities { copies } => {
+                for c in copies {
+                    entities_to_copy += (c.copy_count.max(1)) as usize;
+                    if let Some(layer) = &c.target_layer {
+                        layer_set.insert(layer.clone());
+                    }
+                }
+            }
+            CadOperation::MirrorEntities { mirrors } => {
+                entities_to_mirror += mirrors.len();
+                for m in mirrors {
+                    if m.erase_source {
+                        entities_to_delete += 1;
+                    }
+                    if let Some(layer) = &m.target_layer {
+                        layer_set.insert(layer.clone());
+                    }
                 }
             }
             CadOperation::ModifyEntities { modifications } => {
@@ -354,6 +419,8 @@ pub fn build_preview(operations: &[CadOperation]) -> PlanPreview {
         tables_to_create,
         blocks_to_insert,
         layers_to_manage,
+        entities_to_copy,
+        entities_to_mirror,
         entities_to_modify,
         entities_to_delete,
         target_layers,

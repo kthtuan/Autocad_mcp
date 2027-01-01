@@ -185,12 +185,43 @@ pub fn assess_operation_risk(
             CadOperation::ManageLayers { layers: lspecs } => {
                 total_affected += lspecs.len();
                 for l in lspecs {
-                    if matches!(l.action, LayerMutationAction::Modify | LayerMutationAction::Rename) {
+                    if matches!(
+                        l.action,
+                        LayerMutationAction::Modify
+                            | LayerMutationAction::Rename
+                            | LayerMutationAction::Merge
+                            | LayerMutationAction::Purge
+                    ) {
                         modify_count += 1;
+                    }
+                    if matches!(l.action, LayerMutationAction::Merge | LayerMutationAction::Purge) {
+                        delete_count += 1;
                     }
                     layers.insert(l.name.to_lowercase());
                     if let Some(nn) = &l.new_name {
                         layers.insert(nn.trim().to_lowercase());
+                    }
+                    if let Some(tl) = &l.target_layer {
+                        layers.insert(tl.trim().to_lowercase());
+                    }
+                }
+            }
+            CadOperation::CopyEntities { copies } => {
+                for c in copies {
+                    total_affected += (c.copy_count.max(1)) as usize;
+                    if let Some(l) = &c.target_layer {
+                        layers.insert(l.to_lowercase());
+                    }
+                }
+            }
+            CadOperation::MirrorEntities { mirrors } => {
+                total_affected += mirrors.len();
+                for m in mirrors {
+                    if m.erase_source {
+                        delete_count += 1;
+                    }
+                    if let Some(l) = &m.target_layer {
+                        layers.insert(l.to_lowercase());
                     }
                 }
             }
@@ -1406,7 +1437,179 @@ fn validate_layer_mutation(
                     }
                 }
             }
+            LayerMutationAction::Merge => {
+                if trimmed == "0" || trimmed.eq_ignore_ascii_case("defpoints") {
+                    diags.push(ValidationDiagnostic {
+                        severity: DiagnosticSeverity::Error,
+                        code: ErrorCode::InvalidParameters,
+                        operation_index: op_idx,
+                        message: format!("Protected AutoCAD layer '{}' cannot be merged away.", trimmed),
+                        handle: None,
+                        layer: Some(l.name.clone()),
+                    });
+                }
+                if let Some(ex) = existing {
+                    if ex.is_xref_dependent {
+                        diags.push(ValidationDiagnostic {
+                            severity: DiagnosticSeverity::Error,
+                            code: ErrorCode::XrefReadOnly,
+                            operation_index: op_idx,
+                            message: format!("Layer '{}' is Xref-dependent and cannot be merged.", ex.name),
+                            handle: None,
+                            layer: Some(ex.name.clone()),
+                        });
+                    }
+                    if ex.is_locked {
+                        diags.push(ValidationDiagnostic {
+                            severity: DiagnosticSeverity::Error,
+                            code: ErrorCode::LayerLocked,
+                            operation_index: op_idx,
+                            message: format!("Source layer '{}' is locked and cannot be merged.", ex.name),
+                            handle: None,
+                            layer: Some(ex.name.clone()),
+                        });
+                    }
+                } else {
+                    diags.push(ValidationDiagnostic {
+                        severity: DiagnosticSeverity::Error,
+                        code: ErrorCode::InvalidParameters,
+                        operation_index: op_idx,
+                        message: format!("Source layer '{}' does not exist and cannot be merged.", l.name),
+                        handle: None,
+                        layer: Some(l.name.clone()),
+                    });
+                }
+                if let Some(tl_raw) = l.target_layer.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    if tl_raw.eq_ignore_ascii_case(trimmed) {
+                        diags.push(ValidationDiagnostic {
+                            severity: DiagnosticSeverity::Error,
+                            code: ErrorCode::InvalidParameters,
+                            operation_index: op_idx,
+                            message: format!("Cannot merge layer '{}' into itself.", trimmed),
+                            handle: None,
+                            layer: Some(trimmed.to_string()),
+                        });
+                    } else if let Some(dst) = live.layers.get(&tl_raw.to_lowercase()) {
+                        if dst.is_locked {
+                            diags.push(ValidationDiagnostic {
+                                severity: DiagnosticSeverity::Error,
+                                code: ErrorCode::LayerLocked,
+                                operation_index: op_idx,
+                                message: format!("Merge destination layer '{}' is locked.", dst.name),
+                                handle: None,
+                                layer: Some(dst.name.clone()),
+                            });
+                        }
+                        if dst.is_xref_dependent {
+                            diags.push(ValidationDiagnostic {
+                                severity: DiagnosticSeverity::Error,
+                                code: ErrorCode::XrefReadOnly,
+                                operation_index: op_idx,
+                                message: format!("Merge destination layer '{}' is Xref-dependent.", dst.name),
+                                handle: None,
+                                layer: Some(dst.name.clone()),
+                            });
+                        }
+                    } else {
+                        diags.push(ValidationDiagnostic {
+                            severity: DiagnosticSeverity::Error,
+                            code: ErrorCode::InvalidParameters,
+                            operation_index: op_idx,
+                            message: format!("Merge destination layer '{}' does not exist.", tl_raw),
+                            handle: None,
+                            layer: Some(tl_raw.to_string()),
+                        });
+                    }
+                }
+            }
+            LayerMutationAction::Purge => {
+                if trimmed == "0" || trimmed.eq_ignore_ascii_case("defpoints") {
+                    diags.push(ValidationDiagnostic {
+                        severity: DiagnosticSeverity::Error,
+                        code: ErrorCode::InvalidParameters,
+                        operation_index: op_idx,
+                        message: format!("Protected AutoCAD layer '{}' cannot be purged.", trimmed),
+                        handle: None,
+                        layer: Some(l.name.clone()),
+                    });
+                }
+                if let Some(ex) = existing {
+                    if ex.is_xref_dependent {
+                        diags.push(ValidationDiagnostic {
+                            severity: DiagnosticSeverity::Error,
+                            code: ErrorCode::XrefReadOnly,
+                            operation_index: op_idx,
+                            message: format!("Layer '{}' is Xref-dependent and cannot be purged.", ex.name),
+                            handle: None,
+                            layer: Some(ex.name.clone()),
+                        });
+                    }
+                    if ex.is_locked {
+                        diags.push(ValidationDiagnostic {
+                            severity: DiagnosticSeverity::Error,
+                            code: ErrorCode::LayerLocked,
+                            operation_index: op_idx,
+                            message: format!("Layer '{}' is locked and cannot be purged.", ex.name),
+                            handle: None,
+                            layer: Some(ex.name.clone()),
+                        });
+                    }
+                    if ex.entity_count > 0 {
+                        diags.push(ValidationDiagnostic {
+                            severity: DiagnosticSeverity::Error,
+                            code: ErrorCode::InvalidParameters,
+                            operation_index: op_idx,
+                            message: format!("Layer '{}' still contains {} entity(ies) and cannot be purged (merge first).", ex.name, ex.entity_count),
+                            handle: None,
+                            layer: Some(ex.name.clone()),
+                        });
+                    }
+                } else {
+                    diags.push(ValidationDiagnostic {
+                        severity: DiagnosticSeverity::Error,
+                        code: ErrorCode::InvalidParameters,
+                        operation_index: op_idx,
+                        message: format!("Layer '{}' does not exist and cannot be purged.", l.name),
+                        handle: None,
+                        layer: Some(l.name.clone()),
+                    });
+                }
+            }
         }
+    }
+    if l.action == LayerMutationAction::Merge {
+        if trimmed == "0" || trimmed.eq_ignore_ascii_case("defpoints") {
+            if ctx.is_none() {
+                diags.push(ValidationDiagnostic {
+                    severity: DiagnosticSeverity::Error,
+                    code: ErrorCode::InvalidParameters,
+                    operation_index: op_idx,
+                    message: format!("Protected AutoCAD layer '{}' cannot be merged away.", trimmed),
+                    handle: None,
+                    layer: Some(l.name.clone()),
+                });
+            }
+        }
+        if l.target_layer.as_deref().map(str::trim).unwrap_or("").is_empty() {
+            diags.push(ValidationDiagnostic {
+                severity: DiagnosticSeverity::Error,
+                code: ErrorCode::InvalidParameters,
+                operation_index: op_idx,
+                message: format!("manage_layers action='merge' for '{}' requires non-empty 'target_layer'.", l.name),
+                handle: None,
+                layer: Some(l.name.clone()),
+            });
+        }
+    }
+    if l.action == LayerMutationAction::Purge && ctx.is_none() && (trimmed == "0" || trimmed.eq_ignore_ascii_case("defpoints")) {
+        diags.push(ValidationDiagnostic {
+            severity: DiagnosticSeverity::Error,
+            code: ErrorCode::InvalidParameters,
+            operation_index: op_idx,
+            message: format!("Protected AutoCAD layer '{}' cannot be purged.", trimmed),
+            handle: None,
+            layer: Some(l.name.clone()),
+        });
     }
     if l.action == LayerMutationAction::Rename {
         if trimmed == "0" || trimmed.eq_ignore_ascii_case("defpoints") {
@@ -1481,6 +1684,8 @@ fn validate_modification(
         || m.attributes.as_ref().is_some_and(|a| !a.is_empty())
         || m.move_vertices.as_ref().is_some_and(|v| !v.is_empty())
         || m.set_vertices.is_some()
+        || m.set_start_point.is_some()
+        || m.set_end_point.is_some()
         || m.table_update.is_some();
     if let Some(attrs) = &m.attributes {
         if attrs.is_empty() {
@@ -1593,6 +1798,12 @@ fn validate_modification(
                 });
             }
         }
+    }
+    if let Some(sp) = m.set_start_point {
+        validate_point(sp, "modify.set_start_point", op_idx, policy, diags);
+    }
+    if let Some(ep) = m.set_end_point {
+        validate_point(ep, "modify.set_end_point", op_idx, policy, diags);
     }
     if let Some(delta) = m.translate {
         validate_point(delta, "modify.translate", op_idx, policy, diags);
@@ -2039,6 +2250,118 @@ pub fn validate_operations(
                 }
                 for l in layers {
                     validate_layer_mutation(l, op_idx, ctx, &mut diags);
+                }
+            }
+            CadOperation::CopyEntities { copies } => {
+                if copies.is_empty() || copies.len() > policy.max_entities_per_operation {
+                    diags.push(ValidationDiagnostic {
+                        severity: DiagnosticSeverity::Error,
+                        code: ErrorCode::InvalidParameters,
+                        operation_index: op_idx,
+                        message: format!(
+                            "copy_entities requires 1..={} items (got {}).",
+                            policy.max_entities_per_operation,
+                            copies.len()
+                        ),
+                        handle: None,
+                        layer: None,
+                    });
+                }
+                for c in copies {
+                    if validate_handle_format(&c.handle, op_idx, &mut diags) {
+                        if let Some(live) = ctx {
+                            match live.target_entities.get(&c.handle.to_uppercase()) {
+                                None => diags.push(ValidationDiagnostic {
+                                    severity: DiagnosticSeverity::Error,
+                                    code: ErrorCode::HandleNotFound,
+                                    operation_index: op_idx,
+                                    message: format!("Copy source handle '{}' not found.", c.handle),
+                                    handle: Some(c.handle.clone()),
+                                    layer: None,
+                                }),
+                                Some(ent) if ent.is_from_xref => diags.push(ValidationDiagnostic {
+                                    severity: DiagnosticSeverity::Error,
+                                    code: ErrorCode::XrefReadOnly,
+                                    operation_index: op_idx,
+                                    message: format!("Copy source handle '{}' belongs to an Xref.", c.handle),
+                                    handle: Some(c.handle.clone()),
+                                    layer: Some(ent.layer.clone()),
+                                }),
+                                Some(_) => {}
+                            }
+                        }
+                    }
+                    validate_point(c.displacement, "copy.displacement", op_idx, policy, &mut diags);
+                    if c.copy_count == 0 || c.copy_count > 20 {
+                        diags.push(ValidationDiagnostic {
+                            severity: DiagnosticSeverity::Error,
+                            code: ErrorCode::InvalidParameters,
+                            operation_index: op_idx,
+                            message: format!("copy_count ({}) must be between 1 and 20.", c.copy_count),
+                            handle: Some(c.handle.clone()),
+                            layer: None,
+                        });
+                    }
+                    validate_layer_name(c.target_layer.as_deref(), op_idx, ctx, &mut diags);
+                }
+            }
+            CadOperation::MirrorEntities { mirrors } => {
+                if mirrors.is_empty() || mirrors.len() > policy.max_entities_per_operation {
+                    diags.push(ValidationDiagnostic {
+                        severity: DiagnosticSeverity::Error,
+                        code: ErrorCode::InvalidParameters,
+                        operation_index: op_idx,
+                        message: format!(
+                            "mirror_entities requires 1..={} items (got {}).",
+                            policy.max_entities_per_operation,
+                            mirrors.len()
+                        ),
+                        handle: None,
+                        layer: None,
+                    });
+                }
+                for m in mirrors {
+                    if validate_handle_format(&m.handle, op_idx, &mut diags) {
+                        if m.erase_source {
+                            check_live_entity_mutable(&m.handle, op_idx, ctx, &mut diags);
+                        } else if let Some(live) = ctx {
+                            match live.target_entities.get(&m.handle.to_uppercase()) {
+                                None => diags.push(ValidationDiagnostic {
+                                    severity: DiagnosticSeverity::Error,
+                                    code: ErrorCode::HandleNotFound,
+                                    operation_index: op_idx,
+                                    message: format!("Mirror source handle '{}' not found.", m.handle),
+                                    handle: Some(m.handle.clone()),
+                                    layer: None,
+                                }),
+                                Some(ent) if ent.is_from_xref => diags.push(ValidationDiagnostic {
+                                    severity: DiagnosticSeverity::Error,
+                                    code: ErrorCode::XrefReadOnly,
+                                    operation_index: op_idx,
+                                    message: format!("Mirror source handle '{}' belongs to an Xref.", m.handle),
+                                    handle: Some(m.handle.clone()),
+                                    layer: Some(ent.layer.clone()),
+                                }),
+                                Some(_) => {}
+                            }
+                        }
+                    }
+                    validate_point(m.axis_point1, "mirror.axis_point1", op_idx, policy, &mut diags);
+                    validate_point(m.axis_point2, "mirror.axis_point2", op_idx, policy, &mut diags);
+                    if m.axis_point1.is_finite()
+                        && m.axis_point2.is_finite()
+                        && distance_3d(m.axis_point1, m.axis_point2) < policy.min_line_length
+                    {
+                        diags.push(ValidationDiagnostic {
+                            severity: DiagnosticSeverity::Error,
+                            code: ErrorCode::InvalidGeometry,
+                            operation_index: op_idx,
+                            message: "mirror axis_point1 and axis_point2 must be distinct.".to_string(),
+                            handle: Some(m.handle.clone()),
+                            layer: None,
+                        });
+                    }
+                    validate_layer_name(m.target_layer.as_deref(), op_idx, ctx, &mut diags);
                 }
             }
             CadOperation::ModifyEntities { modifications } => {

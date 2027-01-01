@@ -45,6 +45,8 @@ async fn enforces_high_risk_policy_and_detects_rollback_conflicts() {
                     attributes: None,
                     move_vertices: None,
                     set_vertices: None,
+                    set_start_point: None,
+                    set_end_point: None,
                     table_update: None,
                     placement_guard: None,
                 }],

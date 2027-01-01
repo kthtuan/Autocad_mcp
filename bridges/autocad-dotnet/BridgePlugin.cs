@@ -28,7 +28,11 @@ public sealed class BridgePlugin : IExtensionApplication
             _router.PipeName = _pipeServer.FullPipeName;
 
             var autostart = Environment.GetEnvironmentVariable("AUTOCAD_MCP_AUTOSTART");
-            if (!string.Equals(autostart, "0", StringComparison.OrdinalIgnoreCase))
+            var onlyVersion = Environment.GetEnvironmentVariable("AUTOCAD_MCP_ONLY_VERSION");
+            bool shouldStart = !string.Equals(autostart, "0", StringComparison.OrdinalIgnoreCase)
+                || (!string.IsNullOrWhiteSpace(onlyVersion)
+                    && string.Equals(onlyVersion.Trim(), ProtocolJson.BridgeVersion, StringComparison.OrdinalIgnoreCase));
+            if (shouldStart)
             {
                 _pipeServer.Start();
                 WriteMessage($"[MCP_AutoCAD v{ProtocolJson.BridgeVersion}] Bridge listening on {_pipeServer.FullPipeName} (mode={_router.PermissionModeString}).");
