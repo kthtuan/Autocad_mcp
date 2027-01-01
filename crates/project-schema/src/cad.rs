@@ -181,6 +181,8 @@ pub enum EntityGeometry {
         closed: bool,
         #[serde(default)]
         elevation: f64,
+        #[serde(default = "default_z_axis")]
+        normal: Point3D,
     },
     Circle {
         center: Point3D,

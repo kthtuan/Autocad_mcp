@@ -709,6 +709,7 @@ fn detect_staircase_signature(children: &[&CadEntity], to_mm: f64) -> Option<(us
                 vertices,
                 closed,
                 elevation,
+                ..
             } => {
                 let n = vertices.len();
                 let segs = if *closed && n >= 2 {
@@ -2127,6 +2128,7 @@ pub fn extract_elements(
                     vertices,
                     closed,
                     elevation,
+                    ..
                 } => {
                     // P0.1: Retain HIDDEN/DASHED polylines for 2.5D layered/projection analysis
                     // BEFORE excluding them from 2D cut-wall room boundaries — EXCEPT paired double-line
@@ -3403,7 +3405,7 @@ fn detect_modelspace_stair_tread_handles(
         };
         match &ent.geometry {
             EntityGeometry::Line { start, end } => add_seg(*start, *end),
-            EntityGeometry::Polyline { vertices, closed, elevation } if !*closed && vertices.len() == 2 => {
+            EntityGeometry::Polyline { vertices, closed, elevation, .. } if !*closed && vertices.len() == 2 => {
                 add_seg(
                     Point3D::new(vertices[0].x, vertices[0].y, *elevation),
                     Point3D::new(vertices[1].x, vertices[1].y, *elevation),
@@ -3586,6 +3588,7 @@ fn extract_layer_independent_structure(
                 vertices,
                 closed,
                 elevation,
+                ..
             } => {
                 let elev_mm = *elevation * to_mm;
                 let obb = measure_oriented_box(&[ent], &bb, 0.0, to_mm);
@@ -4400,6 +4403,7 @@ fn extract_layer_independent_structure(
                 vertices,
                 closed,
                 elevation,
+                ..
             } => {
                 let n = vertices.len();
                 let sc = if *closed && n >= 2 { n } else { n.saturating_sub(1) };
@@ -4615,7 +4619,7 @@ fn extract_layer_independent_structure(
         };
         match &ent.geometry {
             EntityGeometry::Line { start, end } => push_diag(*start, *end),
-            EntityGeometry::Polyline { vertices, closed: false, elevation } if vertices.len() == 2 => {
+            EntityGeometry::Polyline { vertices, closed: false, elevation, .. } if vertices.len() == 2 => {
                 push_diag(
                     Point3D::new(vertices[0].x, vertices[0].y, *elevation),
                     Point3D::new(vertices[1].x, vertices[1].y, *elevation),
@@ -4926,6 +4930,7 @@ fn extract_layer_independent_structure(
                     vertices,
                     closed,
                     elevation,
+                    ..
                 } => {
                     if *closed && vertices.len() >= 4 && vertices.len() <= 6 {
                         let obb = measure_oriented_box(&[ent], &bb, 0.0, to_mm);

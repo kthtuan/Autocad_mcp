@@ -268,14 +268,14 @@ pub fn point_to_arc_distance_2d(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum OcsNormalKind {
+pub enum OcsNormalKind {
     PlusZ,
     MinusZ,
     Tilted,
     Invalid,
 }
 
-fn classify_ocs_normal(normal: Point3D) -> OcsNormalKind {
+pub fn classify_ocs_normal(normal: Point3D) -> OcsNormalKind {
     if !normal.x.is_finite() || !normal.y.is_finite() || !normal.z.is_finite() {
         return OcsNormalKind::Invalid;
     }
@@ -352,11 +352,33 @@ pub fn check_entity_window_intersection_2d(
             vertices,
             closed,
             elevation,
+            normal,
         } => {
+            let ocs_kind = classify_ocs_normal(*normal);
+            if ocs_kind == OcsNormalKind::Invalid {
+                return WindowIntersectionCheck {
+                    intersects: None,
+                    accuracy: GeometryVerificationAccuracy::Unsupported,
+                };
+            }
+            if ocs_kind == OcsNormalKind::Tilted
+                && vertices.iter().any(|v| v.bulge.abs() > 1e-9)
+            {
+                // A tilted 3D bulged polyline projects to elliptical arcs in XY; 2D circular bulge math is invalid.
+                return WindowIntersectionCheck {
+                    intersects: None,
+                    accuracy: GeometryVerificationAccuracy::Unsupported,
+                };
+            }
+            let accuracy = match ocs_kind {
+                OcsNormalKind::PlusZ | OcsNormalKind::MinusZ => GeometryVerificationAccuracy::Exact,
+                OcsNormalKind::Tilted => GeometryVerificationAccuracy::Approximate,
+                OcsNormalKind::Invalid => GeometryVerificationAccuracy::Unsupported,
+            };
             if vertices.is_empty() {
                 return WindowIntersectionCheck {
                     intersects: Some(false),
-                    accuracy: GeometryVerificationAccuracy::Exact,
+                    accuracy,
                 };
             }
             if vertices.len() == 1 {
@@ -366,7 +388,7 @@ pub fn check_entity_window_intersection_2d(
                         vertices[0].y,
                         *elevation,
                     ))),
-                    accuracy: GeometryVerificationAccuracy::Exact,
+                    accuracy,
                 };
             }
             let seg_count = if *closed {
@@ -391,13 +413,13 @@ pub fn check_entity_window_intersection_2d(
                 if hit {
                     return WindowIntersectionCheck {
                         intersects: Some(true),
-                        accuracy: GeometryVerificationAccuracy::Exact,
+                        accuracy,
                     };
                 }
             }
             WindowIntersectionCheck {
                 intersects: Some(false),
-                accuracy: GeometryVerificationAccuracy::Exact,
+                accuracy,
             }
         }
         EntityGeometry::Circle {
@@ -623,7 +645,28 @@ pub fn check_point_to_entity_distance_2d(
             vertices,
             closed,
             elevation,
+            normal,
         } => {
+            let ocs_kind = classify_ocs_normal(*normal);
+            if ocs_kind == OcsNormalKind::Invalid {
+                return PointDistanceCheck {
+                    distance: None,
+                    accuracy: GeometryVerificationAccuracy::Unsupported,
+                };
+            }
+            if ocs_kind == OcsNormalKind::Tilted
+                && vertices.iter().any(|v| v.bulge.abs() > 1e-9)
+            {
+                return PointDistanceCheck {
+                    distance: None,
+                    accuracy: GeometryVerificationAccuracy::Unsupported,
+                };
+            }
+            let accuracy = match ocs_kind {
+                OcsNormalKind::PlusZ | OcsNormalKind::MinusZ => GeometryVerificationAccuracy::Exact,
+                OcsNormalKind::Tilted => GeometryVerificationAccuracy::Approximate,
+                OcsNormalKind::Invalid => GeometryVerificationAccuracy::Unsupported,
+            };
             if vertices.is_empty() {
                 return PointDistanceCheck {
                     distance: None,
@@ -636,7 +679,7 @@ pub fn check_point_to_entity_distance_2d(
                         p,
                         Point3D::new(vertices[0].x, vertices[0].y, *elevation),
                     )),
-                    accuracy: GeometryVerificationAccuracy::Exact,
+                    accuracy,
                 };
             }
             let seg_count = if *closed {
@@ -663,7 +706,7 @@ pub fn check_point_to_entity_distance_2d(
             }
             PointDistanceCheck {
                 distance: Some(best),
-                accuracy: GeometryVerificationAccuracy::Exact,
+                accuracy,
             }
         }
         EntityGeometry::Circle {
@@ -1075,6 +1118,7 @@ mod tests {
             ],
             closed: false,
             elevation: 0.0,
+            normal: Point3D::new(0.0, 0.0, 1.0),
         };
         let top_peak = BoundingBox3D {
             min: Point3D::xy(45.0, 45.0),

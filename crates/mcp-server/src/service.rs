@@ -10,16 +10,17 @@ use crate::idempotency::{
 use crate::transport::BridgeTransport;
 use geometry_core::{
     analyze_spatial_quality_with_options, check_entity_window_intersection_2d,
-    check_point_to_entity_distance_2d, compute_bounds, detect_drawing_clusters, distance_2d,
-    distance_3d, entity_area, entity_intersections_2d, entity_length, extend_line_2d,
+    check_point_to_entity_distance_2d, classify_ocs_normal, compute_bounds, detect_drawing_clusters,
+    distance_2d, distance_3d, entity_area, entity_intersections_2d, entity_length, extend_line_2d,
     fillet_lines_2d, join_connected_lines_to_polylines, normalize_entity_texts, offset_arc_2d,
     offset_line_2d, offset_polyline_2d_with_side, polyline_has_bulge, split_line_at_point,
-    trim_line_2d, DrawingClustersReport, GeometryVerificationAccuracy, OffsetSide,
+    trim_line_2d, DrawingClustersReport, GeometryVerificationAccuracy, OcsNormalKind, OffsetSide,
     SpatialQualityReport, DEFAULT_EPSILON,
 };
 use planner::{
-    collect_referenced_handles, verify_execution_state, ExecutionReport, OperationPlan, PlanStatus,
-    PlanStore, WorkflowStage,
+    check_geometry_bounds_consistency, collect_referenced_handles, verify_execution_state,
+    verify_mirrored_entity_positions, verify_modified_entity_positions, ExecutionReport,
+    OperationPlan, PlanStatus, PlanStore, WorkflowStage,
 };
 use project_schema::{
     ArcSpec, AssignPersistentIdsResult, BlockInsertSpec, BlocksResult, BoundingBox3D,
@@ -781,6 +782,8 @@ impl AutoCadMcpService {
         idempotent_replay: bool,
         persisted_to_disk: bool,
         persisted_path: Option<String>,
+        operations: Option<&[CadOperation]>,
+        pre_entities: Option<&HashMap<String, CadEntity>>,
     ) -> Result<ExecutionReport, StructuredError> {
         let mut all_touched: Vec<String> = Vec::new();
         all_touched.extend(batch_res.created_handles.iter().cloned());
@@ -798,6 +801,21 @@ impl AutoCadMcpService {
         let t_verify_rust = Instant::now();
         let mut verification =
             verify_execution_state(&batch_res, &verified_entities, &missing_handles);
+        if let Some(ops) = operations {
+            if let Some(pre) = pre_entities {
+                let mirror_errs =
+                    verify_mirrored_entity_positions(ops, &batch_res, pre, &verified_entities);
+                if !mirror_errs.is_empty() {
+                    verification.discrepancies.extend(mirror_errs);
+                    verification.verified = false;
+                }
+            }
+            let mod_errs = verify_modified_entity_positions(ops, &verified_entities);
+            if !mod_errs.is_empty() {
+                verification.discrepancies.extend(mod_errs);
+                verification.verified = false;
+            }
+        }
         if !batch_res.created_layers.is_empty() || !batch_res.modified_layers.is_empty() {
             let live_layers = self.list_layers().await?;
             let live_names: std::collections::HashSet<String> = live_layers
@@ -1251,6 +1269,8 @@ impl AutoCadMcpService {
                                 true,
                                 existing.persisted_to_disk,
                                 existing.persisted_path,
+                                None,
+                                None,
                             )
                             .await;
                     }
@@ -1323,6 +1343,8 @@ impl AutoCadMcpService {
                                     true,
                                     br.persisted_to_disk,
                                     existing.persisted_path.clone(),
+                                    None,
+                                    None,
                                 )
                                 .await?;
 
@@ -1501,6 +1523,8 @@ impl AutoCadMcpService {
                                 true,
                                 br.persisted_to_disk,
                                 None,
+                                None,
+                                None,
                             )
                             .await?;
                         let now = chrono::Utc::now();
@@ -1641,6 +1665,8 @@ impl AutoCadMcpService {
                 batch_res.idempotent_replay,
                 batch_res.persisted_to_disk,
                 None,
+                Some(&plan.operations),
+                Some(&live_ctx.target_entities),
             )
             .await
         {
@@ -1890,6 +1916,8 @@ impl AutoCadMcpService {
                                     Some(candidate_hash.clone()),
                                     true,
                                     br.persisted_to_disk,
+                                    None,
+                                    None,
                                     None,
                                 )
                                 .await?;
@@ -2537,13 +2565,31 @@ impl AutoCadMcpService {
     }
 
     fn extract_straight_segments(ent: &CadEntity) -> Result<Vec<(Point3D, Point3D)>, StructuredError> {
+        if let Some(mismatch) = check_geometry_bounds_consistency(ent) {
+            return Err(StructuredError::new(ErrorCode::InvalidGeometry, mismatch)
+                .with_handle(ent.handle.clone()));
+        }
         match &ent.geometry {
             EntityGeometry::Line { start, end } => Ok(vec![(*start, *end)]),
             EntityGeometry::Polyline {
                 vertices,
                 closed,
                 elevation,
+                normal,
             } => {
+                if matches!(
+                    classify_ocs_normal(*normal),
+                    OcsNormalKind::Tilted | OcsNormalKind::Invalid
+                ) {
+                    return Err(StructuredError::new(
+                        ErrorCode::InvalidGeometry,
+                        format!(
+                            "Boundary/cutter polyline '{}' has tilted/non-planar OCS normal ({:.4}, {:.4}, {:.4}) and cannot be used for exact 2D straight-edge trim/extend.",
+                            ent.handle, normal.x, normal.y, normal.z
+                        ),
+                    )
+                    .with_handle(ent.handle.clone()));
+                }
                 if polyline_has_bulge(vertices) {
                     return Err(StructuredError::new(
                         ErrorCode::InvalidGeometry,
@@ -2709,7 +2755,27 @@ impl AutoCadMcpService {
                         vertices,
                         closed,
                         elevation,
+                        normal,
                     } => {
+                        if matches!(
+                            classify_ocs_normal(*normal),
+                            OcsNormalKind::Tilted | OcsNormalKind::Invalid
+                        ) {
+                            return Err(StructuredError::new(
+                                ErrorCode::InvalidGeometry,
+                                format!(
+                                    "Polyline '{handle}' has tilted/non-planar OCS normal ({:.4}, {:.4}, {:.4}); exact 2D WCS offset is not supported.",
+                                    normal.x, normal.y, normal.z
+                                ),
+                            )
+                            .with_handle(handle));
+                        }
+                        if let Some(mismatch) = check_geometry_bounds_consistency(ent) {
+                            return Err(
+                                StructuredError::new(ErrorCode::InvalidGeometry, mismatch)
+                                    .with_handle(handle),
+                            );
+                        }
                         if polyline_has_bulge(vertices) {
                             return Err(StructuredError::new(
                                 ErrorCode::InvalidGeometry,
@@ -3110,6 +3176,265 @@ impl AutoCadMcpService {
         }
     }
 
+    /// Compare post-execution geometry operation results directly against both the planned
+    /// geometry and the pre-execution source entity's live WCS bounds/position.
+    pub fn verify_geometry_operation_result(
+        request: &GeometryOperationRequest,
+        source_entities: &HashMap<String, CadEntity>,
+        computed: &GeometryOperationResult,
+        result_entities: &[CadEntity],
+    ) -> Vec<String> {
+        let mut discrepancies = Vec::new();
+        let bbox_xy_gap = |a: BoundingBox3D, b: BoundingBox3D| -> f64 {
+            let gx = (a.min.x - b.max.x).max(b.min.x - a.max.x).max(0.0);
+            let gy = (a.min.y - b.max.y).max(b.min.y - a.max.y).max(0.0);
+            gx.hypot(gy)
+        };
+        let effective_bb = |ent: &CadEntity| -> Option<BoundingBox3D> {
+            ent.bounds.or_else(|| compute_bounds(&ent.geometry))
+        };
+
+        for res in result_entities {
+            if let Some(err) = check_geometry_bounds_consistency(res) {
+                discrepancies.push(err);
+            }
+        }
+
+        match request {
+            GeometryOperationRequest::Offset {
+                handle,
+                distance,
+                side,
+            } => {
+                let d = distance.abs();
+                let Some(src) = source_entities.get(&handle.trim().to_uppercase()) else {
+                    discrepancies.push(format!(
+                        "Offset verification missing pre-execution source handle '{handle}'."
+                    ));
+                    return discrepancies;
+                };
+                let Some(res) = result_entities.first() else {
+                    discrepancies.push(format!(
+                        "Offset of '{handle}' produced no re-readable result entity."
+                    ));
+                    return discrepancies;
+                };
+
+                // 1. Compare live result position directly against original source WCS bounds.
+                if let (Some(src_bb), Some(res_bb)) = (effective_bb(src), effective_bb(res)) {
+                    let gap = bbox_xy_gap(res_bb, src_bb);
+                    if gap > d + 2.0 {
+                        discrepancies.push(format!(
+                            "Offset result '{}' XY bounds [{:.2}..{:.2}, {:.2}..{:.2}] are {:.2} away from source '{}' bounds [{:.2}..{:.2}, {:.2}..{:.2}] (exceeds offset distance {:.2}).",
+                            res.handle,
+                            res_bb.min.x,
+                            res_bb.max.x,
+                            res_bb.min.y,
+                            res_bb.max.y,
+                            gap,
+                            src.handle,
+                            src_bb.min.x,
+                            src_bb.max.x,
+                            src_bb.min.y,
+                            src_bb.max.y,
+                            d
+                        ));
+                    }
+                    if let EntityGeometry::Polyline { closed: true, .. } = &src.geometry {
+                        if matches!(side, Some(OffsetSide::Inward)) {
+                            let tol = 2.0;
+                            if res_bb.min.x < src_bb.min.x - tol
+                                || res_bb.max.x > src_bb.max.x + tol
+                                || res_bb.min.y < src_bb.min.y - tol
+                                || res_bb.max.y > src_bb.max.y + tol
+                            {
+                                discrepancies.push(format!(
+                                    "Inward offset result '{}' XY bounds [{:.2}..{:.2}, {:.2}..{:.2}] fall outside closed source '{}' bounds [{:.2}..{:.2}, {:.2}..{:.2}].",
+                                    res.handle,
+                                    res_bb.min.x,
+                                    res_bb.max.x,
+                                    res_bb.min.y,
+                                    res_bb.max.y,
+                                    src.handle,
+                                    src_bb.min.x,
+                                    src_bb.max.x,
+                                    src_bb.min.y,
+                                    src_bb.max.y
+                                ));
+                            }
+                        }
+                    }
+                }
+
+                // 2. Compare live result geometry against planned geometry.
+                if let (Some(plan_pl), EntityGeometry::Polyline { vertices, .. }) =
+                    (computed.resulting_polylines.first(), &res.geometry)
+                {
+                    if vertices.len() != plan_pl.vertices.len() {
+                        discrepancies.push(format!(
+                            "Offset polyline '{}' vertex count {} != planned count {}.",
+                            res.handle,
+                            vertices.len(),
+                            plan_pl.vertices.len()
+                        ));
+                    } else {
+                        for (i, (p, a)) in plan_pl.vertices.iter().zip(vertices.iter()).enumerate()
+                        {
+                            let err = (a.x - p.x).hypot(a.y - p.y);
+                            if err > 1.0 {
+                                discrepancies.push(format!(
+                                    "Offset polyline '{}' vertex[{i}] at ({:.2}, {:.2}) != planned ({:.2}, {:.2}).",
+                                    res.handle, a.x, a.y, p.x, p.y
+                                ));
+                                break;
+                            }
+                        }
+                    }
+                } else if let (Some(plan_ln), EntityGeometry::Line { start, end }) =
+                    (computed.resulting_lines.first(), &res.geometry)
+                {
+                    let err = (start.x - plan_ln.start.x)
+                        .hypot(start.y - plan_ln.start.y)
+                        .max((end.x - plan_ln.end.x).hypot(end.y - plan_ln.end.y));
+                    if err > 1.0 {
+                        discrepancies.push(format!(
+                            "Offset line '{}' endpoints drifted {:.2} from planned geometry.",
+                            res.handle, err
+                        ));
+                    }
+                } else if let (
+                    Some(plan_arc),
+                    EntityGeometry::Arc { center, radius, .. },
+                ) = (computed.resulting_arcs.first(), &res.geometry)
+                {
+                    let err = (center.x - plan_arc.center.x)
+                        .hypot(center.y - plan_arc.center.y)
+                        .max((radius - plan_arc.radius).abs());
+                    if err > 1.0 {
+                        discrepancies.push(format!(
+                            "Offset arc '{}' center/radius drifted {:.2} from planned geometry.",
+                            res.handle, err
+                        ));
+                    }
+                }
+            }
+            GeometryOperationRequest::Trim { target_handle, .. } => {
+                if let (Some(src), Some(res)) = (
+                    source_entities.get(&target_handle.trim().to_uppercase()),
+                    result_entities
+                        .iter()
+                        .find(|e| e.handle.eq_ignore_ascii_case(target_handle)),
+                ) {
+                    if let (Some(src_bb), Some(res_bb)) = (effective_bb(src), effective_bb(res)) {
+                        let tol = 2.0;
+                        if res_bb.min.x < src_bb.min.x - tol
+                            || res_bb.max.x > src_bb.max.x + tol
+                            || res_bb.min.y < src_bb.min.y - tol
+                            || res_bb.max.y > src_bb.max.y + tol
+                        {
+                            discrepancies.push(format!(
+                                "Trim result '{}' bounds [{:.2}..{:.2}, {:.2}..{:.2}] exceed source bounds [{:.2}..{:.2}, {:.2}..{:.2}].",
+                                res.handle, res_bb.min.x, res_bb.max.x, res_bb.min.y, res_bb.max.y, src_bb.min.x, src_bb.max.x, src_bb.min.y, src_bb.max.y
+                            ));
+                        }
+                    }
+                }
+            }
+            GeometryOperationRequest::Extend { target_handle, .. } => {
+                if let (Some(src), Some(res)) = (
+                    source_entities.get(&target_handle.trim().to_uppercase()),
+                    result_entities
+                        .iter()
+                        .find(|e| e.handle.eq_ignore_ascii_case(target_handle)),
+                ) {
+                    if let (Some(src_bb), Some(res_bb)) = (effective_bb(src), effective_bb(res)) {
+                        let tol = 2.0;
+                        if res_bb.min.x > src_bb.min.x + tol
+                            || res_bb.max.x < src_bb.max.x - tol
+                            || res_bb.min.y > src_bb.min.y + tol
+                            || res_bb.max.y < src_bb.max.y - tol
+                        {
+                            discrepancies.push(format!(
+                                "Extend result '{}' bounds [{:.2}..{:.2}, {:.2}..{:.2}] do not contain original source bounds [{:.2}..{:.2}, {:.2}..{:.2}].",
+                                res.handle, res_bb.min.x, res_bb.max.x, res_bb.min.y, res_bb.max.y, src_bb.min.x, src_bb.max.x, src_bb.min.y, src_bb.max.y
+                            ));
+                        }
+                    }
+                }
+            }
+            GeometryOperationRequest::Split { handle, .. } => {
+                if let Some(src) = source_entities.get(&handle.trim().to_uppercase()) {
+                    if let Some(src_bb) = effective_bb(src) {
+                        let tol = 2.0;
+                        for res in result_entities {
+                            if let Some(res_bb) = effective_bb(res) {
+                                if res_bb.min.x < src_bb.min.x - tol
+                                    || res_bb.max.x > src_bb.max.x + tol
+                                    || res_bb.min.y < src_bb.min.y - tol
+                                    || res_bb.max.y > src_bb.max.y + tol
+                                {
+                                    discrepancies.push(format!(
+                                        "Split segment '{}' bounds [{:.2}..{:.2}, {:.2}..{:.2}] exceed source '{}' bounds [{:.2}..{:.2}, {:.2}..{:.2}].",
+                                        res.handle, res_bb.min.x, res_bb.max.x, res_bb.min.y, res_bb.max.y, src.handle, src_bb.min.x, src_bb.max.x, src_bb.min.y, src_bb.max.y
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            GeometryOperationRequest::Join { .. } => {
+                let mut src_pts = Vec::new();
+                for src in source_entities.values() {
+                    if let Some(bb) = effective_bb(src) {
+                        src_pts.push(bb.min);
+                        src_pts.push(bb.max);
+                    }
+                }
+                if let Some(src_union) = BoundingBox3D::from_points(&src_pts) {
+                    let tol = 2.0;
+                    for res in result_entities {
+                        if let Some(res_bb) = effective_bb(res) {
+                            if res_bb.min.x < src_union.min.x - tol
+                                || res_bb.max.x > src_union.max.x + tol
+                                || res_bb.min.y < src_union.min.y - tol
+                                || res_bb.max.y > src_union.max.y + tol
+                            {
+                                discrepancies.push(format!(
+                                    "Joined polyline '{}' bounds [{:.2}..{:.2}, {:.2}..{:.2}] fall outside source envelope [{:.2}..{:.2}, {:.2}..{:.2}].",
+                                    res.handle, res_bb.min.x, res_bb.max.x, res_bb.min.y, res_bb.max.y, src_union.min.x, src_union.max.x, src_union.min.y, src_union.max.y
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            GeometryOperationRequest::Fillet { .. } => {
+                // In-place line endpoint checks are enforced by verify_modified_entity_positions;
+                // verify any created tangent arc matches planned geometry.
+                if let Some(plan_arc) = computed.resulting_arcs.first() {
+                    if let Some(res_arc) = result_entities
+                        .iter()
+                        .find(|e| matches!(e.geometry, EntityGeometry::Arc { .. }))
+                    {
+                        if let EntityGeometry::Arc { center, radius, .. } = &res_arc.geometry {
+                            let err = (center.x - plan_arc.center.x)
+                                .hypot(center.y - plan_arc.center.y)
+                                .max((radius - plan_arc.radius).abs());
+                            if err > 1.0 {
+                                discrepancies.push(format!(
+                                    "Fillet arc '{}' center/radius drifted {:.2} from planned geometry.",
+                                    res_arc.handle, err
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        discrepancies
+    }
+
     /// Preview-first transactional write-back for `offset`, `trim`, `extend`, `fillet`, `split`, `join`.
     /// Preserves Handle/XDATA/KTS_DATA_ID on in-place LINE edits (`trim`/`extend`/`fillet`) and routes
     /// through the full P0.4 idempotent, token-guarded, verified, rollback-capable pipeline.
@@ -3121,7 +3446,42 @@ impl AutoCadMcpService {
         confirm_high_risk: bool,
         idempotency_key: Option<String>,
     ) -> Result<DirectMutationOutcome, StructuredError> {
-        let computed = self.compute_geometry_operation(request).await?;
+        let source_handles: Vec<String> = match &request {
+            GeometryOperationRequest::Offset { handle, .. }
+            | GeometryOperationRequest::Split { handle, .. } => vec![handle.clone()],
+            GeometryOperationRequest::Trim {
+                target_handle,
+                cutting_handles,
+                ..
+            } => {
+                let mut v = vec![target_handle.clone()];
+                v.extend(cutting_handles.iter().cloned());
+                v
+            }
+            GeometryOperationRequest::Extend {
+                target_handle,
+                boundary_handles,
+                ..
+            } => {
+                let mut v = vec![target_handle.clone()];
+                v.extend(boundary_handles.iter().cloned());
+                v
+            }
+            GeometryOperationRequest::Fillet {
+                handle_a, handle_b, ..
+            } => vec![handle_a.clone(), handle_b.clone()],
+            GeometryOperationRequest::Join { handles, .. } => handles.clone(),
+        };
+        let mut source_entities: HashMap<String, CadEntity> = HashMap::new();
+        if !source_handles.is_empty() {
+            if let Ok(pre_insp) = self.inspect_entities(source_handles).await {
+                for e in pre_insp.entities {
+                    source_entities.insert(e.handle.to_uppercase(), e);
+                }
+            }
+        }
+
+        let computed = self.compute_geometry_operation(request.clone()).await?;
         if !computed.succeeded || computed.planned_operations.is_empty() {
             return Err(StructuredError::new(
                 ErrorCode::InvalidGeometry,
@@ -3141,32 +3501,65 @@ impl AutoCadMcpService {
         }
         // Single-op shortcut goes through run_direct_mutation_idempotent; multi-op (e.g. Fillet with ARC)
         // goes through plan_operations + execute_operations_idempotent!
-        if computed.planned_operations.len() == 1 {
-            return self
-                .run_direct_mutation_idempotent(
-                    target_token,
-                    &format!("Geometry {}", computed.operation),
-                    computed.planned_operations.into_iter().next().unwrap(),
-                    false,
-                    confirm_high_risk,
-                    idempotency_key,
-                )
-                .await;
-        }
-        let plan = self
-            .plan_operations(
+        let outcome = if computed.planned_operations.len() == 1 {
+            self.run_direct_mutation_idempotent(
                 target_token,
-                Some(format!("Geometry {}: {}", computed.operation, computed.summary)),
-                computed.planned_operations,
+                &format!("Geometry {}", computed.operation),
+                computed.planned_operations[0].clone(),
+                false,
+                confirm_high_risk,
+                idempotency_key,
             )
-            .await?;
-        if !plan.validation.valid {
-            return Ok(DirectMutationOutcome::DryRun { plan });
+            .await?
+        } else {
+            let plan = self
+                .plan_operations(
+                    target_token,
+                    Some(format!("Geometry {}: {}", computed.operation, computed.summary)),
+                    computed.planned_operations.clone(),
+                )
+                .await?;
+            if !plan.validation.valid {
+                return Ok(DirectMutationOutcome::DryRun { plan });
+            }
+            let report = self
+                .execute_operations_idempotent(&plan.plan_id, confirm_high_risk, idempotency_key)
+                .await?;
+            DirectMutationOutcome::Executed { report }
+        };
+
+        if let DirectMutationOutcome::Executed { ref report } = outcome {
+            let mut touched = Vec::new();
+            touched.extend(report.created_handles.iter().cloned());
+            touched.extend(report.modified_handles.iter().cloned());
+            if !touched.is_empty() {
+                let post_insp = self.inspect_entities(touched).await?;
+                let pos_errs = Self::verify_geometry_operation_result(
+                    &request,
+                    &source_entities,
+                    &computed,
+                    &post_insp.entities,
+                );
+                if !pos_errs.is_empty() {
+                    return Err(StructuredError::new(
+                        ErrorCode::VerificationFailed,
+                        format!(
+                            "Post-execution geometry position verification failed for '{}': {}",
+                            computed.operation,
+                            pos_errs.join("; ")
+                        ),
+                    )
+                    .with_details(serde_json::json!({
+                        "execution_id": report.execution_id,
+                        "operation": computed.operation,
+                        "discrepancies": pos_errs,
+                        "created_handles": report.created_handles,
+                        "modified_handles": report.modified_handles
+                    })));
+                }
+            }
         }
-        let report = self
-            .execute_operations_idempotent(&plan.plan_id, confirm_high_risk, idempotency_key)
-            .await?;
-        Ok(DirectMutationOutcome::Executed { report })
+        Ok(outcome)
     }
 
     pub async fn assign_persistent_ids(

@@ -276,6 +276,7 @@ pub fn analyze_spatial_quality_with_options(
                 vertices,
                 closed,
                 elevation,
+                ..
             } => {
                 for w in vertices.windows(2) {
                     let u = quant(Point3D::new(w[0].x, w[0].y, *elevation));

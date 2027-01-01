@@ -906,12 +906,16 @@ public static class WriteHandlers
             case Polyline pl:
                 sb.Append("|n=").Append(pl.NumberOfVertices.ToString(ci))
                   .Append("|cl=").Append(pl.Closed ? "1" : "0")
-                  .Append("|el=").Append(pl.Elevation.ToString("R", ci));
+                  .Append("|el=").Append(pl.Elevation.ToString("R", ci))
+                  .Append("|nm=").Append(pl.Normal.X.ToString("R", ci)).Append(',')
+                  .Append(pl.Normal.Y.ToString("R", ci)).Append(',')
+                  .Append(pl.Normal.Z.ToString("R", ci));
                 for (int i = 0; i < pl.NumberOfVertices; i++)
                 {
-                    var pt = pl.GetPoint2dAt(i);
+                    var pt = pl.GetPoint3dAt(i);
                     sb.Append(';').Append(pt.X.ToString("R", ci)).Append(',')
                       .Append(pt.Y.ToString("R", ci)).Append(',')
+                      .Append(pt.Z.ToString("R", ci)).Append(',')
                       .Append(pl.GetBulgeAt(i).ToString("R", ci));
                 }
                 break;
@@ -2847,6 +2851,144 @@ public static class WriteHandlers
         }
     }
 
+    private static double NormalizeAngleTau(double angle)
+    {
+        const double Tau = Math.PI * 2.0;
+        double a = angle % Tau;
+        return a < 0.0 ? a + Tau : a;
+    }
+
+    /// <summary>
+    /// Ensure a mirrored planar entity (+Z or -Z source) retains a canonical +Z normal
+    /// with exact WCS vertex/angle/bulge orientation after reflection across a vertical plane.
+    /// Truly tilted 3D entities keep their reflected 3D normal untouched.
+    /// </summary>
+    private static void NormalizeMirroredPlanarEntityToPlusZ(Entity clone, Entity srcEnt)
+    {
+        switch (clone)
+        {
+            case Polyline pl when srcEnt is Polyline srcPl:
+            {
+                var srcKind = ReadHandlers.ClassifyOcsNormal(srcPl.Normal);
+                if (srcKind is not (ReadHandlers.OcsNormalKind.PlusZ or ReadHandlers.OcsNormalKind.MinusZ))
+                    return;
+                if (ReadHandlers.ClassifyOcsNormal(pl.Normal) == ReadHandlers.OcsNormalKind.MinusZ)
+                {
+                    int n = pl.NumberOfVertices;
+                    var wcsVerts = new List<(Point2d Pt, double Bulge, double Sw, double Ew)>(n);
+                    double elevWcs = n > 0 ? pl.GetPoint3dAt(0).Z : -pl.Elevation;
+                    for (int i = 0; i < n; i++)
+                    {
+                        var p3 = pl.GetPoint3dAt(i);
+                        double nb = -pl.GetBulgeAt(i);
+                        if (nb == 0.0) nb = 0.0;
+                        wcsVerts.Add((new Point2d(p3.X, p3.Y), nb, pl.GetStartWidthAt(i), pl.GetEndWidthAt(i)));
+                    }
+                    bool wasClosed = pl.Closed;
+                    pl.Normal = Vector3d.ZAxis;
+                    pl.Elevation = elevWcs;
+                    for (int i = 0; i < n; i++)
+                    {
+                        var v = wcsVerts[i];
+                        pl.SetPointAt(i, v.Pt);
+                        pl.SetBulgeAt(i, v.Bulge);
+                        pl.SetStartWidthAt(i, v.Sw);
+                        pl.SetEndWidthAt(i, v.Ew);
+                    }
+                    pl.Closed = wasClosed;
+                }
+                break;
+            }
+            case Circle c when srcEnt is Circle srcC:
+            {
+                var srcKind = ReadHandlers.ClassifyOcsNormal(srcC.Normal);
+                if (srcKind is not (ReadHandlers.OcsNormalKind.PlusZ or ReadHandlers.OcsNormalKind.MinusZ))
+                    return;
+                if (ReadHandlers.ClassifyOcsNormal(c.Normal) == ReadHandlers.OcsNormalKind.MinusZ)
+                {
+                    var ctr = c.Center;
+                    c.Normal = Vector3d.ZAxis;
+                    c.Center = ctr;
+                }
+                break;
+            }
+            case Arc a when srcEnt is Arc srcA:
+            {
+                var srcKind = ReadHandlers.ClassifyOcsNormal(srcA.Normal);
+                if (srcKind is not (ReadHandlers.OcsNormalKind.PlusZ or ReadHandlers.OcsNormalKind.MinusZ))
+                    return;
+                if (ReadHandlers.ClassifyOcsNormal(a.Normal) == ReadHandlers.OcsNormalKind.MinusZ)
+                {
+                    var ctr = a.Center;
+                    double r = a.Radius;
+                    double oldSa = a.StartAngle;
+                    double oldEa = a.EndAngle;
+                    // For normal=(0,0,-1), OCS angle t maps to WCS angle (PI - t); reversing sweep gives CCW [PI - oldEa, PI - oldSa].
+                    double newSa = NormalizeAngleTau(Math.PI - oldEa);
+                    double newEa = NormalizeAngleTau(Math.PI - oldSa);
+                    a.Normal = Vector3d.ZAxis;
+                    a.Center = ctr;
+                    a.Radius = r;
+                    a.StartAngle = newSa;
+                    a.EndAngle = newEa;
+                }
+                break;
+            }
+            case Ellipse el when srcEnt is Ellipse srcEl:
+            {
+                var srcKind = ReadHandlers.ClassifyOcsNormal(srcEl.Normal);
+                if (srcKind is not (ReadHandlers.OcsNormalKind.PlusZ or ReadHandlers.OcsNormalKind.MinusZ))
+                    return;
+                if (ReadHandlers.ClassifyOcsNormal(el.Normal) == ReadHandlers.OcsNormalKind.MinusZ)
+                {
+                    var ctr = el.Center;
+                    var maj = el.MajorAxis;
+                    double ratio = el.RadiusRatio;
+                    double sp = el.StartParam;
+                    double ep = el.EndParam;
+                    bool isFull = Math.Abs(ep - sp) < 1e-9 || Math.Abs(Math.Abs(ep - sp) - 2.0 * Math.PI) < 1e-6;
+                    if (isFull)
+                    {
+                        el.Set(ctr, Vector3d.ZAxis, maj, ratio, 0.0, 2.0 * Math.PI);
+                    }
+                    else
+                    {
+                        double newSp = NormalizeAngleTau(-ep);
+                        double newEp = NormalizeAngleTau(-sp);
+                        if (newEp <= newSp) newEp += 2.0 * Math.PI;
+                        el.Set(ctr, Vector3d.ZAxis, maj, ratio, newSp, newEp);
+                    }
+                }
+                break;
+            }
+        }
+    }
+
+    private static (Point2d OcsPt, double? OcsBulge) ConvertWcsVertexToPolylineOcs(
+        Polyline pl,
+        string handle,
+        double wx,
+        double wy,
+        double? wBulge)
+    {
+        var kind = ReadHandlers.ClassifyOcsNormal(pl.Normal);
+        if (kind is ReadHandlers.OcsNormalKind.Tilted or ReadHandlers.OcsNormalKind.Invalid)
+        {
+            throw new BridgeException(
+                "INVALID_GEOMETRY",
+                $"Polyline '{handle}' has tilted/non-planar OCS normal ({pl.Normal.X:F4}, {pl.Normal.Y:F4}, {pl.Normal.Z:F4}); 2D WCS vertex modification is not supported.",
+                handle: handle);
+        }
+        if (kind == ReadHandlers.OcsNormalKind.MinusZ)
+        {
+            var (ax, ay, _) = ReadHandlers.ComputeOcsBasis(pl.Normal);
+            double ox = wx * ax.X + wy * ax.Y;
+            double oy = wx * ay.X + wy * ay.Y;
+            return (new Point2d(ox, oy), wBulge.HasValue ? -wBulge.Value : null);
+        }
+        return (new Point2d(wx, wy), wBulge);
+    }
+
     private static Entity CloneEntityIntoModelSpace(
         Entity srcEnt,
         BlockTableRecord ms,
@@ -2854,12 +2996,15 @@ public static class WriteHandlers
         Matrix3d transform,
         string? destLayer,
         bool preserveReadableText,
-        out bool ktsIdReminted)
+        out bool ktsIdReminted,
+        bool normalizeMirroredPlanarNormal = false)
     {
         var clone = srcEnt.Clone() as Entity
             ?? throw new BridgeException("TRANSACTION_FAILED", $"Entity '{srcEnt.Handle}' does not support Clone().", handle: srcEnt.Handle.ToString());
 
         clone.TransformBy(transform);
+        if (normalizeMirroredPlanarNormal)
+            NormalizeMirroredPlanarEntityToPlusZ(clone, srcEnt);
         if (!string.IsNullOrWhiteSpace(destLayer))
             clone.Layer = destLayer;
 
@@ -3001,8 +3146,23 @@ public static class WriteHandlers
             var srcEnt = ResolveMutableEntity(db, tr, rawHandle);
             var destLayer = EnsureWritableLayer(db, tr, ReadOptionalString(item, "target_layer")) ?? srcEnt.Layer;
 
-            var mirrorMat = Matrix3d.Mirroring(new Line3d(p1, p2));
-            var clone = CloneEntityIntoModelSpace(srcEnt, ms, tr, mirrorMat, destLayer, preserveReadableText: !mirrtext, out bool reminted);
+            // Mirror across the vertical plane containing the 2D XY axis so planar entities retain +Z normal
+            // (Matrix3d.Mirroring(Line3d) is a 180-deg 3D rotation around the line that flips Normal to -Z!).
+            var axisDir2d = new Vector3d(p2.X - p1.X, p2.Y - p1.Y, 0.0);
+            if (axisDir2d.Length <= 1e-6)
+                throw new BridgeException("INVALID_GEOMETRY", "Mirror axis points must have distinct XY coordinates.", handle: rawHandle);
+            var planeNormal = new Vector3d(-axisDir2d.Y, axisDir2d.X, 0.0).GetNormal();
+            var mirrorPlane = new Plane(new Point3d(p1.X, p1.Y, 0.0), planeNormal);
+            var mirrorMat = Matrix3d.Mirroring(mirrorPlane);
+            var clone = CloneEntityIntoModelSpace(
+                srcEnt,
+                ms,
+                tr,
+                mirrorMat,
+                destLayer,
+                preserveReadableText: !mirrtext,
+                out bool reminted,
+                normalizeMirroredPlanarNormal: true);
             var newH = clone.Handle.ToString();
             createdHandles.Add(newH);
             postFingerprints[newH] = ComputeEntityFingerprint(clone, tr);
@@ -3134,7 +3294,8 @@ public static class WriteHandlers
                     double vb = v.TryGetProperty("bulge", out var bp) && bp.ValueKind == JsonValueKind.Number ? bp.GetDouble() : 0.0;
                     double sw = v.TryGetProperty("start_width", out var swp) && swp.ValueKind == JsonValueKind.Number ? swp.GetDouble() : 0.0;
                     double ew = v.TryGetProperty("end_width", out var ewp) && ewp.ValueKind == JsonValueKind.Number ? ewp.GetDouble() : 0.0;
-                    newVerts.Add((new Point2d(vx, vy), vb, sw, ew));
+                    var (ocsPt, ocsBulge) = ConvertWcsVertexToPolylineOcs(vertPl, rawHandle, vx, vy, vb);
+                    newVerts.Add((ocsPt, ocsBulge ?? 0.0, sw, ew));
                 }
                 if (newVerts.Count < 2)
                     throw new BridgeException("INVALID_GEOMETRY", "set_vertices requires at least 2 vertices.", handle: rawHandle);
@@ -3169,9 +3330,11 @@ public static class WriteHandlers
                         throw new BridgeException("INVALID_PARAMETERS", $"Vertex index {vIdx} out of range (0..{vertPl.NumberOfVertices - 1}) on Polyline '{rawHandle}'.", handle: rawHandle);
                     double vx = mv.GetProperty("x").GetDouble();
                     double vy = mv.GetProperty("y").GetDouble();
-                    vertPl.SetPointAt(vIdx, new Point2d(vx, vy));
-                    if (mv.TryGetProperty("bulge", out var bp) && bp.ValueKind == JsonValueKind.Number)
-                        vertPl.SetBulgeAt(vIdx, bp.GetDouble());
+                    double? vb = mv.TryGetProperty("bulge", out var bp) && bp.ValueKind == JsonValueKind.Number ? bp.GetDouble() : null;
+                    var (ocsPt, ocsBulge) = ConvertWcsVertexToPolylineOcs(vertPl, rawHandle, vx, vy, vb);
+                    vertPl.SetPointAt(vIdx, ocsPt);
+                    if (ocsBulge.HasValue)
+                        vertPl.SetBulgeAt(vIdx, ocsBulge.Value);
                 }
             }
 
@@ -3421,6 +3584,7 @@ public static class WriteHandlers
                 Kind = "polyline",
                 PolylineClosed = pl.Closed,
                 PolylineElevation = pl.Elevation,
+                PolylineNormal = pl.Normal,
                 PolylineVertices = Enumerable.Range(0, pl.NumberOfVertices)
                     .Select(i => (pl.GetPoint2dAt(i), pl.GetBulgeAt(i), pl.GetStartWidthAt(i), pl.GetEndWidthAt(i)))
                     .ToList()
@@ -3554,6 +3718,8 @@ public static class WriteHandlers
                 circle.Radius = snap.CircleRadius.Value;
                 break;
             case Polyline pl when snap.PolylineVertices is not null:
+                if (snap.PolylineNormal.HasValue)
+                    pl.Normal = snap.PolylineNormal.Value;
                 while (pl.NumberOfVertices > 1)
                 {
                     pl.RemoveVertexAt(pl.NumberOfVertices - 1);

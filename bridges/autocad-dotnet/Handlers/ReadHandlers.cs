@@ -1208,9 +1208,75 @@ public static class ReadHandlers
         };
     }
 
-    private static Dictionary<string, object?> BuildEntityMetadata(Entity ent, Transaction tr)
+    internal enum OcsNormalKind
+    {
+        PlusZ,
+        MinusZ,
+        Tilted,
+        Invalid
+    }
+
+    internal static OcsNormalKind ClassifyOcsNormal(Vector3d normal)
+    {
+        if (!double.IsFinite(normal.X) || !double.IsFinite(normal.Y) || !double.IsFinite(normal.Z))
+            return OcsNormalKind.Invalid;
+        double len = normal.Length;
+        if (len <= 1e-12)
+            return OcsNormalKind.Invalid;
+        double nz = normal.Z / len;
+        if (nz >= 1.0 - 1e-6) return OcsNormalKind.PlusZ;
+        if (nz <= -1.0 + 1e-6) return OcsNormalKind.MinusZ;
+        return OcsNormalKind.Tilted;
+    }
+
+    /// <summary>
+    /// Compute the effective WCS normal, bulge flip flag, and OCS planarity classification
+    /// for a Polyline optionally transformed by <paramref name="xf"/>.
+    /// For planar -Z polylines (or 2D-mirrored block transforms), WCS vertices are always
+    /// extracted via <see cref="Polyline.GetPoint3dAt"/> and bulge sign is inverted when
+    /// the OCS (Ax, Ay) frame projects with negative 2D orientation onto WCS XY.
+    /// </summary>
+    internal static (Vector3d EffNormal, bool FlipBulge, OcsNormalKind Kind) ComputePolylineWcsFrame(Polyline pl, Matrix3d xf)
+    {
+        bool isId = xf == Matrix3d.Identity;
+        var (ax, ay, _) = ComputeOcsBasis(pl.Normal);
+        var ux = isId ? ax : ax.TransformBy(xf);
+        var uy = isId ? ay : ay.TransformBy(xf);
+        var cross3 = ux.CrossProduct(uy);
+        var effNormal = cross3.Length > 1e-12 ? cross3.GetNormal() : Vector3d.ZAxis;
+        var kind = ClassifyOcsNormal(effNormal);
+        double cross2d = ux.X * uy.Y - ux.Y * uy.X;
+        bool flipBulge = cross2d < 0.0;
+        return (effNormal, flipBulge, kind);
+    }
+
+    private static Dictionary<string, object?> BuildEntityMetadata(Entity ent, Transaction tr, Matrix3d? xfOpt = null)
     {
         var meta = new Dictionary<string, object?>();
+        if (ent is Polyline pl)
+        {
+            var xf = xfOpt ?? Matrix3d.Identity;
+            bool isId = xf == Matrix3d.Identity;
+            var (effNormal, _, kind) = ComputePolylineWcsFrame(pl, xf);
+            if (kind == OcsNormalKind.MinusZ)
+            {
+                meta["ocs_normal"] = ToDto(effNormal);
+                meta["ocs_to_wcs_normalized"] = true;
+            }
+            else if (kind == OcsNormalKind.Tilted || kind == OcsNormalKind.Invalid)
+            {
+                meta["is_tilted_ocs"] = true;
+                meta["ocs_normal"] = ToDto(effNormal);
+                meta["ocs_warning"] = "Polyline lies in a tilted 3D OCS plane (non-XY); 2D vertices carry WCS XY projection only (Z varies per vertex) and 2D exact queries/edits are unsupported.";
+                var pts3d = new List<Point3DDto>(pl.NumberOfVertices);
+                for (int i = 0; i < pl.NumberOfVertices; i++)
+                {
+                    var p3 = pl.GetPoint3dAt(i);
+                    pts3d.Add(ToDto(isId ? p3 : p3.TransformBy(xf)));
+                }
+                meta["vertices_3d_wcs"] = pts3d;
+            }
+        }
         ObjectId styleId = ent switch
         {
             DBText dbt => dbt.TextStyleId,
@@ -1509,7 +1575,7 @@ public static class ReadHandlers
                 BlockInstancePath = new List<string>(instancePath),
                 BlockNamePath = new List<string>(blockNamePath),
                 BlockDepth = depth,
-                Metadata = BuildEntityMetadata(child, tr)
+                Metadata = BuildEntityMetadata(child, tr, xf)
             });
         }
     }
@@ -1555,7 +1621,7 @@ public static class ReadHandlers
     /// <summary>
     /// AutoCAD Arbitrary Axis Algorithm: computes exact orthonormal OCS (Ax, Ay, Az) from extrusion normal.
     /// </summary>
-    private static (Vector3d Ax, Vector3d Ay, Vector3d Az) ComputeOcsBasis(Vector3d normal)
+    internal static (Vector3d Ax, Vector3d Ay, Vector3d Az) ComputeOcsBasis(Vector3d normal)
     {
         var az = normal.Length > 1e-12 ? normal.GetNormal() : Vector3d.ZAxis;
         const double Bound = 1.0 / 64.0;
@@ -1872,6 +1938,11 @@ public static class ReadHandlers
             }
             case DBText txt:
             {
+                if (isId)
+                {
+                    var exactBb = TryGetBounds(txt);
+                    if (exactBb is not null) return exactBb;
+                }
                 var p = isId ? txt.Position : txt.Position.TransformBy(xf);
                 double h = Math.Max(1.0, txt.Height * UniformScaleApprox(xf));
                 return new BoundingBox3DDto
@@ -1882,6 +1953,11 @@ public static class ReadHandlers
             }
             case MText mt:
             {
+                if (isId)
+                {
+                    var exactBb = TryGetBounds(mt);
+                    if (exactBb is not null) return exactBb;
+                }
                 var p = isId ? mt.Location : mt.Location.TransformBy(xf);
                 double h = Math.Max(1.0, mt.TextHeight * UniformScaleApprox(xf));
                 double w = Math.Max(h, mt.ActualWidth * UniformScaleApprox(xf));
@@ -1938,44 +2014,36 @@ public static class ReadHandlers
                 };
             case Polyline pl:
             {
+                var (effNormal, flipBulge, ocsKind) = ComputePolylineWcsFrame(pl, xf);
                 var verts = new List<PolylineVertexDto>(pl.NumberOfVertices);
-                double elev = pl.Elevation;
-                bool flipBulge = !isId && IsMirrored2D(xf);
+                double elev = pl.NumberOfVertices > 0
+                    ? (isId ? pl.GetPoint3dAt(0).Z : pl.GetPoint3dAt(0).TransformBy(xf).Z)
+                    : (ocsKind == OcsNormalKind.MinusZ ? -pl.Elevation : pl.Elevation);
+                bool negateBulge = ocsKind is OcsNormalKind.PlusZ or OcsNormalKind.MinusZ && flipBulge;
                 for (int i = 0; i < pl.NumberOfVertices; i++)
                 {
-                    if (isId)
+                    // Always convert OCS -> WCS via GetPoint3dAt (never emit raw OCS GetPoint2dAt as WCS!).
+                    var pt3 = isId ? pl.GetPoint3dAt(i) : pl.GetPoint3dAt(i).TransformBy(xf);
+                    if (i == 0) elev = pt3.Z;
+                    double b = pl.GetBulgeAt(i);
+                    double outBulge = negateBulge ? -b : b;
+                    if (outBulge == 0.0) outBulge = 0.0;
+                    verts.Add(new PolylineVertexDto
                     {
-                        var pt = pl.GetPoint2dAt(i);
-                        verts.Add(new PolylineVertexDto
-                        {
-                            X = pt.X,
-                            Y = pt.Y,
-                            Bulge = pl.GetBulgeAt(i),
-                            StartWidth = pl.GetStartWidthAt(i),
-                            EndWidth = pl.GetEndWidthAt(i)
-                        });
-                    }
-                    else
-                    {
-                        var pt3 = pl.GetPoint3dAt(i).TransformBy(xf);
-                        if (i == 0) elev = pt3.Z;
-                        double b = pl.GetBulgeAt(i);
-                        verts.Add(new PolylineVertexDto
-                        {
-                            X = pt3.X,
-                            Y = pt3.Y,
-                            Bulge = flipBulge ? -b : b,
-                            StartWidth = pl.GetStartWidthAt(i),
-                            EndWidth = pl.GetEndWidthAt(i)
-                        });
-                    }
+                        X = pt3.X,
+                        Y = pt3.Y,
+                        Bulge = outBulge,
+                        StartWidth = pl.GetStartWidthAt(i),
+                        EndWidth = pl.GetEndWidthAt(i)
+                    });
                 }
                 return new Dictionary<string, object?>
                 {
                     ["kind"] = "polyline",
                     ["vertices"] = verts,
                     ["closed"] = pl.Closed,
-                    ["elevation"] = elev
+                    ["elevation"] = elev,
+                    ["normal"] = ToDto(effNormal)
                 };
             }
             case Circle c:

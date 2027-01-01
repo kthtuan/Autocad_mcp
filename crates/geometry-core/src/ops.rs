@@ -78,7 +78,14 @@ fn geometry_segments(geom: &EntityGeometry) -> Vec<(Point3D, Point3D)> {
             vertices,
             closed,
             elevation,
+            normal,
         } => {
+            if !matches!(
+                crate::narrow_phase::classify_ocs_normal(*normal),
+                crate::narrow_phase::OcsNormalKind::PlusZ | crate::narrow_phase::OcsNormalKind::MinusZ
+            ) {
+                return vec![];
+            }
             let mut segs = Vec::new();
             for w in vertices.windows(2) {
                 segs.push((
