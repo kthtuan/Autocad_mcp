@@ -1003,6 +1003,13 @@ impl AutoCadMcpService {
             .with_details(serde_json::to_value(&verification).unwrap_or_default()));
         }
 
+        let mut merged_warnings = warnings;
+        for bw in &batch_res.warnings {
+            if !merged_warnings.iter().any(|w| w == bw) {
+                merged_warnings.push(bw.clone());
+            }
+        }
+
         let committed_in_cad_session = batch_res.transaction_committed || batch_res.committed_in_cad_session;
         Ok(ExecutionReport {
             plan_id,
@@ -1033,7 +1040,7 @@ impl AutoCadMcpService {
             handle_mappings: batch_res.handle_mappings,
             verification,
             verified_entities,
-            warnings,
+            warnings: merged_warnings,
             timings,
             idempotency_key: idempotency_key.or(batch_res.idempotency_key),
             content_hash: content_hash.or(batch_res.content_hash),

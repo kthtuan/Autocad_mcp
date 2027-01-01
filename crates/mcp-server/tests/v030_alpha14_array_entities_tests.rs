@@ -386,6 +386,7 @@ async fn alpha14_array_02_polar_360_no_overlap_partial_rotate_toggle_and_minus_z
                     count: 4,
                     fill_angle_deg: 360.0,
                     rotate_items: true,
+                    base_point: None,
                 },
                 target_layer: None,
             },
@@ -450,6 +451,7 @@ async fn alpha14_array_02_polar_360_no_overlap_partial_rotate_toggle_and_minus_z
                     count: 4,
                     fill_angle_deg: 180.0,
                     rotate_items: false,
+                    base_point: None,
                 },
                 target_layer: None,
             },
@@ -531,6 +533,7 @@ async fn alpha14_array_03_hard_limit_500_high_risk_and_all_rejections() {
                     count: 502, // 501 new copies!
                     fill_angle_deg: 360.0,
                     rotate_items: true,
+                    base_point: None,
                 },
                 target_layer: None,
             },
@@ -582,6 +585,7 @@ async fn alpha14_array_03_hard_limit_500_high_risk_and_all_rejections() {
                 count: 4,
                 fill_angle_deg: 360.0,
                 rotate_items: true,
+                base_point: None,
             },
             target_layer: None,
         },
@@ -592,6 +596,7 @@ async fn alpha14_array_03_hard_limit_500_high_risk_and_all_rejections() {
                 count: 4,
                 fill_angle_deg: 360.0,
                 rotate_items: true,
+                base_point: None,
             },
             target_layer: None,
         },
@@ -602,6 +607,7 @@ async fn alpha14_array_03_hard_limit_500_high_risk_and_all_rejections() {
                 count: 4,
                 fill_angle_deg: 360.0,
                 rotate_items: true,
+                base_point: None,
             },
             target_layer: None,
         },
@@ -634,6 +640,7 @@ async fn alpha14_array_03_hard_limit_500_high_risk_and_all_rejections() {
                 count: 4,
                 fill_angle_deg: 400.0,
                 rotate_items: true,
+                base_point: None,
             },
             target_layer: None,
         },
@@ -686,6 +693,7 @@ async fn alpha14_array_03_hard_limit_500_high_risk_and_all_rejections() {
                     count: 3,
                     fill_angle_deg: 180.0,
                     rotate_items: true,
+                    base_point: None,
                 },
                 target_layer: None,
             },
@@ -742,6 +750,7 @@ async fn alpha14_array_03_hard_limit_500_high_risk_and_all_rejections() {
                     count: 3,
                     fill_angle_deg: 180.0,
                     rotate_items: true,
+                    base_point: None,
                 },
                 target_layer: None,
             },
@@ -833,6 +842,7 @@ fn alpha14_array_04_verifier_detects_wrong_wcs_position() {
             operation: "array_entities".into(),
             kts_id_reminted: false,
         }],
+        warnings: vec![],
         transaction_committed: true,
         rollback_available: true,
         idempotency_key: None,
@@ -845,4 +855,272 @@ fn alpha14_array_04_verifier_detects_wrong_wcs_position() {
     pre.insert("A1".into(), src);
     let errs = verify_arrayed_entity_positions(&ops, &batch, &pre, &[wrong_copy]);
     assert!(!errs.is_empty(), "verifier MUST reject wrong WCS copy position");
+}
+
+#[tokio::test]
+async fn alpha14_array_05_polar_non_rotating_multi_entity_group_uses_shared_reference_and_base_point()
+{
+    let (_bridge, svc) = make_service();
+
+    // Build a multi-entity furniture group: rectangular table (1000..2000 x 0..600) + 2 chair circles!
+    let DirectMutationOutcome::Executed { report: tbl_rep } = svc
+        .create_polylines(
+            None,
+            vec![PolylineSpec {
+                vertices: vec![
+                    PolylineVertex {
+                        x: 1000.0,
+                        y: 0.0,
+                        bulge: 0.0,
+                        start_width: None,
+                        end_width: None,
+                    },
+                    PolylineVertex {
+                        x: 2000.0,
+                        y: 0.0,
+                        bulge: 0.0,
+                        start_width: None,
+                        end_width: None,
+                    },
+                    PolylineVertex {
+                        x: 2000.0,
+                        y: 600.0,
+                        bulge: 0.0,
+                        start_width: None,
+                        end_width: None,
+                    },
+                    PolylineVertex {
+                        x: 1000.0,
+                        y: 600.0,
+                        bulge: 0.0,
+                        start_width: None,
+                        end_width: None,
+                    },
+                ],
+                closed: true,
+                elevation: 0.0,
+                layer: Some("0".into()),
+                color_index: Some(1),
+            }],
+            false,
+            false,
+        )
+        .await
+        .expect("create table")
+    else {
+        panic!("expected executed table");
+    };
+    let tbl_h = tbl_rep.created_handles[0].clone();
+
+    let DirectMutationOutcome::Executed { report: ch_rep } = svc
+        .create_circles(
+            None,
+            vec![
+                project_schema::CircleSpec {
+                    center: Point3D::xy(1500.0, 900.0),
+                    radius: 200.0,
+                    layer: Some("0".into()),
+                    color_index: Some(3),
+                },
+                project_schema::CircleSpec {
+                    center: Point3D::xy(1500.0, -300.0),
+                    radius: 200.0,
+                    layer: Some("0".into()),
+                    color_index: Some(3),
+                },
+            ],
+            false,
+            false,
+        )
+        .await
+        .expect("create chairs")
+    else {
+        panic!("expected executed chairs");
+    };
+    let ch1_h = ch_rep.created_handles[0].clone();
+    let ch2_h = ch_rep.created_handles[1].clone();
+
+    // Case A: rotate_items=false, base_point=None -> MUST compute ONE shared group reference point!
+    // Relative vector (chair1 - table_center) = (0, +600), (chair2 - table_center) = (0, -600) MUST stay invariant!
+    let DirectMutationOutcome::Executed { report: auto_rep } = svc
+        .array_entities(
+            None,
+            ArrayEntitiesSpec {
+                handles: vec![tbl_h.clone(), ch1_h.clone(), ch2_h.clone()],
+                pattern: ArrayPattern::Polar {
+                    center: Point3D::xy(0.0, 0.0),
+                    count: 4,
+                    fill_angle_deg: 360.0,
+                    rotate_items: false,
+                    base_point: None,
+                },
+                target_layer: None,
+            },
+            false,
+            false,
+            None,
+        )
+        .await
+        .expect("polar non-rotating auto group ref")
+    else {
+        panic!("expected executed");
+    };
+    assert!(auto_rep.verification.verified);
+    assert_eq!(auto_rep.handle_mappings.len(), 3);
+
+    for step_idx in 0..3 {
+        let th = auto_rep.handle_mappings[0].new_handles[step_idx].clone();
+        let c1h = auto_rep.handle_mappings[1].new_handles[step_idx].clone();
+        let c2h = auto_rep.handle_mappings[2].new_handles[step_idx].clone();
+        let insp = svc
+            .inspect_entities(vec![th, c1h, c2h])
+            .await
+            .expect("inspect group copy");
+        let EntityGeometry::Polyline { vertices, .. } = &insp.entities[0].geometry else {
+            panic!("expected polyline");
+        };
+        let tbl_cx = 0.5 * (vertices[0].x + vertices[2].x);
+        let tbl_cy = 0.5 * (vertices[0].y + vertices[2].y);
+        let EntityGeometry::Circle { center: c1, .. } = &insp.entities[1].geometry else {
+            panic!("expected circle 1");
+        };
+        let EntityGeometry::Circle { center: c2, .. } = &insp.entities[2].geometry else {
+            panic!("expected circle 2");
+        };
+        assert!(
+            (c1.x - tbl_cx).abs() < 1e-3 && ((c1.y - tbl_cy) - 600.0).abs() < 1e-3,
+            "step {step_idx}: chair1 drifted relative to table! table=({tbl_cx},{tbl_cy}), c1=({},{})",
+            c1.x,
+            c1.y
+        );
+        assert!(
+            (c2.x - tbl_cx).abs() < 1e-3 && ((c2.y - tbl_cy) - (-600.0)).abs() < 1e-3,
+            "step {step_idx}: chair2 drifted relative to table! table=({tbl_cx},{tbl_cy}), c2=({},{})",
+            c2.x,
+            c2.y
+        );
+    }
+
+    // Case B: rotate_items=false with EXPLICIT base_point=(1000, 0) (table bottom-left corner)
+    let DirectMutationOutcome::Executed { report: bp_rep } = svc
+        .array_entities(
+            None,
+            ArrayEntitiesSpec {
+                handles: vec![tbl_h.clone(), ch1_h.clone()],
+                pattern: ArrayPattern::Polar {
+                    center: Point3D::xy(0.0, 0.0),
+                    count: 4,
+                    fill_angle_deg: 360.0,
+                    rotate_items: false,
+                    base_point: Some(Point3D::xy(1000.0, 0.0)),
+                },
+                target_layer: None,
+            },
+            false,
+            false,
+            None,
+        )
+        .await
+        .expect("polar non-rotating explicit base_point")
+    else {
+        panic!("expected executed");
+    };
+    assert!(bp_rep.verification.verified);
+    // At 90 deg CCW around (0,0), base_point (1000,0) -> (0,1000), so delta = (-1000, +1000):
+    // table vertex[0] moves (1000,0) -> (0,1000) and chair1 moves (1500,900) -> (500,1900)!
+    let insp_bp = svc
+        .inspect_entities(vec![
+            bp_rep.handle_mappings[0].new_handles[0].clone(),
+            bp_rep.handle_mappings[1].new_handles[0].clone(),
+        ])
+        .await
+        .expect("inspect explicit base_point step 0");
+    let EntityGeometry::Polyline { vertices, .. } = &insp_bp.entities[0].geometry else {
+        panic!("expected polyline");
+    };
+    let EntityGeometry::Circle { center: c1, .. } = &insp_bp.entities[1].geometry else {
+        panic!("expected circle");
+    };
+    assert!((vertices[0].x - 0.0).abs() < 1e-3 && (vertices[0].y - 1000.0).abs() < 1e-3);
+    assert!((c1.x - 500.0).abs() < 1e-3 && (c1.y - 1900.0).abs() < 1e-3);
+
+    // Case C: Verifier MUST catch per-entity reference drift (old buggy behavior)!
+    let src_pre = svc
+        .inspect_entities(vec![tbl_h.clone(), ch1_h.clone()])
+        .await
+        .expect("inspect sources");
+    let mut pre_map = HashMap::new();
+    for e in &src_pre.entities {
+        pre_map.insert(e.handle.to_uppercase(), e.clone());
+    }
+    // Simulate buggy per-entity rotation for chair1 around (0,0) by 90 deg: (1500,900)->(-900,1500)
+    // whereas table corner moves by base_point=(1000,0) delta (-1000,+1000) -> chair1 should be (500,1900).
+    let mut drifted_chair = src_pre.entities[1].clone();
+    drifted_chair.handle = "DRIFT1".into();
+    drifted_chair.geometry = EntityGeometry::Circle {
+        center: Point3D::xy(-900.0, 1500.0),
+        radius: 200.0,
+        normal: Point3D::new(0.0, 0.0, 1.0),
+    };
+    let mut ok_table = src_pre.entities[0].clone();
+    ok_table.handle = "OKTBL1".into();
+    if let EntityGeometry::Polyline { vertices, .. } = &mut ok_table.geometry {
+        for v in vertices {
+            v.x -= 1000.0;
+            v.y += 1000.0;
+        }
+    }
+    let ops = vec![CadOperation::ArrayEntities {
+        array: ArrayEntitiesSpec {
+            handles: vec![tbl_h.clone(), ch1_h.clone()],
+            pattern: ArrayPattern::Polar {
+                center: Point3D::xy(0.0, 0.0),
+                count: 2,
+                fill_angle_deg: 90.0,
+                rotate_items: false,
+                base_point: Some(Point3D::xy(1000.0, 0.0)),
+            },
+            target_layer: None,
+        },
+    }];
+    let fake_batch = ExecuteBatchResult {
+        execution_id: "e-drift".into(),
+        drawing_token_before: "t0".into(),
+        drawing_token_after: "t1".into(),
+        created_handles: vec!["OKTBL1".into(), "DRIFT1".into()],
+        modified_handles: vec![],
+        deleted_handles: vec![],
+        created_layers: vec![],
+        modified_layers: vec![],
+        removed_layers: vec![],
+        created_blocks: vec![],
+        modified_blocks: vec![],
+        handle_mappings: vec![
+            HandleLineageMapping {
+                source_handle: tbl_h,
+                new_handles: vec!["OKTBL1".into()],
+                operation: "array_entities".into(),
+                kts_id_reminted: false,
+            },
+            HandleLineageMapping {
+                source_handle: ch1_h,
+                new_handles: vec!["DRIFT1".into()],
+                operation: "array_entities".into(),
+                kts_id_reminted: false,
+            },
+        ],
+        warnings: vec![],
+        transaction_committed: true,
+        rollback_available: true,
+        idempotency_key: None,
+        content_hash: None,
+        idempotent_replay: false,
+        committed_in_cad_session: true,
+        persisted_to_disk: false,
+    };
+    let drift_errs = verify_arrayed_entity_positions(&ops, &fake_batch, &pre_map, &[ok_table, drifted_chair]);
+    assert!(
+        !drift_errs.is_empty(),
+        "verifier MUST catch per-entity group drift when rotate_items=false"
+    );
 }

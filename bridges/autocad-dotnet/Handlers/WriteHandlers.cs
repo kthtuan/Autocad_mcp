@@ -428,6 +428,7 @@ public static class WriteHandlers
         var removedLayers = new List<string>();
         var createdBlocks = new List<string>();
         var modifiedBlocks = new List<string>();
+        var batchWarnings = new List<string>();
         var createdBlockJournal = new List<(ObjectId BlockId, string Name)>();
         var modifiedBlockSnapshots = new List<BlockDefinitionSnapshot>();
         var handleMappings = new List<HandleLineageMappingDto>();
@@ -510,7 +511,7 @@ public static class WriteHandlers
                             HandleEditBlockDefinition(
                                 db, tr, bt, ms, opElem,
                                 modifiedHandles, modifiedBlocks, modifiedBlockSnapshots,
-                                postFingerprints, ctx);
+                                batchWarnings, postFingerprints, ctx);
                             break;
                         case "manage_layers":
                             HandleManageLayers(
@@ -613,6 +614,7 @@ public static class WriteHandlers
                 CreatedBlocks = createdBlocks,
                 ModifiedBlocks = modifiedBlocks,
                 HandleMappings = handleMappings,
+                Warnings = batchWarnings,
                 TransactionCommitted = true,
                 RollbackAvailable = true,
                 IdempotencyKey = idempotencyKey,
@@ -718,6 +720,88 @@ public static class WriteHandlers
                 if (!string.Equals(actualFp, expectedFp, StringComparison.Ordinal))
                 {
                     conflicts.Add($"{h}: state changed externally after execution (expected={expectedFp}, actual={actualFp})");
+                }
+            }
+
+            // Phase 1a (non-overridable): Before mutating anything, verify no created block definition
+            // still has external BlockReferences (in ModelSpace, any PaperSpace layout, or nested inside
+            // any other block definition) outside the handles/blocks created by this exact execution.
+            // Even force=true MUST NOT erase a block definition that is still referenced!
+            if (journal.CreatedBlocks.Count > 0)
+            {
+                var createdHandleSet = new HashSet<string>(journal.CreatedHandles, StringComparer.OrdinalIgnoreCase);
+                var createdBlockIdSet = new HashSet<ObjectId>(journal.CreatedBlocks.Select(x => x.BlockId));
+                var btCheck = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
+                var msIdCheck = btCheck[BlockTableRecord.ModelSpace];
+                var blockRefConflicts = new List<string>();
+
+                foreach (var (bid, bname) in journal.CreatedBlocks)
+                {
+                    ctx.ThrowIfCancelledOrExpired();
+                    if (bid.IsNull || bid.IsErased) continue;
+                    var extRefs = new List<string>();
+
+                    foreach (ObjectId ownerBtrId in btCheck)
+                    {
+                        ctx.ThrowIfCancelledOrExpired();
+                        if (ownerBtrId.IsNull || ownerBtrId.IsErased || createdBlockIdSet.Contains(ownerBtrId))
+                            continue;
+                        if (tr.GetObject(ownerBtrId, OpenMode.ForRead, false) is not BlockTableRecord ownerBtr || ownerBtr.IsErased)
+                            continue;
+
+                        string? ownerLabel = null;
+                        foreach (ObjectId eid in ownerBtr)
+                        {
+                            if (eid.IsNull || eid.IsErased) continue;
+                            if (tr.GetObject(eid, OpenMode.ForRead, false) is BlockReference br && !(br is Table) && !br.IsErased)
+                            {
+                                bool targetsCreatedBlock =
+                                    br.BlockTableRecord == bid ||
+                                    (br.DynamicBlockTableRecord.IsValid && br.DynamicBlockTableRecord == bid);
+                                if (!targetsCreatedBlock) continue;
+
+                                var brH = br.Handle.ToString();
+                                if (createdHandleSet.Contains(brH)) continue;
+
+                                if (ownerLabel is null)
+                                {
+                                    if (ownerBtrId == msIdCheck)
+                                        ownerLabel = "ModelSpace";
+                                    else if (ownerBtr.IsLayout)
+                                    {
+                                        string layName = ownerBtr.Name;
+                                        if (!ownerBtr.LayoutId.IsNull && !ownerBtr.LayoutId.IsErased &&
+                                            tr.GetObject(ownerBtr.LayoutId, OpenMode.ForRead, false) is Layout lay &&
+                                            !string.IsNullOrWhiteSpace(lay.LayoutName))
+                                        {
+                                            layName = lay.LayoutName;
+                                        }
+                                        ownerLabel = $"Layout '{layName}'";
+                                    }
+                                    else
+                                    {
+                                        ownerLabel = $"nested block '{ownerBtr.Name}'";
+                                    }
+                                }
+                                extRefs.Add($"{brH} (in {ownerLabel})");
+                            }
+                        }
+                    }
+
+                    if (extRefs.Count > 0)
+                    {
+                        blockRefConflicts.Add(
+                            $"block '{bname}' still has {extRefs.Count} external reference(s): {string.Join(", ", extRefs.Take(10))}");
+                    }
+                }
+
+                if (blockRefConflicts.Count > 0)
+                {
+                    // Abort transaction cleanly without modifying anything and keep journal intact.
+                    // Never overridable even with force=true.
+                    throw new BridgeException(
+                        "ROLLBACK_CONFLICT",
+                        $"Rollback refused without modifying the drawing because created block definition(s) still have external references (cannot be overridden with force=true): {string.Join("; ", blockRefConflicts)}.");
                 }
             }
 
@@ -2205,6 +2289,7 @@ public static class WriteHandlers
         List<string> modifiedHandles,
         List<string> modifiedBlocks,
         List<BlockDefinitionSnapshot> modifiedBlockSnapshots,
+        List<string> warnings,
         Dictionary<string, string> postFingerprints,
         RequestExecutionContext ctx)
     {
@@ -2246,9 +2331,14 @@ public static class WriteHandlers
                 throw new BridgeException("INVALID_PARAMETERS", $"Cannot rename block '{btr.Name}' to '{newName}': target block name already exists.");
         }
 
-        Point3d basePt = blkSpec.TryGetProperty("base_point", out var bpElem) && bpElem.ValueKind == JsonValueKind.Object
-            ? ReadPointValue(bpElem)
-            : Point3d.Origin;
+        bool hasBasePoint = blkSpec.TryGetProperty("base_point", out var bpElem) && bpElem.ValueKind == JsonValueKind.Object;
+        if (hasReplacement && !hasBasePoint)
+        {
+            throw new BridgeException(
+                "INVALID_PARAMETERS",
+                "edit_block_definition requires explicit 'base_point' when 'replacement_handles' is provided (will not silently default to (0,0,0)).");
+        }
+        Point3d basePt = hasBasePoint ? ReadPointValue(bpElem) : Point3d.Origin;
 
         var replacementEntities = new List<Entity>();
         if (hasReplacement)
@@ -2353,6 +2443,8 @@ public static class WriteHandlers
         // NEVER alter Position/ScaleFactors/Rotation/Layer or delete/overwrite existing AttributeReference values!
         var refIds = btr.GetBlockReferenceIds(true, false);
         var lt = (LayerTable)tr.GetObject(db.LayerTableId, OpenMode.ForRead);
+        var skippedLockedHandles = new List<string>();
+        var skippedLockedTags = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (ObjectId refId in refIds)
         {
             ctx.ThrowIfCancelledOrExpired();
@@ -2360,6 +2452,7 @@ public static class WriteHandlers
             if (tr.GetObject(refId, OpenMode.ForRead, false) is not BlockReference br || br is Table || br.IsErased)
                 continue;
 
+            var brH = br.Handle.ToString();
             var origAttrs = new List<(ObjectId AttRefId, string Tag, string TextString)>();
             var existingTags = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (ObjectId attId in br.AttributeCollection)
@@ -2389,6 +2482,15 @@ public static class WriteHandlers
                     addedAttRefIds.Add(attRef.ObjectId);
                 }
             }
+            else if (missingDefs.Count > 0 && layerLocked)
+            {
+                skippedLockedHandles.Add(brH);
+                foreach (var md in missingDefs)
+                {
+                    if (!string.IsNullOrWhiteSpace(md.Tag))
+                        skippedLockedTags.Add(md.Tag);
+                }
+            }
 
             if (!layerLocked)
             {
@@ -2396,7 +2498,6 @@ public static class WriteHandlers
                 br.RecordGraphicsModified(true);
             }
 
-            var brH = br.Handle.ToString();
             modifiedRefs.Add(new BlockReferenceSyncSnapshot
             {
                 BlockRefId = refId,
@@ -2412,6 +2513,14 @@ public static class WriteHandlers
             if (!modifiedHandles.Contains(brH, StringComparer.OrdinalIgnoreCase))
                 modifiedHandles.Add(brH);
             postFingerprints[brH] = ComputeEntityFingerprint(br, tr);
+        }
+
+        if (skippedLockedHandles.Count > 0)
+        {
+            var tagsLabel = string.Join(", ", skippedLockedTags.OrderBy(t => t, StringComparer.OrdinalIgnoreCase));
+            var handlesLabel = string.Join(", ", skippedLockedHandles);
+            warnings.Add(
+                $"edit_block_definition '{finalName}': skipped adding attribute tag(s) [{tagsLabel}] on {skippedLockedHandles.Count} BlockReference(s) residing on locked layer(s): {handlesLabel}. Unlock those layers to synchronize new attributes.");
         }
 
         modifiedBlocks.Add(finalName);
@@ -3901,6 +4010,41 @@ public static class WriteHandlers
         }
     }
 
+    private static Point3d ComputeGroupArrayReferencePointWcs(List<Entity> entities)
+    {
+        if (entities.Count == 0)
+            return Point3d.Origin;
+        if (entities.Count == 1)
+            return GetArrayReferencePointWcs(entities[0]);
+
+        double minX = double.PositiveInfinity, maxX = double.NegativeInfinity;
+        double minY = double.PositiveInfinity, maxY = double.NegativeInfinity;
+        foreach (var ent in entities)
+        {
+            var bb = ReadHandlers.TryComputeFastBounds(ent, Matrix3d.Identity) ?? ReadHandlers.TryGetBounds(ent);
+            if (bb is not null)
+            {
+                if (bb.Min.X < minX) minX = bb.Min.X;
+                if (bb.Max.X > maxX) maxX = bb.Max.X;
+                if (bb.Min.Y < minY) minY = bb.Min.Y;
+                if (bb.Max.Y > maxY) maxY = bb.Max.Y;
+            }
+            else
+            {
+                var pt = GetArrayReferencePointWcs(ent);
+                if (pt.X < minX) minX = pt.X;
+                if (pt.X > maxX) maxX = pt.X;
+                if (pt.Y < minY) minY = pt.Y;
+                if (pt.Y > maxY) maxY = pt.Y;
+            }
+        }
+        if (double.IsFinite(minX) && double.IsFinite(maxX) && double.IsFinite(minY) && double.IsFinite(maxY))
+        {
+            return new Point3d(0.5 * (minX + maxX), 0.5 * (minY + maxY), 0.0);
+        }
+        return GetArrayReferencePointWcs(entities[0]);
+    }
+
     private static void HandleArrayEntities(
         Database db,
         Transaction tr,
@@ -3941,6 +4085,7 @@ public static class WriteHandlers
         int rows = 1, columns = 1;
         double rowSpacing = 0.0, colSpacing = 0.0, gridAngleDeg = 0.0;
         Point3d polarCenter = Point3d.Origin;
+        Point3d? polarBasePoint = null;
         int polarCount = 0;
         double polarFillAngleDeg = 360.0;
         bool polarRotateItems = true;
@@ -3975,6 +4120,10 @@ public static class WriteHandlers
             polarFillAngleDeg = patElem.TryGetProperty("fill_angle_deg", out var fa) && fa.ValueKind == JsonValueKind.Number
                 ? fa.GetDouble() : 360.0;
             polarRotateItems = !patElem.TryGetProperty("rotate_items", out var ri) || ri.ValueKind != JsonValueKind.False;
+            if (patElem.TryGetProperty("base_point", out var bpElem) && bpElem.ValueKind == JsonValueKind.Object)
+            {
+                polarBasePoint = ReadPointValue(bpElem);
+            }
 
             if (polarCount < 2)
                 throw new BridgeException("INVALID_PARAMETERS", $"Polar array count (including original) must be >= 2 (got {polarCount}).");
@@ -4046,6 +4195,15 @@ public static class WriteHandlers
             }
         }
 
+        // For polar arrays with rotate_items=false, compute ONE shared reference point for the entire group
+        // (explicit base_point if supplied, otherwise single-entity ref or combined WCS XY bounds center)
+        // so multi-entity groups (e.g. table + chairs) stay rigidly aligned without drifting apart.
+        Point3d sharedPolarGroupRef = Point3d.Origin;
+        if (!isRectangular && !polarRotateItems)
+        {
+            sharedPolarGroupRef = polarBasePoint ?? ComputeGroupArrayReferencePointWcs(srcEntities);
+        }
+
         foreach (var srcEnt in srcEntities)
         {
             ctx.ThrowIfCancelledOrExpired();
@@ -4067,7 +4225,6 @@ public static class WriteHandlers
             }
             else
             {
-                Point3d refPt = polarRotateItems ? Point3d.Origin : GetArrayReferencePointWcs(srcEnt);
                 foreach (var angleRad in polarStepAnglesRad!)
                 {
                     ctx.ThrowIfCancelledOrExpired();
@@ -4078,8 +4235,8 @@ public static class WriteHandlers
                     }
                     else
                     {
-                        var rotPt = refPt.TransformBy(Matrix3d.Rotation(angleRad, Vector3d.ZAxis, polarCenter));
-                        mat = Matrix3d.Displacement(new Vector3d(rotPt.X - refPt.X, rotPt.Y - refPt.Y, 0.0));
+                        var rotPt = sharedPolarGroupRef.TransformBy(Matrix3d.Rotation(angleRad, Vector3d.ZAxis, polarCenter));
+                        mat = Matrix3d.Displacement(new Vector3d(rotPt.X - sharedPolarGroupRef.X, rotPt.Y - sharedPolarGroupRef.Y, 0.0));
                     }
                     var clone = CloneEntityIntoModelSpace(srcEnt, ms, tr, mat, explicitDestLayer, preserveReadableText: false, out bool reminted);
                     if (reminted) anyReminted = true;

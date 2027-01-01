@@ -899,6 +899,7 @@ async fn reg_06_verification_catches_ocs_wcs_split_misplaced_offset_and_bad_mirr
             operation: "mirror_entities".into(),
             kts_id_reminted: false,
         }],
+        warnings: vec![],
         idempotency_key: None,
         content_hash: None,
         idempotent_replay: false,

@@ -2689,11 +2689,50 @@ pub fn validate_operations(
                     }
                 }
 
+                if block.replacement_handles.is_some() && block.base_point.is_none() {
+                    diags.push(ValidationDiagnostic {
+                        severity: DiagnosticSeverity::Error,
+                        code: ErrorCode::InvalidParameters,
+                        operation_index: op_idx,
+                        message: "edit_block_definition requires explicit 'base_point' when 'replacement_handles' is provided (never defaults silently to (0,0,0)).".to_string(),
+                        handle: None,
+                        layer: None,
+                    });
+                }
                 if let Some(bp) = block.base_point {
                     validate_point(bp, "edit_block.base_point", op_idx, policy, &mut diags);
                 }
                 if let Some(defs) = &block.attribute_definitions {
                     validate_attribute_definitions(defs, op_idx, policy, ctx, &mut diags);
+                    if let Some(live) = ctx {
+                        if let Some(binfo) = live.blocks.get(&target_lower) {
+                            let existing_set: HashSet<String> = binfo
+                                .attribute_tags
+                                .iter()
+                                .map(|t| t.trim().to_uppercase())
+                                .collect();
+                            let added_tags: Vec<String> = defs
+                                .iter()
+                                .map(|d| d.tag.trim().to_string())
+                                .filter(|t| !t.is_empty() && !existing_set.contains(&t.to_uppercase()))
+                                .collect();
+                            if !added_tags.is_empty() && !binfo.locked_layer_reference_handles.is_empty() {
+                                diags.push(ValidationDiagnostic {
+                                    severity: DiagnosticSeverity::Warning,
+                                    code: ErrorCode::LayerLocked,
+                                    operation_index: op_idx,
+                                    message: format!(
+                                        "Skipping attribute sync for newly added tag(s) [{}] on {} BlockReference(s) residing on locked layer(s): [{}]. Unlock those layer(s) to sync new attributes.",
+                                        added_tags.join(", "),
+                                        binfo.locked_layer_reference_handles.len(),
+                                        binfo.locked_layer_reference_handles.join(", ")
+                                    ),
+                                    handle: binfo.locked_layer_reference_handles.first().cloned(),
+                                    layer: None,
+                                });
+                            }
+                        }
+                    }
                 }
                 if let Some(handles) = &block.replacement_handles {
                     if handles.is_empty() || handles.len() > policy.max_entities_per_operation {
@@ -3103,9 +3142,13 @@ pub fn validate_operations(
                         center,
                         count,
                         fill_angle_deg,
+                        base_point,
                         ..
                     } => {
                         validate_point(*center, "array.polar.center", op_idx, policy, &mut diags);
+                        if let Some(bp) = base_point {
+                            validate_point(*bp, "array.polar.base_point", op_idx, policy, &mut diags);
+                        }
                         if *count < 2 {
                             diags.push(ValidationDiagnostic {
                                 severity: DiagnosticSeverity::Error,

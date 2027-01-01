@@ -663,7 +663,7 @@ pub struct ArrayEntitiesArgs {
     pub drawing_token: Option<String>,
     /// Source entity handles in ModelSpace to array (total generated copies hard-capped at 500 per call; rejected if exceeded, never truncated).
     pub handles: Vec<String>,
-    /// Rectangular (rows, columns, row_spacing, column_spacing, grid_angle_deg) or Polar (center, count including original, fill_angle_deg, rotate_items) pattern.
+    /// Rectangular (rows, columns, row_spacing, column_spacing, grid_angle_deg) or Polar (center, count including original, fill_angle_deg, rotate_items, optional shared base_point) pattern.
     pub pattern: ArrayPattern,
     /// Optional writable destination layer override (defaults to each source entity's own layer).
     #[serde(default)]
@@ -721,7 +721,7 @@ pub struct EditBlockDefinitionArgs {
     /// Optional replacement content: 1..=500 ModelSpace entity handles (rejects self-referencing / cyclic blocks).
     #[serde(default)]
     pub replacement_handles: Option<Vec<String>>,
-    /// WCS base point corresponding to `(0, 0, 0)` when `replacement_handles` is provided (defaults to `(0,0,0)`).
+    /// Required WCS base point corresponding to `(0, 0, 0)` whenever `replacement_handles` is provided (rejected if omitted).
     #[serde(default)]
     pub base_point: Option<Point3D>,
     /// Optional updated attribute definitions. Dry-run reports added/removed tags; existing attribute values on inserted references are never auto-deleted.

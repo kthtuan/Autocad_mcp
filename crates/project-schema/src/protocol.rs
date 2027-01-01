@@ -222,6 +222,9 @@ pub struct ExecuteBatchResult {
     /// False until the drawing is actually written and verified on disk via `save_drawing`.
     #[serde(default)]
     pub persisted_to_disk: bool,
+    /// Non-fatal execution warnings emitted by the Bridge (e.g. locked-layer BlockReferences skipped when syncing newly added attributes).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// Read-only reconciliation query sent to the C# Bridge after a lost response or timeout.

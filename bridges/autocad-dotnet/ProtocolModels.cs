@@ -565,6 +565,9 @@ public sealed class BlockInfoDto
     [JsonPropertyName("total_affected_reference_count")]
     public ulong TotalAffectedReferenceCount { get; set; }
 
+    [JsonPropertyName("locked_layer_reference_handles")]
+    public List<string> LockedLayerReferenceHandles { get; set; } = new();
+
     [JsonPropertyName("attribute_tags")]
     public List<string> AttributeTags { get; set; } = new();
 
@@ -705,6 +708,9 @@ public sealed class ExecuteBatchResultDto
 
     [JsonPropertyName("persisted_to_disk")]
     public bool PersistedToDisk { get; set; }
+
+    [JsonPropertyName("warnings")]
+    public List<string> Warnings { get; set; } = new();
 }
 
 public sealed class GetExecutionReceiptParamsDto

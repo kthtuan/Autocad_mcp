@@ -516,6 +516,7 @@ public static class ReadHandlers
         using var tr = db.TransactionManager.StartTransaction();
         var bt = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
         var modelSpaceId = bt[BlockTableRecord.ModelSpace];
+        var lockedLayers = CollectLockedLayerNames(db, tr);
 
         // Pass 1: collect metadata and exact direct BlockReference ownership (ModelSpace / PaperSpace Layout / Nested BTR)
         var rawRecords = new List<(
@@ -534,6 +535,7 @@ public static class ReadHandlers
         var msRefCounts = new Dictionary<ObjectId, ulong>();
         var layoutRefCounts = new Dictionary<ObjectId, ulong>();
         var nestedParentsByChild = new Dictionary<ObjectId, List<ObjectId>>();
+        var lockedRefHandlesByBtr = new Dictionary<ObjectId, List<string>>();
 
         foreach (ObjectId bid in bt)
         {
@@ -562,6 +564,15 @@ public static class ReadHandlers
                     nested.Add(bref.Name);
                     if (targetBtrId.IsValid && !targetBtrId.IsErased)
                     {
+                        if (lockedLayers.Contains(bref.Layer))
+                        {
+                            if (!lockedRefHandlesByBtr.TryGetValue(targetBtrId, out var lhList))
+                            {
+                                lhList = new List<string>();
+                                lockedRefHandlesByBtr[targetBtrId] = lhList;
+                            }
+                            lhList.Add(bref.Handle.ToString());
+                        }
                         if (ownerIsModel)
                         {
                             msRefCounts[targetBtrId] = msRefCounts.GetValueOrDefault(targetBtrId) + 1;
@@ -644,6 +655,9 @@ public static class ReadHandlers
                 LayoutReferenceCount = layRefs,
                 NestedReferenceCount = nestedDirect,
                 TotalAffectedReferenceCount = effectiveTotal,
+                LockedLayerReferenceHandles = lockedRefHandlesByBtr.TryGetValue(rec.BtrId, out var lockedHandles)
+                    ? lockedHandles.Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(h => h, StringComparer.OrdinalIgnoreCase).ToList()
+                    : new List<string>(),
                 AttributeTags = rec.AttrTags,
                 NestedBlockNames = rec.NestedNames
             });
@@ -1926,7 +1940,7 @@ public static class ReadHandlers
         };
     }
 
-    private static BoundingBox3DDto? TryComputeFastBounds(Entity ent, Matrix3d xf)
+    internal static BoundingBox3DDto? TryComputeFastBounds(Entity ent, Matrix3d xf)
     {
         bool isId = xf == Matrix3d.Identity;
         switch (ent)

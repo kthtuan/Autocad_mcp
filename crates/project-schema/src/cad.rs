@@ -388,6 +388,8 @@ pub struct BlockInfo {
     pub nested_reference_count: u64,
     #[serde(default)]
     pub total_affected_reference_count: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub locked_layer_reference_handles: Vec<String>,
     #[serde(default)]
     pub attribute_tags: Vec<String>,
     #[serde(default)]
@@ -785,6 +787,10 @@ pub enum ArrayPattern {
         /// When true (default), rotates each copy around `center`. When false, translates each copy along the orbit without rotating it.
         #[serde(default = "default_true_bool")]
         rotate_items: bool,
+        /// Optional shared WCS reference point for the entire group when `rotate_items = false`.
+        /// When omitted, defaults to the center of the combined WCS bounds of all `handles` (single shared point for the whole group so multi-entity groups stay rigidly aligned).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_point: Option<Point3D>,
     },
 }
 
@@ -1005,7 +1011,7 @@ pub struct EditBlockDefinitionSpec {
     /// (shifted by `-base_point`; rejects self-referencing or transitive nested cycles).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replacement_handles: Option<Vec<String>>,
-    /// WCS base point mapped to `(0, 0, 0)` when `replacement_handles` is provided (defaults to `(0,0,0)`).
+    /// Required WCS base point mapped to `(0, 0, 0)` whenever `replacement_handles` is provided (rejected if omitted; never silently defaults to `(0,0,0)`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_point: Option<Point3D>,
     /// Optional updated attribute definitions (`ATTDEF`).

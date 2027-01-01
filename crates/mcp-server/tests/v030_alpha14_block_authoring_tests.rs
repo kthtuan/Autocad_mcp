@@ -542,6 +542,7 @@ async fn alpha14_block_03_high_risk_over_50_refs_and_all_rejections_including_cy
         total_affected_reference_count: 51,
         attribute_tags: vec!["TAG".into()],
         nested_block_names: vec![],
+        locked_layer_reference_handles: vec![],
     });
     let heavy_edit = EditBlockDefinitionSpec {
         name: "HEAVY_SYM".into(),
@@ -597,6 +598,7 @@ async fn alpha14_block_03_high_risk_over_50_refs_and_all_rejections_including_cy
                 total_affected_reference_count: 1,
                 attribute_tags: vec![],
                 nested_block_names: vec![],
+                locked_layer_reference_handles: vec![],
             },
             ErrorCode::XrefReadOnly,
         ),
@@ -618,6 +620,7 @@ async fn alpha14_block_03_high_risk_over_50_refs_and_all_rejections_including_cy
                 total_affected_reference_count: 1,
                 attribute_tags: vec![],
                 nested_block_names: vec![],
+                locked_layer_reference_handles: vec![],
             },
             ErrorCode::InvalidParameters,
         ),
@@ -639,6 +642,7 @@ async fn alpha14_block_03_high_risk_over_50_refs_and_all_rejections_including_cy
                 total_affected_reference_count: 0,
                 attribute_tags: vec![],
                 nested_block_names: vec![],
+                locked_layer_reference_handles: vec![],
             },
             ErrorCode::UnsupportedSpace,
         ),
@@ -660,6 +664,7 @@ async fn alpha14_block_03_high_risk_over_50_refs_and_all_rejections_including_cy
                 total_affected_reference_count: 2,
                 attribute_tags: vec![],
                 nested_block_names: vec![],
+                locked_layer_reference_handles: vec![],
             },
             ErrorCode::InvalidParameters,
         ),
@@ -717,6 +722,7 @@ async fn alpha14_block_03_high_risk_over_50_refs_and_all_rejections_including_cy
         total_affected_reference_count: 0,
         attribute_tags: vec![],
         nested_block_names: vec!["BLK_B".into()],
+        locked_layer_reference_handles: vec![],
     });
     bridge.inject_block_info(BlockInfo {
         name: "BLK_B".into(),
@@ -735,6 +741,7 @@ async fn alpha14_block_03_high_risk_over_50_refs_and_all_rejections_including_cy
         total_affected_reference_count: 1,
         attribute_tags: vec![],
         nested_block_names: vec![],
+        locked_layer_reference_handles: vec![],
     });
     let DirectMutationOutcome::Executed { report: refs_rep } = svc
         .insert_blocks(
@@ -781,7 +788,7 @@ async fn alpha14_block_03_high_risk_over_50_refs_and_all_rejections_including_cy
                 new_name: None,
                 description: None,
                 replacement_handles: Some(vec![ref_b]),
-                base_point: None,
+                base_point: Some(Point3D::ORIGIN),
                 attribute_definitions: None,
             },
             false,
@@ -809,7 +816,7 @@ async fn alpha14_block_03_high_risk_over_50_refs_and_all_rejections_including_cy
                 new_name: None,
                 description: None,
                 replacement_handles: Some(vec![ref_a]),
-                base_point: None,
+                base_point: Some(Point3D::ORIGIN),
                 attribute_definitions: None,
             },
             false,
@@ -839,4 +846,510 @@ async fn alpha14_block_03_high_risk_over_50_refs_and_all_rejections_including_cy
     ] {
         assert!(names.contains(required), "Missing alpha.14 tool '{required}'");
     }
+}
+
+#[tokio::test]
+async fn alpha14_block_04_rollback_create_refuses_when_external_refs_exist_even_with_force_true() {
+    let (bridge, svc) = make_service();
+
+    // Seed a source line and create block `RB_GUARD_BLK` with replace_source_with_reference=true
+    let DirectMutationOutcome::Executed { report: line_rep } = svc
+        .create_lines(
+            None,
+            vec![LineSpec {
+                start: Point3D::xy(100.0, 100.0),
+                end: Point3D::xy(600.0, 100.0),
+                layer: Some("0".into()),
+                color_index: None,
+            }],
+            false,
+            false,
+        )
+        .await
+        .expect("create line")
+    else {
+        panic!("expected executed");
+    };
+    let src_line = line_rep.created_handles[0].clone();
+
+    let DirectMutationOutcome::Executed { report: blk_rep } = svc
+        .create_block_definition(
+            None,
+            CreateBlockDefinitionSpec {
+                name: "RB_GUARD_BLK".into(),
+                source_handles: vec![src_line.clone()],
+                base_point: Point3D::xy(100.0, 100.0),
+                description: Some("Rollback reference guard test".into()),
+                attribute_definitions: vec![],
+                replace_source_with_reference: true,
+                reference_layer: Some("0".into()),
+            },
+            false,
+            false,
+            None,
+        )
+        .await
+        .expect("create RB_GUARD_BLK")
+    else {
+        panic!("expected executed");
+    };
+    let orig_ref = blk_rep.created_handles[0].clone();
+
+    // 1. Insert an external reference in ModelSpace AFTER create_block_definition
+    let DirectMutationOutcome::Executed { report: ext_rep } = svc
+        .insert_blocks(
+            None,
+            vec![BlockInsertSpec {
+                block_name: "RB_GUARD_BLK".into(),
+                insertion: Point3D::xy(2000.0, 100.0),
+                scale: None,
+                rotation_rad: 0.0,
+                attributes: BTreeMap::new(),
+                layer: Some("0".into()),
+                color_index: None,
+                placement_guard: None,
+            }],
+            false,
+            false,
+        )
+        .await
+        .expect("insert external ModelSpace ref")
+    else {
+        panic!("expected executed");
+    };
+    let ext_ms_ref = ext_rep.created_handles[0].clone();
+
+    // 2. Rollback with force=false AND force=true MUST BOTH fail with RollbackConflict and change NOTHING!
+    for force_flag in [false, true] {
+        let err = svc
+            .rollback_operations(blk_rep.execution_id.clone(), None, force_flag)
+            .await
+            .expect_err("rollback MUST refuse when ModelSpace external ref exists");
+        assert_eq!(err.code, ErrorCode::RollbackConflict, "force={force_flag}");
+        // Verify NOTHING changed: block still exists, orig_ref & ext_ms_ref intact, src_line still deleted!
+        let blks = svc.list_blocks().await.expect("list_blocks");
+        assert!(blks.blocks.iter().any(|b| b.name == "RB_GUARD_BLK"));
+        let insp = svc
+            .inspect_entities(vec![orig_ref.clone(), ext_ms_ref.clone(), src_line.clone()])
+            .await
+            .expect("inspect unchanged state");
+        assert_eq!(insp.entities.len(), 2, "orig_ref and ext_ms_ref must remain intact (src_line still erased)");
+    }
+
+    // Remove the ModelSpace external ref, then inject a PaperSpace layout external ref -> STILL refused even with force=true!
+    let _ = svc
+        .delete_entities(None, vec![ext_ms_ref], false, false)
+        .await
+        .expect("delete ext MS ref");
+    bridge.inject_entity(CadEntity {
+        handle: "E991".into(),
+        persistent_id: None,
+        kts_object_id: None,
+        entity_type: EntityKind::BlockReference,
+        layer: "0".into(),
+        color_index: None,
+        linetype: Some("Continuous".into()),
+        lineweight: Some(-1),
+        space: DrawingSpace::PaperSpace,
+        is_from_xref: false,
+        is_on_locked_layer: false,
+        bounds: None,
+        geometry: EntityGeometry::BlockReference {
+            block_name: "RB_GUARD_BLK".into(),
+            insertion: Point3D::xy(50.0, 50.0),
+            scale: Point3D::new(1.0, 1.0, 1.0),
+            rotation_rad: 0.0,
+            attributes: BTreeMap::new(),
+        },
+        source_entity_handle: None,
+        parent_block_handle: None,
+        parent_block_name: None,
+        block_instance_path: vec![],
+        block_name_path: vec![],
+        block_depth: None,
+        metadata: BTreeMap::new(),
+    });
+    let ps_err = svc
+        .rollback_operations(blk_rep.execution_id.clone(), None, true)
+        .await
+        .expect_err("rollback MUST refuse when PaperSpace layout ref exists even with force=true");
+    assert_eq!(ps_err.code, ErrorCode::RollbackConflict);
+
+    // 3. Also test nested block reference: create a second block containing a ref to RB_GUARD_BLK
+    // First remove PaperSpace ref via another block case so we test nested isolation cleanly
+    let DirectMutationOutcome::Executed { report: line2_rep } = svc
+        .create_lines(
+            None,
+            vec![LineSpec {
+                start: Point3D::xy(0.0, 0.0),
+                end: Point3D::xy(300.0, 0.0),
+                layer: Some("0".into()),
+                color_index: None,
+            }],
+            false,
+            false,
+        )
+        .await
+        .expect("line2")
+    else {
+        panic!("expected executed");
+    };
+    let DirectMutationOutcome::Executed { report: child_rep } = svc
+        .create_block_definition(
+            None,
+            CreateBlockDefinitionSpec {
+                name: "RB_NEST_CHILD".into(),
+                source_handles: vec![line2_rep.created_handles[0].clone()],
+                base_point: Point3D::ORIGIN,
+                description: None,
+                attribute_definitions: vec![],
+                replace_source_with_reference: true,
+                reference_layer: Some("0".into()),
+            },
+            false,
+            false,
+            None,
+        )
+        .await
+        .expect("create RB_NEST_CHILD")
+    else {
+        panic!("expected executed");
+    };
+    let child_ref_h = child_rep.created_handles[0].clone();
+
+    // Create parent block nesting RB_NEST_CHILD (keep child_ref_h in ModelSpace)
+    let DirectMutationOutcome::Executed { report: parent_rep } = svc
+        .create_block_definition(
+            None,
+            CreateBlockDefinitionSpec {
+                name: "RB_NEST_PARENT".into(),
+                source_handles: vec![child_ref_h],
+                base_point: Point3D::ORIGIN,
+                description: None,
+                attribute_definitions: vec![],
+                replace_source_with_reference: false,
+                reference_layer: None,
+            },
+            false,
+            false,
+            None,
+        )
+        .await
+        .expect("create RB_NEST_PARENT")
+    else {
+        panic!("expected executed");
+    };
+
+    // Rolling back RB_NEST_CHILD MUST fail with RollbackConflict (even force=true) because RB_NEST_PARENT nests it!
+    let nest_err = svc
+        .rollback_operations(child_rep.execution_id.clone(), None, true)
+        .await
+        .expect_err("rollback MUST refuse when nested inside parent block even with force=true");
+    assert_eq!(nest_err.code, ErrorCode::RollbackConflict);
+
+    // Once RB_NEST_PARENT itself is rolled back (removing the nested reference), rolling back RB_NEST_CHILD succeeds!
+    let rb_parent = svc
+        .rollback_operations(parent_rep.execution_id, None, false)
+        .await
+        .expect("rollback parent");
+    assert!(rb_parent.rolled_back);
+    let rb_child = svc
+        .rollback_operations(child_rep.execution_id, None, false)
+        .await
+        .expect("rollback child after removing nested ref");
+    assert!(rb_child.rolled_back);
+    assert_eq!(rb_child.removed_created_blocks, vec!["RB_NEST_CHILD"]);
+}
+
+#[tokio::test]
+async fn alpha14_block_05_edit_replacement_handles_requires_explicit_base_point() {
+    let (_bridge, svc) = make_service();
+
+    let DirectMutationOutcome::Executed { report: lines } = svc
+        .create_lines(
+            None,
+            vec![
+                LineSpec {
+                    start: Point3D::xy(5000.0, 5000.0),
+                    end: Point3D::xy(5500.0, 5000.0),
+                    layer: Some("0".into()),
+                    color_index: None,
+                },
+                LineSpec {
+                    start: Point3D::xy(5000.0, 5000.0),
+                    end: Point3D::xy(5800.0, 5000.0),
+                    layer: Some("0".into()),
+                    color_index: None,
+                },
+            ],
+            false,
+            false,
+        )
+        .await
+        .expect("create lines")
+    else {
+        panic!("expected executed");
+    };
+    let h1 = lines.created_handles[0].clone();
+    let h2 = lines.created_handles[1].clone();
+
+    let _ = svc
+        .create_block_definition(
+            None,
+            CreateBlockDefinitionSpec {
+                name: "REQ_BP_BLK".into(),
+                source_handles: vec![h1],
+                base_point: Point3D::xy(5000.0, 5000.0),
+                description: None,
+                attribute_definitions: vec![],
+                replace_source_with_reference: false,
+                reference_layer: None,
+            },
+            false,
+            false,
+            None,
+        )
+        .await
+        .expect("create REQ_BP_BLK");
+
+    // Both dry_run=true and dry_run=false MUST reject missing base_point when replacement_handles is provided!
+    for dry in [true, false] {
+        let out = svc
+            .edit_block_definition(
+                None,
+                EditBlockDefinitionSpec {
+                    name: "REQ_BP_BLK".into(),
+                    new_name: None,
+                    description: None,
+                    replacement_handles: Some(vec![h2.clone()]),
+                    base_point: None,
+                    attribute_definitions: None,
+                },
+                dry,
+                true,
+                None,
+            )
+            .await
+            .expect("returns invalid DryRun plan");
+        let DirectMutationOutcome::DryRun { plan } = out else {
+            panic!("missing base_point must NOT execute (dry={dry})");
+        };
+        assert!(!plan.validation.valid);
+        assert!(
+            plan.validation.diagnostics.iter().any(|d| {
+                d.code == ErrorCode::InvalidParameters && d.message.contains("base_point")
+            }),
+            "expected InvalidParameters mentioning base_point, got {:?}",
+            plan.validation.diagnostics
+        );
+    }
+}
+
+#[tokio::test]
+async fn alpha14_block_06_edit_adding_attributes_warns_about_locked_layer_references_in_dry_run_and_execute()
+{
+    let (_bridge, svc) = make_service();
+
+    // Create source line & block `LOCK_WARN_BLK` with initial tag `TAG_A`
+    let DirectMutationOutcome::Executed { report: line_rep } = svc
+        .create_lines(
+            None,
+            vec![LineSpec {
+                start: Point3D::xy(0.0, 0.0),
+                end: Point3D::xy(400.0, 0.0),
+                layer: Some("0".into()),
+                color_index: None,
+            }],
+            false,
+            false,
+        )
+        .await
+        .expect("create line")
+    else {
+        panic!("expected executed");
+    };
+    let _ = svc
+        .create_block_definition(
+            None,
+            CreateBlockDefinitionSpec {
+                name: "LOCK_WARN_BLK".into(),
+                source_handles: vec![line_rep.created_handles[0].clone()],
+                base_point: Point3D::ORIGIN,
+                description: None,
+                attribute_definitions: vec![make_attdef("TAG_A", "Tag A", "VAL_A")],
+                replace_source_with_reference: false,
+                reference_layer: None,
+            },
+            false,
+            false,
+            None,
+        )
+        .await
+        .expect("create LOCK_WARN_BLK");
+
+    // Create a custom layer, insert 1 ref on layer 0 and 1 ref on that layer, then lock that layer!
+    let _ = svc
+        .manage_layers(
+            None,
+            vec![project_schema::LayerMutationSpec {
+                action: project_schema::LayerMutationAction::Create,
+                name: "A-LOCK-TEST".into(),
+                new_name: None,
+                target_layer: None,
+                color_index: Some(8),
+                linetype: None,
+                lineweight: None,
+                is_off: None,
+                is_frozen: None,
+                is_locked: Some(false),
+                is_plottable: None,
+            }],
+            false,
+            false,
+        )
+        .await
+        .expect("create A-LOCK-TEST");
+
+    let DirectMutationOutcome::Executed { report: ins_rep } = svc
+        .insert_blocks(
+            None,
+            vec![
+                BlockInsertSpec {
+                    block_name: "LOCK_WARN_BLK".into(),
+                    insertion: Point3D::xy(1000.0, 0.0),
+                    scale: None,
+                    rotation_rad: 0.0,
+                    attributes: BTreeMap::from([("TAG_A".into(), "OPEN_1".into())]),
+                    layer: Some("0".into()),
+                    color_index: None,
+                    placement_guard: None,
+                },
+                BlockInsertSpec {
+                    block_name: "LOCK_WARN_BLK".into(),
+                    insertion: Point3D::xy(2000.0, 0.0),
+                    scale: None,
+                    rotation_rad: 0.0,
+                    attributes: BTreeMap::from([("TAG_A".into(), "LOCKED_1".into())]),
+                    layer: Some("A-LOCK-TEST".into()),
+                    color_index: None,
+                    placement_guard: None,
+                },
+            ],
+            false,
+            false,
+        )
+        .await
+        .expect("insert 2 refs")
+    else {
+        panic!("expected executed");
+    };
+    let open_ref_h = ins_rep.created_handles[0].clone();
+    let locked_ref_h = ins_rep.created_handles[1].clone();
+
+    let _ = svc
+        .manage_layers(
+            None,
+            vec![project_schema::LayerMutationSpec {
+                action: project_schema::LayerMutationAction::Modify,
+                name: "A-LOCK-TEST".into(),
+                new_name: None,
+                target_layer: None,
+                color_index: None,
+                linetype: None,
+                lineweight: None,
+                is_off: None,
+                is_frozen: None,
+                is_locked: Some(true),
+                is_plottable: None,
+            }],
+            false,
+            false,
+        )
+        .await
+        .expect("lock A-LOCK-TEST");
+
+    let edit_spec = EditBlockDefinitionSpec {
+        name: "LOCK_WARN_BLK".into(),
+        new_name: None,
+        description: None,
+        replacement_handles: None,
+        base_point: None,
+        attribute_definitions: Some(vec![
+            make_attdef("TAG_A", "Tag A", "VAL_A"),
+            make_attdef("TAG_NEW", "Tag New", "DEF_NEW"),
+        ]),
+    };
+
+    // 1. Dry-run MUST list locked_ref_h in block_impacts, preview.warnings, AND validation diagnostics!
+    let DirectMutationOutcome::DryRun { plan } = svc
+        .edit_block_definition(None, edit_spec.clone(), true, false, None)
+        .await
+        .expect("dry_run with locked ref")
+    else {
+        panic!("expected DryRun");
+    };
+    assert!(plan.validation.valid);
+    assert!(
+        plan.preview.block_impacts[0]
+            .locked_layer_skipped_handles
+            .iter()
+            .any(|h| h.eq_ignore_ascii_case(&locked_ref_h)),
+        "expected locked_ref_h {locked_ref_h} in locked_layer_skipped_handles: {:?}",
+        plan.preview.block_impacts[0].locked_layer_skipped_handles
+    );
+    assert!(
+        plan.preview.warnings.iter().any(|w| w.contains(&locked_ref_h)),
+        "expected locked_ref_h {locked_ref_h} in dry_run preview.warnings: {:?}",
+        plan.preview.warnings
+    );
+    assert!(
+        plan.validation.diagnostics.iter().any(|d| d.message.contains(&locked_ref_h)),
+        "expected locked_ref_h {locked_ref_h} in validation diagnostics: {:?}",
+        plan.validation.diagnostics
+    );
+
+    // 2. Execution MUST succeed (verified=true), list locked_ref_h in report.warnings,
+    //    append TAG_NEW to open_ref_h, and leave locked_ref_h untouched!
+    let DirectMutationOutcome::Executed { report } = svc
+        .edit_block_definition(None, edit_spec, false, false, None)
+        .await
+        .expect("execute edit with locked ref")
+    else {
+        panic!("expected Executed");
+    };
+    assert!(
+        report.verification.verified,
+        "verification failed: {:?}",
+        report.verification
+    );
+    assert!(
+        report.warnings.iter().any(|w| w.contains(&locked_ref_h)),
+        "expected locked_ref_h {locked_ref_h} in execution report.warnings: {:?}",
+        report.warnings
+    );
+
+    let post_insp = svc
+        .inspect_entities(vec![open_ref_h, locked_ref_h])
+        .await
+        .expect("inspect post refs");
+    let EntityGeometry::BlockReference {
+        attributes: open_attrs,
+        ..
+    } = &post_insp.entities[0].geometry
+    else {
+        panic!("expected BlockReference");
+    };
+    let EntityGeometry::BlockReference {
+        attributes: locked_attrs,
+        ..
+    } = &post_insp.entities[1].geometry
+    else {
+        panic!("expected BlockReference");
+    };
+    assert_eq!(open_attrs.get("TAG_NEW").map(String::as_str), Some("DEF_NEW"));
+    assert!(
+        !locked_attrs.contains_key("TAG_NEW"),
+        "locked layer reference must NOT be silently unlocked or mutated"
+    );
+    assert_eq!(locked_attrs.get("TAG_A").map(String::as_str), Some("LOCKED_1"));
 }

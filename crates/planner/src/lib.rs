@@ -60,6 +60,8 @@ pub struct BlockMutationPreview {
     pub added_attribute_tags: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub removed_attribute_tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub locked_layer_skipped_handles: Vec<String>,
     pub preserves_existing_attribute_values: bool,
     pub requires_high_risk_confirmation: bool,
 }
@@ -106,6 +108,8 @@ pub struct PlanPreview {
     pub target_handles: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub block_impacts: Vec<BlockMutationPreview>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     pub destructive: bool,
     pub summary: String,
 }
@@ -314,6 +318,7 @@ pub fn build_preview_with_context(
     let mut entities_to_delete = 0usize;
     let mut layer_set = HashSet::new();
     let mut block_impacts = Vec::new();
+    let mut preview_warnings = Vec::new();
 
     for op in operations {
         match op {
@@ -439,6 +444,7 @@ pub fn build_preview_with_context(
                     resulting_attribute_tags: resulting_tags.clone(),
                     added_attribute_tags: resulting_tags,
                     removed_attribute_tags: Vec::new(),
+                    locked_layer_skipped_handles: Vec::new(),
                     preserves_existing_attribute_values: true,
                     requires_high_risk_confirmation: false,
                 });
@@ -485,6 +491,21 @@ pub fn build_preview_with_context(
                 let nested_refs = existing_b
                     .map(|b| b.nested_reference_count)
                     .unwrap_or(0);
+                let locked_skipped_handles = if !added_tags.is_empty() {
+                    existing_b
+                        .map(|b| b.locked_layer_reference_handles.clone())
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                if !locked_skipped_handles.is_empty() {
+                    preview_warnings.push(format!(
+                        "Skipping attribute sync for newly added tag(s) [{}] on {} BlockReference(s) residing on locked layer(s): [{}]. Unlock those layer(s) to sync new attributes.",
+                        added_tags.join(", "),
+                        locked_skipped_handles.len(),
+                        locked_skipped_handles.join(", ")
+                    ));
+                }
                 block_impacts.push(BlockMutationPreview {
                     operation: "edit_block_definition".into(),
                     block_name: block.name.trim().to_string(),
@@ -497,6 +518,7 @@ pub fn build_preview_with_context(
                     resulting_attribute_tags: resulting_tags,
                     added_attribute_tags: added_tags,
                     removed_attribute_tags: removed_tags,
+                    locked_layer_skipped_handles: locked_skipped_handles,
                     preserves_existing_attribute_values: true,
                     requires_high_risk_confirmation: affected > 50,
                 });
@@ -602,6 +624,7 @@ pub fn build_preview_with_context(
         target_layers,
         target_handles,
         block_impacts,
+        warnings: preview_warnings,
         destructive,
         summary,
     }
@@ -983,6 +1006,42 @@ pub fn array_reference_point_2d(ent: &CadEntity) -> Option<Point3D> {
     }
 }
 
+/// Deterministic shared WCS reference point for an entire `array_entities` selection group
+/// when `rotate_items = false` and no explicit `base_point` is supplied.
+/// - Single entity: uses `array_reference_point_2d`.
+/// - Multiple entities: uses the center of the combined WCS XY bounding box across all entities
+///   so relative offsets within a group (e.g. table + chairs) stay rigidly invariant.
+pub fn array_group_reference_point_2d(entities: &[&CadEntity]) -> Option<Point3D> {
+    if entities.is_empty() {
+        return None;
+    }
+    if entities.len() == 1 {
+        return array_reference_point_2d(entities[0]);
+    }
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for ent in entities {
+        if let Some(bb) = ent.bounds.or_else(|| geometry_core::compute_bounds(&ent.geometry)) {
+            min_x = min_x.min(bb.min.x);
+            max_x = max_x.max(bb.max.x);
+            min_y = min_y.min(bb.min.y);
+            max_y = max_y.max(bb.max.y);
+        } else if let Some(pt) = array_reference_point_2d(ent) {
+            min_x = min_x.min(pt.x);
+            max_x = max_x.max(pt.x);
+            min_y = min_y.min(pt.y);
+            max_y = max_y.max(pt.y);
+        }
+    }
+    if min_x.is_finite() && max_x.is_finite() && min_y.is_finite() && max_y.is_finite() {
+        Some(Point3D::xy(0.5 * (min_x + max_x), 0.5 * (min_y + max_y)))
+    } else {
+        None
+    }
+}
+
 /// Verify post-execution WCS positions, orientations, properties, attributes, Vietnamese text,
 /// and reminted KTS_DATA_IDs of all entities created by `array_entities` against pre-computed expectations.
 pub fn verify_arrayed_entity_positions(
@@ -1010,6 +1069,51 @@ pub fn verify_arrayed_entity_positions(
         };
         let Some(expected_per_handle) = array.pattern.per_handle_copy_count() else {
             continue;
+        };
+
+        // Compute the shared group transform schedule ONCE across all handles in `array.handles`
+        // so polar `rotate_items = false` rigidly translates the entire group by the same delta!
+        let all_src_ents: Vec<&CadEntity> = array
+            .handles
+            .iter()
+            .filter_map(|h| pre_entities.get(&h.trim().to_uppercase()))
+            .collect();
+        let step_transforms: Vec<StepTransform> = match &array.pattern {
+            ArrayPattern::Rectangular { .. } => array
+                .pattern
+                .rectangular_displacements()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(dx, dy)| StepTransform::Translate(dx, dy))
+                .collect(),
+            ArrayPattern::Polar {
+                center,
+                rotate_items,
+                base_point,
+                ..
+            } => {
+                let angles = array.pattern.polar_step_angles_deg().unwrap_or_default();
+                if *rotate_items {
+                    angles
+                        .into_iter()
+                        .map(|deg| StepTransform::RotateAround {
+                            center: *center,
+                            angle_rad: deg.to_radians(),
+                        })
+                        .collect()
+                } else {
+                    let group_ref = base_point
+                        .or_else(|| array_group_reference_point_2d(&all_src_ents))
+                        .unwrap_or(*center);
+                    angles
+                        .into_iter()
+                        .map(|deg| {
+                            let rot = rotate_point_2d_exact(group_ref, *center, deg.to_radians());
+                            StepTransform::Translate(rot.x - group_ref.x, rot.y - group_ref.y)
+                        })
+                        .collect()
+                }
+            }
         };
 
         for src_handle in &array.handles {
@@ -1046,41 +1150,6 @@ pub fn verify_arrayed_entity_positions(
                 ));
                 continue;
             }
-
-            let step_transforms: Vec<StepTransform> = match &array.pattern {
-                ArrayPattern::Rectangular { .. } => array
-                    .pattern
-                    .rectangular_displacements()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|(dx, dy)| StepTransform::Translate(dx, dy))
-                    .collect(),
-                ArrayPattern::Polar {
-                    center,
-                    rotate_items,
-                    ..
-                } => {
-                    let angles = array.pattern.polar_step_angles_deg().unwrap_or_default();
-                    if *rotate_items {
-                        angles
-                            .into_iter()
-                            .map(|deg| StepTransform::RotateAround {
-                                center: *center,
-                                angle_rad: deg.to_radians(),
-                            })
-                            .collect()
-                    } else {
-                        let ref_pt = array_reference_point_2d(src_ent).unwrap_or(*center);
-                        angles
-                            .into_iter()
-                            .map(|deg| {
-                                let rot = rotate_point_2d_exact(ref_pt, *center, deg.to_radians());
-                                StepTransform::Translate(rot.x - ref_pt.x, rot.y - ref_pt.y)
-                            })
-                            .collect()
-                    }
-                }
-            };
 
             let expected_layer = array
                 .target_layer
@@ -1628,20 +1697,23 @@ pub fn verify_block_definition_mutations(
                         }
                     }
                     // Newly added attribute tags (not previously on ref) must be present with default value
-                    if let Some(new_defs) = &block.attribute_definitions {
-                        for att in new_defs {
-                            let tag = att.tag.trim();
-                            let had_before = pre_attrs.keys().any(|k| k.eq_ignore_ascii_case(tag));
-                            if !had_before {
-                                let post_val = post_attrs
-                                    .iter()
-                                    .find(|(k, _)| k.eq_ignore_ascii_case(tag))
-                                    .map(|(_, v)| v.as_str());
-                                if post_val != Some(att.default_value.as_str()) {
-                                    discrepancies.push(format!(
-                                        "Affected BlockReference '{}' missing newly added attribute '{}' default '{}' (got {:?}).",
-                                        post_ent.handle, tag, att.default_value, post_val
-                                    ));
+                    // UNLESS this reference sits on a locked layer (in which case it is explicitly reported in warnings).
+                    if !pre_ent.is_on_locked_layer {
+                        if let Some(new_defs) = &block.attribute_definitions {
+                            for att in new_defs {
+                                let tag = att.tag.trim();
+                                let had_before = pre_attrs.keys().any(|k| k.eq_ignore_ascii_case(tag));
+                                if !had_before {
+                                    let post_val = post_attrs
+                                        .iter()
+                                        .find(|(k, _)| k.eq_ignore_ascii_case(tag))
+                                        .map(|(_, v)| v.as_str());
+                                    if post_val != Some(att.default_value.as_str()) {
+                                        discrepancies.push(format!(
+                                            "Affected BlockReference '{}' missing newly added attribute '{}' default '{}' (got {:?}).",
+                                            post_ent.handle, tag, att.default_value, post_val
+                                        ));
+                                    }
                                 }
                             }
                         }

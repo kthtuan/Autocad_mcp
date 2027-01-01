@@ -162,6 +162,7 @@ impl MockDrawing {
             total_affected_reference_count: 0,
             attribute_tags: vec!["TAG".into(), "WIDTH".into()],
             nested_block_names: vec![],
+            locked_layer_reference_handles: vec![],
         }];
 
         Self {
@@ -197,13 +198,22 @@ impl MockDrawing {
     fn recompute_block_reference_counts(&mut self) {
         let mut ms_counts: HashMap<String, u64> = HashMap::new();
         let mut layout_counts: HashMap<String, u64> = HashMap::new();
+        let mut locked_refs: HashMap<String, Vec<String>> = HashMap::new();
         for ent in self.entities.values() {
             if let EntityGeometry::BlockReference { block_name, .. } = &ent.geometry {
                 let key = block_name.trim().to_lowercase();
                 if ent.space == DrawingSpace::ModelSpace {
-                    *ms_counts.entry(key).or_insert(0) += 1;
+                    *ms_counts.entry(key.clone()).or_insert(0) += 1;
                 } else {
-                    *layout_counts.entry(key).or_insert(0) += 1;
+                    *layout_counts.entry(key.clone()).or_insert(0) += 1;
+                }
+                let is_locked = ent.is_on_locked_layer
+                    || self
+                        .layers
+                        .get(&ent.layer.to_lowercase())
+                        .is_some_and(|l| l.is_locked);
+                if is_locked {
+                    locked_refs.entry(key).or_default().push(ent.handle.clone());
                 }
             }
         }
@@ -213,10 +223,19 @@ impl MockDrawing {
             if let Some(bents) = self.block_entities.get(&pkey) {
                 for ent in bents {
                     if let EntityGeometry::BlockReference { block_name, .. } = &ent.geometry {
+                        let ckey = block_name.trim().to_lowercase();
                         nested_parents
-                            .entry(block_name.trim().to_lowercase())
+                            .entry(ckey.clone())
                             .or_default()
                             .push(pkey.clone());
+                        let is_locked = ent.is_on_locked_layer
+                            || self
+                                .layers
+                                .get(&ent.layer.to_lowercase())
+                                .is_some_and(|l| l.is_locked);
+                        if is_locked {
+                            locked_refs.entry(ckey).or_default().push(ent.handle.clone());
+                        }
                     }
                 }
             } else {
@@ -269,6 +288,10 @@ impl MockDrawing {
                 b.reference_count = ms + lay + nested;
                 b.total_affected_reference_count = eff;
             }
+            let mut lhandles = locked_refs.remove(&key).unwrap_or_default();
+            lhandles.sort();
+            lhandles.dedup();
+            b.locked_layer_reference_handles = lhandles;
         }
     }
 
@@ -1532,6 +1555,7 @@ impl BridgeTransport for MockAutoCadBridge {
                 let mut removed_layers = Vec::new();
                 let mut created_blocks = Vec::new();
                 let mut modified_blocks = Vec::new();
+                let mut batch_warnings = Vec::new();
                 let mut modified_block_snapshots = Vec::new();
                 let mut handle_mappings = Vec::new();
                 let mut modified_layer_snapshots = Vec::new();
@@ -2175,6 +2199,7 @@ impl BridgeTransport for MockAutoCadBridge {
                                 total_affected_reference_count: 0,
                                 attribute_tags: attr_tags,
                                 nested_block_names: nested_names,
+                                locked_layer_reference_handles: vec![],
                             };
                             let bkey = bname.to_lowercase();
                             tx_drawing.blocks.push(binfo);
@@ -2326,7 +2351,12 @@ impl BridgeTransport for MockAutoCadBridge {
                             let mut new_local_ents = old_ents;
                             let mut new_nested = existing_info.nested_block_names.clone();
                             if let Some(handles) = &block.replacement_handles {
-                                let bp = block.base_point.unwrap_or(Point3D::ORIGIN);
+                                let bp = block.base_point.ok_or_else(|| {
+                                    StructuredError::new(
+                                        ErrorCode::InvalidParameters,
+                                        "edit_block_definition requires explicit 'base_point' when 'replacement_handles' is provided (will not silently default to (0,0,0)).",
+                                    )
+                                })?;
                                 let shift = Point3D::new(-bp.x, -bp.y, -bp.z);
                                 new_local_ents = Vec::new();
                                 new_nested = Vec::new();
@@ -2435,8 +2465,16 @@ impl BridgeTransport for MockAutoCadBridge {
                                     _ => None,
                                 })
                                 .collect();
+                            let mut skipped_locked_handles = Vec::new();
+                            let mut skipped_locked_tags: std::collections::BTreeSet<String> =
+                                std::collections::BTreeSet::new();
                             for rk in ref_keys {
                                 if let Some(ent) = tx_drawing.entities.get(&rk).cloned() {
+                                    let is_locked = ent.is_on_locked_layer
+                                        || tx_drawing
+                                            .layers
+                                            .get(&ent.layer.to_lowercase())
+                                            .is_some_and(|l| l.is_locked);
                                     modified_snapshots.push(ent.clone());
                                     let mut updated = ent;
                                     if let EntityGeometry::BlockReference {
@@ -2446,9 +2484,21 @@ impl BridgeTransport for MockAutoCadBridge {
                                     } = &mut updated.geometry
                                     {
                                         *block_name = final_name.clone();
-                                        for ad in &new_att_defs {
-                                            let tag = ad.tag.trim();
-                                            if !attributes.keys().any(|k| k.eq_ignore_ascii_case(tag)) {
+                                        let missing_defs: Vec<&AttributeDefinitionSpec> = new_att_defs
+                                            .iter()
+                                            .filter(|ad| {
+                                                let tag = ad.tag.trim();
+                                                !attributes.keys().any(|k| k.eq_ignore_ascii_case(tag))
+                                            })
+                                            .collect();
+                                        if !missing_defs.is_empty() && is_locked {
+                                            skipped_locked_handles.push(updated.handle.clone());
+                                            for ad in missing_defs {
+                                                skipped_locked_tags.insert(ad.tag.trim().to_string());
+                                            }
+                                        } else {
+                                            for ad in missing_defs {
+                                                let tag = ad.tag.trim();
                                                 attributes.insert(tag.to_string(), ad.default_value.clone());
                                             }
                                         }
@@ -2458,6 +2508,20 @@ impl BridgeTransport for MockAutoCadBridge {
                                         modified_handles.push(rk);
                                     }
                                 }
+                            }
+                            if !skipped_locked_handles.is_empty() {
+                                skipped_locked_handles.sort();
+                                let tags_label = skipped_locked_tags
+                                    .into_iter()
+                                    .collect::<Vec<_>>()
+                                    .join(", ");
+                                batch_warnings.push(format!(
+                                    "edit_block_definition '{}': skipped adding attribute tag(s) [{}] on {} BlockReference(s) residing on locked layer(s): {}. Unlock those layers to synchronize new attributes.",
+                                    final_name,
+                                    tags_label,
+                                    skipped_locked_handles.len(),
+                                    skipped_locked_handles.join(", ")
+                                ));
                             }
 
                             modified_blocks.push(final_name);
@@ -2477,7 +2541,15 @@ impl BridgeTransport for MockAutoCadBridge {
                                             if let Some(v) = ls.is_frozen { entry.is_frozen = v; }
                                             if let Some(v) = ls.is_locked { entry.is_locked = v; }
                                             if let Some(v) = ls.is_plottable { entry.is_plottable = v; }
-                                            modified_layers.push(entry.name.clone());
+                                            let lname = entry.name.clone();
+                                            modified_layers.push(lname.clone());
+                                            if let Some(v) = ls.is_locked {
+                                                for ent in tx_drawing.entities.values_mut() {
+                                                    if ent.layer.eq_ignore_ascii_case(&lname) {
+                                                        ent.is_on_locked_layer = v;
+                                                    }
+                                                }
+                                            }
                                         } else {
                                             let info = LayerInfo {
                                                 name: ls.name.trim().to_string(),
@@ -2517,7 +2589,15 @@ impl BridgeTransport for MockAutoCadBridge {
                                         if let Some(v) = ls.is_frozen { entry.is_frozen = v; }
                                         if let Some(v) = ls.is_locked { entry.is_locked = v; }
                                         if let Some(v) = ls.is_plottable { entry.is_plottable = v; }
-                                        modified_layers.push(entry.name.clone());
+                                        let lname = entry.name.clone();
+                                        modified_layers.push(lname.clone());
+                                        if let Some(v) = ls.is_locked {
+                                            for ent in tx_drawing.entities.values_mut() {
+                                                if ent.layer.eq_ignore_ascii_case(&lname) {
+                                                    ent.is_on_locked_layer = v;
+                                                }
+                                            }
+                                        }
                                     }
                                     LayerMutationAction::Rename => {
                                         let new_name = ls
@@ -2882,6 +2962,8 @@ impl BridgeTransport for MockAutoCadBridge {
                             } else {
                                 None
                             };
+                            // Pre-resolve and validate all source entities before computing group reference or cloning
+                            let mut src_ents = Vec::with_capacity(array.handles.len());
                             for raw_h in &array.handles {
                                 let src_key = raw_h.trim().to_uppercase();
                                 let src_ent =
@@ -2925,6 +3007,62 @@ impl BridgeTransport for MockAutoCadBridge {
                                     .with_handle(raw_h.clone())
                                     .with_layer(src_ent.layer.clone()));
                                 }
+                                src_ents.push(src_ent);
+                            }
+
+                            // Pre-compute ONE shared step list for the entire group (including ONE shared group
+                            // reference point for polar arrays with rotate_items=false).
+                            let src_refs: Vec<&CadEntity> = src_ents.iter().collect();
+                            let step_specs: Vec<(Point3D, Option<(Point3D, f64)>)> =
+                                match &array.pattern {
+                                    ArrayPattern::Rectangular { .. } => array
+                                        .pattern
+                                        .rectangular_displacements()
+                                        .unwrap_or_default()
+                                        .into_iter()
+                                        .map(|(dx, dy)| (Point3D::new(dx, dy, 0.0), None))
+                                        .collect(),
+                                    ArrayPattern::Polar {
+                                        center,
+                                        rotate_items,
+                                        base_point,
+                                        ..
+                                    } => {
+                                        let angles = array
+                                            .pattern
+                                            .polar_step_angles_deg()
+                                            .unwrap_or_default();
+                                        if *rotate_items {
+                                            angles
+                                                .into_iter()
+                                                .map(|deg| (Point3D::ORIGIN, Some((*center, deg))))
+                                                .collect()
+                                        } else {
+                                            let group_ref = base_point
+                                                .or_else(|| {
+                                                    planner::array_group_reference_point_2d(&src_refs)
+                                                })
+                                                .unwrap_or(*center);
+                                            angles
+                                                .into_iter()
+                                                .map(|deg| {
+                                                    let rot =
+                                                        rotate_point_z(group_ref, *center, deg);
+                                                    (
+                                                        Point3D::new(
+                                                            rot.x - group_ref.x,
+                                                            rot.y - group_ref.y,
+                                                            0.0,
+                                                        ),
+                                                        None,
+                                                    )
+                                                })
+                                                .collect()
+                                        }
+                                    }
+                                };
+
+                            for src_ent in src_ents {
                                 let dest_layer = explicit_dest_layer
                                     .clone()
                                     .unwrap_or_else(|| src_ent.layer.clone());
@@ -2932,53 +3070,7 @@ impl BridgeTransport for MockAutoCadBridge {
                                 let mut new_handles = Vec::new();
                                 let mut any_reminted = false;
 
-                                let step_specs: Vec<(Point3D, Option<(Point3D, f64)>)> =
-                                    match &array.pattern {
-                                        ArrayPattern::Rectangular { .. } => array
-                                            .pattern
-                                            .rectangular_displacements()
-                                            .unwrap_or_default()
-                                            .into_iter()
-                                            .map(|(dx, dy)| (Point3D::new(dx, dy, 0.0), None))
-                                            .collect(),
-                                        ArrayPattern::Polar {
-                                            center,
-                                            rotate_items,
-                                            ..
-                                        } => {
-                                            let angles = array
-                                                .pattern
-                                                .polar_step_angles_deg()
-                                                .unwrap_or_default();
-                                            if *rotate_items {
-                                                angles
-                                                    .into_iter()
-                                                    .map(|deg| (Point3D::ORIGIN, Some((*center, deg))))
-                                                    .collect()
-                                            } else {
-                                                let ref_pt =
-                                                    planner::array_reference_point_2d(&src_ent)
-                                                        .unwrap_or(*center);
-                                                angles
-                                                    .into_iter()
-                                                    .map(|deg| {
-                                                        let rot =
-                                                            rotate_point_z(ref_pt, *center, deg);
-                                                        (
-                                                            Point3D::new(
-                                                                rot.x - ref_pt.x,
-                                                                rot.y - ref_pt.y,
-                                                                0.0,
-                                                            ),
-                                                            None,
-                                                        )
-                                                    })
-                                                    .collect()
-                                            }
-                                        }
-                                    };
-
-                                for (delta, rot_opt) in step_specs {
+                                for (delta, rot_opt) in &step_specs {
                                     let mut cloned = src_ent.clone();
                                     let h = tx_drawing.alloc_handle();
                                     cloned.handle = h.clone();
@@ -2999,7 +3091,7 @@ impl BridgeTransport for MockAutoCadBridge {
                                             tx_drawing.info.drawing_id, h
                                         ));
                                     }
-                                    Self::apply_array_transform(&mut cloned, delta, rot_opt);
+                                    Self::apply_array_transform(&mut cloned, *delta, *rot_opt);
                                     tx_drawing.entities.insert(h.clone(), cloned);
                                     created_handles.push(h.clone());
                                     new_handles.push(h);
@@ -3160,6 +3252,7 @@ impl BridgeTransport for MockAutoCadBridge {
                     created_blocks: created_blocks.clone(),
                     modified_blocks,
                     handle_mappings,
+                    warnings: batch_warnings,
                     transaction_committed: true,
                     rollback_available: true,
                     idempotency_key: params.idempotency_key.clone(),
@@ -3362,6 +3455,100 @@ impl BridgeTransport for MockAutoCadBridge {
                     let h = snap.handle.to_uppercase();
                     if d.entities.contains_key(&h) {
                         conflicts.push(format!("{h}: deleted entity already exists again"));
+                    }
+                }
+
+                // Non-overridable block reference guard: never allow erasing a newly created block
+                // definition if ANY external reference exists in ModelSpace, PaperSpace layouts, or
+                // nested inside another block definition outside the handles/blocks created by this
+                // execution. Even force=true MUST fail with ROLLBACK_CONFLICT without mutating anything!
+                if !record.created_blocks.is_empty() {
+                    let created_handle_set: std::collections::HashSet<String> = record
+                        .created_handles
+                        .iter()
+                        .map(|h| h.trim().to_uppercase())
+                        .collect();
+                    let created_block_set: std::collections::HashSet<String> = record
+                        .created_blocks
+                        .iter()
+                        .map(|b| b.trim().to_lowercase())
+                        .collect();
+                    let mut block_ref_conflicts = Vec::new();
+
+                    for bname in &record.created_blocks {
+                        let mut ext_refs = Vec::new();
+                        for ent in d.entities.values() {
+                            if let EntityGeometry::BlockReference { block_name, .. } = &ent.geometry
+                            {
+                                if block_name.eq_ignore_ascii_case(bname)
+                                    && !created_handle_set.contains(&ent.handle.to_uppercase())
+                                {
+                                    let owner_label = if ent.space == DrawingSpace::ModelSpace {
+                                        "ModelSpace"
+                                    } else {
+                                        "PaperSpace layout"
+                                    };
+                                    ext_refs.push(format!("{} (in {})", ent.handle, owner_label));
+                                }
+                            }
+                        }
+                        for (owner_key, bents) in &d.block_entities {
+                            if created_block_set.contains(owner_key) {
+                                continue;
+                            }
+                            for bent in bents {
+                                if let EntityGeometry::BlockReference { block_name, .. } =
+                                    &bent.geometry
+                                {
+                                    if block_name.eq_ignore_ascii_case(bname)
+                                        && !created_handle_set.contains(&bent.handle.to_uppercase())
+                                    {
+                                        ext_refs.push(format!(
+                                            "{} (in nested block '{}')",
+                                            bent.handle, owner_key
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        for other_b in &d.blocks {
+                            let okey = other_b.name.trim().to_lowercase();
+                            if created_block_set.contains(&okey)
+                                || d.block_entities.contains_key(&okey)
+                            {
+                                continue;
+                            }
+                            if other_b
+                                .nested_block_names
+                                .iter()
+                                .any(|n| n.eq_ignore_ascii_case(bname))
+                            {
+                                ext_refs.push(format!("nested block '{}'", other_b.name));
+                            }
+                        }
+                        if !ext_refs.is_empty() {
+                            ext_refs.sort();
+                            block_ref_conflicts.push(format!(
+                                "block '{}' still has {} external reference(s): {}",
+                                bname,
+                                ext_refs.len(),
+                                ext_refs.join(", ")
+                            ));
+                        }
+                    }
+
+                    if !block_ref_conflicts.is_empty() {
+                        return Err(StructuredError::new(
+                            ErrorCode::RollbackConflict,
+                            format!(
+                                "Rollback refused without modifying the drawing because created block definition(s) still have external references (cannot be overridden with force=true): {}.",
+                                block_ref_conflicts.join("; ")
+                            ),
+                        )
+                        .with_details(serde_json::json!({
+                            "block_reference_conflicts": block_ref_conflicts,
+                            "overridable": false
+                        })));
                     }
                 }
 
