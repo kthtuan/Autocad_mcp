@@ -25,6 +25,12 @@ pub struct TakeoffProvenanceSummary {
     pub grid_cell_mm: Option<f64>,
     pub floor_label: String,
     pub option_label: String,
+    /// Explicit scope of this summary: `"full_floor"` or `"filtered_space"`.
+    #[serde(default)]
+    pub scope_kind: String,
+    /// Explicit `space_id` filter when `scope_kind == "filtered_space"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space_id_filter: Option<String>,
     pub data_truncated: bool,
     /// Explicitly locked `false` — MCP draft takeoff MUST be verified by an architect before BOQ release.
     pub boq_release_allowed: bool,
@@ -352,6 +358,20 @@ pub fn build_takeoff_summary(
         .or_else(|| spaces_out.iter().find_map(|s| s.grid_cell_mm))
         .or_else(|| report.spaces.iter().find_map(|s| s.grid_cell_mm));
 
+    let explicit_filter_id = filter_norm
+        .as_ref()
+        .map(|f| {
+            spaces_out
+                .first()
+                .map(|s| s.space_id.clone())
+                .unwrap_or_else(|| f.clone())
+        });
+    let scope_kind = if filter_norm.is_some() {
+        "filtered_space".to_string()
+    } else {
+        "full_floor".to_string()
+    };
+
     let summary = TakeoffProvenanceSummary {
         drawing_id: dwg_id,
         drawing_revision: rev,
@@ -360,6 +380,8 @@ pub fn build_takeoff_summary(
         grid_cell_mm: summary_grid_cell,
         floor_label: report.floor_label.clone(),
         option_label: report.option_label.clone(),
+        scope_kind,
+        space_id_filter: explicit_filter_id,
         data_truncated: report.data_truncated,
         boq_release_allowed: false,
         approved_model: 0,

@@ -254,6 +254,8 @@ def _make_takeoff_report_and_summaries(grid_cell_mm):
                     "grid_cell_mm": grid_cell_mm,
                     "floor_label": raw_report["floor_label"],
                     "option_label": raw_report["option_label"],
+                    "scope_kind": "filtered_space" if space_filter is not None else "full_floor",
+                    "space_id_filter": space_filter,
                     "data_truncated": False,
                     "boq_release_allowed": False,
                     "approved_model": 0,
@@ -557,6 +559,127 @@ class TestStage1ReviewFixes(unittest.TestCase):
             r5 = run_cli(full_p, x_path=tampered_xlsx)
             self.assertNotEqual(r5.returncode, 0, "Tamper 5 (hardcoded 25mm in Excel) MUST fail!")
             self.assertIn("TAMPER_READONLY_G", r5.stdout)
+
+    def test_04_reconciler_catches_duplicate_id_replacement_filtered_drop_missing_scope_and_header_mismatch(self):
+        """Review r2 §3 negative tests:
+        - Replacing OP-02 with an exact duplicate of OP-01 (row count unchanged!) MUST FAIL.
+        - Replacing WALL-02 with a duplicate of WALL-01 MUST FAIL.
+        - Dropping 1 opening from filtered SP-06 subset (even with faked header total!) MUST FAIL.
+        - Passing filtered summary with NO explicit scope (no space_id_filter, no --filtered-space-id) MUST FAIL.
+        - Mutating provenance_summary header totals MUST FAIL.
+        - Legacy filtered summary without space_id_filter PASSES when --filtered-space-id SP-06 is given explicitly.
+        """
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            raw, sum_full, sum_sp6 = _make_takeoff_report_and_summaries(105.0)
+            raw_p = td_p / "raw.json"
+            full_p = td_p / "sum_full.json"
+            sp6_p = td_p / "sum_sp06.json"
+            raw_p.write_text(json.dumps(raw, ensure_ascii=False, indent=2), encoding="utf-8")
+            full_p.write_text(json.dumps(sum_full, ensure_ascii=False, indent=2), encoding="utf-8")
+            sp6_p.write_text(json.dumps(sum_sp6, ensure_ascii=False, indent=2), encoding="utf-8")
+
+            p_exp = subprocess.run(
+                [sys.executable, "-B", str(SCRIPTS_DIR / "export_takeoff_excel.py"),
+                 "--input", str(raw_p), "--out-dir", str(td_p / "xl"), "--prefix", "r2"],
+                capture_output=True, text=True, encoding="utf-8",
+            )
+            self.assertEqual(p_exp.returncode, 0)
+            xlsx_p = td_p / "xl" / "r2_takeoff.xlsx"
+
+            def run_cli(s_path: Path, x_path: Path = xlsx_p, filtered: bool = False, space_id: str = ""):
+                cmd = [
+                    sys.executable, "-B", str(SCRIPTS_DIR / "export_takeoff_excel.py"),
+                    "--verify-excel", str(x_path), "--source-json", str(raw_p),
+                ]
+                cmd.extend(["--filtered-summary-json" if filtered else "--summary-json", str(s_path)])
+                if space_id:
+                    cmd.extend(["--filtered-space-id", space_id])
+                return subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8")
+
+            # Negative 6: Replace OP-02 with an exact duplicate of OP-01 (row count unchanged: 2 == 2!)
+            t6 = copy.deepcopy(sum_full)
+            t6["summary"]["openings"][1] = copy.deepcopy(t6["summary"]["openings"][0])
+            p6 = td_p / "t6_dup_op01_over_op02.json"
+            p6.write_text(json.dumps(t6), encoding="utf-8")
+            r6 = run_cli(p6)
+            self.assertNotEqual(r6.returncode, 0, "Tamper 6 (OP-02 replaced by duplicate OP-01) MUST fail!")
+            self.assertIn("SUMMARY_OPENING_DUPLICATE_ID (OP-01)", r6.stdout)
+            self.assertIn("SUMMARY_OPENING_VS_EXPECTED_MISSING_IDS", r6.stdout)
+            self.assertIn("OP-02", r6.stdout)
+
+            # Negative 7: Replace WALL-02 with an exact duplicate of WALL-01 (row count unchanged!)
+            t7 = copy.deepcopy(sum_full)
+            t7["summary"]["walls"][1] = copy.deepcopy(t7["summary"]["walls"][0])
+            p7 = td_p / "t7_dup_wall01_over_wall02.json"
+            p7.write_text(json.dumps(t7), encoding="utf-8")
+            r7 = run_cli(p7)
+            self.assertNotEqual(r7.returncode, 0, "Tamper 7 (WALL-02 replaced by duplicate WALL-01) MUST fail!")
+            self.assertIn("SUMMARY_WALL_DUPLICATE_ID (WALL-01)", r7.stdout)
+            self.assertIn("SUMMARY_WALL_VS_EXPECTED_MISSING_IDS", r7.stdout)
+            self.assertIn("WALL-02", r7.stdout)
+
+            # Negative 8a: Drop 1 opening from filtered SP-06 summary (leaving header total_openings=2)
+            t8a = copy.deepcopy(sum_sp6)
+            t8a["summary"]["openings"].pop()
+            p8a = td_p / "t8a_filtered_drop_op.json"
+            p8a.write_text(json.dumps(t8a), encoding="utf-8")
+            r8a = run_cli(p8a, filtered=True)
+            self.assertNotEqual(r8a.returncode, 0, "Tamper 8a (dropped opening in filtered SP-06) MUST fail!")
+            self.assertIn("SUMMARY_OPENING_VS_EXPECTED_MISSING_IDS", r8a.stdout)
+            self.assertIn("OP-02", r8a.stdout)
+            self.assertIn("SUMMARY_HEADER_TOTAL_OPENINGS_MISMATCH", r8a.stdout)
+
+            # Negative 8b: Drop 1 opening from filtered SP-06 AND fake header total_openings=1 -> STILL MUST FAIL!
+            t8b = copy.deepcopy(t8a)
+            t8b["summary"]["provenance_summary"]["total_openings"] = 1
+            p8b = td_p / "t8b_filtered_drop_op_faked_hdr.json"
+            p8b.write_text(json.dumps(t8b), encoding="utf-8")
+            r8b = run_cli(p8b, filtered=True)
+            self.assertNotEqual(r8b.returncode, 0, "Tamper 8b (dropped opening + faked header in filtered SP-06) MUST fail!")
+            self.assertIn("SUMMARY_OPENING_VS_EXPECTED_MISSING_IDS", r8b.stdout)
+            self.assertIn("OP-02", r8b.stdout)
+
+            # Negative 9: Filtered summary with NO explicit scope (no space_id_filter and no --filtered-space-id) -> FAIL CLOSED!
+            t9 = copy.deepcopy(sum_sp6)
+            t9["summary"]["provenance_summary"].pop("space_id_filter", None)
+            t9["summary"]["provenance_summary"].pop("scope_kind", None)
+            p9 = td_p / "t9_filtered_no_scope.json"
+            p9.write_text(json.dumps(t9), encoding="utf-8")
+            r9_fail = run_cli(p9, filtered=True)
+            self.assertNotEqual(r9_fail.returncode, 0, "Tamper 9 (unscoped filtered summary) MUST fail closed!")
+            self.assertIn("SUMMARY_FILTERED_SCOPE_MISSING", r9_fail.stdout)
+            # Same legacy JSON PASSES when explicit --filtered-space-id SP-06 is provided!
+            r9_ok = run_cli(p9, filtered=True, space_id="SP-06")
+            self.assertEqual(r9_ok.returncode, 0, f"Explicit --filtered-space-id SP-06 must pass: {r9_ok.stdout}")
+
+            # Negative 10: Mutate provenance_summary header total_fixtures (1 -> 99) -> MUST FAIL!
+            t10 = copy.deepcopy(sum_full)
+            t10["summary"]["provenance_summary"]["total_fixtures"] = 99
+            p10 = td_p / "t10_hdr_total_mismatch.json"
+            p10.write_text(json.dumps(t10), encoding="utf-8")
+            r10 = run_cli(p10)
+            self.assertNotEqual(r10.returncode, 0, "Tamper 10 (header total_fixtures mismatch) MUST fail!")
+            self.assertIn("SUMMARY_HEADER_TOTAL_FIXTURES_MISMATCH", r10.stdout)
+
+            # Negative 11: Duplicate opening ID inside Excel Cua XML (OP-02 -> OP-01) -> MUST FAIL!
+            dup_xlsx = td_p / "t11_excel_dup_op.xlsx"
+            replaced_excel_op = False
+            with zipfile.ZipFile(xlsx_p, "r") as zin, zipfile.ZipFile(dup_xlsx, "w", zipfile.ZIP_DEFLATED) as zout:
+                for info in zin.infolist():
+                    data = zin.read(info.filename)
+                    if info.filename.startswith("xl/worksheets/sheet2.xml"):
+                        txt = data.decode("utf-8")
+                        self.assertIn("id:OP-02", txt, "Precondition: sheet2.xml must contain id:OP-02")
+                        txt = txt.replace("id:OP-02", "id:OP-01")
+                        replaced_excel_op = True
+                        data = txt.encode("utf-8")
+                    zout.writestr(info, data)
+            self.assertTrue(replaced_excel_op)
+            r11 = run_cli(full_p, x_path=dup_xlsx)
+            self.assertNotEqual(r11.returncode, 0, "Tamper 11 (duplicate OP-01 in Excel Cua) MUST fail!")
+            self.assertIn("EXCEL_OPENING_DUPLICATE_ID (OP-01)", r11.stdout)
+            self.assertIn("EXCEL_OPENING_VS_RAW_MISSING_IDS", r11.stdout)
 
 
 if __name__ == "__main__":

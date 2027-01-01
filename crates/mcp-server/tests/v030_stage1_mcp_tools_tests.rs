@@ -329,7 +329,17 @@ async fn stage1_05_grid_cell_mm_and_missing_boundary_verified_fail_closed_via_mc
     assert_eq!(ba["grid_cell_mm"], json!(105.0));
     assert_eq!(ba["short_raster_step_edges"], json!(3));
 
-    // 2. export_takeoff_summary propagates grid_cell_mm=105.0 & locks BOQ
+    // 2. export_takeoff_summary propagates grid_cell_mm=105.0, explicit scope metadata & locks BOQ
+    let sum_full = svc
+        .export_takeoff_summary(
+            Some(raw_grid_plan.clone()),
+            None, None, None, None, false, false, false, 20000, None, None,
+        )
+        .await
+        .expect("full export_takeoff_summary must succeed");
+    assert_eq!(sum_full.summary.provenance_summary.scope_kind, "full_floor");
+    assert_eq!(sum_full.summary.provenance_summary.space_id_filter, None);
+
     let sum = svc
         .export_takeoff_summary(
             Some(raw_grid_plan),
@@ -337,6 +347,8 @@ async fn stage1_05_grid_cell_mm_and_missing_boundary_verified_fail_closed_via_mc
         )
         .await
         .expect("export_takeoff_summary must succeed");
+    assert_eq!(sum.summary.provenance_summary.scope_kind, "filtered_space");
+    assert_eq!(sum.summary.provenance_summary.space_id_filter.as_deref(), Some("SP-06"));
     assert_eq!(sum.summary.provenance_summary.grid_cell_mm, Some(105.0));
     assert_eq!(sum.summary.spaces[0].grid_cell_mm, Some(105.0));
     assert_eq!(sum.summary.spaces[0].verification_status, "grid_estimate_pending_boundary_verification");

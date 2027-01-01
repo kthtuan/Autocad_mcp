@@ -2115,19 +2115,67 @@ def verify_takeoff_excel_against_source(
     }
 
 
+def _collect_unique_ids(
+    items: list,
+    get_id,
+    *,
+    source_tag: str,
+    entity_tag: str,
+    issues: list,
+) -> tuple[list[str], dict]:
+    """Enforce non-empty and unique IDs across raw, summary, and Excel tables."""
+    ordered: list[str] = []
+    by_id: dict = {}
+    dup_seen: set[str] = set()
+    for idx, item in enumerate(items):
+        eid = str(get_id(item) or "").strip()
+        if not eid:
+            issues.append(f"{source_tag}_{entity_tag}_EMPTY_ID (index={idx})")
+            continue
+        ordered.append(eid)
+        if eid in by_id:
+            if eid not in dup_seen:
+                issues.append(f"{source_tag}_{entity_tag}_DUPLICATE_ID ({eid})")
+                dup_seen.add(eid)
+        else:
+            by_id[eid] = item
+    return ordered, by_id
+
+
+def _check_id_set_equality(
+    expected_ids: set[str],
+    actual_ids: set[str],
+    *,
+    prefix: str,
+    issues: list,
+) -> None:
+    missing = sorted(expected_ids - actual_ids)
+    extra = sorted(actual_ids - expected_ids)
+    if missing:
+        issues.append(f"{prefix}_MISSING_IDS: {missing}")
+    if extra:
+        issues.append(f"{prefix}_UNEXPECTED_IDS: {extra}")
+
+
 def reconcile_native_summary_against_raw_and_excel(
     summary_json_path: str,
     source_json_path: str,
     xlsx_path: str,
     *,
     is_filtered_subset: bool = False,
+    expected_space_id_filter: str = "",
 ) -> dict:
     """Field-by-field 3-way reconciliation: Native MCP `export_takeoff_summary` <-> Raw Recognition <-> Excel (.xlsx).
 
-    Checks drawing_id, drawing_revision, units, grid_cell_mm, governance lock (boq_release_allowed=False,
-    approved_model=0), and per-entity ID, handle, area/width, measurement_kind, and approval status across
-    Spaces (Phong), Openings (Cua), Walls (Tuong_HoanThien), and Fixtures (VatDung).
-    Tampering a single value, dropping a handle, swapping two entity IDs, or mismatching grid_cell_mm FAILS!
+    Enforces:
+      - Non-empty & unique IDs in raw, summary, and Excel (Spaces, Openings, Walls, Fixtures).
+      - Exact ID set equality (NOT just row count!) for full-floor summaries.
+      - Explicit scope (`provenance_summary.space_id_filter` or `--filtered-space-id`) and exact expected subset
+        computation using the native `build_takeoff_summary` filtering rules for filtered summaries.
+      - Exact header count parity (`provenance_summary.total_*`, space/wall breakdowns, `needs_confirmation_count`)
+        against actual summary rows.
+    Tampering a single value, duplicating one row to replace another, dropping a row from a filtered subset,
+    dropping a handle, swapping two entity IDs, or mismatching `grid_cell_mm` ALL FAIL!
     """
     with open(summary_json_path, "r", encoding="utf-8-sig") as sf:
         sum_payload = json.load(sf)
@@ -2140,11 +2188,34 @@ def reconcile_native_summary_against_raw_and_excel(
 
     issues: list = []
 
-    # 1. Header governance & metadata
+    # 1. Header governance, scope & metadata
     if ps.get("boq_release_allowed") is not False:
         issues.append(f"SUMMARY_BOQ_LOCK_VIOLATED: boq_release_allowed={ps.get('boq_release_allowed')!r}")
     if ps.get("approved_model") != 0:
         issues.append(f"SUMMARY_APPROVED_MODEL_NONZERO: approved_model={ps.get('approved_model')!r}")
+
+    ps_scope_kind = str(ps.get("scope_kind") or "").strip().lower()
+    ps_space_filter = str(ps.get("space_id_filter") or "").strip()
+    cli_space_filter = str(expected_space_id_filter or "").strip()
+    resolved_space_filter = ""
+
+    if is_filtered_subset:
+        if ps_scope_kind and ps_scope_kind != "filtered_space":
+            issues.append(f"SUMMARY_SCOPE_MISMATCH_EXPECTED_FILTERED: scope_kind='{ps_scope_kind}'")
+        if ps_space_filter and cli_space_filter and ps_space_filter.upper() != cli_space_filter.upper():
+            issues.append(
+                f"SUMMARY_FILTERED_SCOPE_CONFLICT: summary space_id_filter='{ps_space_filter}' != cli='{cli_space_filter}'"
+            )
+        resolved_space_filter = ps_space_filter or cli_space_filter
+        if not resolved_space_filter:
+            issues.append(
+                "SUMMARY_FILTERED_SCOPE_MISSING: filtered summary requires explicit provenance_summary.space_id_filter or --filtered-space-id"
+            )
+    else:
+        if ps_scope_kind and ps_scope_kind != "full_floor":
+            issues.append(f"SUMMARY_SCOPE_MISMATCH_EXPECTED_FULL_FLOOR: scope_kind='{ps_scope_kind}'")
+        if ps_space_filter:
+            issues.append(f"SUMMARY_UNEXPECTED_SPACE_FILTER_ON_FULL_FLOOR: space_id_filter='{ps_space_filter}'")
 
     sum_dwg_id = str(ps.get("drawing_id") or "").strip()
     raw_dwg_id = str(raw.get("drawing_id") or "").strip()
@@ -2198,63 +2269,199 @@ def reconcile_native_summary_against_raw_and_excel(
             f"EXCEL_GRID_CELL_MM_MISMATCH_VS_SUMMARY: excel='{nq_map.get('Độ phân giải lưới phân khu (grid_cell_mm)')}' != summary_expected='{exp_grid_meta}'"
         )
 
-    # Index Excel sheets by stable ID
+    # Index Excel sheets by stable ID — enforcing non-empty & unique IDs across all 4 sheets!
     phong_cells = _read_xlsx_sheet_cells(xlsx_path, "Phong")
-    xl_phong = {}
+    xl_phong_rows = []
     for r in range(3, max((r for (r, _c) in phong_cells.keys()), default=2) + 1):
-        if str(phong_cells.get((r, "A"), "")).startswith(("TỔNG ", "PHÂN TÁCH ")):
+        col_a = str(phong_cells.get((r, "A"), "")).strip()
+        if col_a.startswith(("TỔNG ", "PHÂN TÁCH ")):
             break
-        sid = str(phong_cells.get((r, "C"), "")).strip()
-        if sid:
-            xl_phong[sid] = r
+        if any(str(phong_cells.get((r, c), "")).strip() for c in ("A", "C", "D", "H")):
+            xl_phong_rows.append((r, str(phong_cells.get((r, "C"), "")).strip()))
+    _, xl_phong_map = _collect_unique_ids(
+        xl_phong_rows, lambda t: t[1], source_tag="EXCEL", entity_tag="SPACE", issues=issues
+    )
+    xl_phong = {sid: item[0] for sid, item in xl_phong_map.items()}
 
     cua_cells = _read_xlsx_sheet_cells(xlsx_path, "Cua")
-    xl_cua_by_id = {}
+    xl_cua_rows = []
     for r in range(3, max((r for (r, _c) in cua_cells.keys()), default=2) + 1):
-        if str(cua_cells.get((r, "A"), "")).startswith("TỔNG "):
+        col_a = str(cua_cells.get((r, "A"), "")).strip()
+        if col_a.startswith("TỔNG "):
             break
-        col_s = str(cua_cells.get((r, "S"), "")).strip()
-        oid = _extract_id_from_stable(col_s)
-        if oid:
-            xl_cua_by_id[oid] = r
+        if any(str(cua_cells.get((r, c), "")).strip() for c in ("A", "C", "D", "S")):
+            col_s = str(cua_cells.get((r, "S"), "")).strip()
+            xl_cua_rows.append((r, _extract_id_from_stable(col_s)))
+    _, xl_cua_map = _collect_unique_ids(
+        xl_cua_rows, lambda t: t[1], source_tag="EXCEL", entity_tag="OPENING", issues=issues
+    )
+    xl_cua_by_id = {oid: item[0] for oid, item in xl_cua_map.items()}
 
     th_cells = _read_xlsx_sheet_cells(xlsx_path, "Tuong_HoanThien")
-    xl_walls = {}
+    xl_wall_rows = []
     for r in range(3, max((r for (r, _c) in th_cells.keys()), default=2) + 1):
-        if str(th_cells.get((r, "A"), "")).startswith("TỔNG "):
+        col_a = str(th_cells.get((r, "A"), "")).strip()
+        if col_a.startswith("TỔNG "):
             break
         if str(th_cells.get((r, "D"), "")).strip() == "Tường cắt 2D":
-            wid = str(th_cells.get((r, "C"), "")).strip()
-            if wid:
-                xl_walls[wid] = r
+            xl_wall_rows.append((r, str(th_cells.get((r, "C"), "")).strip()))
+    _, xl_wall_map = _collect_unique_ids(
+        xl_wall_rows, lambda t: t[1], source_tag="EXCEL", entity_tag="WALL", issues=issues
+    )
+    xl_walls = {wid: item[0] for wid, item in xl_wall_map.items()}
 
     vd_cells = _read_xlsx_sheet_cells(xlsx_path, "VatDung")
-    xl_fixtures = {}
+    xl_fx_rows = []
     for r in range(3, max((r for (r, _c) in vd_cells.keys()), default=2) + 1):
-        if str(vd_cells.get((r, "A"), "")).startswith("TỔNG "):
+        col_a = str(vd_cells.get((r, "A"), "")).strip()
+        if col_a.startswith("TỔNG "):
             break
-        fid = str(vd_cells.get((r, "C"), "")).strip()
-        if fid:
-            xl_fixtures[fid] = r
+        if any(str(vd_cells.get((r, c), "")).strip() for c in ("A", "C", "D", "N")):
+            xl_fx_rows.append((r, str(vd_cells.get((r, "C"), "")).strip()))
+    _, xl_fx_map = _collect_unique_ids(
+        xl_fx_rows, lambda t: t[1], source_tag="EXCEL", entity_tag="FIXTURE", issues=issues
+    )
+    xl_fixtures = {fid: item[0] for fid, item in xl_fx_map.items()}
 
-    raw_spaces = {str(s.get("space_id") or "").strip(): s for s in (raw.get("spaces") or [])}
-    raw_openings = {str(o.get("opening_id") or "").strip(): o for o in (raw.get("openings") or [])}
-    raw_walls = {str(w.get("wall_id") or "").strip(): w for w in (raw.get("walls") or [])}
-    raw_fixtures = {str(fx.get("fixture_id") or "").strip(): fx for fx in (raw.get("fixtures") or [])}
+    # Validate non-empty & unique IDs in raw JSON
+    raw_space_list = raw.get("spaces") or []
+    raw_opening_list = raw.get("openings") or []
+    raw_wall_list = raw.get("walls") or []
+    raw_fixture_list = raw.get("fixtures") or []
+    _, raw_spaces = _collect_unique_ids(
+        raw_space_list, lambda x: x.get("space_id"), source_tag="RAW", entity_tag="SPACE", issues=issues
+    )
+    _, raw_openings = _collect_unique_ids(
+        raw_opening_list, lambda x: x.get("opening_id"), source_tag="RAW", entity_tag="OPENING", issues=issues
+    )
+    _, raw_walls = _collect_unique_ids(
+        raw_wall_list, lambda x: x.get("wall_id"), source_tag="RAW", entity_tag="WALL", issues=issues
+    )
+    _, raw_fixtures = _collect_unique_ids(
+        raw_fixture_list, lambda x: x.get("fixture_id"), source_tag="RAW", entity_tag="FIXTURE", issues=issues
+    )
 
+    # Validate non-empty & unique IDs in summary JSON
     sum_spaces = summary.get("spaces") or []
     sum_openings = summary.get("openings") or []
     sum_walls = summary.get("walls") or []
     sum_fixtures = summary.get("fixtures") or []
+    _, sum_spaces_by_id = _collect_unique_ids(
+        sum_spaces, lambda x: x.get("space_id"), source_tag="SUMMARY", entity_tag="SPACE", issues=issues
+    )
+    _, sum_openings_by_id = _collect_unique_ids(
+        sum_openings, lambda x: x.get("opening_id"), source_tag="SUMMARY", entity_tag="OPENING", issues=issues
+    )
+    _, sum_walls_by_id = _collect_unique_ids(
+        sum_walls, lambda x: x.get("wall_id"), source_tag="SUMMARY", entity_tag="WALL", issues=issues
+    )
+    _, sum_fixtures_by_id = _collect_unique_ids(
+        sum_fixtures, lambda x: x.get("fixture_id"), source_tag="SUMMARY", entity_tag="FIXTURE", issues=issues
+    )
 
-    # 2. Spaces reconciliation
+    # Derive exact expected ID sets (full floor OR exact native filtered-space rule from takeoff_summary.rs!)
+    if is_filtered_subset:
+        if resolved_space_filter:
+            f_up = resolved_space_filter.upper()
+            exp_spaces_objs = [s for s in raw_space_list if str(s.get("space_id") or "").strip().upper() == f_up]
+            if not exp_spaces_objs:
+                issues.append(f"SUMMARY_FILTERED_SPACE_NOT_IN_RAW: space_id_filter='{resolved_space_filter}'")
+            exp_space_ids = {str(s.get("space_id") or "").strip() for s in exp_spaces_objs if str(s.get("space_id") or "").strip()}
+            exp_space_handles = {
+                str(h).strip().upper()
+                for s in exp_spaces_objs
+                for h in (s.get("source_handles") or [])
+                if str(h).strip()
+            }
+            exp_opening_ids = {
+                str(o.get("opening_id") or "").strip()
+                for o in raw_opening_list
+                if str(o.get("opening_id") or "").strip()
+                and any(sid in exp_space_ids for sid in (o.get("adjacent_space_ids") or []))
+            }
+            exp_wall_ids = {
+                str(w.get("wall_id") or "").strip()
+                for w in raw_wall_list
+                if str(w.get("wall_id") or "").strip()
+                and str((w.get("provenance") or {}).get("handle") or "").strip().upper() in exp_space_handles
+            }
+            exp_fixture_ids = {
+                str(fx.get("fixture_id") or "").strip()
+                for fx in raw_fixture_list
+                if str(fx.get("fixture_id") or "").strip() and fx.get("space_id") in exp_space_ids
+            }
+        else:
+            exp_space_ids = set()
+            exp_opening_ids = set()
+            exp_wall_ids = set()
+            exp_fixture_ids = set()
+    else:
+        exp_space_ids = set(raw_spaces.keys())
+        exp_opening_ids = set(raw_openings.keys())
+        exp_wall_ids = set(raw_walls.keys())
+        exp_fixture_ids = set(raw_fixtures.keys())
+
+    # Exact ID set checks: summary vs expected (BOTH full floor AND filtered subset!)
+    if not is_filtered_subset or resolved_space_filter:
+        _check_id_set_equality(exp_space_ids, set(sum_spaces_by_id.keys()), prefix="SUMMARY_SPACE_VS_EXPECTED", issues=issues)
+        _check_id_set_equality(exp_opening_ids, set(sum_openings_by_id.keys()), prefix="SUMMARY_OPENING_VS_EXPECTED", issues=issues)
+        _check_id_set_equality(exp_wall_ids, set(sum_walls_by_id.keys()), prefix="SUMMARY_WALL_VS_EXPECTED", issues=issues)
+        _check_id_set_equality(exp_fixture_ids, set(sum_fixtures_by_id.keys()), prefix="SUMMARY_FIXTURE_VS_EXPECTED", issues=issues)
+
+    # Exact ID set checks: Excel vs raw (full floor) or expected subset contained in Excel (filtered)
     if not is_filtered_subset:
-        if [s.get("space_id") for s in sum_spaces] != list(raw_spaces.keys()):
-            issues.append(f"SUMMARY_SPACE_IDS_MISMATCH_VS_RAW: summary={len(sum_spaces)} raw={len(raw_spaces)}")
-        if len(sum_spaces) != len(xl_phong):
-            issues.append(f"SUMMARY_SPACE_COUNT_MISMATCH_VS_EXCEL: summary={len(sum_spaces)} excel={len(xl_phong)}")
+        _check_id_set_equality(set(raw_spaces.keys()), set(xl_phong.keys()), prefix="EXCEL_SPACE_VS_RAW", issues=issues)
+        _check_id_set_equality(set(raw_openings.keys()), set(xl_cua_by_id.keys()), prefix="EXCEL_OPENING_VS_RAW", issues=issues)
+        _check_id_set_equality(set(raw_walls.keys()), set(xl_walls.keys()), prefix="EXCEL_WALL_VS_RAW", issues=issues)
+        _check_id_set_equality(set(raw_fixtures.keys()), set(xl_fixtures.keys()), prefix="EXCEL_FIXTURE_VS_RAW", issues=issues)
+    elif resolved_space_filter:
+        for lbl, exp_s, xl_s in (
+            ("EXCEL_FILTERED_SPACE", exp_space_ids, set(xl_phong.keys())),
+            ("EXCEL_FILTERED_OPENING", exp_opening_ids, set(xl_cua_by_id.keys())),
+            ("EXCEL_FILTERED_WALL", exp_wall_ids, set(xl_walls.keys())),
+            ("EXCEL_FILTERED_FIXTURE", exp_fixture_ids, set(xl_fixtures.keys())),
+        ):
+            missing_xl = sorted(exp_s - xl_s)
+            if missing_xl:
+                issues.append(f"{lbl}_MISSING_IDS: {missing_xl}")
+
+    # Reconcile provenance_summary header counts against actual summary row lists!
+    actual_confirmed_sp = sum(
+        1
+        for s in sum_spaces
+        if (not bool(s.get("needs_confirmation"))) and str(s.get("measurement_kind") or "") == "direct_measurement"
+    )
+    actual_pending_sp = len(sum_spaces) - actual_confirmed_sp
+    actual_unique_direct_w = sum(
+        1
+        for w in sum_walls
+        if str(w.get("overlap_status") or "") == "unique" and str(w.get("measurement_kind") or "") == "direct_measurement"
+    )
+    actual_pending_w = len(sum_walls) - actual_unique_direct_w
+    actual_nc = len(summary.get("needs_confirmation") or [])
+    header_checks = [
+        ("total_spaces", len(sum_spaces), "SUMMARY_HEADER_TOTAL_SPACES_MISMATCH"),
+        ("confirmed_eligible_space_count", actual_confirmed_sp, "SUMMARY_HEADER_CONFIRMED_SPACES_MISMATCH"),
+        ("pending_review_space_count", actual_pending_sp, "SUMMARY_HEADER_PENDING_SPACES_MISMATCH"),
+        ("total_openings", len(sum_openings), "SUMMARY_HEADER_TOTAL_OPENINGS_MISMATCH"),
+        ("total_walls", len(sum_walls), "SUMMARY_HEADER_TOTAL_WALLS_MISMATCH"),
+        ("unique_direct_wall_count", actual_unique_direct_w, "SUMMARY_HEADER_UNIQUE_DIRECT_WALLS_MISMATCH"),
+        ("pending_review_wall_count", actual_pending_w, "SUMMARY_HEADER_PENDING_WALLS_MISMATCH"),
+        ("total_fixtures", len(sum_fixtures), "SUMMARY_HEADER_TOTAL_FIXTURES_MISMATCH"),
+        ("needs_confirmation_count", actual_nc, "SUMMARY_HEADER_NEEDS_CONFIRMATION_MISMATCH"),
+    ]
+    for hkey, actual_val, err_code in header_checks:
+        hdr_val = ps.get(hkey)
+        if hdr_val is None:
+            issues.append(f"{err_code}: header missing '{hkey}' (actual={actual_val})")
+        elif int(hdr_val) != int(actual_val):
+            issues.append(f"{err_code}: header {hkey}={hdr_val} != actual={actual_val}")
+
+    # 2. Spaces field-by-field reconciliation
     for srow in sum_spaces:
         sid = str(srow.get("space_id") or "").strip()
+        if not sid:
+            continue
         if srow.get("drawing_id") != sum_dwg_id or srow.get("revision") != sum_rev:
             issues.append(f"SUMMARY_SPACE_PROVENANCE_HEADER_MISMATCH ({sid})")
         sh = [str(h).strip().upper() for h in (srow.get("source_handles") or []) if str(h).strip()]
@@ -2313,14 +2520,11 @@ def reconcile_native_summary_against_raw_and_excel(
         if srow.get("needs_confirmation") and xl_q == "Đã duyệt":
             issues.append(f"SUMMARY_SPACE_UNCONFIRMED_APPROVED_IN_EXCEL ({sid}): Phong!Q{r}='{xl_q}'")
 
-    # 3. Openings reconciliation
-    if not is_filtered_subset:
-        if len(sum_openings) != len(raw_openings):
-            issues.append(f"SUMMARY_OPENING_COUNT_MISMATCH_VS_RAW: summary={len(sum_openings)} raw={len(raw_openings)}")
-        if len(sum_openings) != len(xl_cua_by_id):
-            issues.append(f"SUMMARY_OPENING_COUNT_MISMATCH_VS_EXCEL: summary={len(sum_openings)} excel={len(xl_cua_by_id)}")
+    # 3. Openings field-by-field reconciliation
     for orow in sum_openings:
         oid = str(orow.get("opening_id") or "").strip()
+        if not oid:
+            continue
         oh = str(orow.get("handle") or "").strip().upper()
         if not oh:
             issues.append(f"SUMMARY_OPENING_MISSING_HANDLE ({oid})")
@@ -2354,14 +2558,11 @@ def reconcile_native_summary_against_raw_and_excel(
         if exp_k_vi and got_k_vi != exp_k_vi:
             issues.append(f"SUMMARY_OPENING_KIND_MISMATCH_EXCEL ({oid}): Cua!D{r}='{got_k_vi}' != expected='{exp_k_vi}'")
 
-    # 4. Walls reconciliation
-    if not is_filtered_subset:
-        if len(sum_walls) != len(raw_walls):
-            issues.append(f"SUMMARY_WALL_COUNT_MISMATCH_VS_RAW: summary={len(sum_walls)} raw={len(raw_walls)}")
-        if len(sum_walls) != len(xl_walls):
-            issues.append(f"SUMMARY_WALL_COUNT_MISMATCH_VS_EXCEL: summary={len(sum_walls)} excel={len(xl_walls)}")
+    # 4. Walls field-by-field reconciliation
     for wrow in sum_walls:
         wid = str(wrow.get("wall_id") or "").strip()
+        if not wid:
+            continue
         wh = str(wrow.get("handle") or "").strip().upper()
         if not wh:
             issues.append(f"SUMMARY_WALL_MISSING_HANDLE ({wid})")
@@ -2393,14 +2594,11 @@ def reconcile_native_summary_against_raw_and_excel(
         if str(th_cells.get((r, "F"), "")).strip() != exp_wov:
             issues.append(f"SUMMARY_WALL_OVERLAP_MISMATCH_EXCEL ({wid}): Tuong_HoanThien!F{r}='{th_cells.get((r, 'F'), '')}' != '{exp_wov}'")
 
-    # 5. Fixtures reconciliation
-    if not is_filtered_subset:
-        if len(sum_fixtures) != len(raw_fixtures):
-            issues.append(f"SUMMARY_FIXTURE_COUNT_MISMATCH_VS_RAW: summary={len(sum_fixtures)} raw={len(raw_fixtures)}")
-        if len(sum_fixtures) != len(xl_fixtures):
-            issues.append(f"SUMMARY_FIXTURE_COUNT_MISMATCH_VS_EXCEL: summary={len(sum_fixtures)} excel={len(xl_fixtures)}")
+    # 5. Fixtures field-by-field reconciliation
     for frow in sum_fixtures:
         fid = str(frow.get("fixture_id") or "").strip()
+        if not fid:
+            continue
         fh = str(frow.get("handle") or "").strip().upper()
         if not fh:
             issues.append(f"SUMMARY_FIXTURE_MISSING_HANDLE ({fid})")
@@ -2428,18 +2626,29 @@ def reconcile_native_summary_against_raw_and_excel(
     return {
         "summary_json_path": summary_json_path,
         "scope": "filtered_subset" if is_filtered_subset else "full_floor",
+        "space_id_filter": resolved_space_filter or None,
         "reconcile_pass": len(issues) == 0,
         "checked_counts": {
             "spaces": len(sum_spaces),
+            "unique_spaces": len(sum_spaces_by_id),
+            "expected_spaces": len(exp_space_ids),
             "openings": len(sum_openings),
+            "unique_openings": len(sum_openings_by_id),
+            "expected_openings": len(exp_opening_ids),
             "walls": len(sum_walls),
+            "unique_walls": len(sum_walls_by_id),
+            "expected_walls": len(exp_wall_ids),
             "fixtures": len(sum_fixtures),
+            "unique_fixtures": len(sum_fixtures_by_id),
+            "expected_fixtures": len(exp_fixture_ids),
         },
         "header_verified": {
             "drawing_id": sum_dwg_id,
             "drawing_revision": sum_rev,
             "units": sum_units,
             "grid_cell_mm": sum_grid,
+            "scope_kind": ps_scope_kind or ("filtered_space" if is_filtered_subset else "full_floor"),
+            "space_id_filter": resolved_space_filter or None,
             "boq_release_allowed": ps.get("boq_release_allowed"),
             "approved_model": ps.get("approved_model"),
         },
@@ -2459,6 +2668,7 @@ def main():
     ap.add_argument("--source-json", default="", help="Original recognition JSON for --verify-excel comparison")
     ap.add_argument("--summary-json", default="", help="Native MCP export_takeoff_summary (full floor) JSON for 3-way field-by-field reconciliation")
     ap.add_argument("--filtered-summary-json", action="append", default=[], help="Optional filtered native MCP export_takeoff_summary JSON (e.g. SP-06 subset) for 3-way reconciliation")
+    ap.add_argument("--filtered-space-id", action="append", default=[], help="Explicit space_id scope matching each --filtered-summary-json (required when summary lacks provenance_summary.space_id_filter)")
     ap.add_argument("--prediction-json", default="", help="Optional upstream prediction JSON for 5-stage sync integrity audit")
     ap.add_argument("--overlay-json", default="", help="Optional overlay_data.json for 5-stage sync integrity audit")
     ap.add_argument("--allow-empty-approved", action="store_true", help="Explicitly allow 0-object check only for empty approved_model verification")
@@ -2484,12 +2694,15 @@ def main():
             if not sr["reconcile_pass"]:
                 res["sync_pass"] = False
                 res["governance_pass"] = False
-        for fsum_path in (args.filtered_summary_json or []):
+        f_spaces = list(args.filtered_space_id or [])
+        for idx_f, fsum_path in enumerate(args.filtered_summary_json or []):
+            cli_sid = f_spaces[idx_f] if idx_f < len(f_spaces) else ""
             fsr = reconcile_native_summary_against_raw_and_excel(
                 fsum_path,
                 args.source_json,
                 args.verify_excel,
                 is_filtered_subset=True,
+                expected_space_id_filter=cli_sid,
             )
             summary_reconciliations.append(fsr)
             if not fsr["reconcile_pass"]:
