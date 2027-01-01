@@ -202,6 +202,10 @@ pub struct ExecuteBatchResult {
     #[serde(default)]
     pub removed_layers: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub created_blocks: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub modified_blocks: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub handle_mappings: Vec<crate::cad::HandleLineageMapping>,
     pub transaction_committed: bool,
     pub rollback_available: bool,
@@ -282,6 +286,10 @@ pub struct RollbackResult {
     pub restored_layers: Vec<String>,
     #[serde(default)]
     pub removed_created_layers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub restored_blocks: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed_created_blocks: Vec<String>,
     #[serde(default)]
     pub conflicts_overridden: Vec<String>,
     pub drawing_token_after: String,

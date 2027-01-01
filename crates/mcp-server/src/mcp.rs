@@ -8,9 +8,10 @@ use crate::service::{
 };
 use planner::{ExecutionReport, OperationPlan};
 use project_schema::{
-    ArcSpec, ArrayEntitiesSpec, ArrayPattern, AssignPersistentIdsResult, BlockInsertSpec,
-    BlocksResult, BoundingBox3D, CadOperation, CaptureViewResult, CircleSpec, CopyEntitySpec,
-    DimensionSpec, DrawingInfo, EntityModification, EntityQueryFilter, HatchSpec,
+    ArcSpec, ArrayEntitiesSpec, ArrayPattern, AssignPersistentIdsResult, AttributeDefinitionSpec,
+    BlockInsertSpec, BlocksResult, BoundingBox3D, CadOperation, CaptureViewResult, CircleSpec,
+    CopyEntitySpec, CreateBlockDefinitionSpec, DimensionSpec, DrawingInfo,
+    EditBlockDefinitionSpec, EntityModification, EntityQueryFilter, HatchSpec,
     InspectBlockDefinitionResult, InspectEntitiesResult, LayerMutationSpec, LayersResult, LineSpec,
     ListLayoutsResult, ListStylesResult, MTextSpec, MirrorEntitySpec, OpenDrawingsResult, Point3D,
     PolylineSpec, QueryEntitiesResult, RemoteStatusResult, RollbackResult, SaveDrawingResult,
@@ -676,6 +677,65 @@ pub struct ArrayEntitiesArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct CreateBlockDefinitionArgs {
+    #[serde(default)]
+    pub drawing_token: Option<String>,
+    /// Unique block definition name (rejected if duplicate, empty, anonymous `*...`, or layout name; never overwrites).
+    pub name: String,
+    /// 1..=500 ModelSpace entity handles cloned into the block definition relative to `base_point`.
+    pub source_handles: Vec<String>,
+    /// WCS base point that becomes `(0, 0, 0)` inside the new block definition.
+    pub base_point: Point3D,
+    /// Optional block description (`BlockTableRecord.Comments`).
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Optional attribute definitions (`tag`, `prompt`, `default_value`, position, height, layer).
+    #[serde(default)]
+    pub attribute_definitions: Vec<AttributeDefinitionSpec>,
+    /// When true, replaces source entities with a single BlockReference at `base_point`. Defaults to `false` (keeps originals).
+    #[serde(default)]
+    pub replace_source_with_reference: bool,
+    /// Optional writable layer for the replacement BlockReference when `replace_source_with_reference=true`.
+    #[serde(default)]
+    pub reference_layer: Option<String>,
+    #[serde(default = "default_true")]
+    pub dry_run: bool,
+    #[serde(default)]
+    pub confirm_high_risk: bool,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct EditBlockDefinitionArgs {
+    #[serde(default)]
+    pub drawing_token: Option<String>,
+    /// Existing block definition name to edit (rejects Xref, anonymous, layout, and dynamic blocks).
+    pub name: String,
+    /// Optional new unique block name to rename this definition.
+    #[serde(default)]
+    pub new_name: Option<String>,
+    /// Optional updated description (`BlockTableRecord.Comments`).
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Optional replacement content: 1..=500 ModelSpace entity handles (rejects self-referencing / cyclic blocks).
+    #[serde(default)]
+    pub replacement_handles: Option<Vec<String>>,
+    /// WCS base point corresponding to `(0, 0, 0)` when `replacement_handles` is provided (defaults to `(0,0,0)`).
+    #[serde(default)]
+    pub base_point: Option<Point3D>,
+    /// Optional updated attribute definitions. Dry-run reports added/removed tags; existing attribute values on inserted references are never auto-deleted.
+    #[serde(default)]
+    pub attribute_definitions: Option<Vec<AttributeDefinitionSpec>>,
+    #[serde(default = "default_true")]
+    pub dry_run: bool,
+    #[serde(default)]
+    pub confirm_high_risk: bool,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct AssignPersistentIdsArgs {
     /// 1..=200 hexadecimal DWG handles to assign durable KTS_DATA_ID UUIDs (ExtensionDictionary Xrecord). May be empty if audit_all_model_space=true.
     #[serde(default)]
@@ -1033,6 +1093,63 @@ impl AutoCadMcpServer {
                     handles: args.handles,
                     pattern: args.pattern,
                     target_layer: args.target_layer,
+                },
+                args.dry_run,
+                args.confirm_high_risk,
+                args.idempotency_key,
+            )
+            .await
+            .map(Json)
+            .map_err(to_mcp_error)
+    }
+
+    #[tool(
+        name = "create_block_definition",
+        description = "Create a new named AutoCAD block definition from ModelSpace handles with base_point, description, and optional attribute definitions (defaults to dry_run=true and keeps source entities unless replace_source_with_reference=true; rejects duplicate/invalid names, verifies post-exec state, and supports full rollback of definition and reference)."
+    )]
+    async fn create_block_definition(
+        &self,
+        Parameters(args): Parameters<CreateBlockDefinitionArgs>,
+    ) -> Result<Json<DirectMutationOutcome>, ErrorData> {
+        self.service
+            .create_block_definition(
+                args.drawing_token,
+                CreateBlockDefinitionSpec {
+                    name: args.name,
+                    source_handles: args.source_handles,
+                    base_point: args.base_point,
+                    description: args.description,
+                    attribute_definitions: args.attribute_definitions,
+                    replace_source_with_reference: args.replace_source_with_reference,
+                    reference_layer: args.reference_layer,
+                },
+                args.dry_run,
+                args.confirm_high_risk,
+                args.idempotency_key,
+            )
+            .await
+            .map(Json)
+            .map_err(to_mcp_error)
+    }
+
+    #[tool(
+        name = "edit_block_definition",
+        description = "Edit an existing user block definition (rename, description, replacement ModelSpace geometry, and/or attribute definitions) while preserving all existing BlockReferences' position/scale/rotation/layer/attribute values (defaults to dry_run=true reporting added/removed attribute tags and total affected refs across ModelSpace/layouts/nested blocks; requires confirm_high_risk when >50 refs affected; rejects Xref/anonymous/layout/dynamic/self-referencing blocks; full rollback of definition and references)."
+    )]
+    async fn edit_block_definition(
+        &self,
+        Parameters(args): Parameters<EditBlockDefinitionArgs>,
+    ) -> Result<Json<DirectMutationOutcome>, ErrorData> {
+        self.service
+            .edit_block_definition(
+                args.drawing_token,
+                EditBlockDefinitionSpec {
+                    name: args.name,
+                    new_name: args.new_name,
+                    description: args.description,
+                    replacement_handles: args.replacement_handles,
+                    base_point: args.base_point,
+                    attribute_definitions: args.attribute_definitions,
                 },
                 args.dry_run,
                 args.confirm_high_risk,

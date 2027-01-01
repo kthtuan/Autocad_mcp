@@ -87,6 +87,29 @@ public sealed class LayerSnapshot
     public bool IsPlottable { get; init; }
 }
 
+public sealed class BlockReferenceSyncSnapshot
+{
+    public ObjectId BlockRefId { get; init; }
+    public string Handle { get; init; } = string.Empty;
+    public Point3d Position { get; init; }
+    public Scale3d ScaleFactors { get; init; }
+    public double Rotation { get; init; }
+    public string Layer { get; init; } = "0";
+    public List<ObjectId> AddedAttributeRefIds { get; init; } = new();
+    public List<(ObjectId AttRefId, string Tag, string TextString)> OriginalAttributes { get; init; } = new();
+}
+
+public sealed class BlockDefinitionSnapshot
+{
+    public ObjectId BlockTableRecordId { get; init; }
+    public string OldName { get; init; } = string.Empty;
+    public string NewName { get; init; } = string.Empty;
+    public string OldDescription { get; init; } = string.Empty;
+    public List<ObjectId> ErasedOldMemberIds { get; init; } = new();
+    public List<ObjectId> AddedNewMemberIds { get; init; } = new();
+    public List<BlockReferenceSyncSnapshot> ModifiedReferences { get; init; } = new();
+}
+
 public sealed class ExecutionJournal
 {
     public string ExecutionId { get; init; } = string.Empty;
@@ -99,6 +122,8 @@ public sealed class ExecutionJournal
     public List<LayerSnapshot> ModifiedLayerSnapshots { get; init; } = new();
     public List<LayerSnapshot> RemovedLayerSnapshots { get; init; } = new();
     public List<(ObjectId EntityId, string OldLayer)> MergedEntityLayerSnapshots { get; init; } = new();
+    public List<(ObjectId BlockId, string Name)> CreatedBlocks { get; init; } = new();
+    public List<BlockDefinitionSnapshot> ModifiedBlockSnapshots { get; init; } = new();
     /// <summary>
     /// Canonical post-execution fingerprint per handle (used to detect external edits / ROLLBACK_CONFLICT).
     /// </summary>
@@ -175,6 +200,7 @@ public sealed class DocumentRouter : IDisposable
         "modify_entities.attributes",
         "copy_mirror_entities",
         "array_entities",
+        "block_definition_authoring",
         "geometry_writeback",
         "layout_plot_metadata",
         "placement_guard",

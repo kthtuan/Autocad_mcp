@@ -891,6 +891,8 @@ async fn reg_06_verification_catches_ocs_wcs_split_misplaced_offset_and_bad_mirr
         created_layers: vec![],
         modified_layers: vec![],
         removed_layers: vec![],
+        created_blocks: vec![],
+        modified_blocks: vec![],
         handle_mappings: vec![HandleLineageMapping {
             source_handle: "SRC1".into(),
             new_handles: vec!["BAD1".into()],

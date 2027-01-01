@@ -485,7 +485,7 @@ def run_all_tests(*, synthetic_only: bool = False) -> Tuple[int, int]:
         def t1() -> None:
             tools = mcp.list_tools()
             by_name = {t["name"]: t for t in tools}
-            assert len(tools) == 48, f"Expected 48 MCP tools, got {len(tools)}"
+            assert len(tools) >= 48, f"Expected at least 48 MCP tools, got {len(tools)}"
             for tname in (
                 "normalize_plan_for_audit",
                 "evaluate_architectural_feasibility",

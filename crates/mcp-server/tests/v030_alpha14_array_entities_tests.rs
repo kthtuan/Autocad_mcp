@@ -825,6 +825,8 @@ fn alpha14_array_04_verifier_detects_wrong_wcs_position() {
         created_layers: vec![],
         modified_layers: vec![],
         removed_layers: vec![],
+        created_blocks: vec![],
+        modified_blocks: vec![],
         handle_mappings: vec![HandleLineageMapping {
             source_handle: "A1".into(),
             new_handles: vec!["B1".into()],

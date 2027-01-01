@@ -1,6 +1,6 @@
-# MCP_AutoCAD v0.3.0-alpha.13 — Tool API Reference
+# MCP_AutoCAD v0.3.0-alpha.14 — Tool API Reference
 
-All **45** tools are exposed by `autocad-mcp-server` over MCP `stdio` with strongly typed `schemars` JSON Schemas, crash-safe idempotent write receipts (`idempotency_key` + in-DWG `NOD["KTS_OP_RECEIPTS"]`), and structured error payloads (`ErrorCode`, `message`, optional `handle` and `layer`). Companion offline verification and synchronization CLIs live in `scripts/` (`evaluate_architectural_predictions.py`, `sync_resolved_model.py`, `export_takeoff_excel.py`, `stair_section_verifier.py`, `verify_plot_pdf.py`).
+All **51** tools are exposed by `autocad-mcp-server` over MCP `stdio` with strongly typed `schemars` JSON Schemas, crash-safe idempotent write receipts (`idempotency_key` + in-DWG `NOD["KTS_OP_RECEIPTS"]`), and structured error payloads (`ErrorCode`, `message`, optional `handle` and `layer`). Companion offline verification and synchronization CLIs live in `scripts/` (`evaluate_architectural_predictions.py`, `sync_resolved_model.py`, `export_takeoff_excel.py`, `stair_section_verifier.py`, `verify_plot_pdf.py`).
 
 ---
 
@@ -47,7 +47,7 @@ List all layers in the active drawing with ACI color, linetype, lineweight, `is_
 - **Parameters:** none.
 
 ### 8. `list_blocks`
-List block definitions with handle, anonymous/layout/xref/dynamic flags, entity count, insertion reference count, `attribute_tags`, and `nested_block_names`.
+List block definitions with handle, `description`, anonymous/layout/xref/overlay-xref/dynamic flags, entity count, direct insertion reference count (`reference_count`), breakdown across ModelSpace/PaperSpace layouts/nested blocks (`model_space_reference_count`, `layout_reference_count`, `nested_reference_count`), transitive `total_affected_reference_count`, `attribute_tags`, and `nested_block_names`.
 - **Parameters:** none.
 
 ### 9. `inspect_block_definition`
@@ -205,6 +205,22 @@ Every direct mutation tool internally runs the full `Inspect -> Validate -> Plan
 
 ### 36c. `apply_geometry_operation` (`v0.3.0-alpha.13` P1.2)
 - Transactional CAD geometry write-back for `offset` (LINE/ARC/CIRCLE/non-bulged Polyline; explicitly refuses bulged-polyline offset with `INVALID_GEOMETRY`), `trim`, `extend`, and `fillet` (`radius >= 0`). In-place LINE endpoint adjustments (`set_start_point`/`set_end_point`) preserve exact DWG Handle, XDATA, and `KTS_DATA_ID`, with `dry_run`, `idempotency_key`, and full rollback.
+
+### 36d. `array_entities` (`v0.3.0-alpha.14`)
+- **Preview-first (`dry_run` defaults to `true`)** transactional creation of independent (non-associative) copies of ModelSpace entities in a rectangular or polar pattern (`handles[]`, `pattern`, `target_layer?`, `drawing_token?`, `dry_run?`, `confirm_high_risk?`, `idempotency_key?`).
+- **Rectangular pattern (`kind = "rectangular"`):** `rows >= 1`, `columns >= 1` (`rows * columns >= 2`), `row_spacing` and `column_spacing` (negative values allowed), optional `grid_angle_deg`.
+- **Polar pattern (`kind = "polar"`):** `center`, `count >= 2` (includes source entity), `fill_angle_deg` (`0 < |fill_angle_deg| <= 360`, default `360.0`), optional `rotate_items` (default `true`). Full `±360°` sweeps divide by `count` so no copy overlaps the original at `0°`.
+- Preserves layer, color, block attributes, and Vietnamese Unicode text; remints unique `KTS_DATA_ID` on every copy when the source has one; **hard-capped at 500 copies per call** (rejects with `INVALID_PARAMETERS` if exceeded — never truncates); requires `confirm_high_risk = true` when creating `> 50` copies; verifies re-read WCS coordinates (including `-Z` normal entities) against pre-computed expectations before returning `verified = true`; supports full rollback.
+
+### 36e. `create_block_definition` (`v0.3.0-alpha.14`)
+- **Preview-first (`dry_run` defaults to `true`)** creation of a new named `BlockTableRecord` from 1..=500 ModelSpace handles (`name`, `source_handles[]`, `base_point`, `description?`, `attribute_definitions[]?` with `tag`, `prompt`, `default_value`, `position`, `position_is_block_local?`, `height?`, `rotation_rad?`, `layer?`, `color_index?`, `text_style?`, `invisible?`, `replace_source_with_reference?` [default `false` — preserves originals], `reference_layer?`, `drawing_token?`, `confirm_high_risk?`, `idempotency_key?`).
+- Rejects duplicate block names (never overwrites), invalid/anonymous `*...`/layout names, Xref/PaperSpace handles, and locked-layer sources when replacing. Re-reads `list_blocks` and any replacement `BlockReference` WCS position before reporting `verified = true`. Full rollback erases any replacement reference, restores deleted sources, and removes the created block definition.
+
+### 36f. `edit_block_definition` (`v0.3.0-alpha.14`)
+- **Preview-first (`dry_run` defaults to `true`)** editing of an existing user block definition: rename (`new_name?`), update description (`description?`), replace geometry from 1..=500 ModelSpace handles (`replacement_handles?`, `base_point?`), and/or update `attribute_definitions?` (`drawing_token?`, `confirm_high_risk?`, `idempotency_key?`).
+- **Dry-run impact report:** Lists `added_attribute_tags`, `removed_attribute_tags`, and `affected_reference_count` across ModelSpace, PaperSpace layouts, and nested parent blocks (`model_space_reference_count`, `layout_reference_count`, `nested_reference_count`). Requires `confirm_high_risk = true` whenever `affected_reference_count > 50`.
+- **Preservation & strict rejections:** Existing inserted `BlockReference`s preserve exact WCS position, scale, rotation, layer, and all existing `AttributeReference` values (existing values are NEVER auto-deleted when a tag is removed from the definition; newly added tags are appended with default values). Explicitly rejects Xref, anonymous, layout, dynamic, and self-referencing (direct or transitive cyclic) blocks. Full rollback restores both the block definition (old name, description, geometry, attribute definitions) and every affected `BlockReference`.
+- **Out of scope:** Dynamic block parameter editing, importing/inserting blocks from external DWG files, and PaperSpace authoring.
 
 ---
 

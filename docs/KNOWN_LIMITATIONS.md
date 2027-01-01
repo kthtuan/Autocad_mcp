@@ -1,8 +1,13 @@
-# Known Limitations & Open Backlog (`v0.3.0-alpha.13.1`)
+# Known Limitations & Open Backlog (`v0.3.0-alpha.14`)
 
-This registry documents verified technical and architectural limitations remaining after **`v0.3.0-alpha.13.1`** (independent review remediation on branch `feat/v0.3-alpha13-1`, clean Rust/C# Release build at **`31c5d75`**; all `v0.3.0-alpha.13` evidence preserved 100% immutable), clearly separating resolved milestones from open items queued for `v0.3.0-alpha.14` or awaiting architect sign-off.
+This registry documents verified technical and architectural limitations as of **`v0.3.0-alpha.14`** (branch `feat/array-and-block-authoring` from `main@085efa0`), clearly separating resolved milestones from remaining open items and explicit scope boundaries.
 
 ---
+
+## 0. Resolved in `v0.3.0-alpha.14` (`array_entities`, `create_block_definition`, `edit_block_definition`)
+
+- **Non-Associative `array_entities` (`FIXED`):** Rectangular (positive/negative spacing, rotated grid angle) and polar (center, total count including original, partial or full `±360°` sweep without overlapping source, optional `rotate_items`) array authoring on ModelSpace entities, preserving layer/color/block attributes/Vietnamese text, reminting unique `KTS_DATA_ID`s, enforcing a hard 500-copy cap (never truncated), `>50` high-risk confirmation, post-execution WCS position verification (including `-Z` normal entities), idempotency, and full rollback.
+- **Named Block Authoring (`create_block_definition` & `edit_block_definition`, `FIXED`):** ModelSpace block definition creation (base point, description, attribute definitions, optional in-place replacement with default keep-originals, duplicate-name rejection) and editing (rename, description, replacement geometry, attribute definition sync without deleting existing attribute values, `dry_run` added/removed tag diff + affected reference count across ModelSpace/layouts/nested blocks, `>50` `confirm_high_risk`, explicit rejection of Xref/anonymous/layout/dynamic/self-referencing cycles, post-execution WCS verification, and full rollback restoring both block definition and every reference).
 
 ## 1. Resolved in `v0.3.0-alpha.13.1` (`r1`..`r6`, TDD-First & Re-Verified Live on Isolated AutoCAD 2026 Clean Commit `31c5d75`)
 
@@ -49,7 +54,8 @@ This registry documents verified technical and architectural limitations remaini
    - P0.3 provides deterministic verification for existing U/L stair sections when climb arrows and viewing direction are present (`run_p03_real_stair_audit.py` lines 140–161 supplied arrows explicitly). Autonomous stair section inference without climb arrows and automated AI drafting of full building elevations/sections remain **explicitly disabled**.
 3. **Remaining Advanced CAD Authoring Gaps (`P2`):**
    - `apply_geometry_operation` explicitly refuses bulged-polyline `Offset` (`INVALID_GEOMETRY`) rather than emitting exact arc-offset polylines.
-   - No `create_block_definition`, `edit_block_definition`, dynamic-block parameter editing (`flip`/`stretch`/`visibility`), `array_entities`, or `PaperSpace` automated writes (`paper_space_write_enabled = false`, `UNSUPPORTED_SPACE` fail-closed).
+   - Out of scope in `v0.3.0-alpha.14`: dynamic-block parameter editing (`flip`/`stretch`/`visibility`), importing/inserting block definitions from external DWG files, associative arrays, and `PaperSpace` automated writes (`paper_space_write_enabled = false`, `UNSUPPORTED_SPACE` fail-closed).
+   - Note on `edit_block_definition` when an existing `BlockReference` sits on a locked layer: renaming/redefining the `BlockTableRecord` updates the definition safely, while appending new `AttributeReference` objects onto a locked-layer reference is skipped rather than silently unlocking the layer.
 4. **Windows AutoCAD .NET Hot-Reload Limit (OS/AutoCAD Constraint):**
    - AutoCAD locks loaded `.NET` assemblies (`AutoCadMcpBridge.dll`) for the lifetime of `acad.exe`. Upgrading the Bridge binary requires one clean AutoCAD restart.
 5. **Architect Sign-Off & Governance Locks (Strictly Maintained):**

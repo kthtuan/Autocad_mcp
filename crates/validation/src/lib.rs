@@ -3,10 +3,11 @@
 
 use geometry_core::{classify_ocs_normal, distance_2d, distance_3d, OcsNormalKind, DEFAULT_EPSILON};
 use project_schema::{
-    ArcSpec, ArrayPattern, BlockInsertSpec, CadEntity, CadOperation, CircleSpec, DimensionSpec,
-    DrawingSpace, EntityGeometry, EntityModification, ErrorCode, HatchSpec, LayerInfo,
-    LayerMutationAction, LayerMutationSpec, LineSpec, MLeaderSpec, MTextSpec, PermissionMode,
-    PlacementGuardSpec, Point3D, PolylineSpec, SplineSpec, StructuredError, TableSpec, TextSpec,
+    is_valid_block_symbol_name, ArcSpec, ArrayPattern, AttributeDefinitionSpec, BlockInfo,
+    BlockInsertSpec, CadEntity, CadOperation, CircleSpec, DimensionSpec, DrawingSpace,
+    EntityGeometry, EntityModification, ErrorCode, HatchSpec, LayerInfo, LayerMutationAction,
+    LayerMutationSpec, LineSpec, MLeaderSpec, MTextSpec, PermissionMode, PlacementGuardSpec,
+    Point3D, PolylineSpec, SplineSpec, StructuredError, TableSpec, TextSpec,
     MAX_ARRAY_COPIES_PER_CALL,
 };
 use schemars::JsonSchema;
@@ -183,6 +184,31 @@ pub fn assess_operation_risk(
                     }
                 }
             }
+            CadOperation::CreateBlockDefinition { block } => {
+                total_affected += block.source_handles.len()
+                    + if block.replace_source_with_reference { 1 } else { 0 };
+                if block.replace_source_with_reference {
+                    delete_count += block.source_handles.len();
+                }
+                if let Some(rl) = &block.reference_layer {
+                    layers.insert(rl.to_lowercase());
+                }
+                if let Some(live) = ctx {
+                    for h in &block.source_handles {
+                        if let Some(ent) = live.target_entities.get(&h.to_uppercase()) {
+                            layers.insert(ent.layer.to_lowercase());
+                        }
+                    }
+                }
+            }
+            CadOperation::EditBlockDefinition { block } => {
+                let affected_refs = ctx
+                    .and_then(|live| live.blocks.get(&block.name.trim().to_lowercase()))
+                    .map(|b| b.total_affected_reference_count as usize)
+                    .unwrap_or(0);
+                total_affected += affected_refs.max(1);
+                modify_count += 1 + affected_refs;
+            }
             CadOperation::ManageLayers { layers: lspecs } => {
                 total_affected += lspecs.len();
                 for l in lspecs {
@@ -283,6 +309,25 @@ pub fn assess_operation_risk(
             "Affects {total_affected} total entities (threshold: {}).",
             policy.high_risk_entity_threshold
         ));
+    }
+    if let Some(live) = ctx {
+        for op in operations {
+            if let CadOperation::EditBlockDefinition { block } = op {
+                if let Some(binfo) = live.blocks.get(&block.name.trim().to_lowercase()) {
+                    if binfo.total_affected_reference_count > 50 {
+                        level = RiskLevel::High;
+                        reasons.push(format!(
+                            "Editing block '{}' affects {} block reference(s) (ModelSpace={}, Layout={}, Nested={}), exceeding high-risk threshold 50.",
+                            binfo.name,
+                            binfo.total_affected_reference_count,
+                            binfo.model_space_reference_count,
+                            binfo.layout_reference_count,
+                            binfo.nested_reference_count
+                        ));
+                    }
+                }
+            }
+        }
     }
     if (delete_count > 0 || modify_count > 0) && layers.len() >= policy.high_risk_multi_layer_threshold
     {
@@ -385,11 +430,118 @@ impl ValidationReport {
     }
 }
 
-/// Live drawing context used to verify layer locks, frozen layers, and Xref safety.
+/// Live drawing context used to verify layer locks, frozen layers, block definitions, and Xref safety.
 #[derive(Debug, Clone, Default)]
 pub struct LiveValidationContext {
     pub layers: HashMap<String, LayerInfo>,
     pub target_entities: HashMap<String, CadEntity>,
+    pub blocks: HashMap<String, BlockInfo>,
+}
+
+fn validate_attribute_definitions(
+    defs: &[AttributeDefinitionSpec],
+    op_idx: usize,
+    policy: &ValidationPolicy,
+    ctx: Option<&LiveValidationContext>,
+    diags: &mut Vec<ValidationDiagnostic>,
+) {
+    let mut seen_tags = HashSet::new();
+    for (idx, att) in defs.iter().enumerate() {
+        let tag = att.tag.trim();
+        if tag.is_empty() {
+            diags.push(ValidationDiagnostic {
+                severity: DiagnosticSeverity::Error,
+                code: ErrorCode::InvalidParameters,
+                operation_index: op_idx,
+                message: format!("attribute_definitions[{idx}].tag must not be empty."),
+                handle: None,
+                layer: None,
+            });
+        } else if tag.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            diags.push(ValidationDiagnostic {
+                severity: DiagnosticSeverity::Error,
+                code: ErrorCode::InvalidParameters,
+                operation_index: op_idx,
+                message: format!(
+                    "attribute_definitions[{idx}].tag '{}' must not contain whitespace or control characters.",
+                    tag
+                ),
+                handle: None,
+                layer: None,
+            });
+        } else if !seen_tags.insert(tag.to_uppercase()) {
+            diags.push(ValidationDiagnostic {
+                severity: DiagnosticSeverity::Error,
+                code: ErrorCode::InvalidParameters,
+                operation_index: op_idx,
+                message: format!("Duplicate attribute definition tag '{}'.", tag),
+                handle: None,
+                layer: None,
+            });
+        }
+        validate_point(att.position, "attribute_definition.position", op_idx, policy, diags);
+        if !att.height.is_finite() || att.height <= 0.0 {
+            diags.push(ValidationDiagnostic {
+                severity: DiagnosticSeverity::Error,
+                code: ErrorCode::InvalidGeometry,
+                operation_index: op_idx,
+                message: format!(
+                    "attribute_definitions[{idx}].height ({}) must be finite and > 0.",
+                    att.height
+                ),
+                handle: None,
+                layer: None,
+            });
+        }
+        if !att.rotation_rad.is_finite() {
+            diags.push(ValidationDiagnostic {
+                severity: DiagnosticSeverity::Error,
+                code: ErrorCode::InvalidGeometry,
+                operation_index: op_idx,
+                message: format!(
+                    "attribute_definitions[{idx}].rotation_rad must be finite."
+                ),
+                handle: None,
+                layer: None,
+            });
+        }
+        validate_color_index(att.color_index, op_idx, diags);
+        validate_layer_name(att.layer.as_deref(), op_idx, ctx, diags);
+    }
+}
+
+fn block_graph_reaches(
+    blocks: &HashMap<String, BlockInfo>,
+    start_block_lower: &str,
+    target_block_lower: &str,
+) -> Option<Vec<String>> {
+    if start_block_lower == target_block_lower {
+        return Some(vec![start_block_lower.to_string()]);
+    }
+    let mut visited = HashSet::new();
+    let mut stack: Vec<(String, Vec<String>)> = vec![(
+        start_block_lower.to_string(),
+        vec![start_block_lower.to_string()],
+    )];
+    while let Some((curr, path)) = stack.pop() {
+        if !visited.insert(curr.clone()) {
+            continue;
+        }
+        if let Some(info) = blocks.get(&curr) {
+            for child in &info.nested_block_names {
+                let child_lower = child.trim().to_lowercase();
+                let mut next_path = path.clone();
+                next_path.push(child.clone());
+                if child_lower == target_block_lower {
+                    return Some(next_path);
+                }
+                if !visited.contains(&child_lower) {
+                    stack.push((child_lower, next_path));
+                }
+            }
+        }
+    }
+    None
 }
 
 fn validate_point(
@@ -2270,6 +2422,406 @@ pub fn validate_operations(
                 }
                 for b in blocks {
                     validate_block_insert(b, op_idx, policy, ctx, &mut diags);
+                }
+            }
+            CadOperation::CreateBlockDefinition { block } => {
+                if let Err(msg) = is_valid_block_symbol_name(&block.name) {
+                    diags.push(ValidationDiagnostic {
+                        severity: DiagnosticSeverity::Error,
+                        code: ErrorCode::InvalidParameters,
+                        operation_index: op_idx,
+                        message: msg,
+                        handle: None,
+                        layer: None,
+                    });
+                } else if let Some(live) = ctx {
+                    let key = block.name.trim().to_lowercase();
+                    if live.blocks.contains_key(&key) {
+                        diags.push(ValidationDiagnostic {
+                            severity: DiagnosticSeverity::Error,
+                            code: ErrorCode::InvalidParameters,
+                            operation_index: op_idx,
+                            message: format!(
+                                "Block definition '{}' already exists; duplicate block names are rejected (overwriting is not allowed).",
+                                block.name.trim()
+                            ),
+                            handle: None,
+                            layer: None,
+                        });
+                    }
+                }
+
+                validate_point(block.base_point, "create_block.base_point", op_idx, policy, &mut diags);
+                validate_attribute_definitions(&block.attribute_definitions, op_idx, policy, ctx, &mut diags);
+                validate_layer_name(block.reference_layer.as_deref(), op_idx, ctx, &mut diags);
+
+                if block.source_handles.is_empty() || block.source_handles.len() > policy.max_entities_per_operation {
+                    diags.push(ValidationDiagnostic {
+                        severity: DiagnosticSeverity::Error,
+                        code: ErrorCode::InvalidParameters,
+                        operation_index: op_idx,
+                        message: format!(
+                            "create_block_definition requires 1..={} source_handles in ModelSpace (got {}).",
+                            policy.max_entities_per_operation,
+                            block.source_handles.len()
+                        ),
+                        handle: None,
+                        layer: None,
+                    });
+                }
+                let mut seen = HashSet::new();
+                for raw_h in &block.source_handles {
+                    if !validate_handle_format(raw_h, op_idx, &mut diags) {
+                        continue;
+                    }
+                    let key = raw_h.trim().to_uppercase();
+                    if !seen.insert(key.clone()) {
+                        diags.push(ValidationDiagnostic {
+                            severity: DiagnosticSeverity::Error,
+                            code: ErrorCode::InvalidParameters,
+                            operation_index: op_idx,
+                            message: format!("Duplicate source handle '{}' in create_block_definition.", raw_h),
+                            handle: Some(raw_h.clone()),
+                            layer: None,
+                        });
+                        continue;
+                    }
+                    if let Some(live) = ctx {
+                        match live.target_entities.get(&key) {
+                            None => diags.push(ValidationDiagnostic {
+                                severity: DiagnosticSeverity::Error,
+                                code: ErrorCode::HandleNotFound,
+                                operation_index: op_idx,
+                                message: format!("Source handle '{}' not found.", raw_h),
+                                handle: Some(raw_h.clone()),
+                                layer: None,
+                            }),
+                            Some(ent) if ent.is_from_xref => diags.push(ValidationDiagnostic {
+                                severity: DiagnosticSeverity::Error,
+                                code: ErrorCode::XrefReadOnly,
+                                operation_index: op_idx,
+                                message: format!("Source handle '{}' belongs to an Xref.", raw_h),
+                                handle: Some(raw_h.clone()),
+                                layer: Some(ent.layer.clone()),
+                            }),
+                            Some(ent) if ent.space != DrawingSpace::ModelSpace => {
+                                diags.push(ValidationDiagnostic {
+                                    severity: DiagnosticSeverity::Error,
+                                    code: ErrorCode::UnsupportedSpace,
+                                    operation_index: op_idx,
+                                    message: format!(
+                                        "Source handle '{}' is in {:?}; only ModelSpace entities are supported.",
+                                        raw_h, ent.space
+                                    ),
+                                    handle: Some(raw_h.clone()),
+                                    layer: Some(ent.layer.clone()),
+                                });
+                            }
+                            Some(ent) => {
+                                if block.replace_source_with_reference && ent.is_on_locked_layer {
+                                    diags.push(ValidationDiagnostic {
+                                        severity: DiagnosticSeverity::Error,
+                                        code: ErrorCode::LayerLocked,
+                                        operation_index: op_idx,
+                                        message: format!(
+                                            "Source handle '{}' is on locked layer '{}' and cannot be replaced.",
+                                            raw_h, ent.layer
+                                        ),
+                                        handle: Some(raw_h.clone()),
+                                        layer: Some(ent.layer.clone()),
+                                    });
+                                }
+                                if let EntityGeometry::BlockReference { block_name, .. } = &ent.geometry {
+                                    if let Some(ref_b) = live.blocks.get(&block_name.trim().to_lowercase()) {
+                                        if ref_b.is_from_xref || ref_b.is_overlay_xref {
+                                            diags.push(ValidationDiagnostic {
+                                                severity: DiagnosticSeverity::Error,
+                                                code: ErrorCode::XrefReadOnly,
+                                                operation_index: op_idx,
+                                                message: format!(
+                                                    "Source handle '{}' references Xref block '{}'.",
+                                                    raw_h, block_name
+                                                ),
+                                                handle: Some(raw_h.clone()),
+                                                layer: Some(ent.layer.clone()),
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            CadOperation::EditBlockDefinition { block } => {
+                let target_name = block.name.trim();
+                if target_name.is_empty() {
+                    diags.push(ValidationDiagnostic {
+                        severity: DiagnosticSeverity::Error,
+                        code: ErrorCode::InvalidParameters,
+                        operation_index: op_idx,
+                        message: "edit_block_definition requires a non-empty block name.".to_string(),
+                        handle: None,
+                        layer: None,
+                    });
+                }
+                if block.new_name.is_none()
+                    && block.description.is_none()
+                    && block.replacement_handles.is_none()
+                    && block.attribute_definitions.is_none()
+                {
+                    diags.push(ValidationDiagnostic {
+                        severity: DiagnosticSeverity::Error,
+                        code: ErrorCode::InvalidParameters,
+                        operation_index: op_idx,
+                        message: "edit_block_definition requires at least one of new_name, description, replacement_handles, or attribute_definitions.".to_string(),
+                        handle: None,
+                        layer: None,
+                    });
+                }
+
+                let target_lower = target_name.to_lowercase();
+                if target_name.starts_with('*') {
+                    diags.push(ValidationDiagnostic {
+                        severity: DiagnosticSeverity::Error,
+                        code: ErrorCode::InvalidParameters,
+                        operation_index: op_idx,
+                        message: format!(
+                            "Block '{}' is an anonymous/layout block (starts with '*') and cannot be edited.",
+                            target_name
+                        ),
+                        handle: None,
+                        layer: None,
+                    });
+                } else if let Some(live) = ctx {
+                    match live.blocks.get(&target_lower) {
+                        None => diags.push(ValidationDiagnostic {
+                            severity: DiagnosticSeverity::Error,
+                            code: ErrorCode::HandleNotFound,
+                            operation_index: op_idx,
+                            message: format!("Block definition '{}' was not found.", target_name),
+                            handle: None,
+                            layer: None,
+                        }),
+                        Some(binfo) => {
+                            if binfo.is_from_xref || binfo.is_overlay_xref {
+                                diags.push(ValidationDiagnostic {
+                                    severity: DiagnosticSeverity::Error,
+                                    code: ErrorCode::XrefReadOnly,
+                                    operation_index: op_idx,
+                                    message: format!(
+                                        "Block '{}' is an external reference (Xref) and cannot be edited.",
+                                        binfo.name
+                                    ),
+                                    handle: None,
+                                    layer: None,
+                                });
+                            }
+                            if binfo.is_anonymous {
+                                diags.push(ValidationDiagnostic {
+                                    severity: DiagnosticSeverity::Error,
+                                    code: ErrorCode::InvalidParameters,
+                                    operation_index: op_idx,
+                                    message: format!(
+                                        "Block '{}' is an anonymous block and cannot be edited.",
+                                        binfo.name
+                                    ),
+                                    handle: None,
+                                    layer: None,
+                                });
+                            }
+                            if binfo.is_layout {
+                                diags.push(ValidationDiagnostic {
+                                    severity: DiagnosticSeverity::Error,
+                                    code: ErrorCode::UnsupportedSpace,
+                                    operation_index: op_idx,
+                                    message: format!(
+                                        "Block '{}' is a layout block (ModelSpace/PaperSpace) and cannot be edited.",
+                                        binfo.name
+                                    ),
+                                    handle: None,
+                                    layer: None,
+                                });
+                            }
+                            if binfo.is_dynamic {
+                                diags.push(ValidationDiagnostic {
+                                    severity: DiagnosticSeverity::Error,
+                                    code: ErrorCode::InvalidParameters,
+                                    operation_index: op_idx,
+                                    message: format!(
+                                        "Block '{}' is a dynamic block; editing dynamic blocks is out of scope.",
+                                        binfo.name
+                                    ),
+                                    handle: None,
+                                    layer: None,
+                                });
+                            }
+                        }
+                    }
+                }
+
+                if let Some(nn) = &block.new_name {
+                    if let Err(msg) = is_valid_block_symbol_name(nn) {
+                        diags.push(ValidationDiagnostic {
+                            severity: DiagnosticSeverity::Error,
+                            code: ErrorCode::InvalidParameters,
+                            operation_index: op_idx,
+                            message: format!("Invalid new_name: {msg}"),
+                            handle: None,
+                            layer: None,
+                        });
+                    } else if let Some(live) = ctx {
+                        let nn_lower = nn.trim().to_lowercase();
+                        if nn_lower != target_lower && live.blocks.contains_key(&nn_lower) {
+                            diags.push(ValidationDiagnostic {
+                                severity: DiagnosticSeverity::Error,
+                                code: ErrorCode::InvalidParameters,
+                                operation_index: op_idx,
+                                message: format!(
+                                    "Cannot rename block '{}' to '{}': target block name already exists.",
+                                    target_name,
+                                    nn.trim()
+                                ),
+                                handle: None,
+                                layer: None,
+                            });
+                        }
+                    }
+                }
+
+                if let Some(bp) = block.base_point {
+                    validate_point(bp, "edit_block.base_point", op_idx, policy, &mut diags);
+                }
+                if let Some(defs) = &block.attribute_definitions {
+                    validate_attribute_definitions(defs, op_idx, policy, ctx, &mut diags);
+                }
+                if let Some(handles) = &block.replacement_handles {
+                    if handles.is_empty() || handles.len() > policy.max_entities_per_operation {
+                        diags.push(ValidationDiagnostic {
+                            severity: DiagnosticSeverity::Error,
+                            code: ErrorCode::InvalidParameters,
+                            operation_index: op_idx,
+                            message: format!(
+                                "edit_block_definition replacement_handles requires 1..={} ModelSpace handles (got {}).",
+                                policy.max_entities_per_operation,
+                                handles.len()
+                            ),
+                            handle: None,
+                            layer: None,
+                        });
+                    }
+                    let mut seen = HashSet::new();
+                    for raw_h in handles {
+                        if !validate_handle_format(raw_h, op_idx, &mut diags) {
+                            continue;
+                        }
+                        let key = raw_h.trim().to_uppercase();
+                        if !seen.insert(key.clone()) {
+                            diags.push(ValidationDiagnostic {
+                                severity: DiagnosticSeverity::Error,
+                                code: ErrorCode::InvalidParameters,
+                                operation_index: op_idx,
+                                message: format!(
+                                    "Duplicate replacement handle '{}' in edit_block_definition.",
+                                    raw_h
+                                ),
+                                handle: Some(raw_h.clone()),
+                                layer: None,
+                            });
+                            continue;
+                        }
+                        if let Some(live) = ctx {
+                            match live.target_entities.get(&key) {
+                                None => diags.push(ValidationDiagnostic {
+                                    severity: DiagnosticSeverity::Error,
+                                    code: ErrorCode::HandleNotFound,
+                                    operation_index: op_idx,
+                                    message: format!("Replacement handle '{}' not found.", raw_h),
+                                    handle: Some(raw_h.clone()),
+                                    layer: None,
+                                }),
+                                Some(ent) if ent.is_from_xref => diags.push(ValidationDiagnostic {
+                                    severity: DiagnosticSeverity::Error,
+                                    code: ErrorCode::XrefReadOnly,
+                                    operation_index: op_idx,
+                                    message: format!("Replacement handle '{}' belongs to an Xref.", raw_h),
+                                    handle: Some(raw_h.clone()),
+                                    layer: Some(ent.layer.clone()),
+                                }),
+                                Some(ent) if ent.space != DrawingSpace::ModelSpace => {
+                                    diags.push(ValidationDiagnostic {
+                                        severity: DiagnosticSeverity::Error,
+                                        code: ErrorCode::UnsupportedSpace,
+                                        operation_index: op_idx,
+                                        message: format!(
+                                            "Replacement handle '{}' is in {:?}; only ModelSpace entities are supported.",
+                                            raw_h, ent.space
+                                        ),
+                                        handle: Some(raw_h.clone()),
+                                        layer: Some(ent.layer.clone()),
+                                    });
+                                }
+                                Some(ent) => {
+                                    if let EntityGeometry::BlockReference { block_name, .. } =
+                                        &ent.geometry
+                                    {
+                                        let ref_lower = block_name.trim().to_lowercase();
+                                        if let Some(ref_b) = live.blocks.get(&ref_lower) {
+                                            if ref_b.is_from_xref || ref_b.is_overlay_xref {
+                                                diags.push(ValidationDiagnostic {
+                                                    severity: DiagnosticSeverity::Error,
+                                                    code: ErrorCode::XrefReadOnly,
+                                                    operation_index: op_idx,
+                                                    message: format!(
+                                                        "Replacement handle '{}' references Xref block '{}'.",
+                                                        raw_h, block_name
+                                                    ),
+                                                    handle: Some(raw_h.clone()),
+                                                    layer: Some(ent.layer.clone()),
+                                                });
+                                            }
+                                        }
+                                        let new_lower = block
+                                            .new_name
+                                            .as_deref()
+                                            .map(|n| n.trim().to_lowercase());
+                                        if ref_lower == target_lower
+                                            || new_lower.as_deref() == Some(ref_lower.as_str())
+                                        {
+                                            diags.push(ValidationDiagnostic {
+                                                severity: DiagnosticSeverity::Error,
+                                                code: ErrorCode::InvalidParameters,
+                                                operation_index: op_idx,
+                                                message: format!(
+                                                    "Block '{}' cannot contain itself (replacement handle '{}' inserts '{}').",
+                                                    target_name, raw_h, block_name
+                                                ),
+                                                handle: Some(raw_h.clone()),
+                                                layer: None,
+                                            });
+                                        } else if let Some(cycle_path) =
+                                            block_graph_reaches(&live.blocks, &ref_lower, &target_lower)
+                                        {
+                                            diags.push(ValidationDiagnostic {
+                                                severity: DiagnosticSeverity::Error,
+                                                code: ErrorCode::InvalidParameters,
+                                                operation_index: op_idx,
+                                                message: format!(
+                                                    "Block '{}' cannot contain itself transitively (replacement handle '{}' forms cycle: {} -> {}).",
+                                                    target_name,
+                                                    raw_h,
+                                                    target_name,
+                                                    cycle_path.join(" -> ")
+                                                ),
+                                                handle: Some(raw_h.clone()),
+                                                layer: None,
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
             CadOperation::ManageLayers { layers } => {

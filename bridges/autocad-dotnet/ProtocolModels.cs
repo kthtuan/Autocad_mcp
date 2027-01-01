@@ -538,14 +538,32 @@ public sealed class BlockInfoDto
     [JsonPropertyName("is_from_xref")]
     public bool IsFromXref { get; set; }
 
+    [JsonPropertyName("is_overlay_xref")]
+    public bool IsOverlayXref { get; set; }
+
     [JsonPropertyName("is_dynamic")]
     public bool IsDynamic { get; set; }
+
+    [JsonPropertyName("description")]
+    public string? Description { get; set; }
 
     [JsonPropertyName("entity_count")]
     public ulong EntityCount { get; set; }
 
     [JsonPropertyName("reference_count")]
     public ulong ReferenceCount { get; set; }
+
+    [JsonPropertyName("model_space_reference_count")]
+    public ulong ModelSpaceReferenceCount { get; set; }
+
+    [JsonPropertyName("layout_reference_count")]
+    public ulong LayoutReferenceCount { get; set; }
+
+    [JsonPropertyName("nested_reference_count")]
+    public ulong NestedReferenceCount { get; set; }
+
+    [JsonPropertyName("total_affected_reference_count")]
+    public ulong TotalAffectedReferenceCount { get; set; }
 
     [JsonPropertyName("attribute_tags")]
     public List<string> AttributeTags { get; set; } = new();
@@ -658,6 +676,12 @@ public sealed class ExecuteBatchResultDto
     [JsonPropertyName("removed_layers")]
     public List<string> RemovedLayers { get; set; } = new();
 
+    [JsonPropertyName("created_blocks")]
+    public List<string> CreatedBlocks { get; set; } = new();
+
+    [JsonPropertyName("modified_blocks")]
+    public List<string> ModifiedBlocks { get; set; } = new();
+
     [JsonPropertyName("handle_mappings")]
     public List<HandleLineageMappingDto> HandleMappings { get; set; } = new();
 
@@ -768,6 +792,12 @@ public sealed class RollbackResultDto
 
     [JsonPropertyName("removed_created_layers")]
     public List<string> RemovedCreatedLayers { get; set; } = new();
+
+    [JsonPropertyName("restored_blocks")]
+    public List<string> RestoredBlocks { get; set; } = new();
+
+    [JsonPropertyName("removed_created_blocks")]
+    public List<string> RemovedCreatedBlocks { get; set; } = new();
 
     [JsonPropertyName("conflicts_overridden")]
     public List<string> ConflictsOverridden { get; set; } = new();

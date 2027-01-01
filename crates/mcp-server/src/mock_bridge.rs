@@ -6,20 +6,29 @@ use crate::transport::BridgeTransport;
 use async_trait::async_trait;
 use geometry_core::{compute_bounds, distance_2d, rotate_point_z, scale_point};
 use project_schema::{
-    ArrayPattern, AssignPersistentIdsResult, AssignedPersistentId, BlockInfo, BlocksResult,
-    BridgeRequest, BridgeResponse, CadEntity, CadOperation, CadUnit, CaptureViewResult,
-    CoordinateSystem, DimStyleInfo, DrawingInfo, DrawingSpace, EntityGeometry, EntityKind,
-    EntityQueryFilter, ErrorCode, ExecuteBatchParams, ExecuteBatchResult,
-    ExecutionReceiptLookupResult, GetExecutionReceiptParams, HandleLineageMapping,
-    InspectBlockDefinitionResult, InspectEntitiesResult, LayerInfo, LayerMutationAction,
-    LayersResult, LayoutInfo, LinetypeInfo, ListLayoutsResult, ListStylesResult,
-    OpenDrawingsResult, PermissionMode, PlotMarginsMm, Point3D, QueryEntitiesResult,
-    RemoteStatusResult, RollbackParams, RollbackResult, SaveDrawingResult, SelectionResult,
-    StructuredError, TableStyleInfo, TextStyleInfo, BRIDGE_PROTOCOL_VERSION,
+    is_valid_block_symbol_name, ArrayPattern, AssignPersistentIdsResult, AssignedPersistentId,
+    AttributeDefinitionSpec, BlockInfo, BlocksResult, BridgeRequest, BridgeResponse, CadEntity,
+    CadOperation, CadUnit, CaptureViewResult, CoordinateSystem, DimStyleInfo, DrawingInfo,
+    DrawingSpace, EntityGeometry, EntityKind, EntityQueryFilter, ErrorCode, ExecuteBatchParams,
+    ExecuteBatchResult, ExecutionReceiptLookupResult, GetExecutionReceiptParams,
+    HandleLineageMapping, InspectBlockDefinitionResult, InspectEntitiesResult, LayerInfo,
+    LayerMutationAction, LayersResult, LayoutInfo, LinetypeInfo, ListLayoutsResult,
+    ListStylesResult, OpenDrawingsResult, PermissionMode, PlotMarginsMm, Point3D,
+    QueryEntitiesResult, RemoteStatusResult, RollbackParams, RollbackResult, SaveDrawingResult,
+    SelectionResult, StructuredError, TableStyleInfo, TextStyleInfo, BRIDGE_PROTOCOL_VERSION,
     MAX_ARRAY_COPIES_PER_CALL,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::sync::RwLock;
+
+#[derive(Debug, Clone)]
+struct MockBlockDefinitionSnapshot {
+    old_name: String,
+    new_name: String,
+    old_info: BlockInfo,
+    old_entities: Vec<CadEntity>,
+    old_att_defs: Vec<AttributeDefinitionSpec>,
+}
 
 #[derive(Debug, Clone)]
 struct RollbackRecord {
@@ -37,6 +46,8 @@ struct RollbackRecord {
     removed_layer_snapshots: Vec<LayerInfo>,
     /// Pairs of `(handle, old_layer)` for entities reassigned during layer merge.
     merged_entity_layers: Vec<(String, String)>,
+    created_blocks: Vec<String>,
+    modified_block_snapshots: Vec<MockBlockDefinitionSnapshot>,
 }
 
 #[derive(Debug, Clone)]
@@ -55,6 +66,8 @@ struct MockDrawing {
     info: DrawingInfo,
     layers: HashMap<String, LayerInfo>,
     blocks: Vec<BlockInfo>,
+    block_entities: HashMap<String, Vec<CadEntity>>,
+    block_att_defs: HashMap<String, Vec<AttributeDefinitionSpec>>,
     entities: HashMap<String, CadEntity>,
     selection: Vec<String>,
     next_handle: u64,
@@ -138,9 +151,15 @@ impl MockDrawing {
             is_anonymous: false,
             is_layout: false,
             is_from_xref: false,
+            is_overlay_xref: false,
             is_dynamic: false,
+            description: None,
             entity_count: 4,
             reference_count: 0,
+            model_space_reference_count: 0,
+            layout_reference_count: 0,
+            nested_reference_count: 0,
+            total_affected_reference_count: 0,
             attribute_tags: vec!["TAG".into(), "WIDTH".into()],
             nested_block_names: vec![],
         }];
@@ -149,6 +168,8 @@ impl MockDrawing {
             info,
             layers,
             blocks,
+            block_entities: HashMap::new(),
+            block_att_defs: HashMap::new(),
             entities: HashMap::new(),
             selection: Vec::new(),
             next_handle: 0x1000,
@@ -168,7 +189,87 @@ impl MockDrawing {
         self.info.drawing_token = format!("mock:{}:{}", self.info.drawing_id, self.info.revision);
         self.info.model_space_entity_count = self.entities.len() as u64;
         self.info.layer_count = self.layers.len() as u64;
+        self.info.block_count = self.blocks.len() as u64;
         self.recompute_layer_counts();
+        self.recompute_block_reference_counts();
+    }
+
+    fn recompute_block_reference_counts(&mut self) {
+        let mut ms_counts: HashMap<String, u64> = HashMap::new();
+        let mut layout_counts: HashMap<String, u64> = HashMap::new();
+        for ent in self.entities.values() {
+            if let EntityGeometry::BlockReference { block_name, .. } = &ent.geometry {
+                let key = block_name.trim().to_lowercase();
+                if ent.space == DrawingSpace::ModelSpace {
+                    *ms_counts.entry(key).or_insert(0) += 1;
+                } else {
+                    *layout_counts.entry(key).or_insert(0) += 1;
+                }
+            }
+        }
+        let mut nested_parents: HashMap<String, Vec<String>> = HashMap::new();
+        for b in &self.blocks {
+            let pkey = b.name.trim().to_lowercase();
+            if let Some(bents) = self.block_entities.get(&pkey) {
+                for ent in bents {
+                    if let EntityGeometry::BlockReference { block_name, .. } = &ent.geometry {
+                        nested_parents
+                            .entry(block_name.trim().to_lowercase())
+                            .or_default()
+                            .push(pkey.clone());
+                    }
+                }
+            } else {
+                for child in &b.nested_block_names {
+                    nested_parents
+                        .entry(child.trim().to_lowercase())
+                        .or_default()
+                        .push(pkey.clone());
+                }
+            }
+        }
+
+        fn effective_count(
+            key: &str,
+            ms: &HashMap<String, u64>,
+            lay: &HashMap<String, u64>,
+            parents: &HashMap<String, Vec<String>>,
+            visiting: &mut std::collections::HashSet<String>,
+        ) -> u64 {
+            if !visiting.insert(key.to_string()) {
+                return 1;
+            }
+            let mut total = *ms.get(key).unwrap_or(&0) + *lay.get(key).unwrap_or(&0);
+            if let Some(plist) = parents.get(key) {
+                for p in plist {
+                    let peff = effective_count(p, ms, lay, parents, visiting);
+                    total += peff.max(1);
+                }
+            }
+            visiting.remove(key);
+            total
+        }
+
+        for b in &mut self.blocks {
+            let key = b.name.trim().to_lowercase();
+            let ms = *ms_counts.get(&key).unwrap_or(&0);
+            let lay = *layout_counts.get(&key).unwrap_or(&0);
+            let nested = nested_parents.get(&key).map(|v| v.len() as u64).unwrap_or(0);
+            let eff = effective_count(
+                &key,
+                &ms_counts,
+                &layout_counts,
+                &nested_parents,
+                &mut std::collections::HashSet::new(),
+            );
+            if ms + lay + nested > 0 || b.total_affected_reference_count == 0 {
+                b.model_space_reference_count = ms;
+                b.layout_reference_count = lay;
+                b.nested_reference_count = nested;
+                b.reference_count = ms + lay + nested;
+                b.total_affected_reference_count = eff;
+            }
+        }
     }
 
     fn recompute_layer_counts(&mut self) {
@@ -422,6 +523,20 @@ impl MockAutoCadBridge {
                 d.entities.insert(ent.handle.to_uppercase(), ent);
                 d.info.model_space_entity_count = d.entities.len() as u64;
                 d.recompute_layer_counts();
+                d.bump_revision();
+            }
+        }
+    }
+
+    /// Test helper: inject a synthetic BlockInfo definition (e.g. Xref, anonymous, layout, dynamic, or high-ref-count)
+    /// into the active mock drawing for rejection & high-risk regression tests.
+    pub fn inject_block_info(&self, info: BlockInfo) {
+        let mut st = self.state.write().unwrap();
+        if let Some(idx) = st.active_index {
+            if let Some(d) = st.drawings.get_mut(idx) {
+                d.blocks.retain(|b| !b.name.eq_ignore_ascii_case(&info.name));
+                d.blocks.push(info);
+                d.info.block_count = d.blocks.len() as u64;
                 d.bump_revision();
             }
         }
@@ -1108,6 +1223,7 @@ impl BridgeTransport for MockAutoCadBridge {
                         "modify_entities.attributes".into(),
                         "copy_mirror_entities".into(),
                         "array_entities".into(),
+                        "block_definition_authoring".into(),
                         "geometry_writeback".into(),
                         "layout_plot_metadata".into(),
                         "placement_guard".into(),
@@ -1414,6 +1530,9 @@ impl BridgeTransport for MockAutoCadBridge {
                 let mut created_layers = Vec::new();
                 let mut modified_layers = Vec::new();
                 let mut removed_layers = Vec::new();
+                let mut created_blocks = Vec::new();
+                let mut modified_blocks = Vec::new();
+                let mut modified_block_snapshots = Vec::new();
                 let mut handle_mappings = Vec::new();
                 let mut modified_layer_snapshots = Vec::new();
                 let mut removed_layer_snapshots = Vec::new();
@@ -1965,6 +2084,383 @@ impl BridgeTransport for MockAutoCadBridge {
                                 tx_drawing.entities.insert(handle.clone(), ent);
                                 created_handles.push(handle);
                             }
+                        }
+                        CadOperation::CreateBlockDefinition { block } => {
+                            let bname = block.name.trim().to_string();
+                            is_valid_block_symbol_name(&bname).map_err(|msg| {
+                                StructuredError::new(ErrorCode::InvalidParameters, msg)
+                            })?;
+                            if tx_drawing
+                                .blocks
+                                .iter()
+                                .any(|b| b.name.eq_ignore_ascii_case(&bname))
+                            {
+                                return Err(StructuredError::new(
+                                    ErrorCode::InvalidParameters,
+                                    format!("Block definition '{bname}' already exists; overwriting is not allowed."),
+                                ));
+                            }
+                            let mut src_ents = Vec::new();
+                            for raw_h in &block.source_handles {
+                                let key = raw_h.trim().to_uppercase();
+                                let ent = tx_drawing.entities.get(&key).cloned().ok_or_else(|| {
+                                    StructuredError::new(
+                                        ErrorCode::HandleNotFound,
+                                        format!("Handle '{raw_h}' not found."),
+                                    )
+                                    .with_handle(raw_h.clone())
+                                })?;
+                                if ent.is_from_xref {
+                                    return Err(StructuredError::new(
+                                        ErrorCode::XrefReadOnly,
+                                        format!("Handle '{raw_h}' belongs to an Xref."),
+                                    )
+                                    .with_handle(raw_h.clone()));
+                                }
+                                if ent.space != DrawingSpace::ModelSpace {
+                                    return Err(StructuredError::new(
+                                        ErrorCode::UnsupportedSpace,
+                                        format!("Handle '{raw_h}' is not in ModelSpace."),
+                                    )
+                                    .with_handle(raw_h.clone()));
+                                }
+                                if block.replace_source_with_reference && ent.is_on_locked_layer {
+                                    return Err(StructuredError::new(
+                                        ErrorCode::LayerLocked,
+                                        format!("Handle '{raw_h}' is on locked layer '{}'.", ent.layer),
+                                    )
+                                    .with_handle(raw_h.clone()));
+                                }
+                                src_ents.push(ent);
+                            }
+
+                            let shift = Point3D::new(
+                                -block.base_point.x,
+                                -block.base_point.y,
+                                -block.base_point.z,
+                            );
+                            let mut local_ents = Vec::new();
+                            let mut nested_names = Vec::new();
+                            for src in &src_ents {
+                                let mut local = src.clone();
+                                local.handle = tx_drawing.alloc_handle();
+                                Self::apply_array_transform(&mut local, shift, None);
+                                if let EntityGeometry::BlockReference { block_name, .. } = &local.geometry {
+                                    if !nested_names.iter().any(|n: &String| n.eq_ignore_ascii_case(block_name)) {
+                                        nested_names.push(block_name.clone());
+                                    }
+                                }
+                                local_ents.push(local);
+                            }
+                            let attr_tags: Vec<String> = block
+                                .attribute_definitions
+                                .iter()
+                                .map(|a| a.tag.trim().to_string())
+                                .collect();
+                            let btr_handle = tx_drawing.alloc_handle();
+                            let binfo = BlockInfo {
+                                name: bname.clone(),
+                                handle: btr_handle,
+                                is_anonymous: false,
+                                is_layout: false,
+                                is_from_xref: false,
+                                is_overlay_xref: false,
+                                is_dynamic: false,
+                                description: block.description.clone(),
+                                entity_count: (local_ents.len() + block.attribute_definitions.len()) as u64,
+                                reference_count: 0,
+                                model_space_reference_count: 0,
+                                layout_reference_count: 0,
+                                nested_reference_count: 0,
+                                total_affected_reference_count: 0,
+                                attribute_tags: attr_tags,
+                                nested_block_names: nested_names,
+                            };
+                            let bkey = bname.to_lowercase();
+                            tx_drawing.blocks.push(binfo);
+                            tx_drawing.block_entities.insert(bkey.clone(), local_ents);
+                            tx_drawing
+                                .block_att_defs
+                                .insert(bkey, block.attribute_definitions.clone());
+                            created_blocks.push(bname.clone());
+
+                            if block.replace_source_with_reference {
+                                let ref_layer = if let Some(rl) = &block.reference_layer {
+                                    tx_drawing.ensure_layer(rl)?
+                                } else {
+                                    src_ents[0].layer.clone()
+                                };
+                                for src in &src_ents {
+                                    let sk = src.handle.to_uppercase();
+                                    deleted_snapshots.push(src.clone());
+                                    tx_drawing.entities.remove(&sk);
+                                    deleted_handles.push(sk);
+                                }
+                                let mut attrs = BTreeMap::new();
+                                for ad in &block.attribute_definitions {
+                                    attrs.insert(ad.tag.trim().to_string(), ad.default_value.clone());
+                                }
+                                let br_handle = tx_drawing.alloc_handle();
+                                let geom = EntityGeometry::BlockReference {
+                                    block_name: bname.clone(),
+                                    insertion: block.base_point,
+                                    scale: Point3D::new(1.0, 1.0, 1.0),
+                                    rotation_rad: 0.0,
+                                    attributes: attrs,
+                                };
+                                let br_ent = CadEntity {
+                                    handle: br_handle.clone(),
+                                    persistent_id: Some(format!(
+                                        "dwg:{}:{}",
+                                        tx_drawing.info.drawing_id, br_handle
+                                    )),
+                                    kts_object_id: None,
+                                    entity_type: EntityKind::BlockReference,
+                                    layer: ref_layer,
+                                    color_index: None,
+                                    linetype: Some("ByLayer".into()),
+                                    lineweight: Some(-1),
+                                    space: DrawingSpace::ModelSpace,
+                                    is_from_xref: false,
+                                    is_on_locked_layer: false,
+                                    bounds: compute_bounds(&geom),
+                                    geometry: geom,
+                                    source_entity_handle: None,
+                                    parent_block_handle: None,
+                                    parent_block_name: None,
+                                    block_instance_path: vec![],
+                                    block_name_path: vec![],
+                                    block_depth: None,
+                                    metadata: BTreeMap::new(),
+                                };
+                                tx_drawing.entities.insert(br_handle.clone(), br_ent);
+                                created_handles.push(br_handle.clone());
+                                handle_mappings.push(HandleLineageMapping {
+                                    source_handle: src_ents[0].handle.clone(),
+                                    new_handles: vec![br_handle],
+                                    operation: "create_block_definition".into(),
+                                    kts_id_reminted: false,
+                                });
+                            }
+                        }
+                        CadOperation::EditBlockDefinition { block } => {
+                            let target_name = block.name.trim().to_string();
+                            let bidx = tx_drawing
+                                .blocks
+                                .iter()
+                                .position(|b| b.name.eq_ignore_ascii_case(&target_name))
+                                .ok_or_else(|| {
+                                    StructuredError::new(
+                                        ErrorCode::HandleNotFound,
+                                        format!("Block definition '{target_name}' was not found."),
+                                    )
+                                })?;
+                            let existing_info = tx_drawing.blocks[bidx].clone();
+                            if existing_info.is_from_xref || existing_info.is_overlay_xref {
+                                return Err(StructuredError::new(
+                                    ErrorCode::XrefReadOnly,
+                                    format!("Block '{}' is an Xref and cannot be edited.", existing_info.name),
+                                ));
+                            }
+                            if existing_info.is_anonymous || existing_info.name.starts_with('*') {
+                                return Err(StructuredError::new(
+                                    ErrorCode::InvalidParameters,
+                                    format!("Block '{}' is anonymous and cannot be edited.", existing_info.name),
+                                ));
+                            }
+                            if existing_info.is_layout {
+                                return Err(StructuredError::new(
+                                    ErrorCode::UnsupportedSpace,
+                                    format!("Block '{}' is a layout block and cannot be edited.", existing_info.name),
+                                ));
+                            }
+                            if existing_info.is_dynamic {
+                                return Err(StructuredError::new(
+                                    ErrorCode::InvalidParameters,
+                                    format!("Block '{}' is a dynamic block; editing dynamic blocks is out of scope.", existing_info.name),
+                                ));
+                            }
+
+                            let old_name = existing_info.name.clone();
+                            let old_key = old_name.to_lowercase();
+                            let final_name = if let Some(nn) = &block.new_name {
+                                let trimmed = nn.trim().to_string();
+                                is_valid_block_symbol_name(&trimmed).map_err(|msg| {
+                                    StructuredError::new(ErrorCode::InvalidParameters, msg)
+                                })?;
+                                if !trimmed.eq_ignore_ascii_case(&old_name)
+                                    && tx_drawing
+                                        .blocks
+                                        .iter()
+                                        .any(|b| b.name.eq_ignore_ascii_case(&trimmed))
+                                {
+                                    return Err(StructuredError::new(
+                                        ErrorCode::InvalidParameters,
+                                        format!("Block name '{trimmed}' already exists."),
+                                    ));
+                                }
+                                trimmed
+                            } else {
+                                old_name.clone()
+                            };
+                            let new_key = final_name.to_lowercase();
+
+                            let old_ents = tx_drawing
+                                .block_entities
+                                .get(&old_key)
+                                .cloned()
+                                .unwrap_or_default();
+                            let old_att_defs = tx_drawing
+                                .block_att_defs
+                                .get(&old_key)
+                                .cloned()
+                                .unwrap_or_default();
+                            modified_block_snapshots.push(MockBlockDefinitionSnapshot {
+                                old_name: old_name.clone(),
+                                new_name: final_name.clone(),
+                                old_info: existing_info.clone(),
+                                old_entities: old_ents.clone(),
+                                old_att_defs: old_att_defs.clone(),
+                            });
+
+                            let mut new_local_ents = old_ents;
+                            let mut new_nested = existing_info.nested_block_names.clone();
+                            if let Some(handles) = &block.replacement_handles {
+                                let bp = block.base_point.unwrap_or(Point3D::ORIGIN);
+                                let shift = Point3D::new(-bp.x, -bp.y, -bp.z);
+                                new_local_ents = Vec::new();
+                                new_nested = Vec::new();
+                                for raw_h in handles {
+                                    let key = raw_h.trim().to_uppercase();
+                                    let ent = tx_drawing.entities.get(&key).cloned().ok_or_else(|| {
+                                        StructuredError::new(
+                                            ErrorCode::HandleNotFound,
+                                            format!("Replacement handle '{raw_h}' not found."),
+                                        )
+                                        .with_handle(raw_h.clone())
+                                    })?;
+                                    if ent.is_from_xref {
+                                        return Err(StructuredError::new(
+                                            ErrorCode::XrefReadOnly,
+                                            format!("Replacement handle '{raw_h}' belongs to an Xref."),
+                                        ));
+                                    }
+                                    if ent.space != DrawingSpace::ModelSpace {
+                                        return Err(StructuredError::new(
+                                            ErrorCode::UnsupportedSpace,
+                                            format!("Replacement handle '{raw_h}' is not in ModelSpace."),
+                                        ));
+                                    }
+                                    if let EntityGeometry::BlockReference { block_name, .. } = &ent.geometry {
+                                        if block_name.eq_ignore_ascii_case(&old_name)
+                                            || block_name.eq_ignore_ascii_case(&final_name)
+                                        {
+                                            return Err(StructuredError::new(
+                                                ErrorCode::InvalidParameters,
+                                                format!("Block '{old_name}' cannot contain itself."),
+                                            ));
+                                        }
+                                        if !new_nested.iter().any(|n| n.eq_ignore_ascii_case(block_name)) {
+                                            new_nested.push(block_name.clone());
+                                        }
+                                    }
+                                    let mut local = ent;
+                                    local.handle = tx_drawing.alloc_handle();
+                                    Self::apply_array_transform(&mut local, shift, None);
+                                    new_local_ents.push(local);
+                                }
+                            }
+
+                            let new_att_defs = block
+                                .attribute_definitions
+                                .clone()
+                                .unwrap_or(old_att_defs);
+                            let new_tags: Vec<String> = if block.attribute_definitions.is_some() {
+                                new_att_defs
+                                    .iter()
+                                    .map(|a| a.tag.trim().to_string())
+                                    .collect()
+                            } else {
+                                existing_info.attribute_tags.clone()
+                            };
+
+                            if old_key != new_key {
+                                tx_drawing.block_entities.remove(&old_key);
+                                tx_drawing.block_att_defs.remove(&old_key);
+                            }
+                            tx_drawing
+                                .block_entities
+                                .insert(new_key.clone(), new_local_ents.clone());
+                            tx_drawing
+                                .block_att_defs
+                                .insert(new_key.clone(), new_att_defs.clone());
+
+                            let bmut = &mut tx_drawing.blocks[bidx];
+                            bmut.name = final_name.clone();
+                            if let Some(d) = &block.description {
+                                bmut.description = Some(d.clone());
+                            }
+                            bmut.attribute_tags = new_tags;
+                            bmut.nested_block_names = new_nested;
+                            bmut.entity_count = (new_local_ents.len() + new_att_defs.len()) as u64;
+
+                            if old_key != new_key {
+                                for b in &mut tx_drawing.blocks {
+                                    for nb in &mut b.nested_block_names {
+                                        if nb.eq_ignore_ascii_case(&old_name) {
+                                            *nb = final_name.clone();
+                                        }
+                                    }
+                                }
+                                for bents in tx_drawing.block_entities.values_mut() {
+                                    for bent in bents.iter_mut() {
+                                        if let EntityGeometry::BlockReference { block_name, .. } = &mut bent.geometry {
+                                            if block_name.eq_ignore_ascii_case(&old_name) {
+                                                *block_name = final_name.clone();
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            let ref_keys: Vec<String> = tx_drawing
+                                .entities
+                                .iter()
+                                .filter_map(|(k, e)| match &e.geometry {
+                                    EntityGeometry::BlockReference { block_name, .. }
+                                        if block_name.eq_ignore_ascii_case(&old_name) =>
+                                    {
+                                        Some(k.clone())
+                                    }
+                                    _ => None,
+                                })
+                                .collect();
+                            for rk in ref_keys {
+                                if let Some(ent) = tx_drawing.entities.get(&rk).cloned() {
+                                    modified_snapshots.push(ent.clone());
+                                    let mut updated = ent;
+                                    if let EntityGeometry::BlockReference {
+                                        block_name,
+                                        attributes,
+                                        ..
+                                    } = &mut updated.geometry
+                                    {
+                                        *block_name = final_name.clone();
+                                        for ad in &new_att_defs {
+                                            let tag = ad.tag.trim();
+                                            if !attributes.keys().any(|k| k.eq_ignore_ascii_case(tag)) {
+                                                attributes.insert(tag.to_string(), ad.default_value.clone());
+                                            }
+                                        }
+                                    }
+                                    tx_drawing.entities.insert(rk.clone(), updated);
+                                    if !modified_handles.iter().any(|h: &String| h.eq_ignore_ascii_case(&rk)) {
+                                        modified_handles.push(rk);
+                                    }
+                                }
+                            }
+
+                            modified_blocks.push(final_name);
                         }
                         CadOperation::ManageLayers { layers: lspecs } => {
                             for ls in lspecs {
@@ -2661,6 +3157,8 @@ impl BridgeTransport for MockAutoCadBridge {
                     created_layers: created_layers.clone(),
                     modified_layers,
                     removed_layers,
+                    created_blocks: created_blocks.clone(),
+                    modified_blocks,
                     handle_mappings,
                     transaction_committed: true,
                     rollback_available: true,
@@ -2723,6 +3221,8 @@ impl BridgeTransport for MockAutoCadBridge {
                         renamed_layers,
                         removed_layer_snapshots,
                         merged_entity_layers,
+                        created_blocks,
+                        modified_block_snapshots,
                     },
                 );
 
@@ -2926,6 +3426,53 @@ impl BridgeTransport for MockAutoCadBridge {
                         removed_created_layers.push(lname);
                     }
                 }
+                let mut restored_blocks = Vec::new();
+                for bsnap in record.modified_block_snapshots.into_iter().rev() {
+                    let old_key = bsnap.old_name.to_lowercase();
+                    let new_key = bsnap.new_name.to_lowercase();
+                    if old_key != new_key {
+                        d.block_entities.remove(&new_key);
+                        d.block_att_defs.remove(&new_key);
+                        for b in &mut d.blocks {
+                            for nb in &mut b.nested_block_names {
+                                if nb.eq_ignore_ascii_case(&bsnap.new_name) {
+                                    *nb = bsnap.old_name.clone();
+                                }
+                            }
+                        }
+                        for bents in d.block_entities.values_mut() {
+                            for bent in bents.iter_mut() {
+                                if let EntityGeometry::BlockReference { block_name, .. } = &mut bent.geometry {
+                                    if block_name.eq_ignore_ascii_case(&bsnap.new_name) {
+                                        *block_name = bsnap.old_name.clone();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(pos) = d
+                        .blocks
+                        .iter()
+                        .position(|b| b.name.eq_ignore_ascii_case(&bsnap.new_name))
+                    {
+                        d.blocks[pos] = bsnap.old_info;
+                    } else {
+                        d.blocks.push(bsnap.old_info);
+                    }
+                    d.block_entities.insert(old_key.clone(), bsnap.old_entities);
+                    d.block_att_defs.insert(old_key, bsnap.old_att_defs);
+                    restored_blocks.push(bsnap.old_name);
+                }
+                let mut removed_created_blocks = Vec::new();
+                for bname in record.created_blocks.into_iter().rev() {
+                    let before = d.blocks.len();
+                    d.blocks.retain(|b| !b.name.eq_ignore_ascii_case(&bname));
+                    d.block_entities.remove(&bname.to_lowercase());
+                    d.block_att_defs.remove(&bname.to_lowercase());
+                    if d.blocks.len() < before {
+                        removed_created_blocks.push(bname);
+                    }
+                }
                 d.bump_revision();
                 let token_after = d.info.drawing_token.clone();
                 for rec in d.nod_op_receipts.values_mut() {
@@ -2947,6 +3494,8 @@ impl BridgeTransport for MockAutoCadBridge {
                     restored_deleted_handles,
                     restored_layers,
                     removed_created_layers,
+                    restored_blocks,
+                    removed_created_blocks,
                     conflicts_overridden: conflicts,
                     drawing_token_after: token_after,
                     verified: true,
@@ -3100,14 +3649,19 @@ impl BridgeTransport for MockAutoCadBridge {
                             format!("Block definition '{name}' not found."),
                         ));
                     }
+                    let ents = d
+                        .block_entities
+                        .get(&name.trim().to_lowercase())
+                        .cloned()
+                        .unwrap_or_default();
                     let out = InspectBlockDefinitionResult {
                         drawing_token: d.info.drawing_token.clone(),
                         block_name: name,
                         block_reference_handle: None,
                         transformed_to_wcs: false,
-                        returned_count: 0,
+                        returned_count: ents.len(),
                         truncated: false,
-                        entities: vec![],
+                        entities: ents,
                         timings: None,
                     };
                     Ok(serde_json::to_value(out).unwrap())

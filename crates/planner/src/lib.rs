@@ -7,7 +7,7 @@
 
 use chrono::{DateTime, Utc};
 use project_schema::{
-    ArrayPattern, BoundingBox3D, CadEntity, CadOperation, EntityGeometry, ErrorCode,
+    ArrayPattern, BlockInfo, BoundingBox3D, CadEntity, CadOperation, EntityGeometry, ErrorCode,
     ExecuteBatchResult, Point3D, StageTimings, StructuredError,
 };
 use schemars::JsonSchema;
@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::RwLock;
 use uuid::Uuid;
-use validation::{RiskAssessment, ValidationReport};
+use validation::{LiveValidationContext, RiskAssessment, ValidationReport};
 
 /// Discrete stages of the mandatory AI-CAD execution workflow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -39,6 +39,29 @@ pub enum PlanStatus {
     Executed,
     RolledBack,
     Rejected,
+}
+
+/// Detailed dry-run impact preview for block definition create/edit operations.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BlockMutationPreview {
+    pub operation: String,
+    pub block_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_name: Option<String>,
+    pub affected_reference_count: u64,
+    pub model_space_reference_count: u64,
+    pub layout_reference_count: u64,
+    pub nested_reference_count: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub existing_attribute_tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resulting_attribute_tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub added_attribute_tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed_attribute_tags: Vec<String>,
+    pub preserves_existing_attribute_values: bool,
+    pub requires_high_risk_confirmation: bool,
 }
 
 /// Human- and AI-readable dry-run preview of planned CAD mutations.
@@ -66,6 +89,10 @@ pub struct PlanPreview {
     #[serde(default)]
     pub blocks_to_insert: usize,
     #[serde(default)]
+    pub blocks_to_create: usize,
+    #[serde(default)]
+    pub blocks_to_edit: usize,
+    #[serde(default)]
     pub layers_to_manage: usize,
     #[serde(default)]
     pub entities_to_copy: usize,
@@ -77,6 +104,8 @@ pub struct PlanPreview {
     pub entities_to_delete: usize,
     pub target_layers: Vec<String>,
     pub target_handles: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub block_impacts: Vec<BlockMutationPreview>,
     pub destructive: bool,
     pub summary: String,
 }
@@ -133,6 +162,10 @@ pub struct ExecutionReport {
     pub modified_layers: Vec<String>,
     #[serde(default)]
     pub removed_layers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub created_blocks: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub modified_blocks: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub handle_mappings: Vec<project_schema::HandleLineageMapping>,
     pub verification: VerificationSummary,
@@ -191,6 +224,24 @@ pub fn collect_referenced_handles(operations: &[CadOperation]) -> Vec<String> {
                     }
                 }
             }
+            CadOperation::CreateBlockDefinition { block } => {
+                for h in &block.source_handles {
+                    let key = h.to_uppercase();
+                    if set.insert(key) {
+                        ordered.push(h.clone());
+                    }
+                }
+            }
+            CadOperation::EditBlockDefinition { block } => {
+                if let Some(handles) = &block.replacement_handles {
+                    for h in handles {
+                        let key = h.to_uppercase();
+                        if set.insert(key) {
+                            ordered.push(h.clone());
+                        }
+                    }
+                }
+            }
             CadOperation::ModifyEntities { modifications } => {
                 for m in modifications {
                     let key = m.handle.to_uppercase();
@@ -233,6 +284,14 @@ pub fn collect_referenced_handles(operations: &[CadOperation]) -> Vec<String> {
 
 /// Build a Stage 5 preview summary from a list of CAD operations.
 pub fn build_preview(operations: &[CadOperation]) -> PlanPreview {
+    build_preview_with_context(operations, None)
+}
+
+/// Build a Stage 5 preview summary enriched with live block impact and attribute tag diff metadata.
+pub fn build_preview_with_context(
+    operations: &[CadOperation],
+    ctx: Option<&LiveValidationContext>,
+) -> PlanPreview {
     let mut lines_to_create = 0usize;
     let mut polylines_to_create = 0usize;
     let mut circles_to_create = 0usize;
@@ -245,6 +304,8 @@ pub fn build_preview(operations: &[CadOperation]) -> PlanPreview {
     let mut dimensions_to_create = 0usize;
     let mut tables_to_create = 0usize;
     let mut blocks_to_insert = 0usize;
+    let mut blocks_to_create = 0usize;
+    let mut blocks_to_edit = 0usize;
     let mut layers_to_manage = 0usize;
     let mut entities_to_copy = 0usize;
     let mut entities_to_mirror = 0usize;
@@ -252,6 +313,7 @@ pub fn build_preview(operations: &[CadOperation]) -> PlanPreview {
     let mut entities_to_modify = 0usize;
     let mut entities_to_delete = 0usize;
     let mut layer_set = HashSet::new();
+    let mut block_impacts = Vec::new();
 
     for op in operations {
         match op {
@@ -351,6 +413,94 @@ pub fn build_preview(operations: &[CadOperation]) -> PlanPreview {
                     }
                 }
             }
+            CadOperation::CreateBlockDefinition { block } => {
+                blocks_to_create += 1;
+                if block.replace_source_with_reference {
+                    blocks_to_insert += 1;
+                    entities_to_delete += block.source_handles.len();
+                }
+                if let Some(rl) = &block.reference_layer {
+                    layer_set.insert(rl.clone());
+                }
+                let resulting_tags: Vec<String> = block
+                    .attribute_definitions
+                    .iter()
+                    .map(|a| a.tag.trim().to_string())
+                    .collect();
+                block_impacts.push(BlockMutationPreview {
+                    operation: "create_block_definition".into(),
+                    block_name: block.name.trim().to_string(),
+                    new_name: None,
+                    affected_reference_count: if block.replace_source_with_reference { 1 } else { 0 },
+                    model_space_reference_count: if block.replace_source_with_reference { 1 } else { 0 },
+                    layout_reference_count: 0,
+                    nested_reference_count: 0,
+                    existing_attribute_tags: Vec::new(),
+                    resulting_attribute_tags: resulting_tags.clone(),
+                    added_attribute_tags: resulting_tags,
+                    removed_attribute_tags: Vec::new(),
+                    preserves_existing_attribute_values: true,
+                    requires_high_risk_confirmation: false,
+                });
+            }
+            CadOperation::EditBlockDefinition { block } => {
+                blocks_to_edit += 1;
+                let existing_b = ctx.and_then(|c| c.blocks.get(&block.name.trim().to_lowercase()));
+                let existing_tags: Vec<String> = existing_b
+                    .map(|b| b.attribute_tags.clone())
+                    .unwrap_or_default();
+                let (resulting_tags, added_tags, removed_tags) =
+                    if let Some(new_defs) = &block.attribute_definitions {
+                        let res_tags: Vec<String> = new_defs
+                            .iter()
+                            .map(|a| a.tag.trim().to_string())
+                            .collect();
+                        let old_set: HashSet<String> =
+                            existing_tags.iter().map(|t| t.to_uppercase()).collect();
+                        let new_set: HashSet<String> =
+                            res_tags.iter().map(|t| t.to_uppercase()).collect();
+                        let added: Vec<String> = res_tags
+                            .iter()
+                            .filter(|t| !old_set.contains(&t.to_uppercase()))
+                            .cloned()
+                            .collect();
+                        let removed: Vec<String> = existing_tags
+                            .iter()
+                            .filter(|t| !new_set.contains(&t.to_uppercase()))
+                            .cloned()
+                            .collect();
+                        (res_tags, added, removed)
+                    } else {
+                        (existing_tags.clone(), Vec::new(), Vec::new())
+                    };
+                let affected = existing_b
+                    .map(|b| b.total_affected_reference_count)
+                    .unwrap_or(0);
+                let ms_refs = existing_b
+                    .map(|b| b.model_space_reference_count)
+                    .unwrap_or(0);
+                let layout_refs = existing_b
+                    .map(|b| b.layout_reference_count)
+                    .unwrap_or(0);
+                let nested_refs = existing_b
+                    .map(|b| b.nested_reference_count)
+                    .unwrap_or(0);
+                block_impacts.push(BlockMutationPreview {
+                    operation: "edit_block_definition".into(),
+                    block_name: block.name.trim().to_string(),
+                    new_name: block.new_name.as_ref().map(|s| s.trim().to_string()),
+                    affected_reference_count: affected,
+                    model_space_reference_count: ms_refs,
+                    layout_reference_count: layout_refs,
+                    nested_reference_count: nested_refs,
+                    existing_attribute_tags: existing_tags,
+                    resulting_attribute_tags: resulting_tags,
+                    added_attribute_tags: added_tags,
+                    removed_attribute_tags: removed_tags,
+                    preserves_existing_attribute_values: true,
+                    requires_high_risk_confirmation: affected > 50,
+                });
+            }
             CadOperation::ManageLayers { layers } => {
                 layers_to_manage += layers.len();
                 for l in layers {
@@ -405,7 +555,7 @@ pub fn build_preview(operations: &[CadOperation]) -> PlanPreview {
     let destructive = entities_to_delete > 0;
 
     let summary = format!(
-        "Create {} line(s), {} polyline(s), {} circle(s), {} arc(s), {} spline(s), {} text(s), {} mtext(s), {} mleader(s), {} hatch(es), {} dimension(s), {} table(s), insert {} block(s); manage {} layer(s); copy {} / mirror {} / array {} entity(ies); modify {} entity(ies); delete {} entity(ies).",
+        "Create {} line(s), {} polyline(s), {} circle(s), {} arc(s), {} spline(s), {} text(s), {} mtext(s), {} mleader(s), {} hatch(es), {} dimension(s), {} table(s), insert {} block(s); create {} / edit {} block def(s); manage {} layer(s); copy {} / mirror {} / array {} entity(ies); modify {} entity(ies); delete {} entity(ies).",
         lines_to_create,
         polylines_to_create,
         circles_to_create,
@@ -418,6 +568,8 @@ pub fn build_preview(operations: &[CadOperation]) -> PlanPreview {
         dimensions_to_create,
         tables_to_create,
         blocks_to_insert,
+        blocks_to_create,
+        blocks_to_edit,
         layers_to_manage,
         entities_to_copy,
         entities_to_mirror,
@@ -439,6 +591,8 @@ pub fn build_preview(operations: &[CadOperation]) -> PlanPreview {
         dimensions_to_create,
         tables_to_create,
         blocks_to_insert,
+        blocks_to_create,
+        blocks_to_edit,
         layers_to_manage,
         entities_to_copy,
         entities_to_mirror,
@@ -447,6 +601,7 @@ pub fn build_preview(operations: &[CadOperation]) -> PlanPreview {
         entities_to_delete,
         target_layers,
         target_handles,
+        block_impacts,
         destructive,
         summary,
     }
@@ -1243,6 +1398,262 @@ pub fn verify_arrayed_entity_positions(
     discrepancies
 }
 
+/// Verify post-execution block definition state (`list_blocks`) and every affected `BlockReference`
+/// re-read from AutoCAD (WCS position, scale, rotation, layer, and preservation of all existing
+/// attribute values plus newly added default tags).
+pub fn verify_block_definition_mutations(
+    operations: &[CadOperation],
+    batch: &ExecuteBatchResult,
+    live_blocks: &[BlockInfo],
+    pre_entities: &HashMap<String, CadEntity>,
+    reinspected_present: &[CadEntity],
+) -> Vec<String> {
+    let mut discrepancies = Vec::new();
+    let blocks_by_lower: HashMap<String, &BlockInfo> = live_blocks
+        .iter()
+        .map(|b| (b.name.trim().to_lowercase(), b))
+        .collect();
+    let present_by_handle: HashMap<String, &CadEntity> = reinspected_present
+        .iter()
+        .map(|e| (e.handle.to_uppercase(), e))
+        .collect();
+
+    for op in operations {
+        match op {
+            CadOperation::CreateBlockDefinition { block } => {
+                let bname = block.name.trim();
+                let Some(binfo) = blocks_by_lower.get(&bname.to_lowercase()) else {
+                    discrepancies.push(format!(
+                        "Created block definition '{}' was not found in post-execution list_blocks.",
+                        bname
+                    ));
+                    continue;
+                };
+                if let Some(exp_desc) = &block.description {
+                    let act_desc = binfo.description.as_deref().unwrap_or("");
+                    if act_desc != exp_desc.as_str() {
+                        discrepancies.push(format!(
+                            "Created block '{}' description '{}' != expected '{}'.",
+                            bname, act_desc, exp_desc
+                        ));
+                    }
+                }
+                let act_tags: HashSet<String> =
+                    binfo.attribute_tags.iter().map(|t| t.to_uppercase()).collect();
+                for att in &block.attribute_definitions {
+                    if !act_tags.contains(&att.tag.trim().to_uppercase()) {
+                        discrepancies.push(format!(
+                            "Created block '{}' missing expected attribute tag '{}'.",
+                            bname, att.tag
+                        ));
+                    }
+                }
+                if block.replace_source_with_reference {
+                    let ref_h = batch
+                        .handle_mappings
+                        .iter()
+                        .find(|m| m.operation == "create_block_definition")
+                        .and_then(|m| m.new_handles.first())
+                        .or_else(|| batch.created_handles.first());
+                    match ref_h.and_then(|h| present_by_handle.get(&h.to_uppercase())) {
+                        None => discrepancies.push(format!(
+                            "Replacement BlockReference for created block '{}' not found in post-execution inspect.",
+                            bname
+                        )),
+                        Some(ent) => {
+                            if let EntityGeometry::BlockReference {
+                                block_name,
+                                insertion,
+                                scale,
+                                rotation_rad,
+                                attributes,
+                            } = &ent.geometry
+                            {
+                                if !block_name.eq_ignore_ascii_case(bname) {
+                                    discrepancies.push(format!(
+                                        "Replacement BlockReference '{}' references '{}' != '{}'.",
+                                        ent.handle, block_name, bname
+                                    ));
+                                }
+                                let pos_err = (insertion.x - block.base_point.x)
+                                    .hypot(insertion.y - block.base_point.y);
+                                if pos_err > 1.0 {
+                                    discrepancies.push(format!(
+                                        "Replacement BlockReference '{}' landed at ({:.2},{:.2}) != base_point ({:.2},{:.2}).",
+                                        ent.handle, insertion.x, insertion.y, block.base_point.x, block.base_point.y
+                                    ));
+                                }
+                                if (scale.x - 1.0).abs() > 1e-3
+                                    || (scale.y - 1.0).abs() > 1e-3
+                                    || angle_diff_mod_tau(*rotation_rad, 0.0) > 1e-3
+                                {
+                                    discrepancies.push(format!(
+                                        "Replacement BlockReference '{}' scale/rotation altered unexpectedly (scale={:?}, rot={:.4}).",
+                                        ent.handle, scale, rotation_rad
+                                    ));
+                                }
+                                for att in &block.attribute_definitions {
+                                    let val = attributes
+                                        .iter()
+                                        .find(|(k, _)| k.eq_ignore_ascii_case(att.tag.trim()))
+                                        .map(|(_, v)| v.as_str());
+                                    if val != Some(att.default_value.as_str()) {
+                                        discrepancies.push(format!(
+                                            "Replacement BlockReference '{}' attribute '{}' value {:?} != default '{}'.",
+                                            ent.handle, att.tag, val, att.default_value
+                                        ));
+                                    }
+                                }
+                            } else {
+                                discrepancies.push(format!(
+                                    "Replacement handle '{}' for created block '{}' is not a BlockReference.",
+                                    ent.handle, bname
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            CadOperation::EditBlockDefinition { block } => {
+                let old_name = block.name.trim();
+                let final_name = block
+                    .new_name
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or(old_name);
+                let Some(binfo) = blocks_by_lower.get(&final_name.to_lowercase()) else {
+                    discrepancies.push(format!(
+                        "Edited block definition '{}' was not found in post-execution list_blocks.",
+                        final_name
+                    ));
+                    continue;
+                };
+                if !final_name.eq_ignore_ascii_case(old_name)
+                    && blocks_by_lower.contains_key(&old_name.to_lowercase())
+                {
+                    discrepancies.push(format!(
+                        "Old block name '{}' still exists after rename to '{}'.",
+                        old_name, final_name
+                    ));
+                }
+                if let Some(exp_desc) = &block.description {
+                    let act_desc = binfo.description.as_deref().unwrap_or("");
+                    if act_desc != exp_desc.as_str() {
+                        discrepancies.push(format!(
+                            "Edited block '{}' description '{}' != expected '{}'.",
+                            final_name, act_desc, exp_desc
+                        ));
+                    }
+                }
+                if let Some(new_defs) = &block.attribute_definitions {
+                    let act_tags: HashSet<String> =
+                        binfo.attribute_tags.iter().map(|t| t.to_uppercase()).collect();
+                    let exp_tags: HashSet<String> =
+                        new_defs.iter().map(|a| a.tag.trim().to_uppercase()).collect();
+                    if act_tags != exp_tags {
+                        discrepancies.push(format!(
+                            "Edited block '{}' attribute tags {:?} != expected {:?}.",
+                            final_name, binfo.attribute_tags, exp_tags
+                        ));
+                    }
+                }
+
+                // Verify every pre-existing BlockReference of this block preserved position/scale/rotation/layer/existing attributes
+                for (h_key, pre_ent) in pre_entities {
+                    let EntityGeometry::BlockReference {
+                        block_name: pre_bname,
+                        insertion: pre_ins,
+                        scale: pre_sc,
+                        rotation_rad: pre_rot,
+                        attributes: pre_attrs,
+                    } = &pre_ent.geometry
+                    else {
+                        continue;
+                    };
+                    if !pre_bname.eq_ignore_ascii_case(old_name) {
+                        continue;
+                    }
+                    let Some(post_ent) = present_by_handle.get(h_key) else {
+                        continue;
+                    };
+                    if !post_ent.layer.eq_ignore_ascii_case(&pre_ent.layer) {
+                        discrepancies.push(format!(
+                            "Affected BlockReference '{}' layer changed from '{}' to '{}'.",
+                            post_ent.handle, pre_ent.layer, post_ent.layer
+                        ));
+                    }
+                    let EntityGeometry::BlockReference {
+                        block_name: post_bname,
+                        insertion: post_ins,
+                        scale: post_sc,
+                        rotation_rad: post_rot,
+                        attributes: post_attrs,
+                    } = &post_ent.geometry
+                    else {
+                        discrepancies.push(format!(
+                            "Affected handle '{}' is no longer a BlockReference.",
+                            post_ent.handle
+                        ));
+                        continue;
+                    };
+                    if !post_bname.eq_ignore_ascii_case(final_name) {
+                        discrepancies.push(format!(
+                            "Affected BlockReference '{}' still references '{}' instead of '{}'.",
+                            post_ent.handle, post_bname, final_name
+                        ));
+                    }
+                    let pos_err = (post_ins.x - pre_ins.x).hypot(post_ins.y - pre_ins.y);
+                    let sc_err = (post_sc.x - pre_sc.x)
+                        .abs()
+                        .max((post_sc.y - pre_sc.y).abs())
+                        .max((post_sc.z - pre_sc.z).abs());
+                    let rot_err = angle_diff_mod_tau(*post_rot, *pre_rot);
+                    if pos_err > 1e-2 || sc_err > 1e-3 || rot_err > 1e-3 {
+                        discrepancies.push(format!(
+                            "Affected BlockReference '{}' transform drifted after block edit (pos_err={:.3}, sc_err={:.4}, rot_err={:.4}).",
+                            post_ent.handle, pos_err, sc_err, rot_err
+                        ));
+                    }
+                    // Every pre-existing attribute value MUST be preserved (never auto-deleted!)
+                    for (tag, old_val) in pre_attrs {
+                        let post_val = post_attrs
+                            .iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case(tag))
+                            .map(|(_, v)| v.as_str());
+                        if post_val != Some(old_val.as_str()) {
+                            discrepancies.push(format!(
+                                "Affected BlockReference '{}' lost or altered existing attribute '{}' (expected '{}', got {:?}).",
+                                post_ent.handle, tag, old_val, post_val
+                            ));
+                        }
+                    }
+                    // Newly added attribute tags (not previously on ref) must be present with default value
+                    if let Some(new_defs) = &block.attribute_definitions {
+                        for att in new_defs {
+                            let tag = att.tag.trim();
+                            let had_before = pre_attrs.keys().any(|k| k.eq_ignore_ascii_case(tag));
+                            if !had_before {
+                                let post_val = post_attrs
+                                    .iter()
+                                    .find(|(k, _)| k.eq_ignore_ascii_case(tag))
+                                    .map(|(_, v)| v.as_str());
+                                if post_val != Some(att.default_value.as_str()) {
+                                    discrepancies.push(format!(
+                                        "Affected BlockReference '{}' missing newly added attribute '{}' default '{}' (got {:?}).",
+                                        post_ent.handle, tag, att.default_value, post_val
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    discrepancies
+}
+
 /// Verify post-execution positions of entities modified via explicit WCS coordinates
 /// (`set_vertices`, `move_vertices`, `set_start_point`, `set_end_point`) when no extra
 /// rigid transform (`translate`/`rotate_z_deg`/`scale_factor`) was combined in the same item.
@@ -1431,7 +1842,19 @@ impl PlanStore {
         risk: RiskAssessment,
         validation: ValidationReport,
     ) -> OperationPlan {
-        let preview = build_preview(&operations);
+        self.create_plan_with_context(drawing_token, description, operations, risk, validation, None)
+    }
+
+    pub fn create_plan_with_context(
+        &self,
+        drawing_token: String,
+        description: Option<String>,
+        operations: Vec<CadOperation>,
+        risk: RiskAssessment,
+        validation: ValidationReport,
+        ctx: Option<&LiveValidationContext>,
+    ) -> OperationPlan {
+        let preview = build_preview_with_context(&operations, ctx);
         let status = if validation.valid {
             PlanStatus::Planned
         } else {

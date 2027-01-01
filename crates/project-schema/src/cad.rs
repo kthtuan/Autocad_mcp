@@ -373,9 +373,21 @@ pub struct BlockInfo {
     pub is_anonymous: bool,
     pub is_layout: bool,
     pub is_from_xref: bool,
+    #[serde(default)]
+    pub is_overlay_xref: bool,
     pub is_dynamic: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
     pub entity_count: u64,
     pub reference_count: u64,
+    #[serde(default)]
+    pub model_space_reference_count: u64,
+    #[serde(default)]
+    pub layout_reference_count: u64,
+    #[serde(default)]
+    pub nested_reference_count: u64,
+    #[serde(default)]
+    pub total_affected_reference_count: u64,
     #[serde(default)]
     pub attribute_tags: Vec<String>,
     #[serde(default)]
@@ -873,6 +885,136 @@ impl ArrayEntitiesSpec {
     }
 }
 
+fn default_attdef_height() -> f64 {
+    200.0
+}
+
+fn default_origin_point() -> Point3D {
+    Point3D::ORIGIN
+}
+
+/// Validates a user-authored CAD block definition name (rejects empty, anonymous `*...`, layout names, and illegal symbol chars).
+pub fn is_valid_block_symbol_name(raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Block name must not be empty.".to_string());
+    }
+    if trimmed.len() > 255 {
+        return Err(format!("Block name length ({}) exceeds 255 characters.", trimmed.len()));
+    }
+    if trimmed.starts_with('*') {
+        return Err(format!(
+            "Block name '{}' starts with '*' (reserved for anonymous/layout blocks).",
+            trimmed
+        ));
+    }
+    let lower = trimmed.to_lowercase();
+    if lower == "model_space" || lower == "paper_space" || lower.starts_with("paper_space") {
+        return Err(format!(
+            "Block name '{}' is a reserved layout block name.",
+            trimmed
+        ));
+    }
+    const ILLEGAL: &[char] = &['<', '>', '/', '\\', '"', ':', ';', '?', '*', '|', '=', '`'];
+    if let Some(bad) = trimmed.chars().find(|c| c.is_control() || ILLEGAL.contains(c)) {
+        return Err(format!(
+            "Block name '{}' contains illegal CAD symbol character '{}'.",
+            trimmed, bad
+        ));
+    }
+    Ok(())
+}
+
+/// Specification for an AutoCAD `AttributeDefinition` (`ATTDEF`) inside a block definition.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct AttributeDefinitionSpec {
+    /// Attribute tag name (non-empty, no whitespace or illegal symbol chars).
+    pub tag: String,
+    /// Prompt shown when inserting the block.
+    #[serde(default)]
+    pub prompt: String,
+    /// Default text value assigned to newly created `AttributeReference`s (supports Vietnamese Unicode).
+    #[serde(default)]
+    pub default_value: String,
+    /// Position of the attribute definition (in WCS shifted by `-base_point`, or block-local if `position_is_block_local=true`).
+    #[serde(default = "default_origin_point")]
+    pub position: Point3D,
+    /// When true, `position` is already in block-local coordinates relative to `(0,0,0)`.
+    /// When false (default), `position` is in WCS and shifted by `-base_point`.
+    #[serde(default)]
+    pub position_is_block_local: bool,
+    /// Text height in drawing units (`> 0`, default `200.0`).
+    #[serde(default = "default_attdef_height")]
+    pub height: f64,
+    /// Rotation angle in radians (default `0.0`).
+    #[serde(default)]
+    pub rotation_rad: f64,
+    /// Optional layer name inside the block definition (default `"0"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer: Option<String>,
+    /// Optional ACI color index (`0..=256`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_index: Option<i32>,
+    /// Optional existing TextStyle name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_style: Option<String>,
+    /// When true, attribute is invisible on screen (default `false`).
+    #[serde(default)]
+    pub invisible: bool,
+}
+
+/// Specification for creating a new named block definition from ModelSpace handles.
+/// Rejects duplicate names (never overwrites existing definitions).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct CreateBlockDefinitionSpec {
+    /// Unique block name (rejected if already exists, empty, anonymous `*...`, or layout name).
+    pub name: String,
+    /// 1..=500 ModelSpace entity handles cloned into the block definition (shifted by `-base_point`).
+    pub source_handles: Vec<String>,
+    /// WCS base point mapped to `(0, 0, 0)` inside the block definition.
+    pub base_point: Point3D,
+    /// Optional block description (`BlockTableRecord.Comments`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Optional attribute definitions (`ATTDEF`) added to the block definition.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attribute_definitions: Vec<AttributeDefinitionSpec>,
+    /// When true, replaces source ModelSpace entities with a single `BlockReference` at `base_point`.
+    /// Defaults to `false` (preserves original source entities).
+    #[serde(default)]
+    pub replace_source_with_reference: bool,
+    /// Optional writable layer for the replacement `BlockReference` when `replace_source_with_reference=true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_layer: Option<String>,
+}
+
+/// Specification for editing an existing user block definition (rename, description, replacement geometry,
+/// and/or attribute definitions) while preserving all existing inserted BlockReferences' transforms, layers,
+/// and existing attribute values.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct EditBlockDefinitionSpec {
+    /// Existing block definition name to edit (rejects Xref, anonymous, layout, and dynamic blocks).
+    pub name: String,
+    /// Optional new unique block name to rename this definition.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_name: Option<String>,
+    /// Optional updated description (`BlockTableRecord.Comments`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Optional replacement content: 1..=500 ModelSpace entity handles whose clones replace the block's geometry
+    /// (shifted by `-base_point`; rejects self-referencing or transitive nested cycles).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replacement_handles: Option<Vec<String>>,
+    /// WCS base point mapped to `(0, 0, 0)` when `replacement_handles` is provided (defaults to `(0,0,0)`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_point: Option<Point3D>,
+    /// Optional updated attribute definitions (`ATTDEF`).
+    /// Existing `AttributeReference` values on inserted references are NEVER auto-deleted;
+    /// newly added tags are appended with their default values.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attribute_definitions: Option<Vec<AttributeDefinitionSpec>>,
+}
+
 /// Explicit source-to-new handle mapping reported whenever entities are copied, mirrored, or split.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct HandleLineageMapping {
@@ -1169,6 +1311,8 @@ pub enum CadOperation {
     CreateDimensions { dimensions: Vec<DimensionSpec> },
     CreateTables { tables: Vec<TableSpec> },
     InsertBlocks { blocks: Vec<BlockInsertSpec> },
+    CreateBlockDefinition { block: CreateBlockDefinitionSpec },
+    EditBlockDefinition { block: EditBlockDefinitionSpec },
     ManageLayers { layers: Vec<LayerMutationSpec> },
     CopyEntities { copies: Vec<CopyEntitySpec> },
     MirrorEntities { mirrors: Vec<MirrorEntitySpec> },
