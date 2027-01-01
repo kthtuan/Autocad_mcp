@@ -202,6 +202,10 @@ pub struct ExecuteBatchResult {
     #[serde(default)]
     pub removed_layers: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub created_blocks: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub modified_blocks: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub handle_mappings: Vec<crate::cad::HandleLineageMapping>,
     pub transaction_committed: bool,
     pub rollback_available: bool,
@@ -218,6 +222,9 @@ pub struct ExecuteBatchResult {
     /// False until the drawing is actually written and verified on disk via `save_drawing`.
     #[serde(default)]
     pub persisted_to_disk: bool,
+    /// Non-fatal execution warnings emitted by the Bridge (e.g. locked-layer BlockReferences skipped when syncing newly added attributes).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// Read-only reconciliation query sent to the C# Bridge after a lost response or timeout.
@@ -282,6 +289,10 @@ pub struct RollbackResult {
     pub restored_layers: Vec<String>,
     #[serde(default)]
     pub removed_created_layers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub restored_blocks: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed_created_blocks: Vec<String>,
     #[serde(default)]
     pub conflicts_overridden: Vec<String>,
     pub drawing_token_after: String,

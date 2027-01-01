@@ -515,6 +515,27 @@ public static class ReadHandlers
 
         using var tr = db.TransactionManager.StartTransaction();
         var bt = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
+        var modelSpaceId = bt[BlockTableRecord.ModelSpace];
+        var lockedLayers = CollectLockedLayerNames(db, tr);
+
+        // Pass 1: collect metadata and exact direct BlockReference ownership (ModelSpace / PaperSpace Layout / Nested BTR)
+        var rawRecords = new List<(
+            ObjectId BtrId,
+            string Name,
+            string Handle,
+            bool IsAnonymous,
+            bool IsLayout,
+            bool IsFromXref,
+            bool IsOverlayXref,
+            bool IsDynamic,
+            string? Description,
+            ulong EntityCount,
+            List<string> AttrTags,
+            List<string> NestedNames)>();
+        var msRefCounts = new Dictionary<ObjectId, ulong>();
+        var layoutRefCounts = new Dictionary<ObjectId, ulong>();
+        var nestedParentsByChild = new Dictionary<ObjectId, List<ObjectId>>();
+        var lockedRefHandlesByBtr = new Dictionary<ObjectId, List<string>>();
 
         foreach (ObjectId bid in bt)
         {
@@ -523,6 +544,8 @@ public static class ReadHandlers
             ulong entCount = 0;
             var attrTags = new List<string>();
             var nested = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            bool ownerIsModel = (bid == modelSpaceId);
+            bool ownerIsPaperLayout = (!ownerIsModel && btr.IsLayout);
 
             foreach (ObjectId eid in btr)
             {
@@ -533,34 +556,110 @@ public static class ReadHandlers
                 {
                     attrTags.Add(att.Tag);
                 }
-                else if (obj is BlockReference bref)
+                else if (obj is BlockReference bref && !(obj is Table))
                 {
+                    var targetBtrId = bref.DynamicBlockTableRecord.IsValid && !bref.DynamicBlockTableRecord.IsErased
+                        ? bref.DynamicBlockTableRecord
+                        : bref.BlockTableRecord;
                     nested.Add(bref.Name);
+                    if (targetBtrId.IsValid && !targetBtrId.IsErased)
+                    {
+                        if (lockedLayers.Contains(bref.Layer))
+                        {
+                            if (!lockedRefHandlesByBtr.TryGetValue(targetBtrId, out var lhList))
+                            {
+                                lhList = new List<string>();
+                                lockedRefHandlesByBtr[targetBtrId] = lhList;
+                            }
+                            lhList.Add(bref.Handle.ToString());
+                        }
+                        if (ownerIsModel)
+                        {
+                            msRefCounts[targetBtrId] = msRefCounts.GetValueOrDefault(targetBtrId) + 1;
+                        }
+                        else if (ownerIsPaperLayout)
+                        {
+                            layoutRefCounts[targetBtrId] = layoutRefCounts.GetValueOrDefault(targetBtrId) + 1;
+                        }
+                        else if (!btr.IsFromExternalReference && !btr.IsFromOverlayReference)
+                        {
+                            if (!nestedParentsByChild.TryGetValue(targetBtrId, out var parents))
+                            {
+                                parents = new List<ObjectId>();
+                                nestedParentsByChild[targetBtrId] = parents;
+                            }
+                            parents.Add(bid);
+                        }
+                    }
                 }
             }
 
-            ulong refCount = 0;
-            try
+            string? comments = string.IsNullOrEmpty(btr.Comments) ? null : btr.Comments;
+            rawRecords.Add((
+                bid,
+                btr.Name,
+                btr.Handle.ToString(),
+                btr.IsAnonymous,
+                btr.IsLayout,
+                btr.IsFromExternalReference,
+                btr.IsFromOverlayReference,
+                btr.IsDynamicBlock,
+                comments,
+                entCount,
+                attrTags,
+                nested.OrderBy(n => n, StringComparer.OrdinalIgnoreCase).ToList()
+            ));
+        }
+
+        // Helper: compute total affected instances (ModelSpace + PaperSpace Layouts + nested parent expansion)
+        var effectiveCache = new Dictionary<ObjectId, ulong>();
+        ulong ComputeEffectiveAffected(ObjectId id, HashSet<ObjectId> visiting)
+        {
+            if (effectiveCache.TryGetValue(id, out var cached)) return cached;
+            if (!visiting.Add(id)) return 1;
+            ulong total = msRefCounts.GetValueOrDefault(id) + layoutRefCounts.GetValueOrDefault(id);
+            if (nestedParentsByChild.TryGetValue(id, out var parentIds))
             {
-                refCount = (ulong)btr.GetBlockReferenceIds(true, false).Count;
+                foreach (var pid in parentIds)
+                {
+                    ulong parentAffected = ComputeEffectiveAffected(pid, visiting);
+                    total += Math.Max(1UL, parentAffected);
+                }
             }
-            catch
-            {
-                // Some special blocks may not enumerate references
-            }
+            visiting.Remove(id);
+            effectiveCache[id] = total;
+            return total;
+        }
+
+        foreach (var rec in rawRecords)
+        {
+            ulong msRefs = msRefCounts.GetValueOrDefault(rec.BtrId);
+            ulong layRefs = layoutRefCounts.GetValueOrDefault(rec.BtrId);
+            ulong nestedDirect = nestedParentsByChild.TryGetValue(rec.BtrId, out var pList) ? (ulong)pList.Count : 0UL;
+            ulong directTotal = msRefs + layRefs + nestedDirect;
+            ulong effectiveTotal = ComputeEffectiveAffected(rec.BtrId, new HashSet<ObjectId>());
 
             blocks.Add(new BlockInfoDto
             {
-                Name = btr.Name,
-                Handle = btr.Handle.ToString(),
-                IsAnonymous = btr.IsAnonymous,
-                IsLayout = btr.IsLayout,
-                IsFromXref = btr.IsFromExternalReference,
-                IsDynamic = btr.IsDynamicBlock,
-                EntityCount = entCount,
-                ReferenceCount = refCount,
-                AttributeTags = attrTags,
-                NestedBlockNames = nested.OrderBy(n => n, StringComparer.OrdinalIgnoreCase).ToList()
+                Name = rec.Name,
+                Handle = rec.Handle,
+                IsAnonymous = rec.IsAnonymous,
+                IsLayout = rec.IsLayout,
+                IsFromXref = rec.IsFromXref,
+                IsOverlayXref = rec.IsOverlayXref,
+                IsDynamic = rec.IsDynamic,
+                Description = rec.Description,
+                EntityCount = rec.EntityCount,
+                ReferenceCount = directTotal,
+                ModelSpaceReferenceCount = msRefs,
+                LayoutReferenceCount = layRefs,
+                NestedReferenceCount = nestedDirect,
+                TotalAffectedReferenceCount = effectiveTotal,
+                LockedLayerReferenceHandles = lockedRefHandlesByBtr.TryGetValue(rec.BtrId, out var lockedHandles)
+                    ? lockedHandles.Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(h => h, StringComparer.OrdinalIgnoreCase).ToList()
+                    : new List<string>(),
+                AttributeTags = rec.AttrTags,
+                NestedBlockNames = rec.NestedNames
             });
         }
 
@@ -1189,6 +1288,19 @@ public static class ReadHandlers
         var geometry = BuildGeometryPayload(ent, tr, Matrix3d.Identity);
         var bounds = precomputedBounds ?? TryComputeFastBounds(ent, Matrix3d.Identity) ?? TryGetBounds(ent);
 
+        string entSpace = "model_space";
+        try
+        {
+            if (!ent.OwnerId.IsNull && !ent.OwnerId.IsErased &&
+                tr.GetObject(ent.OwnerId, OpenMode.ForRead, false) is BlockTableRecord ownerBtr &&
+                ownerBtr.IsLayout &&
+                !string.Equals(ownerBtr.Name, BlockTableRecord.ModelSpace, StringComparison.OrdinalIgnoreCase))
+            {
+                entSpace = "paper_space";
+            }
+        }
+        catch { /* fallback to model_space */ }
+
         return new CadEntityDto
         {
             Handle = handle,
@@ -1199,7 +1311,7 @@ public static class ReadHandlers
             ColorIndex = ent.ColorIndex,
             Linetype = ent.Linetype,
             Lineweight = (int)ent.LineWeight,
-            Space = "model_space",
+            Space = entSpace,
             IsFromXref = isXref,
             IsOnLockedLayer = lockedLayers.Contains(ent.Layer),
             Bounds = bounds,
@@ -1828,7 +1940,7 @@ public static class ReadHandlers
         };
     }
 
-    private static BoundingBox3DDto? TryComputeFastBounds(Entity ent, Matrix3d xf)
+    internal static BoundingBox3DDto? TryComputeFastBounds(Entity ent, Matrix3d xf)
     {
         bool isId = xf == Matrix3d.Identity;
         switch (ent)

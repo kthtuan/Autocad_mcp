@@ -18,15 +18,17 @@ use geometry_core::{
     SpatialQualityReport, DEFAULT_EPSILON,
 };
 use planner::{
-    check_geometry_bounds_consistency, collect_referenced_handles, verify_execution_state,
+    check_geometry_bounds_consistency, collect_referenced_handles,
+    verify_arrayed_entity_positions, verify_block_definition_mutations, verify_execution_state,
     verify_mirrored_entity_positions, verify_modified_entity_positions, ExecutionReport,
     OperationPlan, PlanStatus, PlanStore, WorkflowStage,
 };
 use project_schema::{
-    ArcSpec, AssignPersistentIdsResult, BlockInsertSpec, BlocksResult, BoundingBox3D,
-    BridgeRequest, CadEntity, CadOperation, CaptureViewResult, CircleSpec, CopyEntitySpec,
-    DimensionSpec, DrawingInfo, EntityGeometry, EntityModification, EntityQueryFilter, ErrorCode,
-    ExecuteBatchParams, ExecuteBatchResult, ExecutionReceiptLookupResult,
+    ArcSpec, ArrayEntitiesSpec, AssignPersistentIdsResult, BlockInsertSpec, BlocksResult,
+    BoundingBox3D, BridgeRequest, CadEntity, CadOperation, CaptureViewResult, CircleSpec,
+    CopyEntitySpec, CreateBlockDefinitionSpec, DimensionSpec, DrawingInfo,
+    EditBlockDefinitionSpec, EntityGeometry, EntityKind, EntityModification, EntityQueryFilter,
+    ErrorCode, ExecuteBatchParams, ExecuteBatchResult, ExecutionReceiptLookupResult,
     GetExecutionReceiptParams, HatchSpec, InspectBlockDefinitionResult, InspectEntitiesResult,
     LayerMutationSpec, LayersResult, LineSpec, ListLayoutsResult, ListStylesResult, MLeaderSpec,
     MTextSpec, MirrorEntitySpec, OpenDrawingsResult, PermissionMode, Point3D, PolylineSpec,
@@ -659,6 +661,63 @@ impl AutoCadMcpService {
         .await
     }
 
+    pub async fn array_entities(
+        &self,
+        drawing_token: Option<String>,
+        array: ArrayEntitiesSpec,
+        dry_run: bool,
+        confirm_high_risk: bool,
+        idempotency_key: Option<String>,
+    ) -> Result<DirectMutationOutcome, StructuredError> {
+        self.run_direct_mutation_idempotent(
+            drawing_token,
+            "Direct array_entities",
+            CadOperation::ArrayEntities { array },
+            dry_run,
+            confirm_high_risk,
+            idempotency_key,
+        )
+        .await
+    }
+
+    pub async fn create_block_definition(
+        &self,
+        drawing_token: Option<String>,
+        block: CreateBlockDefinitionSpec,
+        dry_run: bool,
+        confirm_high_risk: bool,
+        idempotency_key: Option<String>,
+    ) -> Result<DirectMutationOutcome, StructuredError> {
+        self.run_direct_mutation_idempotent(
+            drawing_token,
+            "Direct create_block_definition",
+            CadOperation::CreateBlockDefinition { block },
+            dry_run,
+            confirm_high_risk,
+            idempotency_key,
+        )
+        .await
+    }
+
+    pub async fn edit_block_definition(
+        &self,
+        drawing_token: Option<String>,
+        block: EditBlockDefinitionSpec,
+        dry_run: bool,
+        confirm_high_risk: bool,
+        idempotency_key: Option<String>,
+    ) -> Result<DirectMutationOutcome, StructuredError> {
+        self.run_direct_mutation_idempotent(
+            drawing_token,
+            "Direct edit_block_definition",
+            CadOperation::EditBlockDefinition { block },
+            dry_run,
+            confirm_high_risk,
+            idempotency_key,
+        )
+        .await
+    }
+
     // -------------------------------------------------------------------------
     // Live Context Inspection Helper (Stages 1-3)
     // -------------------------------------------------------------------------
@@ -685,11 +744,70 @@ impl AutoCadMcpService {
             }
         }
 
+        let needs_blocks = operations.iter().any(|op| {
+            matches!(
+                op,
+                CadOperation::CreateBlockDefinition { .. }
+                    | CadOperation::EditBlockDefinition { .. }
+                    | CadOperation::InsertBlocks { .. }
+            )
+        });
+        let mut blocks = HashMap::new();
+        if needs_blocks {
+            let blk_res = self.list_blocks().await?;
+            for b in blk_res.blocks {
+                blocks.insert(b.name.trim().to_lowercase(), b);
+            }
+        }
+
+        // For EditBlockDefinition, snapshot pre-existing ModelSpace BlockReferences of target block(s)
+        // so post-execution verification proves position, scale, rotation, layer, and attribute preservation.
+        let edited_block_names: std::collections::HashSet<String> = operations
+            .iter()
+            .filter_map(|op| match op {
+                CadOperation::EditBlockDefinition { block } => {
+                    Some(block.name.trim().to_lowercase())
+                }
+                _ => None,
+            })
+            .collect();
+        if !edited_block_names.is_empty() {
+            let mut offset = 0usize;
+            loop {
+                let page = self
+                    .query_entities(EntityQueryFilter {
+                        entity_types: Some(vec![EntityKind::BlockReference]),
+                        layers: None,
+                        window: None,
+                        space: None,
+                        limit: 500,
+                        offset,
+                        cursor: None,
+                        max_response_bytes: None,
+                        expand_blocks: false,
+                        max_block_depth: None,
+                    })
+                    .await?;
+                for ent in page.entities {
+                    if let EntityGeometry::BlockReference { block_name, .. } = &ent.geometry {
+                        if edited_block_names.contains(&block_name.trim().to_lowercase()) {
+                            target_entities.insert(ent.handle.to_uppercase(), ent);
+                        }
+                    }
+                }
+                if !page.has_more || offset >= 5000 {
+                    break;
+                }
+                offset = page.next_offset.unwrap_or(offset + 500);
+            }
+        }
+
         Ok((
             layers_res.drawing_token,
             LiveValidationContext {
                 layers,
                 target_entities,
+                blocks,
             },
         ))
     }
@@ -743,9 +861,14 @@ impl AutoCadMcpService {
         }
         let report = validate_operations(&operations, &self.policy, Some(&live_ctx));
         let risk = assess_operation_risk(&operations, &self.policy, Some(&live_ctx));
-        let plan = self
-            .plans
-            .create_plan(live_token, description, operations, risk, report);
+        let plan = self.plans.create_plan_with_context(
+            live_token,
+            description,
+            operations,
+            risk,
+            report,
+            Some(&live_ctx),
+        );
         Ok(plan)
     }
 
@@ -809,11 +932,40 @@ impl AutoCadMcpService {
                     verification.discrepancies.extend(mirror_errs);
                     verification.verified = false;
                 }
+                let array_errs =
+                    verify_arrayed_entity_positions(ops, &batch_res, pre, &verified_entities);
+                if !array_errs.is_empty() {
+                    verification.discrepancies.extend(array_errs);
+                    verification.verified = false;
+                }
             }
             let mod_errs = verify_modified_entity_positions(ops, &verified_entities);
             if !mod_errs.is_empty() {
                 verification.discrepancies.extend(mod_errs);
                 verification.verified = false;
+            }
+            let has_block_def_ops = ops.iter().any(|op| {
+                matches!(
+                    op,
+                    CadOperation::CreateBlockDefinition { .. }
+                        | CadOperation::EditBlockDefinition { .. }
+                )
+            });
+            if has_block_def_ops {
+                let live_blocks = self.list_blocks().await?;
+                let empty_pre = HashMap::new();
+                let pre_ref = pre_entities.unwrap_or(&empty_pre);
+                let blk_errs = verify_block_definition_mutations(
+                    ops,
+                    &batch_res,
+                    &live_blocks.blocks,
+                    pre_ref,
+                    &verified_entities,
+                );
+                if !blk_errs.is_empty() {
+                    verification.discrepancies.extend(blk_errs);
+                    verification.verified = false;
+                }
             }
         }
         if !batch_res.created_layers.is_empty() || !batch_res.modified_layers.is_empty() {
@@ -851,6 +1003,13 @@ impl AutoCadMcpService {
             .with_details(serde_json::to_value(&verification).unwrap_or_default()));
         }
 
+        let mut merged_warnings = warnings;
+        for bw in &batch_res.warnings {
+            if !merged_warnings.iter().any(|w| w == bw) {
+                merged_warnings.push(bw.clone());
+            }
+        }
+
         let committed_in_cad_session = batch_res.transaction_committed || batch_res.committed_in_cad_session;
         Ok(ExecutionReport {
             plan_id,
@@ -876,10 +1035,12 @@ impl AutoCadMcpService {
             created_layers: batch_res.created_layers,
             modified_layers: batch_res.modified_layers,
             removed_layers: batch_res.removed_layers,
+            created_blocks: batch_res.created_blocks,
+            modified_blocks: batch_res.modified_blocks,
             handle_mappings: batch_res.handle_mappings,
             verification,
             verified_entities,
-            warnings,
+            warnings: merged_warnings,
             timings,
             idempotency_key: idempotency_key.or(batch_res.idempotency_key),
             content_hash: content_hash.or(batch_res.content_hash),
@@ -1749,6 +1910,25 @@ impl AutoCadMcpService {
                 .iter()
                 .all(|h| present.contains(&h.to_uppercase()));
             verified = res.rolled_back && created_gone && modified_back && deleted_back;
+        }
+        if verified
+            && (!res.removed_created_blocks.is_empty() || !res.restored_blocks.is_empty())
+        {
+            let live_blocks = self.list_blocks().await?;
+            let live_block_names: std::collections::HashSet<String> = live_blocks
+                .blocks
+                .iter()
+                .map(|b| b.name.trim().to_lowercase())
+                .collect();
+            let created_blocks_gone = res
+                .removed_created_blocks
+                .iter()
+                .all(|b| !live_block_names.contains(&b.trim().to_lowercase()));
+            let restored_blocks_back = res
+                .restored_blocks
+                .iter()
+                .all(|b| live_block_names.contains(&b.trim().to_lowercase()));
+            verified = verified && created_blocks_gone && restored_blocks_back;
         }
         res.verified = verified;
         res.timings = Some(timings);
