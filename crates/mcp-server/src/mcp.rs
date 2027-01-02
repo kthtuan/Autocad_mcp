@@ -677,6 +677,76 @@ pub struct ArrayEntitiesArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct CreateWallChainArgs {
+    #[serde(default)]
+    pub drawing_token: Option<String>,
+    /// Ordered 2D/3D centerline (or left/right face) vertices of the wall chain (>=2 for open, >=3 for closed).
+    pub points: Vec<Point3D>,
+    /// Wall thickness in millimeters (50..=2000 mm, e.g. 200 or 220 for exterior, 110 for partition).
+    pub thickness_mm: f64,
+    /// Offset alignment relative to `points`: `"center"` (default), `"left"`, or `"right"`.
+    #[serde(default)]
+    pub alignment: geometry_core::WallAlignment,
+    /// When true, forms a closed perimeter loop (returns outer + inner closed BIM `LWPOLYLINE` rings).
+    #[serde(default)]
+    pub closed: bool,
+    /// Optional target layer (defaults to `"A-WALL"` for thickness >= 180 mm, `"A-WALL-PRTN"` otherwise).
+    #[serde(default)]
+    pub layer: Option<String>,
+    /// Optional miter clamp multiplier for acute wall corners (default 3.0).
+    #[serde(default)]
+    pub miter_limit: Option<f64>,
+    #[serde(default = "default_true")]
+    pub dry_run: bool,
+    #[serde(default)]
+    pub confirm_high_risk: bool,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct PlaceOpeningInWallArgs {
+    #[serde(default)]
+    pub drawing_token: Option<String>,
+    /// Hex handle of an existing closed rectangular `LWPOLYLINE` wall segment to split.
+    pub wall_handle: String,
+    /// Distance in mm along the wall's longitudinal axis from its start end to the opening center (or start).
+    pub offset_along_wall_mm: f64,
+    /// Whether `offset_along_wall_mm` measures to opening `"center"` (default) or `"start"`.
+    #[serde(default)]
+    pub offset_mode: geometry_core::OpeningOffsetMode,
+    /// Rough opening width in mm (300..=6000 mm, e.g. 900, 800, 1200).
+    pub opening_width_mm: f64,
+    /// Opening type: `"door"` (default), `"sliding_door"`, `"window"`, or `"cased_opening"`.
+    #[serde(default)]
+    pub opening_kind: geometry_core::DraftOpeningKind,
+    /// Swing / tag side relative to the wall's longitudinal direction: `"left"` (default) or `"right"`.
+    #[serde(default)]
+    pub swing_side: geometry_core::OpeningSwingSide,
+    /// Hinge jamb end along the wall axis: `"start"` (default) or `"end"`.
+    #[serde(default)]
+    pub hinge_end: geometry_core::OpeningHingeEnd,
+    /// Optional existing block name in the drawing to insert aligned to the opening jambs (otherwise draws crisp BIM door/window geometry).
+    #[serde(default)]
+    pub block_name: Option<String>,
+    /// Optional nominal width of `block_name` in mm so X/Y scale matches `opening_width_mm` accurately.
+    #[serde(default)]
+    pub block_nominal_width_mm: Option<f64>,
+    /// Optional verified opening mark (e.g. `"D1"`, `"W1"`) placed on `A-DOOR-IDEN` / `A-GLAZ-IDEN`.
+    #[serde(default)]
+    pub mark: Option<String>,
+    /// Minimum pier warning threshold in mm (default 100 mm).
+    #[serde(default)]
+    pub min_pier_mm: Option<f64>,
+    #[serde(default = "default_true")]
+    pub dry_run: bool,
+    #[serde(default)]
+    pub confirm_high_risk: bool,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct CreateBlockDefinitionArgs {
     #[serde(default)]
     pub drawing_token: Option<String>,
@@ -2102,6 +2172,63 @@ impl AutoCadMcpServer {
                 args.window,
                 args.layers,
                 args.max_entities,
+            )
+            .await
+            .map(Json)
+            .map_err(to_mcp_error)
+    }
+
+    #[tool(
+        name = "create_wall_chain",
+        description = "Architectural BIM wall-chain generator (preview-first dry_run=true). Converts centerline or face-aligned points into clean closed LWPOLYLINE wall solids with analytical miter/bevel corners (auto-routes >=180mm to A-WALL and <180mm to A-WALL-PRTN) with full idempotency and rollback."
+    )]
+    async fn create_wall_chain(
+        &self,
+        Parameters(args): Parameters<CreateWallChainArgs>,
+    ) -> Result<Json<serde_json::Value>, ErrorData> {
+        self.service
+            .create_wall_chain(
+                args.drawing_token,
+                args.points,
+                args.thickness_mm,
+                args.alignment,
+                args.closed,
+                args.layer,
+                args.miter_limit,
+                args.dry_run,
+                args.confirm_high_risk,
+                args.idempotency_key,
+            )
+            .await
+            .map(Json)
+            .map_err(to_mcp_error)
+    }
+
+    #[tool(
+        name = "place_opening_in_wall",
+        description = "Architectural wall-cutting & hosted opening placement tool (preview-first dry_run=true). Atomically splits an existing closed rectangular LWPOLYLINE wall at any rotation angle into closed left/right wall piers, inserts a hosted door/sliding_door/window/cased_opening (or aligned library block) on BIM layers (A-DOOR/A-DOOR-SWNG/A-GLAZ) with optional mark tag, and supports 1-click full rollback restoring the original unbroken wall."
+    )]
+    async fn place_opening_in_wall(
+        &self,
+        Parameters(args): Parameters<PlaceOpeningInWallArgs>,
+    ) -> Result<Json<serde_json::Value>, ErrorData> {
+        self.service
+            .place_opening_in_wall(
+                args.drawing_token,
+                args.wall_handle,
+                args.offset_along_wall_mm,
+                args.offset_mode,
+                args.opening_width_mm,
+                args.opening_kind,
+                args.swing_side,
+                args.hinge_end,
+                args.block_name,
+                args.block_nominal_width_mm,
+                args.mark,
+                args.min_pier_mm,
+                args.dry_run,
+                args.confirm_high_risk,
+                args.idempotency_key,
             )
             .await
             .map(Json)

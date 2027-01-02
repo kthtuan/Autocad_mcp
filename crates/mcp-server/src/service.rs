@@ -737,6 +737,197 @@ impl AutoCadMcpService {
         Ok(resp)
     }
 
+    pub async fn create_wall_chain(
+        &self,
+        drawing_token: Option<String>,
+        points: Vec<Point3D>,
+        thickness_mm: f64,
+        alignment: geometry_core::WallAlignment,
+        closed: bool,
+        layer: Option<String>,
+        miter_limit: Option<f64>,
+        dry_run: bool,
+        confirm_high_risk: bool,
+        idempotency_key: Option<String>,
+    ) -> Result<serde_json::Value, StructuredError> {
+        let geom = geometry_core::build_wall_chain(
+            &points,
+            thickness_mm,
+            alignment,
+            closed,
+            layer,
+            miter_limit.unwrap_or(3.0),
+        )
+        .map_err(|msg| StructuredError::new(ErrorCode::InvalidGeometry, msg))?;
+
+        let ops = vec![CadOperation::CreatePolylines {
+            polylines: geom.wall_polylines.clone(),
+        }];
+        let outcome = self
+            .run_direct_batch_idempotent(
+                drawing_token,
+                &format!(
+                    "create_wall_chain ({:.0}mm on {})",
+                    thickness_mm, geom.resolved_layer
+                ),
+                ops,
+                dry_run,
+                confirm_high_risk,
+                idempotency_key,
+            )
+            .await?;
+
+        Ok(serde_json::json!({
+            "geometry_summary": {
+                "resolved_layer": geom.resolved_layer,
+                "polyline_count": geom.wall_polylines.len(),
+                "total_centerline_length_mm": geom.total_centerline_length_mm,
+                "estimated_wall_area_m2": geom.estimated_wall_area_m2,
+                "warnings": geom.warnings,
+            },
+            "outcome": outcome,
+        }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn place_opening_in_wall(
+        &self,
+        drawing_token: Option<String>,
+        wall_handle: String,
+        offset_along_wall_mm: f64,
+        offset_mode: geometry_core::OpeningOffsetMode,
+        opening_width_mm: f64,
+        opening_kind: geometry_core::DraftOpeningKind,
+        swing_side: geometry_core::OpeningSwingSide,
+        hinge_end: geometry_core::OpeningHingeEnd,
+        block_name: Option<String>,
+        block_nominal_width_mm: Option<f64>,
+        mark: Option<String>,
+        min_pier_mm: Option<f64>,
+        dry_run: bool,
+        confirm_high_risk: bool,
+        idempotency_key: Option<String>,
+    ) -> Result<serde_json::Value, StructuredError> {
+        let insp = self.inspect_entities(vec![wall_handle.clone()]).await?;
+        let ent = insp.entities.into_iter().next().ok_or_else(|| {
+            StructuredError::new(
+                ErrorCode::HandleNotFound,
+                format!("Host wall handle '{wall_handle}' was not found."),
+            )
+            .with_handle(wall_handle.clone())
+        })?;
+        if ent.is_from_xref {
+            return Err(StructuredError::new(
+                ErrorCode::XrefReadOnly,
+                format!("Host wall '{wall_handle}' belongs to a read-only Xref."),
+            )
+            .with_handle(wall_handle));
+        }
+        if ent.is_on_locked_layer {
+            return Err(StructuredError::new(
+                ErrorCode::LayerLocked,
+                format!("Host wall '{wall_handle}' resides on locked layer '{}'.", ent.layer),
+            )
+            .with_handle(wall_handle)
+            .with_layer(ent.layer));
+        }
+        let (verts, elev) = match ent.geometry {
+            project_schema::EntityGeometry::Polyline {
+                vertices,
+                closed: true,
+                elevation,
+                ..
+            } => (vertices, elevation),
+            _ => {
+                return Err(StructuredError::new(
+                    ErrorCode::InvalidGeometry,
+                    format!(
+                        "Host wall '{wall_handle}' must be a closed rectangular LWPOLYLINE (got {:?}).",
+                        ent.entity_type
+                    ),
+                )
+                .with_handle(wall_handle));
+            }
+        };
+
+        let split = geometry_core::split_wall_for_opening(
+            &verts,
+            elev,
+            &ent.layer,
+            offset_along_wall_mm,
+            offset_mode,
+            opening_width_mm,
+            opening_kind,
+            swing_side,
+            hinge_end,
+            block_name,
+            block_nominal_width_mm,
+            mark,
+            min_pier_mm.unwrap_or(100.0),
+        )
+        .map_err(|msg| {
+            StructuredError::new(ErrorCode::InvalidGeometry, msg).with_handle(wall_handle.clone())
+        })?;
+
+        let mut ops: Vec<CadOperation> = Vec::new();
+        // 1. Delete unbroken host wall (atomically restored on rollback!)
+        ops.push(CadOperation::DeleteEntities {
+            handles: vec![wall_handle.clone()],
+        });
+        // 2. Create left/right piers + opening frame/leaf polylines
+        let mut all_polys = split.pier_polylines.clone();
+        all_polys.extend(split.opening_polylines.clone());
+        if !all_polys.is_empty() {
+            ops.push(CadOperation::CreatePolylines { polylines: all_polys });
+        }
+        if !split.opening_lines.is_empty() {
+            ops.push(CadOperation::CreateLines {
+                lines: split.opening_lines.clone(),
+            });
+        }
+        if !split.opening_arcs.is_empty() {
+            ops.push(CadOperation::CreateArcs {
+                arcs: split.opening_arcs.clone(),
+            });
+        }
+        if let Some(blk) = split.opening_block.clone() {
+            ops.push(CadOperation::InsertBlocks { blocks: vec![blk] });
+        }
+        if let Some(txt) = split.mark_text.clone() {
+            ops.push(CadOperation::CreateTexts { texts: vec![txt] });
+        }
+
+        let outcome = self
+            .run_direct_batch_idempotent(
+                drawing_token,
+                &format!(
+                    "place_opening_in_wall ({:?} {:.0}mm in {})",
+                    opening_kind, opening_width_mm, wall_handle
+                ),
+                ops,
+                dry_run,
+                confirm_high_risk,
+                idempotency_key,
+            )
+            .await?;
+
+        Ok(serde_json::json!({
+            "opening_summary": {
+                "host_wall_handle": wall_handle,
+                "wall_length_mm": split.wall_length_mm,
+                "wall_thickness_mm": split.wall_thickness_mm,
+                "wall_angle_deg": split.wall_angle_rad.to_degrees(),
+                "gap_start_mm": split.gap_start_mm,
+                "gap_end_mm": split.gap_end_mm,
+                "jamb_start_center": split.jamb_start_center,
+                "jamb_end_center": split.jamb_end_center,
+                "pier_count": split.pier_polylines.len(),
+                "warnings": split.warnings,
+            },
+            "outcome": outcome,
+        }))
+    }
+
     pub async fn import_block_from_dwg(
         &self,
         drawing_token: Option<String>,
@@ -2050,9 +2241,29 @@ impl AutoCadMcpService {
         confirm_high_risk: bool,
         idempotency_key: Option<String>,
     ) -> Result<DirectMutationOutcome, StructuredError> {
+        self.run_direct_batch_idempotent(
+            drawing_token,
+            description,
+            vec![operation],
+            dry_run,
+            confirm_high_risk,
+            idempotency_key,
+        )
+        .await
+    }
+
+    pub async fn run_direct_batch_idempotent(
+        &self,
+        drawing_token: Option<String>,
+        description: &str,
+        ops: Vec<CadOperation>,
+        dry_run: bool,
+        confirm_high_risk: bool,
+        idempotency_key: Option<String>,
+    ) -> Result<DirectMutationOutcome, StructuredError> {
         if dry_run || self.policy.permission_mode == PermissionMode::ReadOnly {
             let plan = self
-                .plan_operations(drawing_token, Some(description.to_string()), vec![operation])
+                .plan_operations(drawing_token, Some(description.to_string()), ops)
                 .await?;
             return Ok(DirectMutationOutcome::DryRun { plan });
         }
@@ -2061,7 +2272,6 @@ impl AutoCadMcpService {
         self.journal.ensure_writable()?;
 
         let live_info = self.drawing_info().await?;
-        let ops = vec![operation];
         let ops_hash = compute_operations_hash(&ops);
         let resolved_key = match idempotency_key {
             Some(raw) => normalize_idempotency_key(&raw)?,

@@ -3,6 +3,7 @@
 //! split, intersections), and R-tree powered topology & gap analysis.
 
 pub mod analysis;
+pub mod arch_drafting;
 pub mod clusters;
 pub mod metrics;
 pub mod narrow_phase;
@@ -14,6 +15,7 @@ pub mod transform;
 pub mod vn_text;
 
 pub use analysis::*;
+pub use arch_drafting::*;
 pub use clusters::*;
 pub use metrics::*;
 pub use narrow_phase::*;
