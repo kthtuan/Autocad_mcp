@@ -1239,6 +1239,7 @@ impl BridgeTransport for MockAutoCadBridge {
                         "save_drawing".into(),
                         "capture_view".into(),
                         "scan_dossier_sheets".into(),
+                        "inspect_external_dwg_blocks".into(),
                     ],
                     capabilities: vec![
                         "manage_layers.rename".into(),
@@ -2266,6 +2267,48 @@ impl BridgeTransport for MockAutoCadBridge {
                                     operation: "create_block_definition".into(),
                                     kts_id_reminted: false,
                                 });
+                            }
+                        }
+                        CadOperation::ImportBlockFromDwg { import } => {
+                            let pfx = import.prefix.as_deref().unwrap_or("").trim();
+                            for raw in &import.block_names {
+                                let src = raw.trim();
+                                let tgt = import
+                                    .rename_map
+                                    .get(src)
+                                    .map(|s| s.trim().to_string())
+                                    .unwrap_or_else(|| format!("{pfx}{src}"));
+                                if tx_drawing.blocks.iter().any(|b| b.name.eq_ignore_ascii_case(&tgt)) {
+                                    if import.skip_existing {
+                                        batch_warnings.push(format!("Skipped existing block '{tgt}'."));
+                                        continue;
+                                    }
+                                    return Err(StructuredError::new(
+                                        ErrorCode::InvalidParameters,
+                                        format!("Target block '{tgt}' already exists in active drawing."),
+                                    ));
+                                }
+                                let btr_handle = tx_drawing.alloc_handle();
+                                tx_drawing.blocks.push(BlockInfo {
+                                    name: tgt.clone(),
+                                    handle: btr_handle,
+                                    is_anonymous: false,
+                                    is_layout: false,
+                                    is_from_xref: false,
+                                    is_overlay_xref: false,
+                                    is_dynamic: false,
+                                    description: Some(format!("Imported from {}", import.source_dwg_path)),
+                                    entity_count: 1,
+                                    reference_count: 0,
+                                    model_space_reference_count: 0,
+                                    layout_reference_count: 0,
+                                    nested_reference_count: 0,
+                                    total_affected_reference_count: 0,
+                                    attribute_tags: Vec::new(),
+                                    nested_block_names: Vec::new(),
+                                    locked_layer_reference_handles: Vec::new(),
+                                });
+                                created_blocks.push(tgt);
                             }
                         }
                         CadOperation::EditBlockDefinition { block } => {
@@ -4142,6 +4185,38 @@ impl BridgeTransport for MockAutoCadBridge {
                     "expanded_enclosing_blocks": [],
                     "obstacles": obs,
                     "warnings": warnings
+                }))
+            }
+            "inspect_external_dwg_blocks" => {
+                let path = request
+                    .params
+                    .get("source_dwg_path")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if path.is_empty() {
+                    return Err(StructuredError::new(
+                        ErrorCode::InvalidParameters,
+                        "inspect_external_dwg_blocks requires 'source_dwg_path'.",
+                    ));
+                }
+                Ok(serde_json::json!({
+                    "source_dwg_path": path,
+                    "source_units": "millimeters",
+                    "target_units": "millimeters",
+                    "suggested_scale": 1.0,
+                    "total_user_blocks": 1,
+                    "matched_blocks": 1,
+                    "truncated": false,
+                    "blocks": [{
+                        "name": "MOCK_LIB_BLOCK",
+                        "description": "Mock external library block",
+                        "entity_count": 2,
+                        "attribute_tags": ["MARK"],
+                        "is_dynamic": false,
+                        "already_exists_in_target": false
+                    }]
                 }))
             }
             "scan_dossier_sheets" => {

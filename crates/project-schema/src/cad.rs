@@ -1021,6 +1021,28 @@ pub struct EditBlockDefinitionSpec {
     pub attribute_definitions: Option<Vec<AttributeDefinitionSpec>>,
 }
 
+/// Specification for importing 1..=20 named block definitions from an external DWG/DWT library file
+/// into the active drawing without overwriting existing definitions.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ImportBlockFromDwgSpec {
+    /// Absolute path to an existing external `.dwg` or `.dwt` library file.
+    pub source_dwg_path: String,
+    /// 1..=20 user block names inside `source_dwg_path` to import.
+    pub block_names: Vec<String>,
+    /// Optional prefix prepended to each imported block name (ignored for names explicitly mapped in `rename_map`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<String>,
+    /// Optional explicit mapping `source_block_name -> target_block_name`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rename_map: BTreeMap<String, String>,
+    /// When true, skips blocks whose target name already exists in the active drawing instead of failing.
+    #[serde(default)]
+    pub skip_existing: bool,
+    /// When true, normalizes top-level entities inside each newly imported block to layer `"0"` and color `ByLayer` (256).
+    #[serde(default)]
+    pub normalize_layers_to_zero: bool,
+}
+
 /// Explicit source-to-new handle mapping reported whenever entities are copied, mirrored, or split.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct HandleLineageMapping {
@@ -1319,6 +1341,7 @@ pub enum CadOperation {
     InsertBlocks { blocks: Vec<BlockInsertSpec> },
     CreateBlockDefinition { block: CreateBlockDefinitionSpec },
     EditBlockDefinition { block: EditBlockDefinitionSpec },
+    ImportBlockFromDwg { import: ImportBlockFromDwgSpec },
     ManageLayers { layers: Vec<LayerMutationSpec> },
     CopyEntities { copies: Vec<CopyEntitySpec> },
     MirrorEntities { mirrors: Vec<MirrorEntitySpec> },

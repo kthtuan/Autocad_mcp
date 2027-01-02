@@ -190,7 +190,8 @@ public sealed class DocumentRouter : IDisposable
         "capture_view",
         "measure_table_layout",
         "scan_placement_obstacles",
-        "scan_dossier_sheets"
+        "scan_dossier_sheets",
+        "inspect_external_dwg_blocks"
     };
 
     public static readonly string[] Capabilities =
@@ -201,6 +202,7 @@ public sealed class DocumentRouter : IDisposable
         "copy_mirror_entities",
         "array_entities",
         "block_definition_authoring",
+        "import_block_from_dwg",
         "geometry_writeback",
         "layout_plot_metadata",
         "placement_guard",
@@ -478,6 +480,7 @@ public sealed class DocumentRouter : IDisposable
                 "measure_table_layout" => WriteHandlers.MeasureTableLayout(this, request.Params, ctx),
                 "scan_placement_obstacles" => ReadHandlers.ScanPlacementObstacles(this, request.Params, ctx),
                 "scan_dossier_sheets" => ReadHandlers.ScanDossierSheets(this, request.Params, ctx),
+                "inspect_external_dwg_blocks" => ReadHandlers.InspectExternalDwgBlocks(this, request.Params, ctx),
                 _ => throw new BridgeException(
                     "INVALID_PARAMETERS",
                     $"Unsupported bridge method '{request.Method}'. Arbitrary code/command execution is disabled.")

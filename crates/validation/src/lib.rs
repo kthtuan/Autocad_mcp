@@ -209,6 +209,9 @@ pub fn assess_operation_risk(
                 total_affected += affected_refs.max(1);
                 modify_count += 1 + affected_refs;
             }
+            CadOperation::ImportBlockFromDwg { import } => {
+                total_affected += import.block_names.len();
+            }
             CadOperation::ManageLayers { layers: lspecs } => {
                 total_affected += lspecs.len();
                 for l in lspecs {
@@ -2548,6 +2551,90 @@ pub fn validate_operations(
                                         }
                                     }
                                 }
+                            }
+                        }
+                    }
+                }
+            }
+            CadOperation::ImportBlockFromDwg { import } => {
+                let path = import.source_dwg_path.trim();
+                let lower = path.to_ascii_lowercase();
+                if path.is_empty() || (!lower.ends_with(".dwg") && !lower.ends_with(".dwt")) {
+                    diags.push(ValidationDiagnostic {
+                        severity: DiagnosticSeverity::Error,
+                        code: ErrorCode::InvalidParameters,
+                        operation_index: op_idx,
+                        message: "import_block_from_dwg requires 'source_dwg_path' ending in .dwg or .dwt.".into(),
+                        handle: None,
+                        layer: None,
+                    });
+                }
+                if import.block_names.is_empty() || import.block_names.len() > 20 {
+                    diags.push(ValidationDiagnostic {
+                        severity: DiagnosticSeverity::Error,
+                        code: ErrorCode::InvalidParameters,
+                        operation_index: op_idx,
+                        message: format!(
+                            "import_block_from_dwg requires 1..=20 block_names (got {}).",
+                            import.block_names.len()
+                        ),
+                        handle: None,
+                        layer: None,
+                    });
+                }
+                let pfx = import.prefix.as_deref().unwrap_or("").trim();
+                let mut seen_targets = HashSet::new();
+                for raw in &import.block_names {
+                    let src = raw.trim();
+                    if src.is_empty() || src.starts_with('*') {
+                        diags.push(ValidationDiagnostic {
+                            severity: DiagnosticSeverity::Error,
+                            code: ErrorCode::InvalidParameters,
+                            operation_index: op_idx,
+                            message: format!("Invalid source block name '{raw}' in import_block_from_dwg."),
+                            handle: None,
+                            layer: None,
+                        });
+                        continue;
+                    }
+                    let tgt = import
+                        .rename_map
+                        .get(src)
+                        .map(|s| s.trim().to_string())
+                        .unwrap_or_else(|| format!("{pfx}{src}"));
+                    if let Err(msg) = is_valid_block_symbol_name(&tgt) {
+                        diags.push(ValidationDiagnostic {
+                            severity: DiagnosticSeverity::Error,
+                            code: ErrorCode::InvalidParameters,
+                            operation_index: op_idx,
+                            message: msg,
+                            handle: None,
+                            layer: None,
+                        });
+                        continue;
+                    }
+                    if !seen_targets.insert(tgt.to_lowercase()) {
+                        diags.push(ValidationDiagnostic {
+                            severity: DiagnosticSeverity::Error,
+                            code: ErrorCode::InvalidParameters,
+                            operation_index: op_idx,
+                            message: format!("Duplicate target block name '{tgt}' in import_block_from_dwg."),
+                            handle: None,
+                            layer: None,
+                        });
+                    } else if !import.skip_existing {
+                        if let Some(live) = ctx {
+                            if live.blocks.contains_key(&tgt.to_lowercase()) {
+                                diags.push(ValidationDiagnostic {
+                                    severity: DiagnosticSeverity::Error,
+                                    code: ErrorCode::InvalidParameters,
+                                    operation_index: op_idx,
+                                    message: format!(
+                                        "Target block '{tgt}' already exists in active drawing; pass skip_existing=true or rename_map/prefix."
+                                    ),
+                                    handle: None,
+                                    layer: None,
+                                });
                             }
                         }
                     }

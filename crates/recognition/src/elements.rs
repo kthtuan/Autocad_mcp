@@ -301,6 +301,9 @@ fn is_furniture_or_fixture_layer(layer: &str) -> bool {
         || u.contains("DO DUNG")
         || u.contains("DODUNG")
         || u.contains("EQUIP")
+        || u.contains("EQPM")
+        || u.contains("APPL")
+        || u.contains("CASE")
         || u.contains("BEP")
         || u.contains("KITCHEN")
         || u.contains("NTBI")
@@ -1138,6 +1141,13 @@ pub fn extract_elements(
     // group under `"{root_h}:{nested_blk_h}"` rather than collapsing into the giant container itself.
     let container_root_handles = detect_base_plan_container_handles(top_entities, expanded_entities, to_mm);
     let paired_dashed_wall_layers = detect_paired_dashed_partition_layers(top_entities, to_mm, scope_mm);
+    let has_dedicated_column_layer = top_entities.iter().any(|e| {
+        is_column_outline_layer(&e.layer)
+            && matches!(
+                e.geometry,
+                EntityGeometry::Polyline { closed: true, .. } | EntityGeometry::BlockReference { .. }
+            )
+    });
 
     // Group expanded child entities by outermost architectural BlockReference handle
     // (or `"{root_h}:{nested_h}"` when hosted inside a base-plan container).
@@ -1450,8 +1460,19 @@ pub fn extract_elements(
                     let max_s = w.max(h);
                     let ctr = bounds_center(&bb);
 
-                    // 2. Structural Column detection (layer-independent for anonymous/named blocks, rejects organic shrubs!)
+                    // 2. Structural Column detection (layer-independent for anonymous/named blocks, rejects organic shrubs & square appliances!)
                     let aspect = if min_s > 1e-3 { max_s / min_s } else { 99.0 };
+                    let bn_u = upper_ascii(&block_name);
+                    let looks_like_equipment_or_sanitary_name = bn_u.contains("WASHER")
+                        || bn_u.contains("WASH")
+                        || bn_u.contains("COOK")
+                        || bn_u.contains("STOVE")
+                        || bn_u.contains("SINK")
+                        || bn_u.contains("SHOWER")
+                        || bn_u.contains("LAVABO")
+                        || bn_u.contains("EQPM")
+                        || bn_u.contains("SANR")
+                        || bn_u.contains("FURN");
                     let is_col_geom = (150.0..=750.0).contains(&min_s)
                         && (150.0..=850.0).contains(&max_s)
                         && aspect <= 2.5
@@ -1460,6 +1481,10 @@ pub fn extract_elements(
                         && prof.arc_count <= 2
                         && prof.ellipse_count == 0
                         && prof.bulged_poly_count == 0
+                        && prof.drum_circles_160_280 == 0
+                        && prof.burner_circles_35_165 == 0
+                        && prof.small_drain_circles_12_65 == 0
+                        && !looks_like_equipment_or_sanitary_name
                         && (prof.solid_or_hatch_count >= 1
                             || (prof.closed_rect_count >= 1 && prof.total_children <= 4))
                         && !is_door_layer(&ent.layer)
@@ -2165,16 +2190,22 @@ pub fn extract_elements(
                     let max_s = w.max(h);
 
                     // Layer-independent structural column polylines (closed 4-5 vertex rect 150..650 mm on ANY non-overlay layer, including "0"!)
+                    // When the drawing already defines a dedicated column layer (e.g. `S-COLS`), short wall piers on `A-WALL` stay walls instead of false columns.
                     let poly_obb = measure_oriented_box(&[ent], &bb, 0.0, to_mm);
                     let true_long = poly_obb.long_mm.max(max_s);
                     let true_short = poly_obb.short_mm.min(min_s);
                     let aspect = if true_short > 1e-3 { true_long / true_short } else { 99.0 };
+                    let wall_pier_on_dedicated_col_drawing = has_dedicated_column_layer
+                        && is_cut_wall_layer(&ent.layer)
+                        && !is_column_outline_layer(&ent.layer);
                     if *closed
                         && vertices.len() <= 5
                         && (150.0..=650.0).contains(&true_short)
                         && (150.0..=650.0).contains(&true_long)
                         && aspect <= 2.2
+                        && !wall_pier_on_dedicated_col_drawing
                         && !is_non_structural_overlay_layer(&ent.layer)
+                        && !is_furniture_or_fixture_layer(&ent.layer)
                         && !is_door_layer(&ent.layer)
                     {
                         let ctr = bounds_center(&bb);
@@ -6079,5 +6110,87 @@ mod r3_p1_tests {
         let wc_sp = spaces.iter().find(|s| s.bounds.min.x >= 2100.0).expect("WC space present");
         assert!(wc_sp.area_m2 >= 5.0, "WC must stay intact (~5.4 m²), not split by shower screen! got {}", wc_sp.area_m2);
         let _ = (&mut top, &mut exp);
+    }
+
+    #[test]
+    fn v04_washer_block_and_short_wall_pier_are_not_misclassified_as_columns() {
+        let mk_rect_poly = |h: &str, ly: &str, x0: f64, y0: f64, x1: f64, y1: f64, path: Vec<&str>| CadEntity {
+            handle: h.into(),
+            persistent_id: None,
+            kts_object_id: None,
+            entity_type: EntityKind::Polyline,
+            layer: ly.into(),
+            color_index: None,
+            linetype: None,
+            lineweight: None,
+            space: DrawingSpace::ModelSpace,
+            is_from_xref: false,
+            is_on_locked_layer: false,
+            bounds: Some(BoundingBox3D {
+                min: Point3D::new(x0, y0, 0.0),
+                max: Point3D::new(x1, y1, 0.0),
+            }),
+            geometry: EntityGeometry::Polyline {
+                vertices: vec![
+                    project_schema::PolylineVertex { x: x0, y: y0, bulge: 0.0, start_width: None, end_width: None },
+                    project_schema::PolylineVertex { x: x1, y: y0, bulge: 0.0, start_width: None, end_width: None },
+                    project_schema::PolylineVertex { x: x1, y: y1, bulge: 0.0, start_width: None, end_width: None },
+                    project_schema::PolylineVertex { x: x0, y: y1, bulge: 0.0, start_width: None, end_width: None },
+                ],
+                closed: true,
+                elevation: 0.0,
+                normal: Point3D::new(0.0, 0.0, 1.0),
+            },
+            source_entity_handle: None,
+            parent_block_handle: path.first().map(|s| s.to_string()),
+            parent_block_name: None,
+            block_instance_path: path.into_iter().map(String::from).collect(),
+            block_name_path: vec![],
+            block_depth: None,
+            metadata: BTreeMap::new(),
+        };
+
+        let col_ent = mk_rect_poly("C1", "S-COLS", 0.0, 0.0, 300.0, 300.0, vec![]);
+        let pier_ent = mk_rect_poly("W1", "A-WALL", 300.0, 50.0, 600.0, 250.0, vec![]);
+        let washer_blk = mk_blk("EQ1", "A-EQPM", "A-EQPM-WASHER", 2000.0, 2000.0, 2600.0, 2600.0);
+        let washer_box = mk_rect_poly("EQ1_R", "0", 2000.0, 2000.0, 2600.0, 2600.0, vec!["EQ1"]);
+        let washer_drum = CadEntity {
+            handle: "EQ1_C".into(),
+            persistent_id: None,
+            kts_object_id: None,
+            entity_type: EntityKind::Circle,
+            layer: "0".into(),
+            color_index: None,
+            linetype: None,
+            lineweight: None,
+            space: DrawingSpace::ModelSpace,
+            is_from_xref: false,
+            is_on_locked_layer: false,
+            bounds: Some(BoundingBox3D {
+                min: Point3D::new(2100.0, 2100.0, 0.0),
+                max: Point3D::new(2500.0, 2500.0, 0.0),
+            }),
+            geometry: EntityGeometry::Circle {
+                center: Point3D::new(2300.0, 2300.0, 0.0),
+                radius: 200.0,
+                normal: Point3D::new(0.0, 0.0, 1.0),
+            },
+            source_entity_handle: None,
+            parent_block_handle: Some("EQ1".into()),
+            parent_block_name: Some("A-EQPM-WASHER".into()),
+            block_instance_path: vec!["EQ1".into()],
+            block_name_path: vec![],
+            block_depth: Some(1),
+            metadata: BTreeMap::new(),
+        };
+
+        let top = vec![col_ent.clone(), pier_ent.clone(), washer_blk];
+        let exp = vec![col_ent, pier_ent, washer_box, washer_drum];
+        let elems = extract_elements(&top, &exp, &RecognitionOptions::default());
+
+        assert_eq!(elems.columns.len(), 1, "Only true S-COLS column should be classified as column, got: {:?}", elems.columns);
+        assert_eq!(elems.columns[0].provenance.handle, "C1");
+        assert!(elems.walls.iter().any(|w| w.provenance.handle == "W1"), "Short 300x200 A-WALL pier must remain a wall");
+        assert!(elems.fixtures.iter().any(|f| f.provenance.handle == "EQ1"), "600x600 A-EQPM-WASHER must be classified as a fixture");
     }
 }

@@ -513,6 +513,11 @@ public static class WriteHandlers
                                 modifiedHandles, modifiedBlocks, modifiedBlockSnapshots,
                                 batchWarnings, postFingerprints, ctx);
                             break;
+                        case "import_block_from_dwg":
+                            HandleImportBlockFromDwg(
+                                db, tr, bt, opElem,
+                                createdBlocks, createdBlockJournal, batchWarnings, ctx);
+                            break;
                         case "manage_layers":
                             HandleManageLayers(
                                 db, tr, opElem,
@@ -5328,6 +5333,172 @@ public static class WriteHandlers
         if (!double.IsFinite(x) || !double.IsFinite(y) || !double.IsFinite(z))
             throw new BridgeException("INVALID_GEOMETRY", "Point contains non-finite coordinates.");
         return new Point3d(x, y, z);
+    }
+
+    /// <summary>
+    /// Imports 1..=20 named block definitions from an external DWG/DWT library file into the active drawing
+    /// via `Database.ReadDwgFile(..., OpenForReadAndAllShare)` + `WblockCloneObjects(DuplicateRecordCloning.Ignore)`.
+    /// Supports prefix/rename mapping, `skip_existing`, optional `normalize_layers_to_zero`, and full rollback via `createdBlockJournal`.
+    /// </summary>
+    private static void HandleImportBlockFromDwg(
+        Database db,
+        Transaction tr,
+        BlockTable bt,
+        JsonElement opElem,
+        List<string> createdBlocks,
+        List<(ObjectId BlockId, string Name)> createdBlockJournal,
+        List<string> batchWarnings,
+        RequestExecutionContext ctx)
+    {
+        if (!opElem.TryGetProperty("import", out var impSpec) || impSpec.ValueKind != JsonValueKind.Object)
+            throw new BridgeException("INVALID_PARAMETERS", "import_block_from_dwg missing 'import' object.");
+
+        var sourcePath = (ReadOptionalString(impSpec, "source_dwg_path") ?? string.Empty).Trim();
+        if (string.IsNullOrWhiteSpace(sourcePath))
+            throw new BridgeException("INVALID_PARAMETERS", "import_block_from_dwg requires 'source_dwg_path'.");
+        var ext = System.IO.Path.GetExtension(sourcePath);
+        if (!string.Equals(ext, ".dwg", StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(ext, ".dwt", StringComparison.OrdinalIgnoreCase))
+            throw new BridgeException("INVALID_PARAMETERS", $"source_dwg_path must be a .dwg or .dwt file (got '{ext}').");
+        if (!System.IO.File.Exists(sourcePath))
+            throw new BridgeException("INVALID_PARAMETERS", $"External DWG/DWT library file not found: '{sourcePath}'.");
+
+        var prefix = (ReadOptionalString(impSpec, "prefix") ?? string.Empty).Trim();
+        bool skipExisting = impSpec.TryGetProperty("skip_existing", out var se) && se.ValueKind == JsonValueKind.True;
+        bool normalizeLayer0 = impSpec.TryGetProperty("normalize_layers_to_zero", out var nl) && nl.ValueKind == JsonValueKind.True;
+
+        var renameMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        if (impSpec.TryGetProperty("rename_map", out var rm) && rm.ValueKind == JsonValueKind.Object)
+        {
+            foreach (var prop in rm.EnumerateObject())
+            {
+                if (prop.Value.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(prop.Value.GetString()))
+                    renameMap[prop.Name.Trim()] = prop.Value.GetString()!.Trim();
+            }
+        }
+
+        if (!impSpec.TryGetProperty("block_names", out var bnArr) || bnArr.ValueKind != JsonValueKind.Array)
+            throw new BridgeException("INVALID_PARAMETERS", "import_block_from_dwg requires 'block_names' array (1..=20).");
+
+        var requestedNames = new List<string>();
+        var seenReq = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var item in bnArr.EnumerateArray())
+        {
+            var raw = (item.GetString() ?? string.Empty).Trim();
+            if (string.IsNullOrWhiteSpace(raw))
+                throw new BridgeException("INVALID_PARAMETERS", "import_block_from_dwg contains empty block name.");
+            if (seenReq.Add(raw))
+                requestedNames.Add(raw);
+        }
+        if (requestedNames.Count == 0 || requestedNames.Count > 20)
+            throw new BridgeException("INVALID_PARAMETERS", $"import_block_from_dwg requires 1..=20 block_names (got {requestedNames.Count}).");
+
+        var toClone = new List<(ObjectId SourceId, string SourceName, string TargetName)>();
+        var seenTargetNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        using var extDb = new Database(false, true);
+        try
+        {
+            extDb.ReadDwgFile(sourcePath, FileOpenMode.OpenForReadAndAllShare, true, "");
+        }
+        catch (System.Exception ex)
+        {
+            throw new BridgeException("BRIDGE_ERROR", $"Failed to read external DWG '{sourcePath}': {ex.Message}");
+        }
+
+        if (extDb.Insunits != db.Insunits)
+        {
+            batchWarnings.Add(
+                $"Unit mismatch between library '{System.IO.Path.GetFileName(sourcePath)}' ({extDb.Insunits}) and active drawing ({db.Insunits}); verify insertion scale when calling insert_blocks.");
+        }
+
+        using (var srcTr = extDb.TransactionManager.StartTransaction())
+        {
+            var srcBt = (BlockTable)srcTr.GetObject(extDb.BlockTableId, OpenMode.ForRead);
+            foreach (var srcName in requestedNames)
+            {
+                ctx.ThrowIfCancelledOrExpired();
+                if (!srcBt.Has(srcName))
+                    throw new BridgeException("INVALID_PARAMETERS", $"Block '{srcName}' was not found in library '{sourcePath}'.");
+
+                var srcBtrId = srcBt[srcName];
+                var srcBtr = (BlockTableRecord)srcTr.GetObject(srcBtrId, OpenMode.ForRead);
+                if (srcBtr.IsLayout || srcBtr.IsAnonymous || srcBtr.IsFromExternalReference || srcBtr.IsFromOverlayReference || srcBtr.Name.StartsWith("*"))
+                    throw new BridgeException("INVALID_PARAMETERS", $"Block '{srcName}' in library is a layout, Xref, or anonymous block and cannot be imported.");
+
+                var targetName = renameMap.TryGetValue(srcName, out var customName) ? customName : (prefix + srcBtr.Name);
+                ValidateBlockSymbolName(targetName, "Imported block target name");
+                if (!seenTargetNames.Add(targetName))
+                    throw new BridgeException("INVALID_PARAMETERS", $"Duplicate target block name '{targetName}' in import_block_from_dwg batch.");
+
+                if (bt.Has(targetName))
+                {
+                    if (skipExisting)
+                    {
+                        batchWarnings.Add($"Skipped block '{targetName}' because a definition with that name already exists in the active drawing.");
+                        continue;
+                    }
+                    throw new BridgeException(
+                        "INVALID_PARAMETERS",
+                        $"Target block '{targetName}' already exists in active drawing; pass skip_existing=true or rename_map/prefix to avoid conflict.");
+                }
+
+                // If cloning under a new name while original source name already exists in target DB,
+                // WblockCloneObjects with Ignore would skip the BTR unless we temporarily clone via a unique staging name or distinct ID.
+                if (!string.Equals(srcBtr.Name, targetName, StringComparison.OrdinalIgnoreCase) && bt.Has(srcBtr.Name))
+                {
+                    srcBtr.UpgradeOpen();
+                    srcBtr.Name = targetName;
+                }
+
+                toClone.Add((srcBtrId, srcName, targetName));
+            }
+            srcTr.Commit();
+        }
+
+        if (toClone.Count == 0)
+            return;
+
+        var idCol = new ObjectIdCollection();
+        foreach (var item in toClone)
+            idCol.Add(item.SourceId);
+
+        var idMap = new IdMapping();
+        extDb.WblockCloneObjects(idCol, bt.ObjectId, idMap, DuplicateRecordCloning.Ignore, false);
+
+        foreach (var item in toClone)
+        {
+            ctx.ThrowIfCancelledOrExpired();
+            if (!idMap.Contains(item.SourceId))
+                throw new BridgeException("BRIDGE_ERROR", $"Failed to clone block '{item.SourceName}' into active drawing.");
+
+            var pair = idMap[item.SourceId];
+            if (!pair.IsCloned || pair.Value.IsNull)
+                throw new BridgeException("BRIDGE_ERROR", $"Block '{item.SourceName}' was not cloned (conflict with existing symbol table record).");
+
+            var clonedBtr = (BlockTableRecord)tr.GetObject(pair.Value, OpenMode.ForWrite);
+            if (!string.Equals(clonedBtr.Name, item.TargetName, StringComparison.OrdinalIgnoreCase))
+                clonedBtr.Name = item.TargetName;
+
+            if (normalizeLayer0)
+            {
+                foreach (ObjectId entId in clonedBtr)
+                {
+                    if (tr.GetObject(entId, OpenMode.ForWrite, false) is Entity ent && !ent.IsErased)
+                    {
+                        try
+                        {
+                            ent.Layer = "0";
+                            ent.ColorIndex = 256; // ByLayer
+                        }
+                        catch { /* preserve immutable sub-entities if any */ }
+                    }
+                }
+            }
+
+            createdBlocks.Add(item.TargetName);
+            createdBlockJournal.Add((pair.Value, item.TargetName));
+        }
     }
 
     private static string? ReadOptionalString(JsonElement parent, string propName) =>

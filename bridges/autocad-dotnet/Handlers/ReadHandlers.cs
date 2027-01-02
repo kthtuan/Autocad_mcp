@@ -3567,6 +3567,147 @@ public static class ReadHandlers
         return dto;
     }
 
+    private static double? UnitsToMmFactor(UnitsValue insunits) => insunits switch
+    {
+        UnitsValue.Millimeters => 1.0,
+        UnitsValue.Centimeters => 10.0,
+        UnitsValue.Meters => 1000.0,
+        UnitsValue.Inches => 25.4,
+        UnitsValue.Feet => 304.8,
+        _ => null
+    };
+
+    /// <summary>
+    /// Read-only inspection of user block definitions inside an external library DWG/DWT file
+    /// without opening a new AutoCAD tab or modifying the active drawing.
+    /// </summary>
+    public static Dictionary<string, object?> InspectExternalDwgBlocks(
+        DocumentRouter router,
+        JsonElement paramsElem,
+        RequestExecutionContext ctx)
+    {
+        ctx.ThrowIfCancelledOrExpired();
+        var doc = router.RequireActiveDocument();
+        var targetDb = doc.Database;
+
+        string sourcePath = string.Empty;
+        string? filter = null;
+        int limit = 100;
+        if (paramsElem.ValueKind == JsonValueKind.Object)
+        {
+            if (paramsElem.TryGetProperty("source_dwg_path", out var sp) && sp.ValueKind == JsonValueKind.String)
+                sourcePath = (sp.GetString() ?? string.Empty).Trim();
+            if (paramsElem.TryGetProperty("filter", out var fp) && fp.ValueKind == JsonValueKind.String)
+            {
+                var f = (fp.GetString() ?? string.Empty).Trim();
+                if (!string.IsNullOrEmpty(f)) filter = f;
+            }
+            if (paramsElem.TryGetProperty("limit", out var lp) && lp.ValueKind == JsonValueKind.Number && lp.TryGetInt32(out var lv))
+                limit = Math.Clamp(lv, 1, 500);
+        }
+
+        if (string.IsNullOrWhiteSpace(sourcePath))
+            throw new BridgeException("INVALID_PARAMETERS", "inspect_external_dwg_blocks requires 'source_dwg_path'.");
+        var ext = System.IO.Path.GetExtension(sourcePath);
+        if (!string.Equals(ext, ".dwg", StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(ext, ".dwt", StringComparison.OrdinalIgnoreCase))
+            throw new BridgeException("INVALID_PARAMETERS", $"source_dwg_path must be a .dwg or .dwt file (got '{ext}').");
+        if (!System.IO.File.Exists(sourcePath))
+            throw new BridgeException("INVALID_PARAMETERS", $"External DWG/DWT library file not found: '{sourcePath}'.");
+
+        var existingTargetBlocks = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        using (doc.LockDocument())
+        using (var ttr = targetDb.TransactionManager.StartTransaction())
+        {
+            var tbt = (BlockTable)ttr.GetObject(targetDb.BlockTableId, OpenMode.ForRead);
+            foreach (ObjectId bid in tbt)
+            {
+                if (ttr.GetObject(bid, OpenMode.ForRead) is BlockTableRecord btr)
+                    existingTargetBlocks.Add(btr.Name);
+            }
+            ttr.Commit();
+        }
+
+        var blocks = new List<Dictionary<string, object?>>();
+        int totalUserBlocks = 0;
+        int matchedTotal = 0;
+        string sourceUnits;
+        string targetUnits = MapUnits(targetDb.Insunits);
+        double? suggestedScale = null;
+
+        using (var extDb = new Database(false, true))
+        {
+            try
+            {
+                extDb.ReadDwgFile(sourcePath, FileOpenMode.OpenForReadAndAllShare, true, "");
+            }
+            catch (System.Exception ex)
+            {
+                throw new BridgeException("BRIDGE_ERROR", $"Failed to read external DWG '{sourcePath}': {ex.Message}");
+            }
+
+            sourceUnits = MapUnits(extDb.Insunits);
+            var srcMm = UnitsToMmFactor(extDb.Insunits);
+            var tgtMm = UnitsToMmFactor(targetDb.Insunits);
+            if (srcMm.HasValue && tgtMm.HasValue && tgtMm.Value > 0.0)
+                suggestedScale = Math.Round(srcMm.Value / tgtMm.Value, 6);
+
+            using var tr = extDb.TransactionManager.StartTransaction();
+            var bt = (BlockTable)tr.GetObject(extDb.BlockTableId, OpenMode.ForRead);
+            foreach (ObjectId btrId in bt)
+            {
+                ctx.ThrowIfCancelledOrExpired();
+                if (tr.GetObject(btrId, OpenMode.ForRead) is not BlockTableRecord btr)
+                    continue;
+                if (btr.IsLayout || btr.IsAnonymous || btr.IsFromExternalReference || btr.IsFromOverlayReference || btr.Name.StartsWith("*"))
+                    continue;
+
+                totalUserBlocks++;
+                if (filter is not null && !btr.Name.Contains(filter, StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                matchedTotal++;
+                if (blocks.Count >= limit)
+                    continue;
+
+                int entCount = 0;
+                var attTags = new List<string>();
+                foreach (ObjectId eid in btr)
+                {
+                    if (tr.GetObject(eid, OpenMode.ForRead) is Entity ent)
+                    {
+                        entCount++;
+                        if (ent is AttributeDefinition ad && !string.IsNullOrWhiteSpace(ad.Tag))
+                            attTags.Add(ad.Tag);
+                    }
+                }
+
+                blocks.Add(new Dictionary<string, object?>
+                {
+                    ["name"] = btr.Name,
+                    ["description"] = btr.Comments ?? string.Empty,
+                    ["entity_count"] = entCount,
+                    ["attribute_tags"] = attTags,
+                    ["is_dynamic"] = btr.IsDynamicBlock,
+                    ["already_exists_in_target"] = existingTargetBlocks.Contains(btr.Name)
+                });
+            }
+            tr.Commit();
+        }
+
+        return new Dictionary<string, object?>
+        {
+            ["source_dwg_path"] = sourcePath,
+            ["source_units"] = sourceUnits,
+            ["target_units"] = targetUnits,
+            ["suggested_scale"] = suggestedScale,
+            ["total_user_blocks"] = totalUserBlocks,
+            ["matched_blocks"] = matchedTotal,
+            ["truncated"] = matchedTotal > blocks.Count,
+            ["blocks"] = blocks
+        };
+    }
+
     private static string MapUnits(UnitsValue insunits) => insunits switch
     {
         UnitsValue.Inches => "inches",

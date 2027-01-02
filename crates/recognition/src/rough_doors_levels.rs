@@ -92,16 +92,20 @@ pub fn parse_door_or_glazing_mark(raw: &str, layer: &str) -> Option<(String, Str
         return Some(("WvH".into(), "window".into()));
     }
 
-    // Multi-letter prefixes: `CĐ`, `CD`, `CS`, `CL`, `VK`, `WS`, `WD` + optional `-` + 1..3 digits + optional letter
+    // Multi-letter prefixes: `CĐ`, `CD`, `CS`, `CL`, `VK`, `WS`, `WD`, `SL`, `SD`, `DR`, `GL` + optional `-` + 1..3 digits + optional letter
     for (pfx, fam) in [
         ("CĐ", "door"),
         ("cđ", "door"),
         ("CD", "door"),
         ("CL", "door"),
+        ("SL", "door"),
+        ("SD", "door"),
+        ("DR", "door"),
         ("CS", "window"),
         ("WS", "window"),
         ("WD", "window"),
         ("VK", "glazing_partition"),
+        ("GL", "glazing_partition"),
     ] {
         if let Some(rest) = tok.strip_prefix(pfx) {
             let rest = rest.strip_prefix('-').unwrap_or(rest);
@@ -3363,5 +3367,14 @@ mod tests {
             "Expected opening on the real wall at X=5050, got {}",
             rough_ops[0].center.x
         );
+    }
+
+    #[test]
+    fn v04_parse_door_mark_supports_sliding_and_glazing_bim_prefixes() {
+        assert_eq!(parse_door_or_glazing_mark("SL1", "A-GLAZ"), Some(("SL1".into(), "door".into())));
+        assert_eq!(parse_door_or_glazing_mark("SL-02", "A-DOOR"), Some(("SL-02".into(), "door".into())));
+        assert_eq!(parse_door_or_glazing_mark("SD1", "A-DOOR"), Some(("SD1".into(), "door".into())));
+        assert_eq!(parse_door_or_glazing_mark("GL1", "A-GLAZ"), Some(("GL1".into(), "glazing_partition".into())));
+        assert_eq!(parse_door_or_glazing_mark("SP-01", "A-AREA-IDEN"), None);
     }
 }

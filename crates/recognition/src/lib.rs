@@ -6,6 +6,7 @@
 
 pub mod blind;
 pub mod dossier;
+pub mod drawing_validator;
 pub mod elements;
 pub mod feasibility;
 pub mod layout;
@@ -17,6 +18,11 @@ pub mod spaces;
 pub mod spatial_25d;
 pub mod takeoff_summary;
 
+pub use drawing_validator::{
+    validate_active_drawing_layout, validate_architectural_layout, ArchitecturalLayoutInput,
+    ArchitecturalLayoutValidationReport, LayoutBoxItem, LayoutIssueCode, LayoutIssueSeverity,
+    LayoutOpeningItem, LayoutSwingSector, LayoutValidationIssue, LayoutValidationSummary,
+};
 pub use feasibility::{
     evaluate_non_invasive_furniture_zones, evaluate_partition_feasibility,
     scan_parallel_feasible_band, VALID_USER_INTENTS,
