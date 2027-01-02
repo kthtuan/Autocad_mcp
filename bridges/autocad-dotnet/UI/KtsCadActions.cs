@@ -297,6 +297,12 @@ public static class KtsCadActions
         return bt[blockName];
     }
 
+    internal static ObjectId EnsureBlockDefinitionImportedPublic(Database db, Transaction tr, string sourceDwgPath, string blockName) =>
+        EnsureBlockDefinitionImported(db, tr, sourceDwgPath, blockName);
+
+    internal static void AttachAttributesPublic(BlockReference bref, ObjectId blkDefId, Transaction tr) =>
+        AttachAttributes(bref, blkDefId, tr);
+
     private static void AttachAttributes(BlockReference bref, ObjectId blkDefId, Transaction tr)
     {
         var defRec = (BlockTableRecord)tr.GetObject(blkDefId, OpenMode.ForRead);
@@ -327,7 +333,8 @@ public static class KtsCadActions
         double rotationDeg,
         bool promptRotation,
         bool repeatPlacement = false,
-        bool explodeAfterInsert = false)
+        bool explodeAfterInsert = false,
+        bool autoCutWall = false)
     {
         var doc = AcadApp.DocumentManager.MdiActiveDocument
             ?? throw new InvalidOperationException("Chưa có bản vẽ AutoCAD nào đang mở.");
@@ -351,82 +358,157 @@ public static class KtsCadActions
 
         // 2. Interactive placement loop (single or Repeat Placement)
         int placed = 0;
+        int cutCount = 0;
         Point3d lastPt = Point3d.Origin;
+        string? lastCutMsg = null;
         do
         {
-            using var docLock = doc.LockDocument();
-            using var tr = db.TransactionManager.StartTransaction();
-            var bref = new BlockReference(Point3d.Origin, blkDefId)
+            Point3d pickedPt;
+            bool userCancelled = false;
+            using (var docLock = doc.LockDocument())
+            using (var tr = db.TransactionManager.StartTransaction())
             {
-                Layer = targetLayer,
-                ColorIndex = 256,
-                Rotation = rotRad,
-                ScaleFactors = new Scale3d(scale, scale, scale)
-            };
-
-            var jig = new KtsBlockInsertJig(bref, blockName, repeatPlacement);
-            var jigRes = ed.Drag(jig);
-            if (jigRes.Status != PromptStatus.OK)
-            {
-                bref.Dispose();
-                tr.Abort();
-                break;
-            }
-
-            if (promptRotation)
-            {
-                var pAng = ed.GetAngle(new PromptAngleOptions("\n[KTS LIB] Chọn góc xoay (Enter = giữ nguyên): ")
+                var bref = new BlockReference(Point3d.Origin, blkDefId)
                 {
-                    BasePoint = jig.Position,
-                    UseBasePoint = true,
-                    AllowNone = true
-                });
-                if (pAng.Status == PromptStatus.OK) bref.Rotation = pAng.Value;
-            }
+                    Layer = targetLayer,
+                    ColorIndex = 256,
+                    Rotation = rotRad,
+                    ScaleFactors = new Scale3d(scale, scale, scale)
+                };
 
-            var space = (BlockTableRecord)tr.GetObject(db.CurrentSpaceId, OpenMode.ForWrite);
-            if (explodeAfterInsert)
-            {
-                var exploded = new DBObjectCollection();
-                bref.Explode(exploded);
-                bref.Dispose();
-                foreach (DBObject obj in exploded)
+                var jig = new KtsBlockInsertJig(bref, blockName, repeatPlacement);
+                var jigRes = ed.Drag(jig);
+                if (jigRes.Status != PromptStatus.OK)
                 {
-                    if (obj is Entity ent)
+                    bref.Dispose();
+                    tr.Abort();
+                    userCancelled = true;
+                    pickedPt = Point3d.Origin;
+                }
+                else
+                {
+                    pickedPt = jig.Position;
+                    // If autoCutWall is enabled, try auto-cutting a host wall at pickedPt first!
+                    if (autoCutWall && !explodeAfterInsert)
                     {
-                        space.AppendEntity(ent);
-                        tr.AddNewlyCreatedDBObject(ent, true);
+                        bref.Dispose();
+                        tr.Abort();
                     }
                     else
                     {
-                        obj.Dispose();
+                        if (promptRotation)
+                        {
+                            var pAng = ed.GetAngle(new PromptAngleOptions("\n[KTS LIB] Chọn góc xoay (Enter = giữ nguyên): ")
+                            {
+                                BasePoint = jig.Position,
+                                UseBasePoint = true,
+                                AllowNone = true
+                            });
+                            if (pAng.Status == PromptStatus.OK) bref.Rotation = pAng.Value;
+                        }
+
+                        var space = (BlockTableRecord)tr.GetObject(db.CurrentSpaceId, OpenMode.ForWrite);
+                        if (explodeAfterInsert)
+                        {
+                            var exploded = new DBObjectCollection();
+                            bref.Explode(exploded);
+                            bref.Dispose();
+                            foreach (DBObject obj in exploded)
+                            {
+                                if (obj is Entity ent)
+                                {
+                                    space.AppendEntity(ent);
+                                    tr.AddNewlyCreatedDBObject(ent, true);
+                                }
+                                else
+                                {
+                                    obj.Dispose();
+                                }
+                            }
+                        }
+                        else
+                        {
+                            space.AppendEntity(bref);
+                            tr.AddNewlyCreatedDBObject(bref, true);
+                            AttachAttributes(bref, blkDefId, tr);
+                        }
+
+                        tr.Commit();
+                        lastPt = pickedPt;
+                        placed++;
+                        ed.Regen();
+                        continue;
                     }
                 }
             }
-            else
+
+            if (userCancelled) break;
+
+            // autoCutWall path: attempt to cut host wall + align + place Dynamic/Library block!
+            string? cutResult = null;
+            try
             {
+                cutResult = KtsWallOpeningEngine.TryAutoCutWallAndPlaceLibraryBlock(
+                    doc, pickedPt, sourceDwgPath, blockName, targetLayer, scale);
+            }
+            catch { cutResult = null; }
+
+            if (cutResult is not null)
+            {
+                lastCutMsg = cutResult;
+                lastPt = pickedPt;
+                placed++;
+                cutCount++;
+                continue;
+            }
+
+            // No wall detected at clicked point -> place normally as a regular BlockReference!
+            using (var docLock = doc.LockDocument())
+            using (var tr = db.TransactionManager.StartTransaction())
+            {
+                var space = (BlockTableRecord)tr.GetObject(db.CurrentSpaceId, OpenMode.ForWrite);
+                var bref = new BlockReference(pickedPt, blkDefId)
+                {
+                    Layer = targetLayer,
+                    ColorIndex = 256,
+                    Rotation = rotRad,
+                    ScaleFactors = new Scale3d(scale, scale, scale)
+                };
+                if (promptRotation)
+                {
+                    var pAng = ed.GetAngle(new PromptAngleOptions("\n[KTS LIB] Chọn góc xoay (Enter = giữ nguyên): ")
+                    {
+                        BasePoint = pickedPt,
+                        UseBasePoint = true,
+                        AllowNone = true
+                    });
+                    if (pAng.Status == PromptStatus.OK) bref.Rotation = pAng.Value;
+                }
                 space.AppendEntity(bref);
                 tr.AddNewlyCreatedDBObject(bref, true);
                 AttachAttributes(bref, blkDefId, tr);
+                tr.Commit();
+                ed.Regen();
             }
-
-            tr.Commit();
-            lastPt = jig.Position;
+            lastPt = pickedPt;
             placed++;
-            ed.Regen();
         }
         while (repeatPlacement);
 
         if (placed == 0) return "Đã hủy chèn block.";
-        string modeNote = explodeAfterInsert ? " (đã Explode)" : string.Empty;
+        if (placed == 1 && lastCutMsg is not null) return lastCutMsg;
+        string modeNote = explodeAfterInsert ? " (đã Explode)" : (cutCount > 0 ? $" (tự cắt tường {cutCount} vị trí)" : string.Empty);
         return placed == 1
             ? $"Đã chèn '{blockName}' vào ({lastPt.X:0}, {lastPt.Y:0}) trên {targetLayer}{modeNote}."
             : $"Đã chèn liên tiếp {placed} block '{blockName}' trên {targetLayer}{modeNote}.";
     }
 
     /// <summary>
-    /// Interactive closed BIM wall-chain drawer with live double-line DrawJig preview,
-    /// [Close/Undo] keywords, optional hatch, and optional wrapping into a clean AutoCAD Block.
+    /// Interactive closed BIM wall-chain drawer with:
+    /// - Real ModelSpace snap guide (enables native AutoCAD OSNAP Endpoint/Midpoint/Perp & OTRACK green tracking!)
+    /// - Live double-line DrawJig preview & [Close/Undo] keywords + click-back-to-start auto-close
+    /// - Configurable hatch pattern (ANSI31/ANSI32/SOLID/AR-CONC/NET) & hatch scale
+    /// - Optional wrapping into a clean AutoCAD Block (KTS_WALL_* — still cuttable by PlaceOpening!)
     /// </summary>
     public static string DrawWallChainInteractive(
         double thicknessMm,
@@ -434,7 +516,9 @@ public static class KtsCadActions
         string layerOption,
         bool closed,
         bool addHatch,
-        bool wrapAsBlock = false)
+        bool wrapAsBlock = false,
+        string hatchPattern = "ANSI31",
+        double hatchScale = 100.0)
     {
         var doc = AcadApp.DocumentManager.MdiActiveDocument
             ?? throw new InvalidOperationException("Chưa có bản vẽ AutoCAD nào đang mở.");
@@ -442,44 +526,121 @@ public static class KtsCadActions
             throw new ArgumentOutOfRangeException(nameof(thicknessMm), "Độ dày tường phải nằm trong 50..2000 mm.");
 
         var ed = doc.Editor;
+        var db = doc.Database;
         var pts = new List<Point2d>();
         var p0 = ed.GetPoint($"\n[KTS WALL {thicknessMm:0}mm] Chọn điểm bắt đầu tường: ");
         if (p0.Status != PromptStatus.OK) return "Đã hủy vẽ tường.";
         pts.Add(new Point2d(p0.Value.X, p0.Value.Y));
 
-        bool closedByKeyword = false;
-        while (true)
+        // Maintain a real temporary snap-guide entity (DBPoint + centerline Polyline) in ModelSpace
+        // so AutoCAD's OSNAP (END/PER) & Object Snap Tracking (OTRACK) snap cleanly to Point 1 and all corners!
+        var tempSnapIds = new List<ObjectId>();
+        void SyncTempSnapGuides()
         {
-            var jig = new KtsWallChainJig(pts, thicknessMm, alignment, closed);
-            var jr = ed.Drag(jig);
-            if (!string.IsNullOrEmpty(jig.LastKeyword))
+            using var dl = doc.LockDocument();
+            using var t = db.TransactionManager.StartTransaction();
+            KtsBimStandards.EnsureLayer(db, t, "G-ANNO-NPLT");
+            foreach (var oldId in tempSnapIds)
             {
-                if (jig.LastKeyword.Equals("Close", StringComparison.OrdinalIgnoreCase))
-                {
-                    if (pts.Count >= 3) { closedByKeyword = true; break; }
-                    ed.WriteMessage("\nCần ít nhất 3 đỉnh để đóng kín vòng tường.");
-                    continue;
-                }
-                if (jig.LastKeyword.Equals("Undo", StringComparison.OrdinalIgnoreCase))
-                {
-                    if (pts.Count >= 2) pts.RemoveAt(pts.Count - 1);
-                    continue;
-                }
+                if (!oldId.IsNull && !oldId.IsErased && t.GetObject(oldId, OpenMode.ForWrite) is Entity oe)
+                    oe.Erase();
             }
+            tempSnapIds.Clear();
 
-            if (jr.Status == PromptStatus.OK)
+            var sp = (BlockTableRecord)t.GetObject(db.CurrentSpaceId, OpenMode.ForWrite);
+            // Put a real snap anchor at Point 1 (tiny cross / point) + centerline polyline for all committed corners
+            if (pts.Count == 1)
             {
-                var p = new Point2d(jig.PickedPoint.X, jig.PickedPoint.Y);
-                if (p.GetDistanceTo(pts[^1]) >= 1.0) pts.Add(p);
+                var ptEnt = new DBPoint(new Point3d(pts[0].X, pts[0].Y, 0)) { Layer = "G-ANNO-NPLT", ColorIndex = 4 };
+                sp.AppendEntity(ptEnt);
+                t.AddNewlyCreatedDBObject(ptEnt, true);
+                tempSnapIds.Add(ptEnt.ObjectId);
             }
-            else if (jr.Status == PromptStatus.None)
+            else if (pts.Count >= 2)
             {
-                break;
+                var guidePl = new Polyline(pts.Count);
+                for (int i = 0; i < pts.Count; i++) guidePl.AddVertexAt(i, pts[i], 0, 0, 0);
+                guidePl.Layer = "G-ANNO-NPLT";
+                guidePl.ColorIndex = 4;
+                sp.AppendEntity(guidePl);
+                t.AddNewlyCreatedDBObject(guidePl, true);
+                tempSnapIds.Add(guidePl.ObjectId);
             }
-            else
+            t.Commit();
+        }
+        void CleanupTempSnapGuides()
+        {
+            if (tempSnapIds.Count == 0) return;
+            try
             {
-                return "Đã hủy vẽ tường.";
+                using var dl = doc.LockDocument();
+                using var t = db.TransactionManager.StartTransaction();
+                foreach (var oldId in tempSnapIds)
+                {
+                    if (!oldId.IsNull && !oldId.IsErased && t.GetObject(oldId, OpenMode.ForWrite) is Entity oe)
+                        oe.Erase();
+                }
+                tempSnapIds.Clear();
+                t.Commit();
             }
+            catch { /* ignore cleanup errors */ }
+        }
+
+        bool closedByKeyword = false;
+        try
+        {
+            SyncTempSnapGuides();
+            while (true)
+            {
+                var jig = new KtsWallChainJig(pts, thicknessMm, alignment, closed);
+                var jr = ed.Drag(jig);
+                if (!string.IsNullOrEmpty(jig.LastKeyword))
+                {
+                    if (jig.LastKeyword.Equals("Close", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (pts.Count >= 3) { closedByKeyword = true; break; }
+                        ed.WriteMessage("\nCần ít nhất 3 đỉnh để đóng kín vòng tường.");
+                        continue;
+                    }
+                    if (jig.LastKeyword.Equals("Undo", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (pts.Count >= 2)
+                        {
+                            pts.RemoveAt(pts.Count - 1);
+                            SyncTempSnapGuides();
+                        }
+                        continue;
+                    }
+                }
+
+                if (jr.Status == PromptStatus.OK)
+                {
+                    var p = new Point2d(jig.PickedPoint.X, jig.PickedPoint.Y);
+                    // Clicking right back onto Point 1 (via OSNAP Endpoint!) auto-closes the room loop cleanly!
+                    if (pts.Count >= 3 && p.GetDistanceTo(pts[0]) <= 15.0)
+                    {
+                        closedByKeyword = true;
+                        break;
+                    }
+                    if (p.GetDistanceTo(pts[^1]) >= 1.0)
+                    {
+                        pts.Add(p);
+                        SyncTempSnapGuides();
+                    }
+                }
+                else if (jr.Status == PromptStatus.None)
+                {
+                    break;
+                }
+                else
+                {
+                    return "Đã hủy vẽ tường.";
+                }
+            }
+        }
+        finally
+        {
+            CleanupTempSnapGuides();
         }
 
         bool isClosed = (closed || closedByKeyword) && pts.Count >= 3;
@@ -499,7 +660,6 @@ public static class KtsCadActions
         var leftPts = OffsetChain(pts, leftOff, isClosed);
         var rightPts = OffsetChain(pts, rightOff, isClosed);
 
-        var db = doc.Database;
         using var docLock = doc.LockDocument();
         using var tr = db.TransactionManager.StartTransaction();
         KtsBimStandards.EnsureStandardLinetypes(db, tr);
@@ -560,27 +720,7 @@ public static class KtsCadActions
 
         if (addHatch && createdIds.Count > 0)
         {
-            try
-            {
-                var hatch = new Hatch { Layer = "A-WALL-PATT", ColorIndex = 256 };
-                targetOwner.AppendEntity(hatch);
-                tr.AddNewlyCreatedDBObject(hatch, true);
-                hatch.SetHatchPattern(HatchPatternType.PreDefined, "ANSI31");
-                hatch.PatternScale = 15.0;
-                // Keep non-associative so manual BLOCK / COPY / MOVE never breaks hatch linkage
-                hatch.Associative = false;
-                if (createdIds.Count == 1)
-                {
-                    hatch.AppendLoop(HatchLoopTypes.External, new ObjectIdCollection { createdIds[0] });
-                }
-                else
-                {
-                    hatch.AppendLoop(HatchLoopTypes.External, new ObjectIdCollection { createdIds[0] });
-                    hatch.AppendLoop(HatchLoopTypes.Default, new ObjectIdCollection { createdIds[1] });
-                }
-                hatch.EvaluateHatch(true);
-            }
-            catch { /* keep walls even if hatch fails on self-intersection */ }
+            KtsWallOpeningEngine.CreateWallHatch(targetOwner, tr, createdIds, hatchPattern, hatchScale);
         }
 
         if (wrapAsBlock && newBlkId.IsValid)
@@ -684,283 +824,20 @@ public static class KtsCadActions
     }
 
     /// <summary>
-    /// Interactive wall-cutting & hosted opening placement (matches place_opening_in_wall).
+    /// Interactive wall-cutting & hosted opening placement delegating to KtsWallOpeningEngine:
+    /// supports single Polyline walls (4-vertex/L/U/angled), concentric 2-ring room loops, BlockReference walls,
+    /// automatic hatch re-cutting, non-exploded KTS blocks, and Library/Dynamic Block insertion.
     /// </summary>
     public static string PlaceOpeningInWallInteractive(
         double openingWidthMm,
         string openingKind,
         bool swingLeft,
         bool hingeAtStart,
-        string mark)
-    {
-        var doc = AcadApp.DocumentManager.MdiActiveDocument
-            ?? throw new InvalidOperationException("Chưa có bản vẽ AutoCAD nào đang mở.");
-        var ed = doc.Editor;
-        var db = doc.Database;
-
-        var peo = new PromptEntityOptions("\n[KTS DOOR] Chọn bức tường (Polyline kín thẳng hoặc chữ L/gấp khúc) cần cắt đặt cửa: ");
-        peo.SetRejectMessage("\nVui lòng chọn đối tượng LWPOLYLINE tường kín.");
-        peo.AddAllowedClass(typeof(Polyline), true);
-        var per = ed.GetEntity(peo);
-        if (per.Status != PromptStatus.OK) return "Đã hủy cắt tường.";
-
-        var pPt = ed.GetPoint($"\n[KTS DOOR {openingWidthMm:0}mm] Chọn điểm tâm cửa trên đoạn tường: ");
-        if (pPt.Status != PromptStatus.OK) return "Đã hủy đặt cửa.";
-
-        using var docLock = doc.LockDocument();
-        using var tr = db.TransactionManager.StartTransaction();
-        var wallPl = (Polyline)tr.GetObject(per.ObjectId, OpenMode.ForWrite);
-        if (!wallPl.Closed || wallPl.NumberOfVertices < 4)
-            throw new InvalidOperationException("Tường chọn phải là LWPOLYLINE kín tối thiểu 4 đỉnh.");
-
-        var verts = new List<Point2d>();
-        for (int i = 0; i < wallPl.NumberOfVertices; i++)
-        {
-            var pt = wallPl.GetPoint2dAt(i);
-            if (verts.Count == 0 || pt.GetDistanceTo(verts[^1]) > 1e-3) verts.Add(pt);
-        }
-        if (verts.Count >= 2 && verts[0].GetDistanceTo(verts[^1]) < 1e-3) verts.RemoveAt(verts.Count - 1);
-        int nv = verts.Count;
-        if (nv < 4)
-            throw new InvalidOperationException("Tường chọn phải có tối thiểu 4 đỉnh hợp lệ.");
-
-        // Locate the best pair of opposite parallel wall edges bracketing the clicked point
-        // Works seamlessly for 4-vertex rectangles AND multi-vertex L/U/angled wall chains!
-        var click2 = new Point2d(pPt.Value.X, pPt.Value.Y);
-        int bestA = -1, bestB = -1;
-        double bestScore = double.PositiveInfinity;
-        Vector2d bestU = new(1, 0), bestV = new(0, 1);
-        Point2d bestOrigin = Point2d.Origin;
-        double bestThk = 220.0, bestOverlapMin = 0.0, bestOverlapMax = 0.0;
-
-        for (int i = 0; i < nv; i++)
-        {
-            var a0 = verts[i];
-            var a1 = verts[(i + 1) % nv];
-            double lenA = a0.GetDistanceTo(a1);
-            if (lenA < openingWidthMm * 0.5) continue;
-            var uA = (a1 - a0).GetNormal();
-            var nA = new Vector2d(-uA.Y, uA.X);
-
-            for (int j = i + 1; j < nv; j++)
-            {
-                var b0 = verts[j];
-                var b1 = verts[(j + 1) % nv];
-                double lenB = b0.GetDistanceTo(b1);
-                if (lenB < openingWidthMm * 0.5) continue;
-                var uB = (b1 - b0).GetNormal();
-
-                // Opposite parallel wall faces run antiparallel along a closed polygon
-                if (uA.DotProduct(uB) > -0.985) continue;
-
-                double signedSep = (b0 - a0).DotProduct(nA);
-                double thk = Math.Abs(signedSep);
-                if (thk < 45.0 || thk > 750.0) continue;
-
-                var vIn = signedSep >= 0 ? nA : -nA;
-                // Compute overlapping longitudinal span along uA relative to a0
-                double sA0 = 0.0, sA1 = lenA;
-                double sB0 = (b0 - a0).DotProduct(uA);
-                double sB1 = (b1 - a0).DotProduct(uA);
-                double bMin = Math.Min(sB0, sB1);
-                double bMax = Math.Max(sB0, sB1);
-                double ovMin = Math.Max(sA0, bMin);
-                double ovMax = Math.Min(sA1, bMax);
-                if (ovMax - ovMin < openingWidthMm - 2.0) continue;
-
-                double sClick = (click2 - a0).DotProduct(uA);
-                if (sClick < ovMin - 150.0 || sClick > ovMax + 150.0) continue;
-
-                double tClick = (click2 - a0).DotProduct(vIn);
-                double distToCenter = Math.Abs(tClick - thk * 0.5);
-                if (distToCenter > thk * 0.85 + 250.0) continue;
-
-                if (distToCenter < bestScore)
-                {
-                    bestScore = distToCenter;
-                    bestA = i;
-                    bestB = j;
-                    bestU = uA;
-                    bestV = vIn;
-                    bestThk = thk;
-                    bestOrigin = a0 + vIn * (thk * 0.5);
-                    bestOverlapMin = ovMin;
-                    bestOverlapMax = ovMax;
-                }
-            }
-        }
-
-        if (bestA < 0 || bestB < 0)
-            throw new InvalidOperationException($"Không tìm thấy đoạn tường thẳng dày 45–750 mm và dài >= {openingWidthMm:0} mm tại vị trí vừa click.");
-
-        var u = bestU;
-        var v = bestV;
-        var origin = bestOrigin;
-        double wallThk = bestThk;
-        double halfT = wallThk * 0.5;
-
-        double centerS = (click2 - origin).DotProduct(u);
-        double gapStart = Math.Clamp(centerS - openingWidthMm * 0.5, bestOverlapMin, bestOverlapMax - openingWidthMm);
-        double gapEnd = gapStart + openingWidthMm;
-        if (gapStart < bestOverlapMin - 1.0 || gapEnd > bestOverlapMax + 1.0)
-            throw new InvalidOperationException($"Cửa rộng {openingWidthMm:0} mm vượt ra ngoài đoạn thẳng tường ({bestOverlapMax - bestOverlapMin:0} mm).");
-
-        string wallLayer = wallPl.Layer;
-
-        KtsBimStandards.EnsureLayer(db, tr, "A-DOOR");
-        KtsBimStandards.EnsureLayer(db, tr, "A-DOOR-SWNG");
-        KtsBimStandards.EnsureLayer(db, tr, "A-DOOR-IDEN");
-        KtsBimStandards.EnsureLayer(db, tr, "A-GLAZ");
-        KtsBimStandards.EnsureLayer(db, tr, "A-GLAZ-SILL");
-        KtsBimStandards.EnsureLayer(db, tr, "A-GLAZ-IDEN");
-        KtsBimStandards.EnsureLayer(db, tr, "A-DETL-THIN");
-        var arialId = KtsBimStandards.EnsureTextStyle(db, tr, "ARIAL", false);
-
-        var space = (BlockTableRecord)tr.GetObject(db.CurrentSpaceId, OpenMode.ForWrite);
-        Point2d Mk(double s, double t) => origin + u * s + v * t;
-        void AddPoly(List<Point2d> polyPts, string lay)
-        {
-            var cleaned = new List<Point2d>(polyPts.Count);
-            foreach (var p in polyPts)
-            {
-                if (cleaned.Count == 0 || p.GetDistanceTo(cleaned[^1]) > 1.0)
-                    cleaned.Add(p);
-            }
-            if (cleaned.Count >= 2 && cleaned[0].GetDistanceTo(cleaned[^1]) <= 1.0)
-                cleaned.RemoveAt(cleaned.Count - 1);
-            if (cleaned.Count < 3) return;
-
-            var pl = new Polyline(cleaned.Count);
-            for (int k = 0; k < cleaned.Count; k++) pl.AddVertexAt(k, cleaned[k], 0, 0, 0);
-            pl.Closed = true;
-            pl.Layer = lay;
-            pl.ColorIndex = 256;
-            space.AppendEntity(pl);
-            tr.AddNewlyCreatedDBObject(pl, true);
-        }
-        void AddRect(double s0, double s1, double t0, double t1, string lay)
-        {
-            AddPoly(new List<Point2d> { Mk(s0, t0), Mk(s1, t0), Mk(s1, t1), Mk(s0, t1) }, lay);
-        }
-        void AddLine(double s0, double t0, double s1, double t1, string lay)
-        {
-            var a = Mk(s0, t0); var b = Mk(s1, t1);
-            var ln = new Line(new Point3d(a.X, a.Y, 0), new Point3d(b.X, b.Y, 0)) { Layer = lay, ColorIndex = 256 };
-            space.AppendEntity(ln);
-            tr.AddNewlyCreatedDBObject(ln, true);
-        }
-
-        // Split the closed wall polygon (4-vertex OR multi-vertex L/U/angled chain) cleanly at the opening!
-        var cutA1 = Mk(gapStart, -halfT);
-        var cutA2 = Mk(gapEnd, -halfT);
-        var cutB1 = Mk(gapStart, +halfT);
-        var cutB2 = Mk(gapEnd, +halfT);
-
-        // Piece 1: cutA2 -> verts[(bestA+1)%nv] .. verts[bestB] -> cutB2
-        var piece1 = new List<Point2d> { cutA2 };
-        int cur = (bestA + 1) % nv;
-        while (true)
-        {
-            piece1.Add(verts[cur]);
-            if (cur == bestB) break;
-            cur = (cur + 1) % nv;
-        }
-        piece1.Add(cutB2);
-
-        // Piece 2: cutB1 -> verts[(bestB+1)%nv] .. verts[bestA] -> cutA1
-        var piece2 = new List<Point2d> { cutB1 };
-        cur = (bestB + 1) % nv;
-        while (true)
-        {
-            piece2.Add(verts[cur]);
-            if (cur == bestA) break;
-            cur = (cur + 1) % nv;
-        }
-        piece2.Add(cutA1);
-
-        wallPl.Erase();
-        AddPoly(piece1, wallLayer);
-        AddPoly(piece2, wallLayer);
-
-        double frameW = Math.Min(45.0, openingWidthMm * 0.1);
-        double sideSign = swingLeft ? 1.0 : -1.0;
-
-        if (openingKind == "door")
-        {
-            AddRect(gapStart, gapStart + frameW, -halfT, halfT, "A-DOOR");
-            AddRect(gapEnd - frameW, gapEnd, -halfT, halfT, "A-DOOR");
-            double clearW = Math.Max(200.0, openingWidthMm - 2.0 * frameW);
-            double hingeS = hingeAtStart ? gapStart + frameW : gapEnd - frameW;
-            double closedDir = hingeAtStart ? 1.0 : -1.0;
-            double hingeT = sideSign * halfT;
-            double ls0 = closedDir > 0 ? hingeS : hingeS - 40.0;
-            double ls1 = closedDir > 0 ? hingeS + 40.0 : hingeS;
-            double lt0 = sideSign > 0 ? hingeT : hingeT - clearW;
-            double lt1 = sideSign > 0 ? hingeT + clearW : hingeT;
-            AddRect(ls0, ls1, lt0, lt1, "A-DOOR");
-
-            var hp = Mk(hingeS, hingeT);
-            double Norm(double a) => ((a % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI);
-            double aClosed = Norm(Math.Atan2(closedDir * u.Y, closedDir * u.X));
-            double aOpen = Norm(Math.Atan2(sideSign * v.Y, sideSign * v.X));
-            double ccw = Norm(aOpen - aClosed);
-            var arc = new Arc(new Point3d(hp.X, hp.Y, 0), clearW, ccw <= Math.PI ? aClosed : aOpen, ccw <= Math.PI ? aOpen : aClosed)
-            {
-                Layer = "A-DOOR-SWNG",
-                ColorIndex = 256
-            };
-            space.AppendEntity(arc);
-            tr.AddNewlyCreatedDBObject(arc, true);
-        }
-        else if (openingKind == "sliding_door")
-        {
-            AddRect(gapStart, gapStart + frameW, -halfT, halfT, "A-GLAZ");
-            AddRect(gapEnd - frameW, gapEnd, -halfT, halfT, "A-GLAZ");
-            double mid = (gapStart + gapEnd) * 0.5;
-            AddRect(gapStart + frameW, mid + 35.0, 2.0, 38.0, "A-GLAZ");
-            AddRect(mid - 35.0, gapEnd - frameW, -38.0, -2.0, "A-GLAZ");
-            AddLine(gapStart, -halfT, gapEnd, -halfT, "A-GLAZ-SILL");
-            AddLine(gapStart, halfT, gapEnd, halfT, "A-GLAZ-SILL");
-        }
-        else if (openingKind == "window")
-        {
-            AddLine(gapStart, -halfT, gapEnd, -halfT, "A-GLAZ-SILL");
-            AddLine(gapStart, halfT, gapEnd, halfT, "A-GLAZ-SILL");
-            AddRect(gapStart, gapStart + frameW, -halfT * 0.65, halfT * 0.65, "A-GLAZ");
-            AddRect(gapEnd - frameW, gapEnd, -halfT * 0.65, halfT * 0.65, "A-GLAZ");
-            AddLine(gapStart + frameW, -15.0, gapEnd - frameW, -15.0, "A-GLAZ");
-            AddLine(gapStart + frameW, 15.0, gapEnd - frameW, 15.0, "A-GLAZ");
-        }
-        else
-        {
-            AddLine(gapStart, -halfT, gapEnd, -halfT, "A-DETL-THIN");
-            AddLine(gapStart, halfT, gapEnd, halfT, "A-DETL-THIN");
-        }
-
-        if (!string.IsNullOrWhiteSpace(mark))
-        {
-            var tp = Mk((gapStart + gapEnd) * 0.5, sideSign * (halfT + (openingKind == "door" ? openingWidthMm * 0.45 : 260.0)));
-            var txt = new DBText
-            {
-                Position = new Point3d(tp.X, tp.Y, 0),
-                Height = 180.0,
-                TextString = mark.Trim(),
-                HorizontalMode = TextHorizontalMode.TextCenter,
-                VerticalMode = TextVerticalMode.TextVerticalMid,
-                AlignmentPoint = new Point3d(tp.X, tp.Y, 0),
-                Layer = (openingKind == "window" || openingKind == "sliding_door") ? "A-GLAZ-IDEN" : "A-DOOR-IDEN",
-                ColorIndex = 256,
-                TextStyleId = arialId
-            };
-            space.AppendEntity(txt);
-            tr.AddNewlyCreatedDBObject(txt, true);
-        }
-
-        tr.Commit();
-        ed.Regen();
-        double segLen = bestOverlapMax - bestOverlapMin;
-        return $"Đã cắt đoạn tường ({segLen:0}mm, dày {wallThk:0}mm) & đặt {openingKind} rộng {openingWidthMm:0}mm{(string.IsNullOrWhiteSpace(mark) ? "" : $" [{mark}]")}.";
-    }
+        string mark,
+        string? libraryDwgPath = null,
+        string? libraryBlockName = null) =>
+        KtsWallOpeningEngine.PlaceOpeningInteractive(
+            openingWidthMm, openingKind, swingLeft, hingeAtStart, mark, libraryDwgPath, libraryBlockName);
 
     /// <summary>
     /// Creates a structural grid (X & Y bays) + grid bubbles + optional columns at every intersection.

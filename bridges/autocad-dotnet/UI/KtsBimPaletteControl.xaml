@@ -305,9 +305,11 @@
                   <CheckBox x:Name="ChkPickRot" Grid.Column="2" Content="Pick góc" Foreground="#CBD5E1" FontSize="10" VerticalAlignment="Bottom" Margin="0,0,0,5"/>
                 </Grid>
                 <WrapPanel Margin="0,0,0,6">
-                  <CheckBox x:Name="ChkOneClickInsert" Content="1-Click gọi ngay" IsChecked="True" Foreground="#38BDF8" FontSize="10" Margin="0,0,10,3"
+                  <CheckBox x:Name="ChkOneClickInsert" Content="1-Click gọi ngay" IsChecked="True" Foreground="#38BDF8" FontSize="10" Margin="0,0,8,3"
                             ToolTip="Nhấp 1 lần vào thẻ là block gắn ngay vào chuột (không cần kéo thả)"/>
-                  <CheckBox x:Name="ChkRepeatInsert" Content="Đặt liên tiếp" Foreground="#CBD5E1" FontSize="10" Margin="0,0,10,3"
+                  <CheckBox x:Name="ChkAutoCutWall" Content="Tự cắt tường (Cửa)" IsChecked="True" Foreground="#34D399" FontSize="10" Margin="0,0,8,3"
+                            ToolTip="Khi đặt block cửa/vách kính lên tường (Polyline hoặc Block tường), tự động cắt tường + cắt Hatch + xoay khớp góc tường"/>
+                  <CheckBox x:Name="ChkRepeatInsert" Content="Đặt liên tiếp" Foreground="#CBD5E1" FontSize="10" Margin="0,0,8,3"
                             ToolTip="Repeat Placement: đặt xong 1 cái tự gắn tiếp cái sau, Esc để dừng"/>
                   <CheckBox x:Name="ChkExplodeInsert" Content="Explode" Foreground="#CBD5E1" FontSize="10" Margin="0,0,0,3"/>
                 </WrapPanel>
@@ -356,11 +358,22 @@
                     <ComboBoxItem Content="A-WALL-GLAZ (Kính)" Tag="A-WALL-GLAZ"/>
                   </ComboBox>
                 </Grid>
+                <Grid Margin="0,0,0,5">
+                  <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="74"/></Grid.ColumnDefinitions>
+                  <ComboBox x:Name="CmbWallHatchPattern" Grid.Column="0" Style="{StaticResource CadCombo}" Margin="0,0,4,0" SelectedIndex="0" ToolTip="Chọn mẫu Hatch mặt cắt tường">
+                    <ComboBoxItem Content="Hatch: ANSI31 (Gạch chéo)" Tag="ANSI31"/>
+                    <ComboBoxItem Content="Hatch: ANSI32 (Gạch đôi)" Tag="ANSI32"/>
+                    <ComboBoxItem Content="Hatch: SOLID (Tô đặc)" Tag="SOLID"/>
+                    <ComboBoxItem Content="Hatch: AR-CONC (Bê tông)" Tag="AR-CONC"/>
+                    <ComboBoxItem Content="Hatch: NET (Lưới vuông)" Tag="NET"/>
+                  </ComboBox>
+                  <TextBox x:Name="TxtWallHatchScale" Grid.Column="1" Style="{StaticResource CadInput}" Text="100" FontFamily="Consolas" ToolTip="Tỉ lệ Hatch (mặc định 100 cho bản vẽ mm)"/>
+                </Grid>
                 <WrapPanel Margin="0,0,0,6">
                   <CheckBox x:Name="ChkWallClosed" Content="Khép kín phòng" Foreground="#CBD5E1" FontSize="10.5" Margin="0,0,10,4"/>
-                  <CheckBox x:Name="ChkWallHatch" Content="Tự Hatch (A-WALL-PATT)" Foreground="#CBD5E1" FontSize="10.5" Margin="0,0,10,4"/>
+                  <CheckBox x:Name="ChkWallHatch" Content="Tự Hatch" IsChecked="True" Foreground="#CBD5E1" FontSize="10.5" Margin="0,0,10,4"/>
                   <CheckBox x:Name="ChkWallAsBlock" Content="Đóng Block tường" Foreground="#FBBF24" FontSize="10.5" Margin="0,0,0,4"
-                            ToolTip="Tự gom tường + hatch thành 1 Block sau khi vẽ xong (lưu ý: muốn cắt cửa bằng tool 2 thì tắt mục này hoặc Explode trước)"/>
+                            ToolTip="Tự gom tường + hatch thành 1 Block KTS_WALL_* sau khi vẽ xong (vẫn cắt đặt cửa được trực tiếp bằng Tool 2!)"/>
                 </WrapPanel>
                 <Grid>
                   <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
@@ -408,7 +421,10 @@
                     <ComboBoxItem Content="Mở phải · Bản lề cuối" Tag="R_E"/>
                   </ComboBox>
                 </Grid>
-                <Button Content="Chọn tường để cắt &amp; đặt cửa" Style="{StaticResource PrimaryBtn}" Click="OnPlaceOpeningClick"/>
+                <TextBlock Text="Nguồn Block cửa (Hỗ trợ Block Thư viện &amp; Dynamic Block)" FontSize="9.5" Foreground="{StaticResource MutedBrush}" Margin="0,0,0,2"/>
+                <ComboBox x:Name="CmbDoorBlockSource" Style="{StaticResource CadCombo}" Margin="0,0,0,6" SelectedIndex="0"
+                          ToolTip="Chọn Block chuẩn KTS (tự đóng Block, không vỡ nét) hoặc chọn trực tiếp Dynamic Block cửa từ thư viện 02 Cửa/Kính"/>
+                <Button Content="Chọn tường (Polyline / Block) để cắt &amp; đặt cửa" Style="{StaticResource PrimaryBtn}" Click="OnPlaceOpeningClick"/>
               </StackPanel>
             </Expander>
 

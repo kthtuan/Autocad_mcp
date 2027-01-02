@@ -316,6 +316,7 @@ public partial class KtsBimPaletteControl : System.Windows.Controls.UserControl
                 }
             }
             FilterBlocks();
+            PopulateDoorBlockSources();
             SetStatus($"Đã nạp {_allBlocks.Count} block từ {Path.GetFileName(_settings.LibraryRoot)}.");
         }
         catch (Exception ex)
@@ -483,6 +484,37 @@ public partial class KtsBimPaletteControl : System.Windows.Controls.UserControl
         TriggerInsertForItem(item);
     }
 
+    private void PopulateDoorBlockSources()
+    {
+        if (CmbDoorBlockSource is null) return;
+        CmbDoorBlockSource.Items.Clear();
+        CmbDoorBlockSource.Items.Add(new ComboBoxItem
+        {
+            Content = "Block chuẩn KTS (tự đóng Block · không vỡ nét)",
+            Tag = null
+        });
+
+        var doorBlocks = _allBlocks
+            .Where(b => (b.CategoryId == "02" ||
+                         b.DefaultLayer.Equals("A-DOOR", StringComparison.OrdinalIgnoreCase) ||
+                         b.DefaultLayer.Equals("A-GLAZ", StringComparison.OrdinalIgnoreCase)) &&
+                        !IsJunkBlock(b))
+            .OrderByDescending(b => b.IsDynamic)
+            .ThenBy(b => b.Name, StringComparer.OrdinalIgnoreCase)
+            .Take(80);
+
+        foreach (var blk in doorBlocks)
+        {
+            string badge = blk.IsDynamic ? "⚡ DYN · " : "";
+            CmbDoorBlockSource.Items.Add(new ComboBoxItem
+            {
+                Content = $"{badge}{blk.Name}",
+                Tag = blk
+            });
+        }
+        CmbDoorBlockSource.SelectedIndex = 0;
+    }
+
     private void TriggerInsertForItem(BlockListViewItem item)
     {
         double scale = double.TryParse(TxtInsertScale.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out var s) && s > 0 ? s : item.SuggestedScale;
@@ -490,8 +522,12 @@ public partial class KtsBimPaletteControl : System.Windows.Controls.UserControl
         bool pickRot = ChkPickRot.IsChecked == true;
         bool repeat = ChkRepeatInsert?.IsChecked == true;
         bool explode = ChkExplodeInsert?.IsChecked == true;
+        bool isOpeningBlock = item.CategoryId == "02"
+            || item.DefaultLayer.Equals("A-DOOR", StringComparison.OrdinalIgnoreCase)
+            || item.DefaultLayer.Equals("A-GLAZ", StringComparison.OrdinalIgnoreCase);
+        bool autoCut = ChkAutoCutWall?.IsChecked == true && isOpeningBlock && !explode;
         RunCadInteractive(() => KtsCadActions.InsertLibraryBlockInteractive(
-            item.DwgPath, item.Name, item.DefaultLayer, scale, rot, pickRot, repeat, explode));
+            item.DwgPath, item.Name, item.DefaultLayer, scale, rot, pickRot, repeat, explode, autoCut));
     }
 
     private void OnOpenAcadBlocksPaletteClick(object sender, RoutedEventArgs e)
@@ -541,9 +577,11 @@ public partial class KtsBimPaletteControl : System.Windows.Controls.UserControl
         bool closed = ChkWallClosed.IsChecked == true;
         bool hatch = ChkWallHatch.IsChecked == true;
         bool wrapAsBlock = ChkWallAsBlock.IsChecked == true;
+        string hatchPat = (CmbWallHatchPattern?.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? "ANSI31";
+        double hatchScale = double.TryParse(TxtWallHatchScale?.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out var hs) && hs > 0 ? hs : 100.0;
         _settings.DefaultWallThicknessMm = thk;
         _settings.Save();
-        RunCadInteractive(() => KtsCadActions.DrawWallChainInteractive(thk, align, layer, closed, hatch, wrapAsBlock));
+        RunCadInteractive(() => KtsCadActions.DrawWallChainInteractive(thk, align, layer, closed, hatch, wrapAsBlock, hatchPat, hatchScale));
     }
 
     private void OnBlockSelectedClick(object sender, RoutedEventArgs e)
@@ -562,9 +600,12 @@ public partial class KtsBimPaletteControl : System.Windows.Controls.UserControl
         bool swingLeft = sw.StartsWith("L");
         bool hingeStart = sw.EndsWith("S");
         string mark = TxtOpenMark.Text ?? string.Empty;
+        var libDoor = (CmbDoorBlockSource?.SelectedItem as ComboBoxItem)?.Tag as BlockListViewItem;
+        string? libDwg = libDoor?.DwgPath;
+        string? libBlk = libDoor?.Name;
         _settings.DefaultOpeningWidthMm = w;
         _settings.Save();
-        RunCadInteractive(() => KtsCadActions.PlaceOpeningInWallInteractive(w, kind, swingLeft, hingeStart, mark));
+        RunCadInteractive(() => KtsCadActions.PlaceOpeningInWallInteractive(w, kind, swingLeft, hingeStart, mark, libDwg, libBlk));
     }
 
     private void OnCreateGridOnlyClick(object sender, RoutedEventArgs e) => CreateGrid(false);
