@@ -498,7 +498,7 @@
 
           <!-- TAB 3: 58 LAYER BIM -->
           <StackPanel x:Name="PaneLayer" Visibility="Collapsed">
-            <Grid Margin="0,0,0,8">
+            <Grid Margin="0,0,0,7">
               <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
               <Border Grid.Column="0" Background="#191D24" BorderBrush="#3A414E" BorderThickness="1" CornerRadius="5" Padding="6" Margin="0,0,4,0">
                 <StackPanel HorizontalAlignment="Center">
@@ -514,20 +514,47 @@
               </Border>
               <Border Grid.Column="2" Background="#191D24" BorderBrush="#3A414E" BorderThickness="1" CornerRadius="5" Padding="6">
                 <StackPanel HorizontalAlignment="Center">
-                  <TextBlock x:Name="TxtPlotModeStat" Text="A0–A2" FontSize="13" FontWeight="Bold" Foreground="#60A5FA" HorizontalAlignment="Center"/>
-                  <TextBlock Text="Bộ nét in" FontSize="9.5" Foreground="{StaticResource MutedBrush}"/>
+                  <TextBlock x:Name="TxtPlotModeStat" Text="A0–A1" FontSize="13" FontWeight="Bold" Foreground="#60A5FA" HorizontalAlignment="Center"/>
+                  <TextBlock Text="Khổ giấy in" FontSize="9.5" Foreground="{StaticResource MutedBrush}"/>
                 </StackPanel>
               </Border>
             </Grid>
 
             <Button Content="Nạp 58 Layer BIM + Bảng nét mẫu chống PURGE" Style="{StaticResource PrimaryBtn}" Margin="0,0,0,5" Click="OnLoad58LayersWithSwatchClick"/>
-            <Grid Margin="0,0,0,8">
+            <Grid Margin="0,0,0,7">
               <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
-              <Button Grid.Column="0" Content="Chỉ nạp 58 Layer" Style="{StaticResource CadBtn}" Margin="0,0,4,0" Click="OnLoad58LayersOnlyClick"/>
-              <Button Grid.Column="1" Content="Làm mới thống kê" Style="{StaticResource CadBtn}" Click="OnRefreshLayersClick"/>
+              <Button Grid.Column="0" Content="Chuẩn hóa Layer cũ" Style="{StaticResource CadBtn}" Margin="0,0,4,0" Click="OnNormalizeLegacyLayersClick"
+                      ToolTip="Chuyển các layer cũ (PPD/DQM/KX/11_/NLM/TUONG/CUA/DIM/TEXT...) về 58 Layer BIM chuẩn và xóa layer rỗng (hỗ trợ UNDO)"/>
+              <Button Grid.Column="1" Content="Chỉ nạp 58 Layer" Style="{StaticResource CadBtn}" Click="OnLoad58LayersOnlyClick"/>
             </Grid>
 
-            <ListBox x:Name="LstStandardLayers" Height="310" Background="#171B21" Foreground="#EEF1F5" BorderBrush="#3A414E">
+            <!-- PAPER SIZE & LINEWEIGHT TUNER -->
+            <Border Background="{StaticResource CardBg}" BorderBrush="{StaticResource BorderBrushCad}" BorderThickness="1" CornerRadius="6" Padding="8" Margin="0,0,0,7">
+              <StackPanel>
+                <DockPanel Margin="0,0,0,5">
+                  <Button DockPanel.Dock="Right" Content="Làm mới" Style="{StaticResource ChipBtn}" Margin="0" Padding="5,1" Click="OnRefreshLayersClick"/>
+                  <TextBlock Text="ĐỔI NÉT IN THEO KHỔ GIẤY" FontSize="9.5" FontWeight="Bold" Foreground="{StaticResource MutedBrush}" VerticalAlignment="Center"/>
+                </DockPanel>
+                <Grid Margin="0,0,0,6">
+                  <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                  <Button x:Name="BtnPaperA0" Grid.Column="0" Content="A0–A1" Style="{StaticResource ChipBtn}" Margin="0,0,3,0" Tag="A0_A1" Click="OnSelectPaperProfileClick" ToolTip="Nét đậm 0.05–0.50 mm cho khổ lớn A0/A1"/>
+                  <Button x:Name="BtnPaperA2" Grid.Column="1" Content="A2" Style="{StaticResource ChipBtn}" Margin="0,0,3,0" Tag="A2" Click="OnSelectPaperProfileClick" ToolTip="Nét trung bình 0.05–0.40 mm cho khổ A2"/>
+                  <Button x:Name="BtnPaperA3" Grid.Column="2" Content="A3" Style="{StaticResource ChipBtn}" Margin="0,0,3,0" Tag="A3" Click="OnSelectPaperProfileClick" ToolTip="Nét gọn 0.05–0.35 mm cho khổ A3"/>
+                  <Button x:Name="BtnPaperA4" Grid.Column="3" Content="A4" Style="{StaticResource ChipBtn}" Margin="0" Tag="A4" Click="OnSelectPaperProfileClick" ToolTip="Nét mảnh 0.05–0.30 mm cho khổ A4"/>
+                </Grid>
+                <Grid>
+                  <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="46"/><ColumnDefinition Width="22"/><ColumnDefinition Width="22"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                  <TextBlock Grid.Column="0" Text="Hệ số:" FontSize="10" Foreground="{StaticResource MutedBrush}" VerticalAlignment="Center" Margin="0,0,4,0"/>
+                  <TextBox x:Name="TxtLwScale" Grid.Column="1" Style="{StaticResource CadInput}" Text="1.0" FontFamily="Consolas" Padding="4,2" FontSize="10.5"/>
+                  <Button Grid.Column="2" Content="−" Style="{StaticResource CadBtn}" Padding="0" Margin="2,0,0,0" Click="OnLwScaleMinus"/>
+                  <Button Grid.Column="3" Content="+" Style="{StaticResource CadBtn}" Padding="0" Margin="2,0,5,0" Click="OnLwScalePlus"/>
+                  <CheckBox x:Name="ChkShowLwt" Grid.Column="4" Content="Hiện nét" Foreground="#CBD5E1" FontSize="10" VerticalAlignment="Center" Checked="OnToggleLwt" Unchecked="OnToggleLwt" ToolTip="Bật/tắt LWDISPLAY trên màn hình AutoCAD"/>
+                  <Button Grid.Column="5" Content="Áp dụng" Style="{StaticResource PrimaryBtn}" Padding="7,3" FontSize="10" Click="OnApplyPaperLineweightsClick"/>
+                </Grid>
+              </StackPanel>
+            </Border>
+
+            <ListBox x:Name="LstStandardLayers" Height="235" Background="#171B21" Foreground="#EEF1F5" BorderBrush="#3A414E">
               <ListBox.ItemTemplate>
                 <DataTemplate>
                   <DockPanel Margin="2,2">
@@ -597,7 +624,9 @@
                   <Button Grid.Column="0" Content="Chọn thư mục..." Style="{StaticResource CadBtn}" Margin="0,0,4,0" Click="OnBrowseLibraryClick"/>
                   <Button Grid.Column="1" Content="Quét lại Manifest" Style="{StaticResource PrimaryBtn}" Click="OnReloadManifestClick"/>
                 </Grid>
-                <Button Content="Cài / Đồng bộ từ gói KTS_BIM_Library_v2.0.zip..." Style="{StaticResource CadBtn}" Click="OnInstallLibraryZipClick"/>
+                <Button x:Name="BtnDownloadLibOnline" Content="Tự động tải / Cập nhật Thư viện (GitHub Release)" Style="{StaticResource PrimaryBtn}" Margin="0,0,0,5" Click="OnDownloadLibraryGitHubClick"
+                        ToolTip="Tự kiểm tra GitHub Releases của kthtuan/Autocad_mcp, tải gói KTS_BIM_Library mới nhất và giải nén tự động"/>
+                <Button Content="Cài thủ công từ file .zip cục bộ (Offline / LAN)..." Style="{StaticResource CadBtn}" Click="OnInstallLibraryZipClick"/>
               </StackPanel>
             </Border>
           </StackPanel>

@@ -1,6 +1,7 @@
 using System.ComponentModel;
 using System.IO;
 using System.IO.Compression;
+using System.Net.Http;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Windows.Media;
@@ -10,7 +11,9 @@ namespace KtsData.AutoCadMcp.Bridge.UI;
 public sealed class KtsPluginSettings
 {
     public string LibraryRoot { get; set; } = string.Empty;
-    public string PlotProfile { get; set; } = "A0_A1_A2";
+    public string PlotProfile { get; set; } = "A0_A1";
+    public double LineweightScale { get; set; } = 1.0;
+    public string LibraryReleaseRepo { get; set; } = "kthtuan/Autocad_mcp";
     public double DefaultWallThicknessMm { get; set; } = 220.0;
     public double DefaultOpeningWidthMm { get; set; } = 900.0;
     public double DefaultStairHeightMm { get; set; } = 3600.0;
@@ -102,6 +105,86 @@ public sealed class KtsPluginSettings
             count++;
         }
         return count;
+    }
+
+    /// <summary>
+    /// Checks GitHub Releases for the latest KTS_BIM_Library_*.zip asset, downloads it,
+    /// and installs it directly into targetDir so users get 1-click library updates after release.
+    /// </summary>
+    public static async Task<(bool Ok, string Message)> DownloadLatestLibraryFromGitHubAsync(
+        string targetDir,
+        string repoSlug = "kthtuan/Autocad_mcp",
+        Action<string>? onProgress = null)
+    {
+        using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(120) };
+        http.DefaultRequestHeaders.UserAgent.ParseAdd("KtsAutoCadMcp-Plugin/0.4");
+        http.DefaultRequestHeaders.Accept.ParseAdd("application/vnd.github+json");
+
+        string apiUrl = $"https://api.github.com/repos/{repoSlug}/releases/latest";
+        onProgress?.Invoke($"Đang kiểm tra bản phát hành mới trên GitHub ({repoSlug})...");
+
+        using var resp = await http.GetAsync(apiUrl);
+        if (resp.StatusCode == System.Net.HttpStatusCode.NotFound)
+        {
+            return (false, "Chưa có GitHub Release chính thức (các PR v0.4 đang ở trạng thái Draft). Hãy dùng nút cài từ file .zip cục bộ.");
+        }
+        if (!resp.IsSuccessStatusCode)
+        {
+            return (false, $"GitHub phản hồi lỗi HTTP {(int)resp.StatusCode}. Bạn có thể cài từ file .zip cục bộ.");
+        }
+
+        string json = await resp.Content.ReadAsStringAsync();
+        using var doc = JsonDocument.Parse(json);
+        var root = doc.RootElement;
+        string tag = root.TryGetProperty("tag_name", out var tProp) ? (tProp.GetString() ?? "latest") : "latest";
+
+        string? downloadUrl = null;
+        string? assetName = null;
+        if (root.TryGetProperty("assets", out var assets) && assets.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var a in assets.EnumerateArray())
+            {
+                string name = a.TryGetProperty("name", out var nProp) ? (nProp.GetString() ?? string.Empty) : string.Empty;
+                if (name.StartsWith("KTS_BIM_Library", StringComparison.OrdinalIgnoreCase) &&
+                    name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
+                {
+                    assetName = name;
+                    downloadUrl = a.TryGetProperty("browser_download_url", out var uProp) ? uProp.GetString() : null;
+                    break;
+                }
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(downloadUrl) || string.IsNullOrWhiteSpace(assetName))
+        {
+            return (false, $"Release {tag} chưa đính kèm gói KTS_BIM_Library_*.zip. Hãy dùng nút cài thủ công từ .zip.");
+        }
+
+        string tempZip = Path.Combine(Path.GetTempPath(), $"kts_lib_{Guid.NewGuid():N}.zip");
+        try
+        {
+            onProgress?.Invoke($"Đang tải {assetName} ({tag})...");
+            using (var zipResp = await http.GetAsync(downloadUrl, HttpCompletionOption.ResponseHeadersRead))
+            {
+                zipResp.EnsureSuccessStatusCode();
+                await using var netStream = await zipResp.Content.ReadAsStreamAsync();
+                await using var fileStream = File.Create(tempZip);
+                await netStream.CopyToAsync(fileStream);
+            }
+
+            onProgress?.Invoke($"Đang giải nén {assetName} vào Kho Thư viện...");
+            int extracted = InstallLibraryZip(tempZip, targetDir);
+            File.WriteAllText(
+                Path.Combine(targetDir, "library_version.json"),
+                JsonSerializer.Serialize(new { tag, asset = assetName, repo = repoSlug, updated_utc = DateTime.UtcNow.ToString("o") },
+                    new JsonSerializerOptions { WriteIndented = true }));
+
+            return (true, $"Đã tự động cập nhật Thư viện {tag} ({assetName} · {extracted} file) từ GitHub Releases.");
+        }
+        finally
+        {
+            try { if (File.Exists(tempZip)) File.Delete(tempZip); } catch { /* ignore */ }
+        }
     }
 }
 

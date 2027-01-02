@@ -52,12 +52,17 @@ public static class KtsCadActions
     /// Ensures all 58 BIM/ISO 13567 layers exist and optionally places a compact purge-proof
     /// swatch legend (1 LWPOLYLINE stroke per layer) at a user-picked point so PURGE never deletes layers.
     /// </summary>
-    public static string Ensure58Layers(bool useA3Profile, bool drawPurgeProofSwatches)
+    public static string Ensure58Layers(
+        bool useA3Profile,
+        bool drawPurgeProofSwatches,
+        string? paperProfileOverride = null,
+        double lineweightScale = 1.0)
     {
         var doc = AcadApp.DocumentManager.MdiActiveDocument
             ?? throw new InvalidOperationException("Chưa có bản vẽ AutoCAD nào đang mở.");
         var ed = doc.Editor;
         var db = doc.Database;
+        string effProfile = paperProfileOverride ?? (useA3Profile ? "A3" : "A0_A1");
 
         Point3d origin = Point3d.Origin;
         if (drawPurgeProofSwatches)
@@ -74,7 +79,7 @@ public static class KtsCadActions
         var boldId = KtsBimStandards.EnsureTextStyle(db, tr, "ARIAL-BOLD", true);
 
         foreach (var spec in KtsBimStandards.Layers)
-            KtsBimStandards.EnsureLayer(db, tr, spec.Name, useA3Profile);
+            KtsBimStandards.EnsureLayer(db, tr, spec.Name, useA3Profile, effProfile, lineweightScale);
 
         int swatchCount = 0;
         if (drawPurgeProofSwatches)
@@ -104,7 +109,7 @@ public static class KtsCadActions
                 {
                     Position = new Point3d(colX + 3050.0, yLine - 75.0, 0),
                     Height = 150.0,
-                    TextString = $"{sp.Name}  ({(useA3Profile ? sp.LineweightA3Text : sp.LineweightA0Text)}) — {sp.DescriptionVi}",
+                    TextString = $"{sp.Name}  ({KtsBimStandards.FormatLineweightDisplay(sp, effProfile, lineweightScale)}) — {sp.DescriptionVi}",
                     Layer = sp.Plottable ? sp.Name : "G-ANNO-NOTE",
                     ColorIndex = 256,
                     TextStyleId = arialId
@@ -118,7 +123,7 @@ public static class KtsCadActions
             {
                 Position = new Point3d(origin.X + 600.0, origin.Y - 450.0, 0),
                 Height = 360.0,
-                TextString = "KTS BIM — BẢNG 58 LAYER CHUẨN ISO 13567 (PURGE-SAFE)",
+                TextString = $"KTS BIM — BẢNG 58 LAYER CHUẨN ISO 13567 ({effProfile}, x{lineweightScale:0.0})",
                 Layer = "G-ANNO-TITL",
                 ColorIndex = 256,
                 TextStyleId = boldId
@@ -129,12 +134,134 @@ public static class KtsCadActions
 
         tr.Commit();
         ed.Regen();
+        string scaleText = Math.Abs(lineweightScale - 1.0) > 0.01 ? $" ×{lineweightScale:0.0}" : string.Empty;
         return drawPurgeProofSwatches
-            ? $"Đã nạp 58/58 Layer BIM ({(useA3Profile ? "A3–A4" : "A0–A2")}) + {swatchCount} nét mẫu chống PURGE."
-            : $"Đã nạp/cập nhật 58/58 Layer BIM theo bộ nét {(useA3Profile ? "A3–A4 (0.05–0.35mm)" : "A0–A2 (0.05–0.50mm)")}.";
+            ? $"Đã nạp 58/58 Layer BIM ({effProfile}{scaleText}) + {swatchCount} nét mẫu chống PURGE."
+            : $"Đã cập nhật 58/58 Layer BIM theo khổ {effProfile}{scaleText}.";
     }
 
-    public static string ApplyPlotProfile(bool useA3Profile) => Ensure58Layers(useA3Profile, false);
+    public static string ApplyPlotProfile(bool useA3Profile) =>
+        ApplyPlotPaperProfile(useA3Profile ? "A3" : "A0_A1", 1.0, null);
+
+    public static string ApplyPlotPaperProfile(string paperProfile, double lineweightScale, bool? showLineweightDisplay)
+    {
+        if (showLineweightDisplay.HasValue)
+        {
+            try { AcadApp.SetSystemVariable("LWDISPLAY", showLineweightDisplay.Value ? 1 : 0); } catch { /* ignore */ }
+        }
+        bool isA3 = paperProfile.Equals("A3", StringComparison.OrdinalIgnoreCase)
+                 || paperProfile.Equals("A4", StringComparison.OrdinalIgnoreCase)
+                 || paperProfile.Equals("A3_A4", StringComparison.OrdinalIgnoreCase);
+        return Ensure58Layers(isA3, false, paperProfile, lineweightScale);
+    }
+
+    /// <summary>
+    /// Normalizes legacy Vietnamese / PPD / DQM / KX / 11_ / NLM- layers across ModelSpace, PaperSpace,
+    /// non-Xref BlockTableRecords, and AttributeReferences onto the canonical 58 KTS BIM layers,
+    /// resets remapped entities to ByLayer, and removes emptied legacy layers (100% UNDO-safe).
+    /// </summary>
+    public static string NormalizeLegacyLayers(string paperProfile, double lineweightScale, bool purgeEmptyOldLayers = true)
+    {
+        var doc = AcadApp.DocumentManager.MdiActiveDocument
+            ?? throw new InvalidOperationException("Chưa có bản vẽ AutoCAD nào đang mở.");
+        var db = doc.Database;
+        var ed = doc.Editor;
+
+        using var docLock = doc.LockDocument();
+        using var tr = db.TransactionManager.StartTransaction();
+        KtsBimStandards.EnsureStandardLinetypes(db, tr);
+        bool isA3 = paperProfile.StartsWith("A3", StringComparison.OrdinalIgnoreCase) || paperProfile.StartsWith("A4", StringComparison.OrdinalIgnoreCase);
+        foreach (var sp in KtsBimStandards.Layers)
+            KtsBimStandards.EnsureLayer(db, tr, sp.Name, isA3, paperProfile, lineweightScale);
+
+        var bt = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
+        var remappedOldLayers = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var unmappedOldLayers = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        int remappedEntities = 0;
+
+        void RemapEntity(Entity ent)
+        {
+            string curLay = ent.Layer ?? "0";
+            if (curLay.Equals("0", StringComparison.OrdinalIgnoreCase) ||
+                curLay.Equals("Defpoints", StringComparison.OrdinalIgnoreCase) ||
+                KtsBimStandards.StandardLayerNames.Contains(curLay))
+                return;
+
+            string? target = KtsBimStandards.MapLegacyLayerToBim(curLay);
+            if (target is null)
+            {
+                unmappedOldLayers.Add(curLay);
+                return;
+            }
+            if (!ent.IsWriteEnabled) ent.UpgradeOpen();
+            ent.Layer = target;
+            ent.ColorIndex = 256;
+            ent.Linetype = "ByLayer";
+            ent.LineWeight = LineWeight.ByLayer;
+            remappedOldLayers.Add(curLay);
+            remappedEntities++;
+        }
+
+        foreach (ObjectId btrId in bt)
+        {
+            var btr = (BlockTableRecord)tr.GetObject(btrId, OpenMode.ForRead);
+            if (btr.IsFromExternalReference || btr.IsFromOverlayReference) continue;
+            foreach (ObjectId entId in btr)
+            {
+                if (tr.GetObject(entId, OpenMode.ForRead) is not Entity ent || ent.IsErased) continue;
+                try
+                {
+                    RemapEntity(ent);
+                    if (ent is BlockReference bref)
+                    {
+                        foreach (ObjectId attId in bref.AttributeCollection)
+                        {
+                            if (tr.GetObject(attId, OpenMode.ForRead) is AttributeReference att && !att.IsErased)
+                                RemapEntity(att);
+                        }
+                    }
+                }
+                catch { /* skip locked/protected entities safely */ }
+            }
+        }
+
+        int deletedEmpty = 0;
+        if (purgeEmptyOldLayers && remappedOldLayers.Count > 0)
+        {
+            // Ensure current layer is not an old layer about to be deleted
+            var curLayRec = (LayerTableRecord)tr.GetObject(db.Clayer, OpenMode.ForRead);
+            if (remappedOldLayers.Contains(curLayRec.Name))
+            {
+                var ltForCur = (LayerTable)tr.GetObject(db.LayerTableId, OpenMode.ForRead);
+                if (ltForCur.Has("0")) db.Clayer = ltForCur["0"];
+            }
+
+            var lt = (LayerTable)tr.GetObject(db.LayerTableId, OpenMode.ForRead);
+            var candidateIds = new ObjectIdCollection();
+            foreach (var oldName in remappedOldLayers)
+            {
+                if (lt.Has(oldName)) candidateIds.Add(lt[oldName]);
+            }
+            db.Purge(candidateIds);
+            foreach (ObjectId delId in candidateIds)
+            {
+                try
+                {
+                    var rec = (LayerTableRecord)tr.GetObject(delId, OpenMode.ForWrite);
+                    rec.Erase();
+                    deletedEmpty++;
+                }
+                catch { /* keep if still referenced */ }
+            }
+        }
+
+        tr.Commit();
+        ed.Regen();
+        string unmappedNote = unmappedOldLayers.Count > 0
+            ? $" · Giữ nguyên {unmappedOldLayers.Count} layer lạ chờ KTS duyệt"
+            : " · Sạch 100% layer cũ!";
+        return $"Đã chuẩn hóa {remappedEntities} đối tượng ({remappedOldLayers.Count} layer cũ -> 58 Layer BIM, xóa {deletedEmpty} layer rỗng){unmappedNote}";
+    }
 
     /// <summary>
     /// Ensures a block definition exists in target Database, cloning from external library DWG via
@@ -571,20 +698,20 @@ public static class KtsCadActions
         var ed = doc.Editor;
         var db = doc.Database;
 
-        var peo = new PromptEntityOptions("\n[KTS DOOR] Chọn bức tường chữ nhật (Polyline kín) cần cắt đặt cửa: ");
+        var peo = new PromptEntityOptions("\n[KTS DOOR] Chọn bức tường (Polyline kín thẳng hoặc chữ L/gấp khúc) cần cắt đặt cửa: ");
         peo.SetRejectMessage("\nVui lòng chọn đối tượng LWPOLYLINE tường kín.");
         peo.AddAllowedClass(typeof(Polyline), true);
         var per = ed.GetEntity(peo);
         if (per.Status != PromptStatus.OK) return "Đã hủy cắt tường.";
 
-        var pPt = ed.GetPoint($"\n[KTS DOOR {openingWidthMm:0}mm] Chọn điểm tâm cửa trên tường: ");
+        var pPt = ed.GetPoint($"\n[KTS DOOR {openingWidthMm:0}mm] Chọn điểm tâm cửa trên đoạn tường: ");
         if (pPt.Status != PromptStatus.OK) return "Đã hủy đặt cửa.";
 
         using var docLock = doc.LockDocument();
         using var tr = db.TransactionManager.StartTransaction();
         var wallPl = (Polyline)tr.GetObject(per.ObjectId, OpenMode.ForWrite);
         if (!wallPl.Closed || wallPl.NumberOfVertices < 4)
-            throw new InvalidOperationException("Tường chọn phải là LWPOLYLINE chữ nhật 4 đỉnh kín.");
+            throw new InvalidOperationException("Tường chọn phải là LWPOLYLINE kín tối thiểu 4 đỉnh.");
 
         var verts = new List<Point2d>();
         for (int i = 0; i < wallPl.NumberOfVertices; i++)
@@ -593,39 +720,92 @@ public static class KtsCadActions
             if (verts.Count == 0 || pt.GetDistanceTo(verts[^1]) > 1e-3) verts.Add(pt);
         }
         if (verts.Count >= 2 && verts[0].GetDistanceTo(verts[^1]) < 1e-3) verts.RemoveAt(verts.Count - 1);
-        if (verts.Count != 4)
-            throw new InvalidOperationException($"Tường chọn có {verts.Count} đỉnh (chỉ cắt đoạn tường thẳng 4 đỉnh).");
+        int nv = verts.Count;
+        if (nv < 4)
+            throw new InvalidOperationException("Tường chọn phải có tối thiểu 4 đỉnh hợp lệ.");
 
-        double e0 = verts[0].GetDistanceTo(verts[1]);
-        double e1 = verts[1].GetDistanceTo(verts[2]);
-        Point2d startA, startB;
-        Vector2d u;
-        double wallLen, wallThk;
-        if (e0 >= e1)
-        {
-            startA = verts[0]; startB = verts[3];
-            u = (verts[1] - verts[0]).GetNormal();
-            wallLen = e0; wallThk = e1;
-        }
-        else
-        {
-            startA = verts[1]; startB = verts[0];
-            u = (verts[2] - verts[1]).GetNormal();
-            wallLen = e1; wallThk = e0;
-        }
-        var v = new Vector2d(-u.Y, u.X);
-        var origin = new Point2d((startA.X + startB.X) * 0.5, (startA.Y + startB.Y) * 0.5);
+        // Locate the best pair of opposite parallel wall edges bracketing the clicked point
+        // Works seamlessly for 4-vertex rectangles AND multi-vertex L/U/angled wall chains!
+        var click2 = new Point2d(pPt.Value.X, pPt.Value.Y);
+        int bestA = -1, bestB = -1;
+        double bestScore = double.PositiveInfinity;
+        Vector2d bestU = new(1, 0), bestV = new(0, 1);
+        Point2d bestOrigin = Point2d.Origin;
+        double bestThk = 220.0, bestOverlapMin = 0.0, bestOverlapMax = 0.0;
 
-        double centerS = (new Point2d(pPt.Value.X, pPt.Value.Y) - origin).DotProduct(u);
-        double gapStart = centerS - openingWidthMm * 0.5;
-        double gapEnd = centerS + openingWidthMm * 0.5;
-        if (gapStart < -1.0 || gapEnd > wallLen + 1.0)
-            throw new InvalidOperationException($"Cửa rộng {openingWidthMm:0} mm vượt ra ngoài chiều dài tường ({wallLen:0} mm).");
-        gapStart = Math.Clamp(gapStart, 0, wallLen);
-        gapEnd = Math.Clamp(gapEnd, 0, wallLen);
+        for (int i = 0; i < nv; i++)
+        {
+            var a0 = verts[i];
+            var a1 = verts[(i + 1) % nv];
+            double lenA = a0.GetDistanceTo(a1);
+            if (lenA < openingWidthMm * 0.5) continue;
+            var uA = (a1 - a0).GetNormal();
+            var nA = new Vector2d(-uA.Y, uA.X);
+
+            for (int j = i + 1; j < nv; j++)
+            {
+                var b0 = verts[j];
+                var b1 = verts[(j + 1) % nv];
+                double lenB = b0.GetDistanceTo(b1);
+                if (lenB < openingWidthMm * 0.5) continue;
+                var uB = (b1 - b0).GetNormal();
+
+                // Opposite parallel wall faces run antiparallel along a closed polygon
+                if (uA.DotProduct(uB) > -0.985) continue;
+
+                double signedSep = (b0 - a0).DotProduct(nA);
+                double thk = Math.Abs(signedSep);
+                if (thk < 45.0 || thk > 750.0) continue;
+
+                var vIn = signedSep >= 0 ? nA : -nA;
+                // Compute overlapping longitudinal span along uA relative to a0
+                double sA0 = 0.0, sA1 = lenA;
+                double sB0 = (b0 - a0).DotProduct(uA);
+                double sB1 = (b1 - a0).DotProduct(uA);
+                double bMin = Math.Min(sB0, sB1);
+                double bMax = Math.Max(sB0, sB1);
+                double ovMin = Math.Max(sA0, bMin);
+                double ovMax = Math.Min(sA1, bMax);
+                if (ovMax - ovMin < openingWidthMm - 2.0) continue;
+
+                double sClick = (click2 - a0).DotProduct(uA);
+                if (sClick < ovMin - 150.0 || sClick > ovMax + 150.0) continue;
+
+                double tClick = (click2 - a0).DotProduct(vIn);
+                double distToCenter = Math.Abs(tClick - thk * 0.5);
+                if (distToCenter > thk * 0.85 + 250.0) continue;
+
+                if (distToCenter < bestScore)
+                {
+                    bestScore = distToCenter;
+                    bestA = i;
+                    bestB = j;
+                    bestU = uA;
+                    bestV = vIn;
+                    bestThk = thk;
+                    bestOrigin = a0 + vIn * (thk * 0.5);
+                    bestOverlapMin = ovMin;
+                    bestOverlapMax = ovMax;
+                }
+            }
+        }
+
+        if (bestA < 0 || bestB < 0)
+            throw new InvalidOperationException($"Không tìm thấy đoạn tường thẳng dày 45–750 mm và dài >= {openingWidthMm:0} mm tại vị trí vừa click.");
+
+        var u = bestU;
+        var v = bestV;
+        var origin = bestOrigin;
+        double wallThk = bestThk;
+        double halfT = wallThk * 0.5;
+
+        double centerS = (click2 - origin).DotProduct(u);
+        double gapStart = Math.Clamp(centerS - openingWidthMm * 0.5, bestOverlapMin, bestOverlapMax - openingWidthMm);
+        double gapEnd = gapStart + openingWidthMm;
+        if (gapStart < bestOverlapMin - 1.0 || gapEnd > bestOverlapMax + 1.0)
+            throw new InvalidOperationException($"Cửa rộng {openingWidthMm:0} mm vượt ra ngoài đoạn thẳng tường ({bestOverlapMax - bestOverlapMin:0} mm).");
 
         string wallLayer = wallPl.Layer;
-        double halfT = wallThk * 0.5;
 
         KtsBimStandards.EnsureLayer(db, tr, "A-DOOR");
         KtsBimStandards.EnsureLayer(db, tr, "A-DOOR-SWNG");
@@ -638,18 +818,29 @@ public static class KtsCadActions
 
         var space = (BlockTableRecord)tr.GetObject(db.CurrentSpaceId, OpenMode.ForWrite);
         Point2d Mk(double s, double t) => origin + u * s + v * t;
-        void AddRect(double s0, double s1, double t0, double t1, string lay)
+        void AddPoly(List<Point2d> polyPts, string lay)
         {
-            var pl = new Polyline(4);
-            pl.AddVertexAt(0, Mk(s0, t0), 0, 0, 0);
-            pl.AddVertexAt(1, Mk(s1, t0), 0, 0, 0);
-            pl.AddVertexAt(2, Mk(s1, t1), 0, 0, 0);
-            pl.AddVertexAt(3, Mk(s0, t1), 0, 0, 0);
+            var cleaned = new List<Point2d>(polyPts.Count);
+            foreach (var p in polyPts)
+            {
+                if (cleaned.Count == 0 || p.GetDistanceTo(cleaned[^1]) > 1.0)
+                    cleaned.Add(p);
+            }
+            if (cleaned.Count >= 2 && cleaned[0].GetDistanceTo(cleaned[^1]) <= 1.0)
+                cleaned.RemoveAt(cleaned.Count - 1);
+            if (cleaned.Count < 3) return;
+
+            var pl = new Polyline(cleaned.Count);
+            for (int k = 0; k < cleaned.Count; k++) pl.AddVertexAt(k, cleaned[k], 0, 0, 0);
             pl.Closed = true;
             pl.Layer = lay;
             pl.ColorIndex = 256;
             space.AppendEntity(pl);
             tr.AddNewlyCreatedDBObject(pl, true);
+        }
+        void AddRect(double s0, double s1, double t0, double t1, string lay)
+        {
+            AddPoly(new List<Point2d> { Mk(s0, t0), Mk(s1, t0), Mk(s1, t1), Mk(s0, t1) }, lay);
         }
         void AddLine(double s0, double t0, double s1, double t1, string lay)
         {
@@ -659,10 +850,37 @@ public static class KtsCadActions
             tr.AddNewlyCreatedDBObject(ln, true);
         }
 
-        // Erase unbroken host wall & create left/right piers
+        // Split the closed wall polygon (4-vertex OR multi-vertex L/U/angled chain) cleanly at the opening!
+        var cutA1 = Mk(gapStart, -halfT);
+        var cutA2 = Mk(gapEnd, -halfT);
+        var cutB1 = Mk(gapStart, +halfT);
+        var cutB2 = Mk(gapEnd, +halfT);
+
+        // Piece 1: cutA2 -> verts[(bestA+1)%nv] .. verts[bestB] -> cutB2
+        var piece1 = new List<Point2d> { cutA2 };
+        int cur = (bestA + 1) % nv;
+        while (true)
+        {
+            piece1.Add(verts[cur]);
+            if (cur == bestB) break;
+            cur = (cur + 1) % nv;
+        }
+        piece1.Add(cutB2);
+
+        // Piece 2: cutB1 -> verts[(bestB+1)%nv] .. verts[bestA] -> cutA1
+        var piece2 = new List<Point2d> { cutB1 };
+        cur = (bestB + 1) % nv;
+        while (true)
+        {
+            piece2.Add(verts[cur]);
+            if (cur == bestA) break;
+            cur = (cur + 1) % nv;
+        }
+        piece2.Add(cutA1);
+
         wallPl.Erase();
-        if (gapStart >= 10.0) AddRect(0, gapStart, -halfT, halfT, wallLayer);
-        if (wallLen - gapEnd >= 10.0) AddRect(gapEnd, wallLen, -halfT, halfT, wallLayer);
+        AddPoly(piece1, wallLayer);
+        AddPoly(piece2, wallLayer);
 
         double frameW = Math.Min(45.0, openingWidthMm * 0.1);
         double sideSign = swingLeft ? 1.0 : -1.0;
@@ -740,7 +958,8 @@ public static class KtsCadActions
 
         tr.Commit();
         ed.Regen();
-        return $"Đã cắt tường ({wallLen:0}mm) & đặt {openingKind} rộng {openingWidthMm:0}mm{(string.IsNullOrWhiteSpace(mark) ? "" : $" [{mark}]")}.";
+        double segLen = bestOverlapMax - bestOverlapMin;
+        return $"Đã cắt đoạn tường ({segLen:0}mm, dày {wallThk:0}mm) & đặt {openingKind} rộng {openingWidthMm:0}mm{(string.IsNullOrWhiteSpace(mark) ? "" : $" [{mark}]")}.";
     }
 
     /// <summary>

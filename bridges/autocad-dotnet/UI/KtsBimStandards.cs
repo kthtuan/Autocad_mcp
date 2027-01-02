@@ -125,8 +125,129 @@ public static class KtsBimStandards
         <= 30 => LineWeight.LineWeight030,
         <= 35 => LineWeight.LineWeight035,
         <= 40 => LineWeight.LineWeight040,
-        _ => LineWeight.LineWeight050
+        <= 50 => LineWeight.LineWeight050,
+        <= 60 => LineWeight.LineWeight060,
+        _ => LineWeight.LineWeight070
     };
+
+    /// <summary>
+    /// Computes effective lineweight (in 0.01 mm units) for a given paper size profile (A0_A1, A2, A3, A4)
+    /// multiplied by an optional architect-defined scale factor (0.5..2.0).
+    /// </summary>
+    public static int ResolveLineweightMm100(KtsLayerSpec spec, string paperProfile, double scale = 1.0)
+    {
+        double baseVal = (paperProfile ?? "A0_A1").ToUpperInvariant() switch
+        {
+            "A4" => spec.LineweightA3 * 0.85,
+            "A3" or "A3_A4" => spec.LineweightA3,
+            "A2" => (spec.LineweightA0 + spec.LineweightA3) * 0.5,
+            _ => spec.LineweightA0 // A0_A1 / A0_A1_A2
+        };
+        double scaled = Math.Clamp(baseVal * Math.Clamp(scale, 0.4, 2.5), 5.0, 70.0);
+        // Snap to AutoCAD ISO standard pen widths
+        int[] isoPens = [5, 9, 13, 15, 18, 20, 25, 30, 35, 40, 50, 60, 70];
+        int best = isoPens[0];
+        double bestDiff = Math.Abs(scaled - best);
+        foreach (int p in isoPens)
+        {
+            double d = Math.Abs(scaled - p);
+            if (d < bestDiff) { bestDiff = d; best = p; }
+        }
+        return best;
+    }
+
+    public static string FormatLineweightDisplay(KtsLayerSpec spec, string paperProfile, double scale = 1.0)
+    {
+        if (!spec.Plottable) return "NoPlot";
+        return $"{ResolveLineweightMm100(spec, paperProfile, scale) / 100.0:0.00}";
+    }
+
+    /// <summary>
+    /// Maps common legacy Vietnamese / PPD / DQM / KX / 11_ / NLM- / English CAD layer names
+    /// to one of the canonical 58 KTS BIM ISO 13567 layers. Returns null if unrecognized (never guesses wildly).
+    /// </summary>
+    public static string? MapLegacyLayerToBim(string oldLayerName)
+    {
+        if (string.IsNullOrWhiteSpace(oldLayerName)) return null;
+        string raw = oldLayerName.Trim();
+        if (raw.Equals("0", StringComparison.OrdinalIgnoreCase) ||
+            raw.Equals("Defpoints", StringComparison.OrdinalIgnoreCase) ||
+            StandardLayerNames.Contains(raw))
+            return null;
+
+        // Normalize diacritics lightly & uppercase for matching
+        string u = RemoveVietnameseDiacritics(raw).ToUpperInvariant();
+        bool Has(params string[] tokens) => tokens.Any(t => u.Contains(t, StringComparison.Ordinal));
+
+        if (Has("NPLT", "NOPLOT", "DEFPOINT", "VPORT", "VIEWPORT")) return "G-ANNO-NPLT";
+        if (Has("KHUNG", "TBLK", "TITLE", "BORDER", "FRAME")) return Has("TEXT", "CHU") ? "G-ANNO-TBLK-TEXT" : "G-ANNO-TBLK-OUTR";
+        if (Has("TRUC", "GRID", "AXIS")) return Has("IDEN", "BUBB", "SO", "TEXT", "KYHIEU", "KH") ? "G-GRID-IDEN" : "G-GRID";
+        if (Has("DIM", "KICHTHUOC", "KT-", "_KT", "KT_")) return Has("INTR", "NOITHAT", "CHITIET") ? "G-ANNO-DIMS-INTR" : "G-ANNO-DIMS";
+        if (Has("REV", "CLOUD")) return "G-ANNO-REVS";
+        if (Has("TABL", "BANG", "THONGKE", "SCHED")) return "G-ANNO-TABL";
+        if (Has("TITL", "TIEUDE", "TENBV")) return "G-ANNO-TITL";
+        if (Has("SYMB", "KYHIEU", "KI-HIEU", "KIHIEU", "CAODO", "COTE", "LEVEL", "MATCAT", "SECT", "CALLOUT")) return "G-ANNO-SYMB";
+        if (Has("TEXT", "NOTE", "GHICHU", "CHUTHICH", "CHU")) return "G-ANNO-NOTE";
+
+        if (Has("COT", "COL")) return Has("HATCH", "PATT", "TO") ? "S-COLS-PATT" : "S-COLS";
+        if (Has("VACHBT", "CONC-WALL", "CORE", "LOITHANG")) return "S-WALL-CONC";
+        if (Has("DAM", "BEAM", "GIRDER")) return "S-BEAM-OVHD";
+        if (Has("SLAB", "SAN", "BANCONG", "OVANG", "BALC")) return Has("HATCH", "PATT", "LAT") ? "A-FLOR-PATT" : "S-SLAB-EDGE";
+
+        if (Has("VACHKINH", "GLAZ-WALL", "CURTAIN")) return "A-WALL-GLAZ";
+        if (Has("WALL", "TUONG", "VACH"))
+        {
+            if (Has("HATCH", "PATT", "TO")) return "A-WALL-PATT";
+            if (Has("PRTN", "NGAN", "100", "110")) return "A-WALL-PRTN";
+            if (Has("LOW", "LUNG", "THAP")) return "A-WALL-LOW";
+            if (Has("FIN", "TRAT", "OP")) return "A-WALL-FIN";
+            return "A-WALL";
+        }
+        if (Has("NETCAT", "CUT", "0.3", "0.35", "0.4")) return "A-WALL";
+
+        if (Has("DOOR", "CUA-DI", "CUADI", "CUA"))
+        {
+            if (Has("SWNG", "SWING", "CUNG", "MO")) return "A-DOOR-SWNG";
+            if (Has("IDEN", "TAG", "MA", "SO")) return "A-DOOR-IDEN";
+            if (Has("SO", "WIN", "KINH")) return "A-GLAZ";
+            return "A-DOOR";
+        }
+        if (Has("WIN", "GLAZ", "KINH", "CUASO")) return Has("SILL", "BAU") ? "A-GLAZ-SILL" : "A-GLAZ";
+
+        if (Has("THANG", "STAIR", "STRS", "RAMP")) return "A-FLOR-STRS";
+        if (Has("LANCAN", "HRAL", "RAIL", "HANDRAIL")) return "A-FLOR-HRAL";
+        if (Has("VOID", "THONGTANG", "GIENGTROI")) return "A-FLOR-VOID";
+        if (Has("TRAN", "CLNG", "CEIL")) return Has("DEN", "LIGHT", "LGHT") ? "A-CLNG-LGHT" : "A-CLNG";
+
+        if (Has("WC", "VS", "VESINH", "SANR", "SANITARY", "TBVS", "LAVABO", "BONCAU")) return "P-SANR-FIXT";
+        if (Has("GEN", "SHFT", "SHAFT", "DUCT", "HVAC", "THONG")) return "M-SHFT-DUCT";
+        if (Has("DIEN", "ELEC", "POWR", "DEN", "LIGHT", "OCAM", "CONGTAC", "MEP")) return "E-POWR-SYMB";
+        if (Has("BEP", "KITCH", "EQPM", "THIETBI", "TB-", "MAY")) return "A-EQPM";
+        if (Has("TU-", "TU_", "CASE", "CABINET", "WARDROBE")) return "A-FURN-CASE";
+        if (Has("FURN", "NOITHAT", "NT-", "NT_", "VATDUNG", "GIUONG", "SOFA", "BAN", "GHE")) return "A-FURN";
+
+        if (Has("CAY", "TREE", "PLNT", "PLANT", "CO-", "GRASS", "CANHQUAN", "HOA")) return "L-PLNT";
+        if (Has("RANH", "BDRY", "LAND", "KHUDAT", "CGDD", "CGXD")) return "C-PROP-BDRY";
+
+        if (Has("HATCH", "PATT")) return "A-FLOR-PATT";
+        if (Has("HIDN", "HIDDEN", "KHUAT", "DUT", "DASH")) return "A-DETL-HIDN";
+        if (Has("THIN", "MANH", "0.09", "0.1")) return "A-DETL-THIN";
+        if (Has("THAY", "MEDM", "NORMAL", "DETL", "CHITIET")) return "A-DETL-MEDM";
+
+        return null;
+    }
+
+    private static string RemoveVietnameseDiacritics(string s)
+    {
+        var norm = s.Normalize(System.Text.NormalizationForm.FormD);
+        var sb = new System.Text.StringBuilder(norm.Length);
+        foreach (char c in norm)
+        {
+            if (System.Globalization.CharUnicodeInfo.GetUnicodeCategory(c) != System.Globalization.UnicodeCategory.NonSpacingMark)
+                sb.Append(c == 'đ' ? 'd' : c == 'Đ' ? 'D' : c);
+        }
+        return sb.ToString();
+    }
 
     public static string AciToHex(short aci) => aci switch
     {
@@ -183,7 +304,13 @@ public static class KtsBimStandards
         return id;
     }
 
-    public static ObjectId EnsureLayer(Database db, Transaction tr, string layerName, bool useA3Profile = false)
+    public static ObjectId EnsureLayer(
+        Database db,
+        Transaction tr,
+        string layerName,
+        bool useA3Profile = false,
+        string? paperProfileOverride = null,
+        double lineweightScale = 1.0)
     {
         var spec = Layers.FirstOrDefault(l => l.Name.Equals(layerName, StringComparison.OrdinalIgnoreCase));
         var ltTable = (LinetypeTable)tr.GetObject(db.LinetypeTableId, OpenMode.ForRead);
@@ -206,8 +333,10 @@ public static class KtsBimStandards
 
         if (spec is not null)
         {
+            string effProfile = paperProfileOverride ?? (useA3Profile ? "A3" : "A0_A1");
+            int lw100 = ResolveLineweightMm100(spec, effProfile, lineweightScale);
             rec.Color = AcadColor.FromColorIndex(ColorMethod.ByAci, spec.ColorIndex);
-            rec.LineWeight = ToAcadLineWeight(useA3Profile ? spec.LineweightA3 : spec.LineweightA0);
+            rec.LineWeight = ToAcadLineWeight(lw100);
             rec.IsPlottable = spec.Plottable;
             if (ltTable.Has(spec.Linetype))
                 rec.LinetypeObjectId = ltTable[spec.Linetype];

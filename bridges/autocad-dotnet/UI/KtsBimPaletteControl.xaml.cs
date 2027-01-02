@@ -34,7 +34,8 @@ public partial class KtsBimPaletteControl : System.Windows.Controls.UserControl
     private readonly DispatcherTimer _thumbTimer;
     private string _selectedCategory = "all";
     private int _visibleBlockLimit = 60;
-    private bool _useA3Profile;
+    private string _paperProfile = "A0_A1";
+    private double _lwScale = 1.0;
     private bool _isCollapsed;
 
     public event Action<bool>? CollapseToggled;
@@ -44,7 +45,8 @@ public partial class KtsBimPaletteControl : System.Windows.Controls.UserControl
         InitializeComponent();
         _routerProvider = routerProvider;
         _settings = KtsPluginSettings.Load();
-        _useA3Profile = string.Equals(_settings.PlotProfile, "A3_A4", StringComparison.OrdinalIgnoreCase);
+        _paperProfile = NormalizePaperProfile(_settings.PlotProfile);
+        _lwScale = Math.Clamp(_settings.LineweightScale <= 0 ? 1.0 : _settings.LineweightScale, 0.5, 2.0);
 
         _thumbTimer = new DispatcherTimer(DispatcherPriority.Background)
         {
@@ -57,6 +59,7 @@ public partial class KtsBimPaletteControl : System.Windows.Controls.UserControl
         TxtOpenW.Text = _settings.DefaultOpeningWidthMm.ToString("0", CultureInfo.InvariantCulture);
         TxtStairH.Text = _settings.DefaultStairHeightMm.ToString("0", CultureInfo.InvariantCulture);
         TxtStairN.Text = _settings.DefaultStairSteps.ToString(CultureInfo.InvariantCulture);
+        TxtLwScale.Text = _lwScale.ToString("0.0", CultureInfo.InvariantCulture);
 
         UpdatePlotButtons();
         UpdateStairCalc();
@@ -166,34 +169,109 @@ public partial class KtsBimPaletteControl : System.Windows.Controls.UserControl
         }
     }
 
-    // --- PLOT PROFILE ---
+    // --- PLOT PROFILE & PAPER-SIZE LINEWEIGHTS ---
+    private static string NormalizePaperProfile(string? raw) => (raw ?? "A0_A1").ToUpperInvariant() switch
+    {
+        "A4" => "A4",
+        "A3" or "A3_A4" => "A3",
+        "A2" => "A2",
+        _ => "A0_A1"
+    };
+
+    private bool IsSmallPaperProfile => _paperProfile is "A3" or "A4";
+
     private void UpdatePlotButtons()
     {
-        BtnPlotA0.Background = !_useA3Profile ? new SolidColorBrush(MediaColor.FromRgb(59, 130, 246)) : new SolidColorBrush(MediaColor.FromRgb(29, 33, 40));
-        BtnPlotA0.Foreground = !_useA3Profile ? MediaBrushes.White : new SolidColorBrush(MediaColor.FromRgb(147, 157, 174));
-        BtnPlotA3.Background = _useA3Profile ? new SolidColorBrush(MediaColor.FromRgb(59, 130, 246)) : new SolidColorBrush(MediaColor.FromRgb(29, 33, 40));
-        BtnPlotA3.Foreground = _useA3Profile ? MediaBrushes.White : new SolidColorBrush(MediaColor.FromRgb(147, 157, 174));
-        TxtPlotModeStat.Text = _useA3Profile ? "A3–A4" : "A0–A2";
+        var activeBg = new SolidColorBrush(MediaColor.FromRgb(59, 130, 246));
+        var idleBg = new SolidColorBrush(MediaColor.FromRgb(29, 33, 40));
+        var idleFg = new SolidColorBrush(MediaColor.FromRgb(147, 157, 174));
+
+        BtnPlotA0.Background = !IsSmallPaperProfile ? activeBg : idleBg;
+        BtnPlotA0.Foreground = !IsSmallPaperProfile ? MediaBrushes.White : idleFg;
+        BtnPlotA3.Background = IsSmallPaperProfile ? activeBg : idleBg;
+        BtnPlotA3.Foreground = IsSmallPaperProfile ? MediaBrushes.White : idleFg;
+
+        void StylePaper(System.Windows.Controls.Button? btn, bool on)
+        {
+            if (btn is null) return;
+            btn.Background = on ? activeBg : idleBg;
+            btn.Foreground = on ? MediaBrushes.White : idleFg;
+        }
+        StylePaper(BtnPaperA0, _paperProfile == "A0_A1");
+        StylePaper(BtnPaperA2, _paperProfile == "A2");
+        StylePaper(BtnPaperA3, _paperProfile == "A3");
+        StylePaper(BtnPaperA4, _paperProfile == "A4");
+
+        TxtPlotModeStat.Text = _paperProfile switch
+        {
+            "A4" => "A4",
+            "A3" => "A3",
+            "A2" => "A2",
+            _ => "A0–A1"
+        };
         PopulateLayerList();
+    }
+
+    private void ApplyCurrentPaperProfile(bool? lwtOverride = null)
+    {
+        if (TxtLwScale is not null &&
+            double.TryParse(TxtLwScale.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out double sc))
+        {
+            _lwScale = Math.Clamp(sc, 0.5, 2.0);
+        }
+        _settings.PlotProfile = _paperProfile;
+        _settings.LineweightScale = _lwScale;
+        _settings.Save();
+        UpdatePlotButtons();
+        RunCadAction(() => KtsCadActions.ApplyPlotPaperProfile(_paperProfile, _lwScale, lwtOverride));
+        RefreshLayerHealth();
     }
 
     private void OnPlotA0Click(object sender, RoutedEventArgs e)
     {
-        _useA3Profile = false;
-        _settings.PlotProfile = "A0_A1_A2";
-        _settings.Save();
-        UpdatePlotButtons();
-        RunCadAction(() => KtsCadActions.ApplyPlotProfile(false));
+        _paperProfile = "A0_A1";
+        ApplyCurrentPaperProfile();
     }
 
     private void OnPlotA3Click(object sender, RoutedEventArgs e)
     {
-        _useA3Profile = true;
-        _settings.PlotProfile = "A3_A4";
-        _settings.Save();
-        UpdatePlotButtons();
-        RunCadAction(() => KtsCadActions.ApplyPlotProfile(true));
+        _paperProfile = "A3";
+        ApplyCurrentPaperProfile();
     }
+
+    private void OnSelectPaperProfileClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is System.Windows.Controls.Button { Tag: string tag })
+        {
+            _paperProfile = NormalizePaperProfile(tag);
+            ApplyCurrentPaperProfile();
+        }
+    }
+
+    private void OnLwScaleMinus(object sender, RoutedEventArgs e)
+    {
+        _lwScale = Math.Round(Math.Clamp(_lwScale - 0.1, 0.5, 2.0), 1);
+        TxtLwScale.Text = _lwScale.ToString("0.0", CultureInfo.InvariantCulture);
+        UpdatePlotButtons();
+    }
+
+    private void OnLwScalePlus(object sender, RoutedEventArgs e)
+    {
+        _lwScale = Math.Round(Math.Clamp(_lwScale + 0.1, 0.5, 2.0), 1);
+        TxtLwScale.Text = _lwScale.ToString("0.0", CultureInfo.InvariantCulture);
+        UpdatePlotButtons();
+    }
+
+    private void OnToggleLwt(object sender, RoutedEventArgs e)
+    {
+        if (_settings is null) return;
+        bool on = ChkShowLwt.IsChecked == true;
+        try { AcadApp.SetSystemVariable("LWDISPLAY", on ? 1 : 0); } catch { /* ignore */ }
+        SetStatus(on ? "Đã bật hiển thị độ dày nét (LWDISPLAY = ON)." : "Đã tắt hiển thị độ dày nét (LWDISPLAY = OFF).");
+    }
+
+    private void OnApplyPaperLineweightsClick(object sender, RoutedEventArgs e) =>
+        ApplyCurrentPaperProfile(ChkShowLwt?.IsChecked);
 
     // --- TAB 1: LIBRARY ---
     private void LoadLibraryManifest()
@@ -548,7 +626,7 @@ public partial class KtsBimPaletteControl : System.Windows.Controls.UserControl
             Name = l.Name,
             DescriptionVi = l.DescriptionVi,
             ColorHex = KtsBimStandards.AciToHex(l.ColorIndex),
-            LineweightDisplay = _useA3Profile ? l.LineweightA3Text : l.LineweightA0Text
+            LineweightDisplay = KtsBimStandards.FormatLineweightDisplay(l, _paperProfile, _lwScale)
         }).ToList();
     }
 
@@ -565,13 +643,26 @@ public partial class KtsBimPaletteControl : System.Windows.Controls.UserControl
 
     private void OnLoad58LayersWithSwatchClick(object sender, RoutedEventArgs e)
     {
-        RunCadAction(() => KtsCadActions.Ensure58Layers(_useA3Profile, true));
-        RefreshLayerHealth();
+        string prof = _paperProfile;
+        double sc = _lwScale;
+        bool isA3 = IsSmallPaperProfile;
+        RunCadInteractive(() =>
+        {
+            string msg = KtsCadActions.Ensure58Layers(isA3, true, prof, sc);
+            Dispatcher.BeginInvoke(RefreshLayerHealth);
+            return msg;
+        });
     }
 
     private void OnLoad58LayersOnlyClick(object sender, RoutedEventArgs e)
     {
-        RunCadAction(() => KtsCadActions.Ensure58Layers(_useA3Profile, false));
+        RunCadAction(() => KtsCadActions.Ensure58Layers(IsSmallPaperProfile, false, _paperProfile, _lwScale));
+        RefreshLayerHealth();
+    }
+
+    private void OnNormalizeLegacyLayersClick(object sender, RoutedEventArgs e)
+    {
+        RunCadAction(() => KtsCadActions.NormalizeLegacyLayers(_paperProfile, _lwScale, purgeEmptyOldLayers: true));
         RefreshLayerHealth();
     }
 
@@ -675,6 +766,38 @@ public partial class KtsBimPaletteControl : System.Windows.Controls.UserControl
         _settings.LibraryRoot = TxtLibraryRoot.Text.Trim();
         _settings.Save();
         LoadLibraryManifest();
+    }
+
+    private async void OnDownloadLibraryGitHubClick(object sender, RoutedEventArgs e)
+    {
+        BtnDownloadLibOnline.IsEnabled = false;
+        try
+        {
+            var target = string.IsNullOrWhiteSpace(TxtLibraryRoot.Text)
+                ? KtsPluginSettings.DefaultLibraryRoot
+                : TxtLibraryRoot.Text.Trim();
+            string repo = string.IsNullOrWhiteSpace(_settings.LibraryReleaseRepo)
+                ? "kthtuan/Autocad_mcp"
+                : _settings.LibraryReleaseRepo;
+
+            var (ok, msg) = await KtsPluginSettings.DownloadLatestLibraryFromGitHubAsync(target, repo, SetStatus);
+            if (ok)
+            {
+                _settings.LibraryRoot = target;
+                _settings.Save();
+                TxtLibraryRoot.Text = target;
+                LoadLibraryManifest();
+            }
+            SetStatus(msg);
+        }
+        catch (Exception ex)
+        {
+            SetStatus($"Lỗi tải thư viện online: {ex.Message}");
+        }
+        finally
+        {
+            BtnDownloadLibOnline.IsEnabled = true;
+        }
     }
 
     private void OnInstallLibraryZipClick(object sender, RoutedEventArgs e)
