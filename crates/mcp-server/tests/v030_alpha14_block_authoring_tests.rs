@@ -835,16 +835,18 @@ async fn alpha14_block_03_high_risk_over_50_refs_and_all_rejections_including_cy
         .iter()
         .any(|d| d.code == ErrorCode::InvalidParameters && d.message.contains("cycle")));
 
-    // 4. MCP tool list exposes all 53 tools including alpha.14 authoring + v0.4 layout validator & DWG block import
+    // 4. MCP tool list exposes all 55 tools including alpha.14 authoring + v0.4 layout validator, DWG block import & wall/opening drafting
     let mcp = AutoCadMcpServer::new(svc);
     let names: HashSet<String> = mcp.list_tool_names().into_iter().collect();
-    assert_eq!(names.len(), 53, "Expected 53 MCP tools, got {}: {:?}", names.len(), names);
+    assert_eq!(names.len(), 55, "Expected 55 MCP tools, got {}: {:?}", names.len(), names);
     for required in [
         "array_entities",
         "create_block_definition",
         "edit_block_definition",
         "import_block_from_dwg",
         "validate_architectural_layout",
+        "create_wall_chain",
+        "place_opening_in_wall",
     ] {
         assert!(names.contains(required), "Missing required tool '{required}'");
     }
@@ -1354,4 +1356,78 @@ async fn alpha14_block_06_edit_adding_attributes_warns_about_locked_layer_refere
         "locked layer reference must NOT be silently unlocked or mutated"
     );
     assert_eq!(locked_attrs.get("TAG_A").map(String::as_str), Some("LOCKED_1"));
+}
+
+#[tokio::test]
+async fn v04_create_wall_chain_and_place_opening_with_full_rollback() {
+    let (_bridge, svc) = make_service();
+
+    // 1. Create a straight 4000mm x 200mm BIM wall on A-WALL
+    let wall_res = svc
+        .create_wall_chain(
+            None,
+            vec![Point3D::xy(0.0, 0.0), Point3D::xy(4000.0, 0.0)],
+            200.0,
+            geometry_core::WallAlignment::Center,
+            false,
+            None,
+            None,
+            false,
+            false,
+            Some("v04-wall-01".into()),
+        )
+        .await
+        .expect("create_wall_chain");
+    assert_eq!(wall_res["geometry_summary"]["resolved_layer"], "A-WALL");
+    let wall_handle = wall_res["outcome"]["report"]["created_handles"][0]
+        .as_str()
+        .expect("wall handle")
+        .to_string();
+
+    // 2. Cut a 900mm door D1 centered at 2000mm along the wall (touches 4 BIM layers: A-WALL, A-DOOR, A-DOOR-SWNG, A-DOOR-IDEN -> confirm_high_risk=true)
+    let open_res = svc
+        .place_opening_in_wall(
+            None,
+            wall_handle.clone(),
+            2000.0,
+            geometry_core::OpeningOffsetMode::Center,
+            900.0,
+            geometry_core::DraftOpeningKind::Door,
+            geometry_core::OpeningSwingSide::Left,
+            geometry_core::OpeningHingeEnd::Start,
+            None,
+            None,
+            Some("D1".into()),
+            None,
+            false,
+            true,
+            Some("v04-open-01".into()),
+        )
+        .await
+        .expect("place_opening_in_wall");
+    assert_eq!(open_res["opening_summary"]["pier_count"], 2);
+    let exec_id = open_res["outcome"]["report"]["execution_id"]
+        .as_str()
+        .expect("execution_id")
+        .to_string();
+    assert_eq!(open_res["outcome"]["report"]["verification"]["verified"], true);
+    // 2 piers + 2 jambs + 1 door leaf + 1 swing arc + 1 text mark = 7 created handles
+    let created_len = open_res["outcome"]["report"]["created_handles"]
+        .as_array()
+        .unwrap()
+        .len();
+    assert_eq!(created_len, 7, "expected 7 created entities for split wall + door + mark");
+
+    // 3. Rollback must erase all 7 created entities AND restore the original unbroken wall handle!
+    let rb = svc
+        .rollback_operations(exec_id, None, false)
+        .await
+        .expect("rollback place_opening_in_wall");
+    assert!(rb.verified, "rollback verification failed: {:?}", rb);
+    let restored = svc
+        .inspect_entities(vec![wall_handle.clone()])
+        .await
+        .expect("inspect restored wall");
+    assert_eq!(restored.entities.len(), 1);
+    assert_eq!(restored.entities[0].handle, wall_handle);
 }

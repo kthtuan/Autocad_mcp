@@ -1,6 +1,6 @@
 # MCP_AutoCAD v0.4.0-alpha.1 — Tool API Reference
 
-All **53** tools are exposed by `autocad-mcp-server` over MCP `stdio` with strongly typed `schemars` JSON Schemas, crash-safe idempotent write receipts (`idempotency_key` + in-DWG `NOD["KTS_OP_RECEIPTS"]`), and structured error payloads (`ErrorCode`, `message`, optional `handle` and `layer`). Companion offline verification and synchronization CLIs live in `scripts/` (`evaluate_architectural_predictions.py`, `sync_resolved_model.py`, `export_takeoff_excel.py`, `stair_section_verifier.py`, `verify_plot_pdf.py`).
+All **55** tools are exposed by `autocad-mcp-server` over MCP `stdio` with strongly typed `schemars` JSON Schemas, crash-safe idempotent write receipts (`idempotency_key` + in-DWG `NOD["KTS_OP_RECEIPTS"]`), and structured error payloads (`ErrorCode`, `message`, optional `handle` and `layer`). Companion offline verification and synchronization CLIs live in `scripts/` (`evaluate_architectural_predictions.py`, `sync_resolved_model.py`, `export_takeoff_excel.py`, `stair_section_verifier.py`, `verify_plot_pdf.py`).
 
 ---
 
@@ -300,6 +300,14 @@ Every direct mutation tool internally runs the full `Inspect -> Validate -> Plan
 - **Preview-first (`dry_run` defaults to `true`)** external CAD library block inspector & importer (`source_dwg_path`, `block_names?`, `inspect_only?`, `overwrite_existing?`, `insert_instances[]?`, `drawing_token?`, `dry_run?`, `confirm_high_risk?`, `idempotency_key?`).
 - **Inspect mode (`inspect_only = true`):** Reads external `.dwg`/`.dwt` via side-database `OpenForReadAndAllShare` (never modifies or locks the library DWG), reporting units, `suggested_scale_to_mm`, and all user blocks (`name`, `is_dynamic`, `attribute_tags`, `entity_count`).
 - **Import & optional insert mode:** Clones selected block definitions (preserving Dynamic Block parameters & Attribute Definitions) via native AutoCAD `WblockCloneObjects` inside a rollback-capable transaction (`createdBlockJournal`), optionally inserts `BlockReference`s at requested WCS coordinates/rotations/scales/layers, verifies via re-read, and supports full `rollback_operations`.
+
+### 54. `create_wall_chain` (`v0.4.0-alpha.2`)
+- **Preview-first (`dry_run` defaults to `true`)** BIM architectural wall-chain generator (`points[]`, `thickness_mm`, `alignment?: "center"|"left"|"right"`, `closed?`, `layer?`, `miter_limit?`, `drawing_token?`, `confirm_high_risk?`, `idempotency_key?`).
+- Generates closed `LWPOLYLINE` wall solids with analytical miter/bevel corner joints (open chains -> 1 closed polygon; closed perimeter loops -> outer & inner closed rings), auto-routing thickness `>= 180 mm` to `A-WALL` and `< 180 mm` to `A-WALL-PRTN`, with full idempotency and rollback.
+
+### 55. `place_opening_in_wall` (`v0.4.0-alpha.2`)
+- **Preview-first (`dry_run` defaults to `true`)** atomic wall-cutting & hosted opening placement tool (`wall_handle`, `offset_along_wall_mm`, `offset_mode?: "center"|"start"`, `opening_width_mm`, `opening_kind?: "door"|"sliding_door"|"window"|"cased_opening"`, `swing_side?: "left"|"right"`, `hinge_end?: "start"|"end"`, `block_name?`, `block_nominal_width_mm?`, `mark?`, `min_pier_mm?`, `drawing_token?`, `confirm_high_risk?`, `idempotency_key?`).
+- Atomically deletes the unbroken rectangular host wall, creates closed left/right wall piers at any rotation angle, inserts either an aligned library block or crisp BIM door/window geometry (`A-DOOR`, `A-DOOR-SWNG`, `A-GLAZ`, `A-GLAZ-SILL`) + optional mark (`A-DOOR-IDEN` / `A-GLAZ-IDEN`), and supports 1-click full rollback restoring the original unbroken wall.
 
 ---
 
