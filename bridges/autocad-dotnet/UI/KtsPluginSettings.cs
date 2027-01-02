@@ -1,7 +1,9 @@
+using System.ComponentModel;
 using System.IO;
 using System.IO.Compression;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Windows.Media;
 
 namespace KtsData.AutoCadMcp.Bridge.UI;
 
@@ -151,8 +153,10 @@ public sealed class LibraryBlockEntry
     public int EntityCount { get; set; }
 }
 
-public sealed class BlockListViewItem
+public sealed class BlockListViewItem : INotifyPropertyChanged
 {
+    private ImageSource? _thumbnail;
+
     public string Name { get; set; } = string.Empty;
     public string CategoryId { get; set; } = string.Empty;
     public string CategoryShort { get; set; } = string.Empty;
@@ -163,5 +167,19 @@ public sealed class BlockListViewItem
     public int EntityCount { get; set; }
     public double SuggestedScale { get; set; } = 1.0;
 
-    public string BadgeText => IsDynamic ? "DYN" : (HasAttributes ? "ATT" : "STATIC");
+    public ImageSource? Thumbnail
+    {
+        get => _thumbnail;
+        set
+        {
+            if (ReferenceEquals(_thumbnail, value)) return;
+            _thumbnail = value;
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(Thumbnail)));
+        }
+    }
+
+    public string BadgeText => IsDynamic ? "⚡ DYN" : HasAttributes ? "ATT" : "BLK";
+    public string BadgeColorHex => IsDynamic ? "#FBBF24" : HasAttributes ? "#A78BFA" : "#94A3B8";
+
+    public event PropertyChangedEventHandler? PropertyChanged;
 }

@@ -203,10 +203,10 @@
       <!-- Scrollable Body -->
       <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" Padding="9">
         <Grid>
-          <!-- TAB 1: THƯ VIỆN BLOCK -->
+          <!-- TAB 1: THƯ VIỆN BLOCK (2-COLUMN CAD THUMBNAIL GRID + DRAG & DROP) -->
           <StackPanel x:Name="PaneLib" Visibility="Collapsed">
             <TextBox x:Name="TxtLibSearch" Style="{StaticResource CadInput}" Margin="0,0,0,6"
-                     TextChanged="OnLibFilterChanged" ToolTip="Gõ tên block hoặc từ khóa cần tìm"/>
+                     TextChanged="OnLibFilterChanged" ToolTip="Gõ tên block hoặc từ khóa cần tìm (cửa, bồn cầu, tủ, thang...)"/>
             <WrapPanel Margin="0,0,0,4">
               <Button Content="Tất cả" Style="{StaticResource ChipBtn}" Tag="all" Click="OnLibCatClick"/>
               <Button Content="01 Ký hiệu" Style="{StaticResource ChipBtn}" Tag="01" Click="OnLibCatClick"/>
@@ -216,37 +216,81 @@
               <Button Content="05 Thang/Cây" Style="{StaticResource ChipBtn}" Tag="05" Click="OnLibCatClick"/>
               <Button Content="06 Mở rộng" Style="{StaticResource ChipBtn}" Tag="06" Click="OnLibCatClick"/>
             </WrapPanel>
-            <DockPanel Margin="0,0,0,6">
+            <DockPanel Margin="0,0,0,5">
               <CheckBox x:Name="ChkDynamicOnly" Content="Chỉ Dynamic Block" Foreground="#FBBF24" FontSize="10.5"
                         Checked="OnLibFilterChanged" Unchecked="OnLibFilterChanged"/>
               <TextBlock x:Name="TxtLibCount" Text="0 block" DockPanel.Dock="Right" HorizontalAlignment="Right" FontSize="10.5" Foreground="{StaticResource MutedBrush}"/>
             </DockPanel>
 
-            <ListBox x:Name="LstBlocks" Height="320" Background="#171B21" Foreground="#EEF1F5"
-                     BorderBrush="#3A414E" SelectionChanged="OnBlockSelectionChanged">
+            <ListBox x:Name="LstBlocks" Height="355" Background="#141820" Foreground="#EEF1F5"
+                     BorderBrush="#3A414E" Padding="3"
+                     ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                     SelectionChanged="OnBlockSelectionChanged"
+                     PreviewMouseLeftButtonDown="OnBlockListMouseDown"
+                     PreviewMouseMove="OnBlockListMouseMove"
+                     MouseDoubleClick="OnBlockListDoubleClick">
+              <ListBox.ItemsPanel>
+                <ItemsPanelTemplate>
+                  <UniformGrid Columns="2" VerticalAlignment="Top"/>
+                </ItemsPanelTemplate>
+              </ListBox.ItemsPanel>
+              <ListBox.ItemContainerStyle>
+                <Style TargetType="ListBoxItem">
+                  <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+                  <Setter Property="Padding" Value="0"/>
+                  <Setter Property="Margin" Value="3"/>
+                  <Setter Property="Background" Value="Transparent"/>
+                  <Setter Property="BorderThickness" Value="0"/>
+                  <Setter Property="Template">
+                    <Setter.Value>
+                      <ControlTemplate TargetType="ListBoxItem">
+                        <Border x:Name="CardBd" Background="#1D222B" BorderBrush="#313948"
+                                BorderThickness="1" CornerRadius="6" Padding="5" Cursor="Hand">
+                          <ContentPresenter/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                          <Trigger Property="IsMouseOver" Value="True">
+                            <Setter TargetName="CardBd" Property="BorderBrush" Value="#60A5FA"/>
+                            <Setter TargetName="CardBd" Property="Background" Value="#242B37"/>
+                          </Trigger>
+                          <Trigger Property="IsSelected" Value="True">
+                            <Setter TargetName="CardBd" Property="BorderBrush" Value="#3B82F6"/>
+                            <Setter TargetName="CardBd" Property="BorderThickness" Value="1.6"/>
+                            <Setter TargetName="CardBd" Property="Background" Value="#1E2C42"/>
+                          </Trigger>
+                        </ControlTemplate.Triggers>
+                      </ControlTemplate>
+                    </Setter.Value>
+                  </Setter>
+                </Style>
+              </ListBox.ItemContainerStyle>
               <ListBox.ItemTemplate>
                 <DataTemplate>
-                  <DockPanel Margin="2,3" LastChildFill="True">
-                    <Border DockPanel.Dock="Right" Background="#2A2F38" CornerRadius="3" Padding="5,1" VerticalAlignment="Center" Margin="6,0,0,0">
-                      <TextBlock Text="{Binding BadgeText}" FontSize="9.5" FontWeight="Bold" Foreground="#FBBF24"/>
+                  <StackPanel ToolTip="{Binding Name}">
+                    <Border Background="#0E1218" BorderBrush="#263041" BorderThickness="1" CornerRadius="4" Height="64" Margin="0,0,0,4" ClipToBounds="True">
+                      <Image Source="{Binding Thumbnail}" Stretch="Uniform" RenderOptions.BitmapScalingMode="HighQuality" Margin="2"/>
                     </Border>
-                    <StackPanel>
-                      <TextBlock Text="{Binding Name}" FontWeight="SemiBold" FontSize="11.5" Foreground="#F8FAFC"/>
-                      <TextBlock FontSize="9.5" Foreground="#939DAE">
-                        <Run Text="{Binding CategoryShort}"/>
-                        <Run Text=" · Layer: "/>
-                        <Run Text="{Binding DefaultLayer}" Foreground="#67E8F9"/>
-                      </TextBlock>
-                    </StackPanel>
-                  </DockPanel>
+                    <TextBlock Text="{Binding Name}" FontWeight="SemiBold" FontSize="10.5" Foreground="#F8FAFC" TextTrimming="CharacterEllipsis"/>
+                    <DockPanel Margin="0,2,0,0">
+                      <Border DockPanel.Dock="Right" Background="#252B36" CornerRadius="3" Padding="4,1" Margin="4,0,0,0">
+                        <TextBlock Text="{Binding BadgeText}" FontSize="8.5" FontWeight="Bold" Foreground="#FBBF24"/>
+                      </Border>
+                      <TextBlock Text="{Binding DefaultLayer}" FontFamily="Consolas" FontSize="9" Foreground="#38BDF8" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
+                    </DockPanel>
+                  </StackPanel>
                 </DataTemplate>
               </ListBox.ItemTemplate>
             </ListBox>
 
-            <Border Background="{StaticResource CardBg}" BorderBrush="{StaticResource BorderBrushCad}" BorderThickness="1" CornerRadius="6" Padding="8" Margin="0,8,0,0">
+            <DockPanel Margin="0,4,0,0">
+              <Button x:Name="BtnLoadMoreBlocks" DockPanel.Dock="Right" Content="Tải thêm (+60)" Style="{StaticResource ChipBtn}" Margin="6,0,0,0" Visibility="Collapsed" Click="OnLoadMoreBlocksClick"/>
+              <TextBlock Text="Kéo thả thẻ vào bản vẽ hoặc Nhấp đúp để đặt trực tiếp" FontSize="9.5" Foreground="{StaticResource MutedBrush}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+            </DockPanel>
+
+            <Border Background="{StaticResource CardBg}" BorderBrush="{StaticResource BorderBrushCad}" BorderThickness="1" CornerRadius="6" Padding="8" Margin="0,6,0,0">
               <StackPanel>
                 <Grid Margin="0,0,0,6">
-                  <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="78"/><ColumnDefinition Width="78"/></Grid.ColumnDefinitions>
+                  <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="72"/><ColumnDefinition Width="74"/></Grid.ColumnDefinitions>
                   <StackPanel Grid.Column="0" Margin="0,0,5,0">
                     <TextBlock Text="Tỷ lệ chèn" FontSize="9.5" Foreground="{StaticResource MutedBrush}"/>
                     <TextBox x:Name="TxtInsertScale" Style="{StaticResource CadInput}" Text="1.0" FontFamily="Consolas"/>
@@ -257,7 +301,7 @@
                   </StackPanel>
                   <CheckBox x:Name="ChkPickRot" Grid.Column="2" Content="Pick góc" Foreground="#CBD5E1" FontSize="10" VerticalAlignment="Bottom" Margin="0,0,0,5"/>
                 </Grid>
-                <Button Content="Chèn Block vào AutoCAD (0 layer rác)" Style="{StaticResource PrimaryBtn}" Click="OnInsertBlockClick"/>
+                <Button Content="Chèn Block vào AutoCAD (Xem trước · 0 layer rác)" Style="{StaticResource PrimaryBtn}" Click="OnInsertBlockClick"/>
               </StackPanel>
             </Border>
           </StackPanel>
@@ -297,11 +341,18 @@
                     <ComboBoxItem Content="A-WALL-GLAZ (Kính)" Tag="A-WALL-GLAZ"/>
                   </ComboBox>
                 </Grid>
-                <StackPanel Orientation="Horizontal" Margin="0,0,0,6">
-                  <CheckBox x:Name="ChkWallClosed" Content="Khép kín phòng" Foreground="#CBD5E1" FontSize="10.5" Margin="0,0,12,0"/>
-                  <CheckBox x:Name="ChkWallHatch" Content="Tự Hatch (A-WALL-PATT)" Foreground="#CBD5E1" FontSize="10.5"/>
-                </StackPanel>
-                <Button Content="Vẽ tường kín trên ModelSpace" Style="{StaticResource PrimaryBtn}" Click="OnDrawWallClick"/>
+                <WrapPanel Margin="0,0,0,6">
+                  <CheckBox x:Name="ChkWallClosed" Content="Khép kín phòng" Foreground="#CBD5E1" FontSize="10.5" Margin="0,0,10,4"/>
+                  <CheckBox x:Name="ChkWallHatch" Content="Tự Hatch (A-WALL-PATT)" Foreground="#CBD5E1" FontSize="10.5" Margin="0,0,10,4"/>
+                  <CheckBox x:Name="ChkWallAsBlock" Content="Đóng Block tường" Foreground="#FBBF24" FontSize="10.5" Margin="0,0,0,4"
+                            ToolTip="Tự gom tường + hatch thành 1 Block sau khi vẽ xong (lưu ý: muốn cắt cửa bằng tool 2 thì tắt mục này hoặc Explode trước)"/>
+                </WrapPanel>
+                <Grid>
+                  <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                  <Button Grid.Column="0" Content="Vẽ tường kín (Xem trước)" Style="{StaticResource PrimaryBtn}" Margin="0,0,5,0" Click="OnDrawWallClick"/>
+                  <Button Grid.Column="1" Content="Đóng Block chọn" Style="{StaticResource CadBtn}" Click="OnBlockSelectedClick"
+                          ToolTip="Gom các tường + hatch đang chọn trên CAD thành 1 Block sạch"/>
+                </Grid>
               </StackPanel>
             </Expander>
 

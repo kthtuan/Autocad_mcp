@@ -137,8 +137,97 @@ public static class KtsCadActions
     public static string ApplyPlotProfile(bool useA3Profile) => Ensure58Layers(useA3Profile, false);
 
     /// <summary>
+    /// Ensures a block definition exists in target Database, cloning from external library DWG via
+    /// WblockCloneObjects (zero layer leak) when absent.
+    /// </summary>
+    private static ObjectId EnsureBlockDefinitionImported(Database db, Transaction tr, string sourceDwgPath, string blockName)
+    {
+        var bt = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
+        if (bt.Has(blockName)) return bt[blockName];
+
+        if (!File.Exists(sourceDwgPath))
+            throw new FileNotFoundException($"Không tìm thấy file thư viện: {sourceDwgPath}");
+
+        using var srcDb = new Database(false, true);
+        srcDb.ReadDwgFile(sourceDwgPath, FileShare.ReadWrite, true, "");
+        ObjectId srcBlkId;
+        using (var srcTr = srcDb.TransactionManager.StartTransaction())
+        {
+            var srcBt = (BlockTable)srcTr.GetObject(srcDb.BlockTableId, OpenMode.ForRead);
+            if (!srcBt.Has(blockName))
+                throw new InvalidOperationException($"Không tìm thấy block '{blockName}' trong {Path.GetFileName(sourceDwgPath)}.");
+            srcBlkId = srcBt[blockName];
+            srcTr.Commit();
+        }
+
+        var ids = new ObjectIdCollection { srcBlkId };
+        var idMap = new IdMapping();
+        srcDb.WblockCloneObjects(ids, db.BlockTableId, idMap, DuplicateRecordCloning.Ignore, false);
+
+        bt = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
+        if (!bt.Has(blockName))
+            throw new InvalidOperationException($"Clone block '{blockName}' không thành công.");
+        return bt[blockName];
+    }
+
+    private static void AttachAttributes(BlockReference bref, ObjectId blkDefId, Transaction tr)
+    {
+        var defRec = (BlockTableRecord)tr.GetObject(blkDefId, OpenMode.ForRead);
+        if (!defRec.HasAttributeDefinitions) return;
+        foreach (ObjectId entId in defRec)
+        {
+            if (tr.GetObject(entId, OpenMode.ForRead) is AttributeDefinition attDef && !attDef.Constant)
+            {
+                var attRef = new AttributeReference();
+                attRef.SetAttributeFromBlock(attDef, bref.BlockTransform);
+                attRef.TextString = attDef.TextString;
+                bref.AttributeCollection.AppendAttribute(attRef);
+                tr.AddNewlyCreatedDBObject(attRef, true);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Direct point placement used by native AutoCAD Drag-and-Drop (KtsBlockDropTarget).
+    /// </summary>
+    public static string InsertLibraryBlockAtPoint(
+        string sourceDwgPath,
+        string blockName,
+        string targetLayer,
+        Point3d insertPt,
+        double scale,
+        double rotationDeg)
+    {
+        var doc = AcadApp.DocumentManager.MdiActiveDocument
+            ?? throw new InvalidOperationException("Chưa có bản vẽ AutoCAD nào đang mở.");
+        var db = doc.Database;
+        double rotRad = rotationDeg * Math.PI / 180.0;
+
+        using var docLock = doc.LockDocument();
+        using var tr = db.TransactionManager.StartTransaction();
+        KtsBimStandards.EnsureStandardLinetypes(db, tr);
+        KtsBimStandards.EnsureLayer(db, tr, targetLayer);
+
+        ObjectId blkDefId = EnsureBlockDefinitionImported(db, tr, sourceDwgPath, blockName);
+        var space = (BlockTableRecord)tr.GetObject(db.CurrentSpaceId, OpenMode.ForWrite);
+        var bref = new BlockReference(insertPt, blkDefId)
+        {
+            Layer = targetLayer,
+            ColorIndex = 256,
+            Rotation = rotRad,
+            ScaleFactors = new Scale3d(scale, scale, scale)
+        };
+        space.AppendEntity(bref);
+        tr.AddNewlyCreatedDBObject(bref, true);
+        AttachAttributes(bref, blkDefId, tr);
+        tr.Commit();
+        doc.Editor.Regen();
+        return $"Đã kéo thả '{blockName}' vào ({insertPt.X:0}, {insertPt.Y:0}) trên layer {targetLayer}.";
+    }
+
+    /// <summary>
     /// Imports a block definition from an external library DWG via WblockCloneObjects (zero layer leak)
-    /// and prompts the architect to pick the insertion point directly in ModelSpace.
+    /// and shows a live EntityJig ghost under the cursor before placing in ModelSpace.
     /// </summary>
     public static string InsertLibraryBlockInteractive(
         string sourceDwgPath,
@@ -155,99 +244,63 @@ public static class KtsCadActions
 
         var ed = doc.Editor;
         var db = doc.Database;
-
-        var pPt = ed.GetPoint($"\n[KTS LIB] Chọn điểm chèn block '{blockName}': ");
-        if (pPt.Status != PromptStatus.OK) return "Đã hủy chèn block.";
-
         double rotRad = rotationDeg * Math.PI / 180.0;
-        if (promptRotation)
-        {
-            var pAng = ed.GetAngle(new PromptAngleOptions("\n[KTS LIB] Chọn góc xoay (Enter = 0°): ")
-            {
-                BasePoint = pPt.Value,
-                UseBasePoint = true,
-                AllowNone = true
-            });
-            if (pAng.Status == PromptStatus.OK) rotRad = pAng.Value;
-        }
 
         using var docLock = doc.LockDocument();
         using var tr = db.TransactionManager.StartTransaction();
         KtsBimStandards.EnsureStandardLinetypes(db, tr);
         KtsBimStandards.EnsureLayer(db, tr, targetLayer);
 
-        var bt = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
-        ObjectId blkDefId;
-        if (bt.Has(blockName))
-        {
-            blkDefId = bt[blockName];
-        }
-        else
-        {
-            using var srcDb = new Database(false, true);
-            srcDb.ReadDwgFile(sourceDwgPath, FileShare.ReadWrite, true, "");
-            ObjectId srcBlkId = ObjectId.Null;
-            using (var srcTr = srcDb.TransactionManager.StartTransaction())
-            {
-                var srcBt = (BlockTable)srcTr.GetObject(srcDb.BlockTableId, OpenMode.ForRead);
-                if (!srcBt.Has(blockName))
-                    throw new InvalidOperationException($"Không tìm thấy block '{blockName}' trong {Path.GetFileName(sourceDwgPath)}.");
-                srcBlkId = srcBt[blockName];
-                srcTr.Commit();
-            }
-
-            var ids = new ObjectIdCollection { srcBlkId };
-            var idMap = new IdMapping();
-            srcDb.WblockCloneObjects(ids, db.BlockTableId, idMap, DuplicateRecordCloning.Ignore, false);
-
-            bt = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
-            if (!bt.Has(blockName))
-                throw new InvalidOperationException($"Clone block '{blockName}' không thành công.");
-            blkDefId = bt[blockName];
-        }
-
-        var space = (BlockTableRecord)tr.GetObject(db.CurrentSpaceId, OpenMode.ForWrite);
-        var bref = new BlockReference(pPt.Value, blkDefId)
+        ObjectId blkDefId = EnsureBlockDefinitionImported(db, tr, sourceDwgPath, blockName);
+        var bref = new BlockReference(Point3d.Origin, blkDefId)
         {
             Layer = targetLayer,
             ColorIndex = 256,
             Rotation = rotRad,
             ScaleFactors = new Scale3d(scale, scale, scale)
         };
+
+        var jig = new KtsBlockInsertJig(bref, blockName);
+        var jigRes = ed.Drag(jig);
+        if (jigRes.Status != PromptStatus.OK)
+        {
+            bref.Dispose();
+            tr.Abort();
+            return "Đã hủy chèn block.";
+        }
+
+        if (promptRotation)
+        {
+            var pAng = ed.GetAngle(new PromptAngleOptions("\n[KTS LIB] Chọn góc xoay (Enter = giữ nguyên): ")
+            {
+                BasePoint = jig.Position,
+                UseBasePoint = true,
+                AllowNone = true
+            });
+            if (pAng.Status == PromptStatus.OK) bref.Rotation = pAng.Value;
+        }
+
+        var space = (BlockTableRecord)tr.GetObject(db.CurrentSpaceId, OpenMode.ForWrite);
         space.AppendEntity(bref);
         tr.AddNewlyCreatedDBObject(bref, true);
-
-        // Instantiate any AttributeDefinitions cleanly
-        var defRec = (BlockTableRecord)tr.GetObject(blkDefId, OpenMode.ForRead);
-        if (defRec.HasAttributeDefinitions)
-        {
-            foreach (ObjectId entId in defRec)
-            {
-                if (tr.GetObject(entId, OpenMode.ForRead) is AttributeDefinition attDef && !attDef.Constant)
-                {
-                    var attRef = new AttributeReference();
-                    attRef.SetAttributeFromBlock(attDef, bref.BlockTransform);
-                    attRef.TextString = attDef.TextString;
-                    bref.AttributeCollection.AppendAttribute(attRef);
-                    tr.AddNewlyCreatedDBObject(attRef, true);
-                }
-            }
-        }
+        AttachAttributes(bref, blkDefId, tr);
 
         tr.Commit();
         ed.Regen();
-        return $"Đã chèn '{blockName}' vào ({pPt.Value.X:0}, {pPt.Value.Y:0}) trên layer {targetLayer}.";
+        return $"Đã chèn '{blockName}' vào ({jig.Position.X:0}, {jig.Position.Y:0}) trên layer {targetLayer}.";
     }
 
     /// <summary>
-    /// Interactive closed BIM wall-chain drawer (matches create_wall_chain algorithm with miter/bevel corners).
+    /// Interactive closed BIM wall-chain drawer with live double-line DrawJig preview,
+    /// [Close/Undo] keywords, optional hatch, and optional wrapping into a clean AutoCAD Block.
     /// </summary>
     public static string DrawWallChainInteractive(
         double thicknessMm,
         string alignment,
         string layerOption,
         bool closed,
-        bool addHatch)
+        bool addHatch,
+        bool wrapAsBlock = false)
     {
         var doc = AcadApp.DocumentManager.MdiActiveDocument
             ?? throw new InvalidOperationException("Chưa có bản vẽ AutoCAD nào đang mở.");
@@ -260,21 +313,32 @@ public static class KtsCadActions
         if (p0.Status != PromptStatus.OK) return "Đã hủy vẽ tường.";
         pts.Add(new Point2d(p0.Value.X, p0.Value.Y));
 
+        bool closedByKeyword = false;
         while (true)
         {
-            var opts = new PromptPointOptions($"\n[KTS WALL {thicknessMm:0}mm] Chọn điểm tiếp theo (Enter để kết thúc, đã có {pts.Count} điểm): ")
+            var jig = new KtsWallChainJig(pts, thicknessMm, alignment, closed);
+            var jr = ed.Drag(jig);
+            if (!string.IsNullOrEmpty(jig.LastKeyword))
             {
-                BasePoint = new Point3d(pts[^1].X, pts[^1].Y, 0),
-                UseBasePoint = true,
-                AllowNone = true
-            };
-            var pr = ed.GetPoint(opts);
-            if (pr.Status == PromptStatus.OK)
+                if (jig.LastKeyword.Equals("Close", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (pts.Count >= 3) { closedByKeyword = true; break; }
+                    ed.WriteMessage("\nCần ít nhất 3 đỉnh để đóng kín vòng tường.");
+                    continue;
+                }
+                if (jig.LastKeyword.Equals("Undo", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (pts.Count >= 2) pts.RemoveAt(pts.Count - 1);
+                    continue;
+                }
+            }
+
+            if (jr.Status == PromptStatus.OK)
             {
-                var p = new Point2d(pr.Value.X, pr.Value.Y);
+                var p = new Point2d(jig.PickedPoint.X, jig.PickedPoint.Y);
                 if (p.GetDistanceTo(pts[^1]) >= 1.0) pts.Add(p);
             }
-            else if (pr.Status == PromptStatus.None)
+            else if (jr.Status == PromptStatus.None)
             {
                 break;
             }
@@ -284,7 +348,7 @@ public static class KtsCadActions
             }
         }
 
-        bool isClosed = closed && pts.Count >= 3;
+        bool isClosed = (closed || closedByKeyword) && pts.Count >= 3;
         if (pts.Count < 2) return "Cần ít nhất 2 điểm để vẽ tường.";
 
         string resolvedLayer = layerOption == "auto"
@@ -308,19 +372,40 @@ public static class KtsCadActions
         KtsBimStandards.EnsureLayer(db, tr, resolvedLayer);
         if (addHatch) KtsBimStandards.EnsureLayer(db, tr, "A-WALL-PATT");
 
-        var space = (BlockTableRecord)tr.GetObject(db.CurrentSpaceId, OpenMode.ForWrite);
+        var modelSpace = (BlockTableRecord)tr.GetObject(db.CurrentSpaceId, OpenMode.ForWrite);
+        BlockTableRecord targetOwner = modelSpace;
+        Point2d shift = new Point2d(0, 0);
+        string? createdBlockName = null;
+        ObjectId newBlkId = ObjectId.Null;
+
+        if (wrapAsBlock)
+        {
+            var bt = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForWrite);
+            string baseName = $"KTS_WALL_{thicknessMm:0}_{DateTime.Now:HHmmss}";
+            createdBlockName = baseName;
+            int suffix = 1;
+            while (bt.Has(createdBlockName)) createdBlockName = $"{baseName}_{suffix++}";
+
+            var btr = new BlockTableRecord { Name = createdBlockName, Origin = Point3d.Origin };
+            newBlkId = bt.Add(btr);
+            tr.AddNewlyCreatedDBObject(btr, true);
+            targetOwner = btr;
+            shift = pts[0];
+        }
+
+        Point2d ShiftPt(Point2d p) => new(p.X - shift.X, p.Y - shift.Y);
         var createdIds = new List<ObjectId>();
 
         if (!isClosed)
         {
             var pl = new Polyline();
             int idx = 0;
-            foreach (var p in leftPts) pl.AddVertexAt(idx++, p, 0, 0, 0);
-            for (int i = rightPts.Count - 1; i >= 0; i--) pl.AddVertexAt(idx++, rightPts[i], 0, 0, 0);
+            foreach (var p in leftPts) pl.AddVertexAt(idx++, ShiftPt(p), 0, 0, 0);
+            for (int i = rightPts.Count - 1; i >= 0; i--) pl.AddVertexAt(idx++, ShiftPt(rightPts[i]), 0, 0, 0);
             pl.Closed = true;
             pl.Layer = resolvedLayer;
             pl.ColorIndex = 256;
-            space.AppendEntity(pl);
+            targetOwner.AppendEntity(pl);
             tr.AddNewlyCreatedDBObject(pl, true);
             createdIds.Add(pl.ObjectId);
         }
@@ -329,11 +414,11 @@ public static class KtsCadActions
             foreach (var ring in new[] { leftPts, rightPts })
             {
                 var pl = new Polyline();
-                for (int i = 0; i < ring.Count; i++) pl.AddVertexAt(i, ring[i], 0, 0, 0);
+                for (int i = 0; i < ring.Count; i++) pl.AddVertexAt(i, ShiftPt(ring[i]), 0, 0, 0);
                 pl.Closed = true;
                 pl.Layer = resolvedLayer;
                 pl.ColorIndex = 256;
-                space.AppendEntity(pl);
+                targetOwner.AppendEntity(pl);
                 tr.AddNewlyCreatedDBObject(pl, true);
                 createdIds.Add(pl.ObjectId);
             }
@@ -344,11 +429,12 @@ public static class KtsCadActions
             try
             {
                 var hatch = new Hatch { Layer = "A-WALL-PATT", ColorIndex = 256 };
-                space.AppendEntity(hatch);
+                targetOwner.AppendEntity(hatch);
                 tr.AddNewlyCreatedDBObject(hatch, true);
                 hatch.SetHatchPattern(HatchPatternType.PreDefined, "ANSI31");
                 hatch.PatternScale = 15.0;
-                hatch.Associative = true;
+                // Keep non-associative so manual BLOCK / COPY / MOVE never breaks hatch linkage
+                hatch.Associative = false;
                 if (createdIds.Count == 1)
                 {
                     hatch.AppendLoop(HatchLoopTypes.External, new ObjectIdCollection { createdIds[0] });
@@ -360,12 +446,107 @@ public static class KtsCadActions
                 }
                 hatch.EvaluateHatch(true);
             }
-            catch { /* keep walls even if hatch pattern fails on exotic self-intersection */ }
+            catch { /* keep walls even if hatch fails on self-intersection */ }
+        }
+
+        if (wrapAsBlock && newBlkId.IsValid)
+        {
+            var bref = new BlockReference(new Point3d(shift.X, shift.Y, 0), newBlkId)
+            {
+                Layer = resolvedLayer,
+                ColorIndex = 256
+            };
+            modelSpace.AppendEntity(bref);
+            tr.AddNewlyCreatedDBObject(bref, true);
         }
 
         tr.Commit();
         ed.Regen();
-        return $"Đã vẽ tường dày {thicknessMm:0} mm ({pts.Count} đỉnh, {(isClosed ? "vòng kín" : "tường kín")}) trên layer {resolvedLayer}.";
+        string blkNote = createdBlockName is not null ? $" · Đã đóng Block '{createdBlockName}'" : string.Empty;
+        return $"Đã vẽ tường dày {thicknessMm:0} mm ({pts.Count} đỉnh, {(isClosed ? "vòng kín" : "tường kín")}) trên {resolvedLayer}{blkNote}.";
+    }
+
+    /// <summary>
+    /// Converts currently selected entities (or prompts selection) into a clean AutoCAD Block,
+    /// safely handling hatches so wall + hatch can always be blocked together in 1 click.
+    /// </summary>
+    public static string BlockSelectedEntitiesInteractive()
+    {
+        var doc = AcadApp.DocumentManager.MdiActiveDocument
+            ?? throw new InvalidOperationException("Chưa có bản vẽ AutoCAD nào đang mở.");
+        var ed = doc.Editor;
+        var db = doc.Database;
+
+        var psr = ed.SelectImplied();
+        if (psr.Status != PromptStatus.OK || psr.Value is null || psr.Value.Count == 0)
+        {
+            var pso = new PromptSelectionOptions { MessageForAdding = "\n[KTS BLOCK] Chọn các tường / hatch cần đóng Block: " };
+            psr = ed.GetSelection(pso);
+        }
+        if (psr.Status != PromptStatus.OK || psr.Value is null || psr.Value.Count == 0)
+            return "Đã hủy đóng Block (chưa chọn đối tượng).";
+
+        var ids = psr.Value.GetObjectIds();
+        using var docLock = doc.LockDocument();
+        using var tr = db.TransactionManager.StartTransaction();
+
+        // Compute origin (min X, min Y) across all selected entities
+        double minX = double.PositiveInfinity, minY = double.PositiveInfinity;
+        string primaryLayer = "A-WALL";
+        var validEnts = new List<Entity>();
+        foreach (var id in ids)
+        {
+            if (tr.GetObject(id, OpenMode.ForWrite) is Entity ent && !ent.IsErased)
+            {
+                validEnts.Add(ent);
+                if (ent is Polyline) primaryLayer = ent.Layer;
+                try
+                {
+                    var ext = ent.GeometricExtents;
+                    if (ext.MinPoint.X < minX) minX = ext.MinPoint.X;
+                    if (ext.MinPoint.Y < minY) minY = ext.MinPoint.Y;
+                }
+                catch { /* ignore entity without extents */ }
+            }
+        }
+        if (validEnts.Count == 0) return "Không có đối tượng hợp lệ để đóng Block.";
+        if (!double.IsFinite(minX)) { minX = 0; minY = 0; }
+        var basePt = new Point3d(minX, minY, 0);
+
+        var bt = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForWrite);
+        string blkName = $"KTS_WALL_BLK_{DateTime.Now:HHmmss}";
+        int n = 1;
+        while (bt.Has(blkName)) blkName = $"KTS_WALL_BLK_{DateTime.Now:HHmmss}_{n++}";
+
+        var btr = new BlockTableRecord { Name = blkName, Origin = Point3d.Origin };
+        ObjectId btrId = bt.Add(btr);
+        tr.AddNewlyCreatedDBObject(btr, true);
+
+        var toOrigin = Matrix3d.Displacement(Point3d.Origin - basePt);
+        foreach (var ent in validEnts)
+        {
+            if (ent is Hatch h && h.Associative)
+                try { h.Associative = false; } catch { /* ignore */ }
+            var clone = (Entity)ent.Clone();
+            clone.TransformBy(toOrigin);
+            btr.AppendEntity(clone);
+            tr.AddNewlyCreatedDBObject(clone, true);
+            ent.Erase();
+        }
+
+        var space = (BlockTableRecord)tr.GetObject(db.CurrentSpaceId, OpenMode.ForWrite);
+        var bref = new BlockReference(basePt, btrId)
+        {
+            Layer = primaryLayer,
+            ColorIndex = 256
+        };
+        space.AppendEntity(bref);
+        tr.AddNewlyCreatedDBObject(bref, true);
+
+        tr.Commit();
+        ed.SetImpliedSelection(Array.Empty<ObjectId>());
+        ed.Regen();
+        return $"Đã đóng Block '{blkName}' gồm {validEnts.Count} đối tượng (gốc {basePt.X:0}, {basePt.Y:0}).";
     }
 
     /// <summary>
@@ -1009,6 +1190,9 @@ public static class KtsCadActions
         }
         return res;
     }
+
+    internal static List<Point2d> ComputeWallOffsetChain(List<Point2d> pts, double offset, bool closed) =>
+        OffsetChain(pts, offset, closed);
 
     private static List<Point2d> OffsetChain(List<Point2d> pts, double offset, bool closed)
     {

@@ -4,9 +4,13 @@ using System.IO;
 using System.Text.Json;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Threading;
+using AcadApp = Autodesk.AutoCAD.ApplicationServices.Application;
 using MediaBrushes = System.Windows.Media.Brushes;
 using MediaColor = System.Windows.Media.Color;
+using WpfPoint = System.Windows.Point;
 using WinForms = System.Windows.Forms;
 
 namespace KtsData.AutoCadMcp.Bridge.UI;
@@ -26,9 +30,14 @@ public partial class KtsBimPaletteControl : System.Windows.Controls.UserControl
     private readonly KtsPluginSettings _settings;
     private readonly Func<DocumentRouter?> _routerProvider;
     private readonly List<BlockListViewItem> _allBlocks = new();
+    private readonly Queue<(string DwgPath, List<BlockListViewItem> Batch)> _thumbQueue = new();
+    private readonly DispatcherTimer _thumbTimer;
     private string _selectedCategory = "all";
+    private int _visibleBlockLimit = 60;
     private bool _useA3Profile;
     private bool _isCollapsed;
+    private WpfPoint _dragStartPoint;
+    private BlockListViewItem? _dragCandidate;
 
     public event Action<bool>? CollapseToggled;
 
@@ -38,6 +47,12 @@ public partial class KtsBimPaletteControl : System.Windows.Controls.UserControl
         _routerProvider = routerProvider;
         _settings = KtsPluginSettings.Load();
         _useA3Profile = string.Equals(_settings.PlotProfile, "A3_A4", StringComparison.OrdinalIgnoreCase);
+
+        _thumbTimer = new DispatcherTimer(DispatcherPriority.Background)
+        {
+            Interval = TimeSpan.FromMilliseconds(45)
+        };
+        _thumbTimer.Tick += OnThumbTimerTick;
 
         TxtLibraryRoot.Text = _settings.LibraryRoot;
         TxtWallThk.Text = _settings.DefaultWallThicknessMm.ToString("0", CultureInfo.InvariantCulture);
@@ -90,6 +105,7 @@ public partial class KtsBimPaletteControl : System.Windows.Controls.UserControl
             _ => ("Vẽ Kiến trúc (KTS)", "Nhập số tùy chỉnh · 6 nhóm công cụ trực tiếp")
         };
 
+        if (tabId == "lib") QueueMissingThumbnailsForCurrentList();
         if (tabId == "layer") RefreshLayerHealth();
         if (tabId == "ai") RefreshMcpStatus();
     }
@@ -225,29 +241,140 @@ public partial class KtsBimPaletteControl : System.Windows.Controls.UserControl
         if (TxtLibSearch is null || ChkDynamicOnly is null || LstBlocks is null || TxtLibCount is null) return;
         var q = (TxtLibSearch.Text ?? string.Empty).Trim();
         bool dynOnly = ChkDynamicOnly.IsChecked == true;
-        var filtered = _allBlocks.Where(b =>
+        var allMatched = _allBlocks.Where(b =>
             (_selectedCategory == "all" || b.CategoryId == _selectedCategory) &&
             (!dynOnly || b.IsDynamic) &&
             (string.IsNullOrEmpty(q) ||
              b.Name.Contains(q, StringComparison.OrdinalIgnoreCase) ||
              b.CategoryShort.Contains(q, StringComparison.OrdinalIgnoreCase) ||
              b.DefaultLayer.Contains(q, StringComparison.OrdinalIgnoreCase)))
-            .Take(250)
             .ToList();
 
-        LstBlocks.ItemsSource = filtered;
-        TxtLibCount.Text = $"{filtered.Count} / {_allBlocks.Count} block";
+        var page = allMatched.Take(_visibleBlockLimit).ToList();
+        foreach (var item in page)
+        {
+            if (item.Thumbnail is null)
+                item.Thumbnail = KtsBlockThumbnailService.TryGetCachedThumbnail(item.DwgPath, item.Name);
+        }
+
+        LstBlocks.ItemsSource = page;
+        TxtLibCount.Text = $"{page.Count} / {allMatched.Count} block";
+        if (BtnLoadMoreBlocks is not null)
+            BtnLoadMoreBlocks.Visibility = allMatched.Count > page.Count ? Visibility.Visible : Visibility.Collapsed;
+
+        if (PaneLib.Visibility == Visibility.Visible)
+            QueueMissingThumbnailsForCurrentList();
     }
 
-    private void OnLibFilterChanged(object sender, EventArgs e) => FilterBlocks();
+    private void QueueMissingThumbnailsForCurrentList()
+    {
+        _thumbQueue.Clear();
+        if (LstBlocks.ItemsSource is not IEnumerable<BlockListViewItem> current) return;
+
+        var missingByDwg = current
+            .Where(i => i.Thumbnail is null && File.Exists(i.DwgPath))
+            .GroupBy(i => i.DwgPath, StringComparer.OrdinalIgnoreCase);
+
+        foreach (var grp in missingByDwg)
+            _thumbQueue.Enqueue((grp.Key, grp.ToList()));
+
+        if (_thumbQueue.Count > 0 && !_thumbTimer.IsEnabled)
+        {
+            SetStatus("Đang tạo hình thu nhỏ CAD cho các block...");
+            _thumbTimer.Start();
+        }
+    }
+
+    private void OnThumbTimerTick(object? sender, EventArgs e)
+    {
+        if (_thumbQueue.Count == 0)
+        {
+            _thumbTimer.Stop();
+            return;
+        }
+        var (dwgPath, batch) = _thumbQueue.Dequeue();
+        try
+        {
+            int rendered = KtsBlockThumbnailService.RenderBatchForDwg(dwgPath, batch);
+            if (_thumbQueue.Count == 0)
+            {
+                _thumbTimer.Stop();
+                if (rendered > 0) SetStatus($"Đã nạp xong hình xem trước cho {rendered} block.");
+            }
+        }
+        catch
+        {
+            // Keep UI responsive even if a DWG fails to read
+        }
+    }
+
+    private void OnLibFilterChanged(object sender, EventArgs e)
+    {
+        _visibleBlockLimit = 60;
+        FilterBlocks();
+    }
 
     private void OnLibCatClick(object sender, RoutedEventArgs e)
     {
         if (sender is System.Windows.Controls.Button { Tag: string cat })
         {
             _selectedCategory = cat;
+            _visibleBlockLimit = 60;
             FilterBlocks();
         }
+    }
+
+    private void OnLoadMoreBlocksClick(object sender, RoutedEventArgs e)
+    {
+        _visibleBlockLimit += 60;
+        FilterBlocks();
+    }
+
+    private void OnBlockListMouseDown(object sender, MouseButtonEventArgs e)
+    {
+        _dragStartPoint = e.GetPosition(LstBlocks);
+        _dragCandidate = FindAncestorBlockItem(e.OriginalSource as DependencyObject);
+    }
+
+    private void OnBlockListMouseMove(object sender, System.Windows.Input.MouseEventArgs e)
+    {
+        if (e.LeftButton != MouseButtonState.Pressed || _dragCandidate is null) return;
+        WpfPoint pos = e.GetPosition(LstBlocks);
+        if (Math.Abs(pos.X - _dragStartPoint.X) < 6 && Math.Abs(pos.Y - _dragStartPoint.Y) < 6) return;
+
+        var item = _dragCandidate;
+        _dragCandidate = null;
+        LstBlocks.SelectedItem = item;
+
+        double scale = double.TryParse(TxtInsertScale.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out var s) && s > 0 ? s : item.SuggestedScale;
+        double rot = double.TryParse(TxtInsertRot.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out var r) ? r : 0.0;
+
+        try
+        {
+            SetStatus($"Đang kéo '{item.Name}' — thả trực tiếp vào vùng vẽ AutoCAD...");
+            AcadApp.DoDragDrop(LstBlocks, item, System.Windows.DragDropEffects.Copy, new KtsBlockDropTarget(item, scale, rot, SetStatus));
+        }
+        catch (Exception ex)
+        {
+            SetStatus($"Lỗi kéo thả: {ex.Message}");
+        }
+    }
+
+    private void OnBlockListDoubleClick(object sender, MouseButtonEventArgs e)
+    {
+        if (LstBlocks.SelectedItem is BlockListViewItem)
+            OnInsertBlockClick(sender, e);
+    }
+
+    private static BlockListViewItem? FindAncestorBlockItem(DependencyObject? current)
+    {
+        while (current is not null)
+        {
+            if (current is ListBoxItem lbi && lbi.DataContext is BlockListViewItem item)
+                return item;
+            current = VisualTreeHelper.GetParent(current);
+        }
+        return null;
     }
 
     private void OnBlockSelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -311,9 +438,15 @@ public partial class KtsBimPaletteControl : System.Windows.Controls.UserControl
         string layer = (CmbWallLayer.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? "auto";
         bool closed = ChkWallClosed.IsChecked == true;
         bool hatch = ChkWallHatch.IsChecked == true;
+        bool wrapAsBlock = ChkWallAsBlock.IsChecked == true;
         _settings.DefaultWallThicknessMm = thk;
         _settings.Save();
-        RunCadAction(() => KtsCadActions.DrawWallChainInteractive(thk, align, layer, closed, hatch));
+        RunCadAction(() => KtsCadActions.DrawWallChainInteractive(thk, align, layer, closed, hatch, wrapAsBlock));
+    }
+
+    private void OnBlockSelectedClick(object sender, RoutedEventArgs e)
+    {
+        RunCadAction(KtsCadActions.BlockSelectedEntitiesInteractive);
     }
 
     private void OnPlaceOpeningClick(object sender, RoutedEventArgs e)
