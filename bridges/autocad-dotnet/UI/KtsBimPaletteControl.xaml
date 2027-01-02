@@ -384,46 +384,66 @@
               </StackPanel>
             </Expander>
 
-            <!-- 2. CẮT TƯỜNG & ĐẶT CỬA (NHẬP SỐ LỖ BAN TÙY CHỈNH) -->
+            <!-- 2. CẮT TƯỜNG & ĐẶT CỬA (XEM TRƯỚC HÌNH CỬA + NHẬP SỐ LỖ BAN TÙY CHỈNH) -->
             <Expander Style="{StaticResource CadExpander}" Header="2. Cắt tường &amp; Đặt Cửa / Cửa sổ" IsExpanded="True">
               <StackPanel Margin="0,6,0,0">
-                <Grid Margin="0,0,0,5">
-                  <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="72"/></Grid.ColumnDefinitions>
-                  <StackPanel Grid.Column="0" Margin="0,0,5,0">
-                    <TextBlock Text="Bề rộng lỗ mở (mm · hỗ trợ Lỗ Ban)" FontSize="9.5" Foreground="{StaticResource MutedBrush}"/>
-                    <TextBox x:Name="TxtOpenW" Style="{StaticResource CadInput}" Text="900" FontFamily="Consolas" FontWeight="Bold"/>
-                  </StackPanel>
-                  <StackPanel Grid.Column="1">
-                    <TextBlock Text="Mã cửa" FontSize="9.5" Foreground="{StaticResource MutedBrush}"/>
-                    <TextBox x:Name="TxtOpenMark" Style="{StaticResource CadInput}" Text="D1" FontFamily="Consolas"/>
-                  </StackPanel>
-                </Grid>
-                <WrapPanel Margin="0,0,0,4">
-                  <Button Content="700" Style="{StaticResource ChipBtn}" Tag="700" Click="OnOpenPresetClick"/>
-                  <Button Content="810" Style="{StaticResource ChipBtn}" Tag="810" Click="OnOpenPresetClick"/>
-                  <Button Content="900" Style="{StaticResource ChipBtn}" Tag="900" Click="OnOpenPresetClick"/>
-                  <Button Content="1200" Style="{StaticResource ChipBtn}" Tag="1200" Click="OnOpenPresetClick"/>
-                  <Button Content="1600" Style="{StaticResource ChipBtn}" Tag="1600" Click="OnOpenPresetClick"/>
-                  <Button Content="2400" Style="{StaticResource ChipBtn}" Tag="2400" Click="OnOpenPresetClick"/>
-                </WrapPanel>
                 <Grid Margin="0,0,0,6">
-                  <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
-                  <ComboBox x:Name="CmbOpenKind" Grid.Column="0" Style="{StaticResource CadCombo}" Margin="0,0,4,0" SelectedIndex="0">
-                    <ComboBoxItem Content="Cửa mở quay" Tag="door"/>
-                    <ComboBoxItem Content="Cửa lùa kính" Tag="sliding_door"/>
-                    <ComboBoxItem Content="Cửa sổ" Tag="window"/>
-                    <ComboBoxItem Content="Ô mở thông" Tag="cased_opening"/>
-                  </ComboBox>
-                  <ComboBox x:Name="CmbOpenSwing" Grid.Column="1" Style="{StaticResource CadCombo}" SelectedIndex="0">
-                    <ComboBoxItem Content="Mở trái · Bản lề đầu" Tag="L_S"/>
-                    <ComboBoxItem Content="Mở trái · Bản lề cuối" Tag="L_E"/>
-                    <ComboBoxItem Content="Mở phải · Bản lề đầu" Tag="R_S"/>
-                    <ComboBoxItem Content="Mở phải · Bản lề cuối" Tag="R_E"/>
-                  </ComboBox>
+                  <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="122"/>
+                    <ColumnDefinition Width="*"/>
+                  </Grid.ColumnDefinitions>
+
+                  <!-- Left: Live Visual Door / Dynamic Block Preview -->
+                  <Border Grid.Column="0" Background="#0E1218" BorderBrush="#313948" BorderThickness="1" CornerRadius="6" Margin="0,0,7,0" Padding="4">
+                    <DockPanel>
+                      <TextBlock x:Name="TxtDoorPreviewCaption" DockPanel.Dock="Bottom" Text="Block chuẩn KTS"
+                                 FontSize="9" FontFamily="Consolas" Foreground="#FBBF24" HorizontalAlignment="Center"
+                                 TextTrimming="CharacterEllipsis" Margin="0,3,0,0"/>
+                      <Image x:Name="ImgDoorPreview" Stretch="Uniform" Height="106" RenderOptions.BitmapScalingMode="HighQuality"/>
+                    </DockPanel>
+                  </Border>
+
+                  <!-- Right: Compact Opening Controls -->
+                  <StackPanel Grid.Column="1">
+                    <Grid Margin="0,0,0,4">
+                      <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="52"/></Grid.ColumnDefinitions>
+                      <StackPanel Grid.Column="0" Margin="0,0,4,0">
+                        <TextBlock Text="Rộng (mm)" FontSize="9" Foreground="{StaticResource MutedBrush}"/>
+                        <TextBox x:Name="TxtOpenW" Style="{StaticResource CadInput}" Text="900" Padding="5,3" FontFamily="Consolas" FontWeight="Bold" TextChanged="OnDoorPreviewTextChanged"/>
+                      </StackPanel>
+                      <StackPanel Grid.Column="1">
+                        <TextBlock Text="Mã cửa" FontSize="9" Foreground="{StaticResource MutedBrush}"/>
+                        <TextBox x:Name="TxtOpenMark" Style="{StaticResource CadInput}" Text="D1" Padding="5,3" FontFamily="Consolas" TextChanged="OnDoorPreviewTextChanged"/>
+                      </StackPanel>
+                    </Grid>
+                    <WrapPanel Margin="0,0,0,3">
+                      <Button Content="700" Style="{StaticResource ChipBtn}" Padding="4,1" Margin="0,0,3,3" FontSize="9.5" Tag="700" Click="OnOpenPresetClick"/>
+                      <Button Content="810" Style="{StaticResource ChipBtn}" Padding="4,1" Margin="0,0,3,3" FontSize="9.5" Tag="810" Click="OnOpenPresetClick"/>
+                      <Button Content="900" Style="{StaticResource ChipBtn}" Padding="4,1" Margin="0,0,3,3" FontSize="9.5" Tag="900" Click="OnOpenPresetClick"/>
+                      <Button Content="1200" Style="{StaticResource ChipBtn}" Padding="4,1" Margin="0,0,3,3" FontSize="9.5" Tag="1200" Click="OnOpenPresetClick"/>
+                      <Button Content="1600" Style="{StaticResource ChipBtn}" Padding="4,1" Margin="0,0,3,3" FontSize="9.5" Tag="1600" Click="OnOpenPresetClick"/>
+                      <Button Content="2400" Style="{StaticResource ChipBtn}" Padding="4,1" Margin="0,0,0,3" FontSize="9.5" Tag="2400" Click="OnOpenPresetClick"/>
+                    </WrapPanel>
+                    <Grid Margin="0,0,0,4">
+                      <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                      <ComboBox x:Name="CmbOpenKind" Grid.Column="0" Style="{StaticResource CadCombo}" Margin="0,0,3,0" SelectedIndex="0" FontSize="10" SelectionChanged="OnDoorPreviewSelectionChanged">
+                        <ComboBoxItem Content="Cửa mở quay" Tag="door"/>
+                        <ComboBoxItem Content="Cửa lùa kính" Tag="sliding_door"/>
+                        <ComboBoxItem Content="Cửa sổ" Tag="window"/>
+                        <ComboBoxItem Content="Ô mở thông" Tag="cased_opening"/>
+                      </ComboBox>
+                      <ComboBox x:Name="CmbOpenSwing" Grid.Column="1" Style="{StaticResource CadCombo}" SelectedIndex="0" FontSize="10" SelectionChanged="OnDoorPreviewSelectionChanged">
+                        <ComboBoxItem Content="Trái · Lề đầu" Tag="L_S"/>
+                        <ComboBoxItem Content="Trái · Lề cuối" Tag="L_E"/>
+                        <ComboBoxItem Content="Phải · Lề đầu" Tag="R_S"/>
+                        <ComboBoxItem Content="Phải · Lề cuối" Tag="R_E"/>
+                      </ComboBox>
+                    </Grid>
+                    <ComboBox x:Name="CmbDoorBlockSource" Style="{StaticResource CadCombo}" SelectedIndex="0" FontSize="10"
+                              SelectionChanged="OnDoorPreviewSelectionChanged"
+                              ToolTip="Chọn Block chuẩn KTS hoặc chọn trực tiếp Dynamic Block cửa từ thư viện 02 Cửa/Kính (xem hình trực tiếp bên trái)"/>
+                  </StackPanel>
                 </Grid>
-                <TextBlock Text="Nguồn Block cửa (Hỗ trợ Block Thư viện &amp; Dynamic Block)" FontSize="9.5" Foreground="{StaticResource MutedBrush}" Margin="0,0,0,2"/>
-                <ComboBox x:Name="CmbDoorBlockSource" Style="{StaticResource CadCombo}" Margin="0,0,0,6" SelectedIndex="0"
-                          ToolTip="Chọn Block chuẩn KTS (tự đóng Block, không vỡ nét) hoặc chọn trực tiếp Dynamic Block cửa từ thư viện 02 Cửa/Kính"/>
                 <Button Content="Chọn tường (Polyline / Block) để cắt &amp; đặt cửa" Style="{StaticResource PrimaryBtn}" Click="OnPlaceOpeningClick"/>
               </StackPanel>
             </Expander>

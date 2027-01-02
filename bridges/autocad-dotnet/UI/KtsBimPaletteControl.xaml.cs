@@ -65,6 +65,8 @@ public partial class KtsBimPaletteControl : System.Windows.Controls.UserControl
         UpdateStairCalc();
         AssignRailIcons();
         LoadLibraryManifest();
+        if (CmbDoorBlockSource.Items.Count == 0) PopulateDoorBlockSources();
+        UpdateDoorPreview();
         PopulateLayerList();
         RefreshMcpStatus();
         SwitchToTab("draft");
@@ -513,6 +515,48 @@ public partial class KtsBimPaletteControl : System.Windows.Controls.UserControl
             });
         }
         CmbDoorBlockSource.SelectedIndex = 0;
+        UpdateDoorPreview();
+    }
+
+    private void OnDoorPreviewSelectionChanged(object sender, SelectionChangedEventArgs e) => UpdateDoorPreview();
+    private void OnDoorPreviewTextChanged(object sender, TextChangedEventArgs e) => UpdateDoorPreview();
+
+    private void UpdateDoorPreview()
+    {
+        if (ImgDoorPreview is null || TxtDoorPreviewCaption is null || _settings is null) return;
+        try
+        {
+            var libDoor = (CmbDoorBlockSource?.SelectedItem as ComboBoxItem)?.Tag as BlockListViewItem;
+            if (libDoor is not null)
+            {
+                var thumb = libDoor.Thumbnail ?? KtsBlockThumbnailService.TryGetCachedThumbnail(libDoor.DwgPath, libDoor.Name);
+                if (thumb is null && File.Exists(libDoor.DwgPath))
+                {
+                    KtsBlockThumbnailService.RenderBatchForDwg(libDoor.DwgPath, new[] { libDoor });
+                    thumb = libDoor.Thumbnail;
+                }
+                ImgDoorPreview.Source = thumb;
+                TxtDoorPreviewCaption.Text = libDoor.IsDynamic ? $"⚡ {libDoor.Name}" : libDoor.Name;
+                return;
+            }
+
+            string kind = (CmbOpenKind?.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? "door";
+            string sw = (CmbOpenSwing?.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? "L_S";
+            bool swingLeft = sw.StartsWith("L");
+            bool hingeStart = sw.EndsWith("S");
+            double w = double.TryParse(TxtOpenW?.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out var wv) && wv > 0 ? wv : 900.0;
+            string mark = TxtOpenMark?.Text ?? string.Empty;
+
+            ImgDoorPreview.Source = KtsBlockThumbnailService.RenderStandardOpeningPreview(kind, swingLeft, hingeStart, w, mark);
+            TxtDoorPreviewCaption.Text = kind switch
+            {
+                "sliding_door" => "KTS · Cửa lùa",
+                "window" => "KTS · Cửa sổ",
+                "cased_opening" => "KTS · Ô mở",
+                _ => "KTS · Cửa quay"
+            };
+        }
+        catch { /* non-fatal preview render error */ }
     }
 
     private void TriggerInsertForItem(BlockListViewItem item)

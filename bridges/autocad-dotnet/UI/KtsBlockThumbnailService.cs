@@ -374,6 +374,113 @@ public static class KtsBlockThumbnailService
         return rtb;
     }
 
+    /// <summary>
+    /// Renders a live crisp CAD preview of the KTS standard opening (swing door, sliding door,
+    /// window, or cased opening) reflecting the exact swing direction, hinge side, width, and mark.
+    /// </summary>
+    public static BitmapSource RenderStandardOpeningPreview(
+        string openingKind,
+        bool swingLeft,
+        bool hingeAtStart,
+        double widthMm,
+        string mark)
+    {
+        const int w = 136, h = 112;
+        var dv = new DrawingVisual();
+        using (var dc = dv.RenderOpen())
+        {
+            dc.DrawRectangle(CanvasBg, null, new Rect(0, 0, w, h));
+            var gridPen = new MediaPen(SubtleGrid, 0.5);
+            dc.DrawLine(gridPen, new MediaPoint(0, h * 0.5), new MediaPoint(w, h * 0.5));
+
+            var wallFill = Freeze(new SolidColorBrush(MediaColor.FromArgb(95, 250, 204, 21)));
+            var wallPen  = new MediaPen(Freeze(new SolidColorBrush(MediaColor.FromRgb(250, 204, 21))), 1.4);
+            var doorPen  = new MediaPen(Freeze(new SolidColorBrush(MediaColor.FromRgb(232, 163, 61))), 1.6);
+            var swingPen = new MediaPen(Freeze(new SolidColorBrush(MediaColor.FromRgb(148, 163, 184))), 1.1)
+            {
+                DashStyle = DashStyles.Dash
+            };
+            var glazPen  = new MediaPen(Freeze(new SolidColorBrush(MediaColor.FromRgb(56, 189, 248))), 1.5);
+            var sillPen  = new MediaPen(Freeze(new SolidColorBrush(MediaColor.FromRgb(148, 163, 184))), 1.0);
+
+            double wallY = openingKind == "door" ? (swingLeft ? 74 : 38) : h * 0.5;
+            double halfT = 7.5;
+            double openX0 = 32, openX1 = w - 32;
+            double openW = openX1 - openX0;
+
+            // Left & right cut wall piers
+            dc.DrawRectangle(wallFill, wallPen, new Rect(6, wallY - halfT, openX0 - 6, halfT * 2));
+            dc.DrawRectangle(wallFill, wallPen, new Rect(openX1, wallY - halfT, w - 6 - openX1, halfT * 2));
+
+            if (openingKind == "door")
+            {
+                // Jambs
+                dc.DrawRectangle(null, doorPen, new Rect(openX0, wallY - halfT, 5, halfT * 2));
+                dc.DrawRectangle(null, doorPen, new Rect(openX1 - 5, wallY - halfT, 5, halfT * 2));
+                double clearW = openW - 10;
+                double hingeX = hingeAtStart ? openX0 + 5 : openX1 - 5;
+                double dirY = swingLeft ? -1.0 : 1.0; // WPF Y points downward; "left" = upward on plan!
+                double hingeY = wallY + dirY * halfT;
+                double tipY = hingeY + dirY * Math.Min(clearW, 46);
+                double arcR = Math.Abs(tipY - hingeY);
+                double closedX = hingeAtStart ? hingeX + arcR : hingeX - arcR;
+
+                // Open door leaf
+                double leafX = hingeAtStart ? hingeX : hingeX - 3.5;
+                dc.DrawRectangle(Freeze(new SolidColorBrush(MediaColor.FromRgb(232, 163, 61))), null,
+                    new Rect(leafX, Math.Min(hingeY, tipY), 3.5, arcR));
+
+                // 90-degree swing arc
+                var arcGeo = new StreamGeometry();
+                using (var ctx = arcGeo.Open())
+                {
+                    ctx.BeginFigure(new MediaPoint(hingeX, tipY), false, false);
+                    bool cw = (hingeAtStart && swingLeft) || (!hingeAtStart && !swingLeft);
+                    ctx.ArcTo(new MediaPoint(closedX, hingeY), new System.Windows.Size(arcR, arcR), 0, false,
+                        cw ? SweepDirection.Clockwise : SweepDirection.Counterclockwise, true, true);
+                }
+                arcGeo.Freeze();
+                dc.DrawGeometry(null, swingPen, arcGeo);
+            }
+            else if (openingKind == "sliding_door")
+            {
+                dc.DrawRectangle(null, glazPen, new Rect(openX0, wallY - halfT, 4, halfT * 2));
+                dc.DrawRectangle(null, glazPen, new Rect(openX1 - 4, wallY - halfT, 4, halfT * 2));
+                dc.DrawLine(sillPen, new MediaPoint(openX0, wallY - halfT), new MediaPoint(openX1, wallY - halfT));
+                dc.DrawLine(sillPen, new MediaPoint(openX0, wallY + halfT), new MediaPoint(openX1, wallY + halfT));
+                double mid = (openX0 + openX1) * 0.5;
+                dc.DrawRectangle(null, glazPen, new Rect(openX0 + 4, wallY - 4.5, mid - openX0, 3.2));
+                dc.DrawRectangle(null, glazPen, new Rect(mid - 4, wallY + 1.3, openX1 - mid, 3.2));
+            }
+            else if (openingKind == "window")
+            {
+                dc.DrawRectangle(null, glazPen, new Rect(openX0, wallY - halfT, 4, halfT * 2));
+                dc.DrawRectangle(null, glazPen, new Rect(openX1 - 4, wallY - halfT, 4, halfT * 2));
+                dc.DrawLine(sillPen, new MediaPoint(openX0, wallY - halfT), new MediaPoint(openX1, wallY - halfT));
+                dc.DrawLine(sillPen, new MediaPoint(openX0, wallY + halfT), new MediaPoint(openX1, wallY + halfT));
+                dc.DrawLine(glazPen, new MediaPoint(openX0 + 4, wallY - 2), new MediaPoint(openX1 - 4, wallY - 2));
+                dc.DrawLine(glazPen, new MediaPoint(openX0 + 4, wallY + 2), new MediaPoint(openX1 - 4, wallY + 2));
+            }
+            else
+            {
+                dc.DrawLine(sillPen, new MediaPoint(openX0, wallY - halfT), new MediaPoint(openX1, wallY - halfT));
+                dc.DrawLine(sillPen, new MediaPoint(openX0, wallY + halfT), new MediaPoint(openX1, wallY + halfT));
+            }
+
+            // Bottom width + mark label
+            string caption = string.IsNullOrWhiteSpace(mark) ? $"{widthMm:0} mm" : $"{mark.Trim()} · {widthMm:0} mm";
+            var ft = new FormattedText(caption, System.Globalization.CultureInfo.InvariantCulture,
+                System.Windows.FlowDirection.LeftToRight, new Typeface("Consolas"), 9.5,
+                Freeze(new SolidColorBrush(MediaColor.FromRgb(147, 197, 253))), 1.0);
+            dc.DrawText(ft, new MediaPoint((w - ft.Width) * 0.5, h - 15));
+        }
+
+        var rtb = new RenderTargetBitmap(w * 2, h * 2, 192.0, 192.0, PixelFormats.Pbgra32);
+        rtb.Render(dv);
+        rtb.Freeze();
+        return rtb;
+    }
+
     private static short ResolveAci(Entity ent, Dictionary<string, short> layerColors, short fallbackAci)
     {
         int c = ent.ColorIndex;
