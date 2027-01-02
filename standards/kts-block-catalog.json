@@ -1,0 +1,1293 @@
+{
+  "library_name": "KTS-BIM-ARCH-LIBRARY",
+  "version": "1.0.0",
+  "units": "millimeters",
+  "font_standard": "ARIAL (arial.ttf)",
+  "template_file": "KTS_BIM_ISO13567_ARCH_v2.dwt",
+  "library_dwg": "KTS_BIM_LIBRARY_v1.dwg",
+  "total_blocks": 100,
+  "dynamic_blocks": 67,
+  "attributed_blocks": 27,
+  "blocks": [
+    {
+      "block_name": "SYM-GRID-VN",
+      "source_file": "ICC-LAYER.dwg",
+      "source_block_name": "Truc",
+      "group": "01_SYMBOLS_VN_DYNAMIC",
+      "view": "plan",
+      "default_layer": "G-GRID-IDEN",
+      "is_dynamic": true,
+      "attribute_tags": [
+        "A"
+      ],
+      "entity_count": 8,
+      "description_vi": "Đầu trục định vị Dynamic"
+    },
+    {
+      "block_name": "SYM-LEVEL-PLAN",
+      "source_file": "ICC-LAYER.dwg",
+      "source_block_name": "cotcao",
+      "group": "01_SYMBOLS_VN_DYNAMIC",
+      "view": "plan",
+      "default_layer": "G-ANNO-SYMB",
+      "is_dynamic": true,
+      "attribute_tags": [
+        "%%P0.000",
+        "TANG1"
+      ],
+      "entity_count": 8,
+      "description_vi": "Cốt cao độ mặt bằng Dynamic"
+    },
+    {
+      "block_name": "SYM-LEVEL-SECT",
+      "source_file": "ICC-LAYER.dwg",
+      "source_block_name": "cotcaodo1",
+      "group": "01_SYMBOLS_VN_DYNAMIC",
+      "view": "section",
+      "default_layer": "G-ANNO-SYMB",
+      "is_dynamic": true,
+      "attribute_tags": [
+        "COT"
+      ],
+      "entity_count": 8,
+      "description_vi": "Cốt cao độ mặt đứng/mặt cắt Dynamic"
+    },
+    {
+      "block_name": "SYM-LEVEL-2LAYER",
+      "source_file": "ICC-LAYER.dwg",
+      "source_block_name": "KHb cost2lop",
+      "group": "01_SYMBOLS_VN_DYNAMIC",
+      "view": "plan",
+      "default_layer": "G-ANNO-SYMB",
+      "is_dynamic": false,
+      "attribute_tags": [
+        "COST.HT",
+        "COST.THO"
+      ],
+      "entity_count": 7,
+      "description_vi": "Cốt 2 lớp sàn Hoàn thiện + Thô"
+    },
+    {
+      "block_name": "SYM-SECT-SINGLE",
+      "source_file": "ICC-LAYER.dwg",
+      "source_block_name": "Ky hieu cat",
+      "group": "01_SYMBOLS_VN_DYNAMIC",
+      "view": "plan",
+      "default_layer": "G-ANNO-SYMB",
+      "is_dynamic": true,
+      "attribute_tags": [
+        "BANVE",
+        "ky hieu"
+      ],
+      "entity_count": 6,
+      "description_vi": "Ký hiệu cắt đơn Dynamic"
+    },
+    {
+      "block_name": "SYM-SECT-DOUBLE",
+      "source_file": "ICC-LAYER.dwg",
+      "source_block_name": "Ky hieu cat doi",
+      "group": "01_SYMBOLS_VN_DYNAMIC",
+      "view": "plan",
+      "default_layer": "G-ANNO-SYMB",
+      "is_dynamic": true,
+      "attribute_tags": [
+        "ky hieu",
+        "BANVE",
+        "Kyhieu2",
+        "BANVE 2"
+      ],
+      "entity_count": 13,
+      "description_vi": "Ký hiệu cắt đôi Dynamic"
+    },
+    {
+      "block_name": "SYM-SECT-STEP",
+      "source_file": "ICC-LAYER.dwg",
+      "source_block_name": "Ky hieu cat giat",
+      "group": "01_SYMBOLS_VN_DYNAMIC",
+      "view": "plan",
+      "default_layer": "G-ANNO-SYMB",
+      "is_dynamic": true,
+      "attribute_tags": [
+        "BANVE 2",
+        "Kyhieu2",
+        "BANVE",
+        "ky hieu"
+      ],
+      "entity_count": 15,
+      "description_vi": "Ký hiệu cắt giật cấp Dynamic"
+    },
+    {
+      "block_name": "SYM-ELEV-4DIR",
+      "source_file": "ICC-LAYER.dwg",
+      "source_block_name": "Ky hieu cat 4 goc",
+      "group": "01_SYMBOLS_VN_DYNAMIC",
+      "view": "plan",
+      "default_layer": "G-ANNO-SYMB",
+      "is_dynamic": true,
+      "attribute_tags": [
+        "kh 4",
+        "kh 2",
+        "kh 3",
+        "kh 1"
+      ],
+      "entity_count": 9,
+      "description_vi": "Ký hiệu hướng nhìn 4 góc Dynamic"
+    },
+    {
+      "block_name": "SYM-MAT-FLOOR-LAYERS",
+      "source_file": "ICC-LAYER.dwg",
+      "source_block_name": "Cat san",
+      "group": "01_SYMBOLS_VN_DYNAMIC",
+      "view": "section",
+      "default_layer": "G-ANNO-SYMB",
+      "is_dynamic": true,
+      "attribute_tags": [
+        "S1"
+      ],
+      "entity_count": 4,
+      "description_vi": "Chú thích cấu tạo lớp vật liệu sàn S1 Dynamic"
+    },
+    {
+      "block_name": "SYM-MAT-DETAIL-CUT",
+      "source_file": "ICC-LAYER.dwg",
+      "source_block_name": "Cat CT",
+      "group": "01_SYMBOLS_VN_DYNAMIC",
+      "view": "section",
+      "default_layer": "G-ANNO-SYMB",
+      "is_dynamic": true,
+      "attribute_tags": [
+        "2"
+      ],
+      "entity_count": 5,
+      "description_vi": "Mặt cắt chi tiết cấu tạo Dynamic"
+    },
+    {
+      "block_name": "SYM-DETAIL-CALLOUT",
+      "source_file": "ICC-LAYER.dwg",
+      "source_block_name": "Ky hieu chi tiet",
+      "group": "01_SYMBOLS_VN_DYNAMIC",
+      "view": "plan",
+      "default_layer": "G-ANNO-SYMB",
+      "is_dynamic": true,
+      "attribute_tags": [
+        "BANVE",
+        "chitiet"
+      ],
+      "entity_count": 6,
+      "description_vi": "Ký hiệu trích chi tiết Dynamic"
+    },
+    {
+      "block_name": "SYM-DOOR-TAG-VN",
+      "source_file": "ICC-LAYER.dwg",
+      "source_block_name": "Ky hieu cua",
+      "group": "01_SYMBOLS_VN_DYNAMIC",
+      "view": "plan",
+      "default_layer": "A-DOOR-IDEN",
+      "is_dynamic": false,
+      "attribute_tags": [
+        "Kyhieucua",
+        "Kich thuoc",
+        "Cao do"
+      ],
+      "entity_count": 6,
+      "description_vi": "Ký hiệu cửa mặt bằng (Mã + R×C + Bậu)"
+    },
+    {
+      "block_name": "SYM-CEILING-TAG-VN",
+      "source_file": "ICC-LAYER.dwg",
+      "source_block_name": "Ky hieu tran",
+      "group": "01_SYMBOLS_VN_DYNAMIC",
+      "view": "plan",
+      "default_layer": "A-CLNG",
+      "is_dynamic": false,
+      "attribute_tags": [
+        "Cao do",
+        "KYHIEUTRAN"
+      ],
+      "entity_count": 4,
+      "description_vi": "Ký hiệu cao độ & loại trần"
+    },
+    {
+      "block_name": "SYM-SLOPE-VN",
+      "source_file": "ICC-LAYER.dwg",
+      "source_block_name": "Do Doc",
+      "group": "01_SYMBOLS_VN_DYNAMIC",
+      "view": "plan",
+      "default_layer": "G-ANNO-SYMB",
+      "is_dynamic": true,
+      "attribute_tags": [
+        "I=1%"
+      ],
+      "entity_count": 5,
+      "description_vi": "Ký hiệu độ dốc thoát nước Dynamic"
+    },
+    {
+      "block_name": "SYM-VIEW-TITLE-VN",
+      "source_file": "ICC-LAYER.dwg",
+      "source_block_name": "Ten ban ve",
+      "group": "01_SYMBOLS_VN_DYNAMIC",
+      "view": "plan",
+      "default_layer": "G-ANNO-TITL",
+      "is_dynamic": true,
+      "attribute_tags": [
+        "TYLE",
+        "ten ban ve"
+      ],
+      "entity_count": 6,
+      "description_vi": "Tên bản vẽ + Tỷ lệ Dynamic"
+    },
+    {
+      "block_name": "SYM-NORTH-VN",
+      "source_file": "ICC-LAYER.dwg",
+      "source_block_name": "hoagio",
+      "group": "01_SYMBOLS_VN_DYNAMIC",
+      "view": "plan",
+      "default_layer": "G-ANNO-SYMB",
+      "is_dynamic": true,
+      "attribute_tags": [],
+      "entity_count": 27,
+      "description_vi": "Hoa gió hướng Bắc Dynamic"
+    },
+    {
+      "block_name": "SYM-LEVEL-FFL-SSL",
+      "source_file": "thu vien tong hop 3.dwg",
+      "source_block_name": "FFSS1",
+      "group": "01_SYMBOLS_VN_DYNAMIC",
+      "view": "plan",
+      "default_layer": "G-ANNO-SYMB",
+      "is_dynamic": true,
+      "attribute_tags": [
+        "-50",
+        "00"
+      ],
+      "entity_count": 6,
+      "description_vi": "Cốt FFL/SSL chênh cao Dynamic"
+    },
+    {
+      "block_name": "SYM-MAT-FLOOR-TAG",
+      "source_file": "thu vien tong hop 3.dwg",
+      "source_block_name": "Floor_Material_tag",
+      "group": "01_SYMBOLS_VN_DYNAMIC",
+      "view": "plan",
+      "default_layer": "G-ANNO-SYMB",
+      "is_dynamic": true,
+      "attribute_tags": [
+        "FLOOR_TAG"
+      ],
+      "entity_count": 3,
+      "description_vi": "Tag vật liệu sàn Dynamic"
+    },
+    {
+      "block_name": "SYM-MAT-WALL-TAG",
+      "source_file": "thu vien tong hop 3.dwg",
+      "source_block_name": "Triangle_Material_Tag",
+      "group": "01_SYMBOLS_VN_DYNAMIC",
+      "view": "plan",
+      "default_layer": "A-WALL-IDEN",
+      "is_dynamic": true,
+      "attribute_tags": [
+        "WALL_TAG"
+      ],
+      "entity_count": 2,
+      "description_vi": "Tag vật liệu tường Dynamic"
+    },
+    {
+      "block_name": "SYM-MAT-CLNG-TAG",
+      "source_file": "thu vien tong hop 3.dwg",
+      "source_block_name": "Circle_Material_Tag",
+      "group": "01_SYMBOLS_VN_DYNAMIC",
+      "view": "plan",
+      "default_layer": "A-CLNG",
+      "is_dynamic": false,
+      "attribute_tags": [
+        "CEILING_TAG"
+      ],
+      "entity_count": 2,
+      "description_vi": "Tag vật liệu trần"
+    },
+    {
+      "block_name": "SYM-STAIR-STEP-TAG",
+      "source_file": "thu vien tong hop 3.dwg",
+      "source_block_name": "STEP TAG",
+      "group": "01_SYMBOLS_VN_DYNAMIC",
+      "view": "plan",
+      "default_layer": "A-FLOR-STRS",
+      "is_dynamic": true,
+      "attribute_tags": [
+        "STEP"
+      ],
+      "entity_count": 5,
+      "description_vi": "Mũi tên hướng bậc thang Dynamic"
+    },
+    {
+      "block_name": "SYM-REVISION-TAG",
+      "source_file": "thu vien tong hop 3.dwg",
+      "source_block_name": "REVISION",
+      "group": "01_SYMBOLS_VN_DYNAMIC",
+      "view": "plan",
+      "default_layer": "G-ANNO-REVS",
+      "is_dynamic": false,
+      "attribute_tags": [
+        "REVLETTER"
+      ],
+      "entity_count": 2,
+      "description_vi": "Ký hiệu tam giác Revision"
+    },
+    {
+      "block_name": "DR-P-SINGLE-STD",
+      "source_file": "thu vien tong hop 3.dwg",
+      "source_block_name": "D1_Plan",
+      "group": "02_DOORS_WINDOWS_PLAN",
+      "view": "plan",
+      "default_layer": "A-DOOR",
+      "is_dynamic": true,
+      "attribute_tags": [],
+      "entity_count": 5,
+      "description_vi": "Cửa đi 1 cánh chuẩn Dynamic"
+    },
+    {
+      "block_name": "DR-P-SINGLE-A",
+      "source_file": "thu vien tong hop 3.dwg",
+      "source_block_name": "D1a_plan",
+      "group": "02_DOORS_WINDOWS_PLAN",
+      "view": "plan",
+      "default_layer": "A-DOOR",
+      "is_dynamic": true,
+      "attribute_tags": [],
+      "entity_count": 5,
+      "description_vi": "Cửa đi 1 cánh mẫu A Dynamic"
+    },
+    {
+      "block_name": "DR-P-SINGLE-B",
+      "source_file": "thu vien tong hop 3.dwg",
+      "source_block_name": "D1b_plan",
+      "group": "02_DOORS_WINDOWS_PLAN",
+      "view": "plan",
+      "default_layer": "A-DOOR",
+      "is_dynamic": true,
+      "attribute_tags": [],
+      "entity_count": 8,
+      "description_vi": "Cửa đi 1 cánh mẫu B Dynamic"
+    },
+    {
+      "block_name": "DR-P-SINGLE-E",
+      "source_file": "thu vien tong hop 3.dwg",
+      "source_block_name": "D1e_plan",
+      "group": "02_DOORS_WINDOWS_PLAN",
+      "view": "plan",
+      "default_layer": "A-DOOR",
+      "is_dynamic": true,
+      "attribute_tags": [],
+      "entity_count": 7,
+      "description_vi": "Cửa đi 1 cánh mẫu E Dynamic"
+    },
+    {
+      "block_name": "DR-P-DOUBLE-STD",
+      "source_file": "thu vien tong hop 3.dwg",
+      "source_block_name": "D2_plan",
+      "group": "02_DOORS_WINDOWS_PLAN",
+      "view": "plan",
+      "default_layer": "A-DOOR",
+      "is_dynamic": true,
+      "attribute_tags": [],
+      "entity_count": 6,
+      "description_vi": "Cửa đi 2 cánh mở quay Dynamic"
+    },
+    {
+      "block_name": "DR-P-DOUBLE-A",
+      "source_file": "thu vien tong hop 3.dwg",
+      "source_block_name": "D2a_plan",
+      "group": "02_DOORS_WINDOWS_PLAN",
+      "view": "plan",
+      "default_layer": "A-DOOR",
+      "is_dynamic": true,
+      "attribute_tags": [],
+      "entity_count": 7,
+      "description_vi": "Cửa đi 2 cánh đều Dynamic"
+    },
+    {
+      "block_name": "DR-P-DOUBLE-D",
+      "source_file": "thu vien tong hop 3.dwg",
+      "source_block_name": "D2d_plan",
+      "group": "02_DOORS_WINDOWS_PLAN",
+      "view": "plan",
+      "default_layer": "A-DOOR",
+      "is_dynamic": true,
+      "attribute_tags": [],
+      "entity_count": 12,
+      "description_vi": "Cửa đi 2 cánh lệch Dynamic"
+    },
+    {
+      "block_name": "DR-P-DOUBLE-E",
+      "source_file": "thu vien tong hop 3.dwg",
+      "source_block_name": "D2e_plan",
+      "group": "02_DOORS_WINDOWS_PLAN",
+      "view": "plan",
+      "default_layer": "A-DOOR",
+      "is_dynamic": true,
+      "attribute_tags": [],
+      "entity_count": 16,
+      "description_vi": "Cửa đi 2 cánh mẫu E Dynamic"
+    },
+    {
+      "block_name": "DR-P-SLIDE-4PANEL",
+      "source_file": "thu vien tong hop 3.dwg",
+      "source_block_name": "D4-1_plan",
+      "group": "02_DOORS_WINDOWS_PLAN",
+      "view": "plan",
+      "default_layer": "A-GLAZ",
+      "is_dynamic": true,
+      "attribute_tags": [],
+      "entity_count": 26,
+      "description_vi": "Cửa lùa/xếp 4 cánh Dynamic"
+    },
+    {
+      "block_name": "GLZ-P-PARTITION",
+      "source_file": "thu vien tong hop 3.dwg",
+      "source_block_name": "VK8_plan",
+      "group": "02_DOORS_WINDOWS_PLAN",
+      "view": "plan",
+      "default_layer": "A-WALL-GLAZ",
+      "is_dynamic": true,
+      "attribute_tags": [],
+      "entity_count": 38,
+      "description_vi": "Vách kính khung nhôm mặt bằng Dynamic"
+    },
+    {
+      "block_name": "WIN-P-GLAZING",
+      "source_file": "thu vien tong hop 3.dwg",
+      "source_block_name": "W1+Glazing_Plan",
+      "group": "02_DOORS_WINDOWS_PLAN",
+      "view": "plan",
+      "default_layer": "A-GLAZ",
+      "is_dynamic": true,
+      "attribute_tags": [],
+      "entity_count": 9,
+      "description_vi": "Cửa sổ + vách kính mặt bằng Dynamic"
+    },
+    {
+      "block_name": "WIN-P-AWNING-2",
+      "source_file": "thu vien tong hop 3.dwg",
+      "source_block_name": "S2-cuasobat_plan",
+      "group": "02_DOORS_WINDOWS_PLAN",
+      "view": "plan",
+      "default_layer": "A-GLAZ",
+      "is_dynamic": true,
+      "attribute_tags": [],
+      "entity_count": 15,
+      "description_vi": "Cửa sổ mở hất 2 cánh mặt bằng Dynamic"
+    },
+    {
+      "block_name": "DR-P-ICC-SINGLE",
+      "source_file": "ICC-LAYER.dwg",
+      "source_block_name": "CUA DI",
+      "group": "02_DOORS_WINDOWS_PLAN",
+      "view": "plan",
+      "default_layer": "A-DOOR",
+      "is_dynamic": true,
+      "attribute_tags": [],
+      "entity_count": 36,
+      "description_vi": "Cửa đi 1 cánh VN Dynamic"
+    },
+    {
+      "block_name": "DR-P-ICC-DOUBLE",
+      "source_file": "ICC-LAYER.dwg",
+      "source_block_name": "cuaMD 2C",
+      "group": "02_DOORS_WINDOWS_PLAN",
+      "view": "plan",
+      "default_layer": "A-DOOR",
+      "is_dynamic": true,
+      "attribute_tags": [],
+      "entity_count": 31,
+      "description_vi": "Cửa đi 2 cánh VN Dynamic"
+    },
+    {
+      "block_name": "DR-E-SINGLE-2200",
+      "source_file": "thu vien tong hop 3.dwg",
+      "source_block_name": "D1a_elevation",
+      "group": "03_DOORS_WINDOWS_ELEV",
+      "view": "elevation",
+      "default_layer": "A-DOOR",
+      "is_dynamic": true,
+      "attribute_tags": [],
+      "entity_count": 14,
+      "description_vi": "Cửa đi 1 cánh cao 2200 mặt đứng Dynamic"
+    },
+    {
+      "block_name": "DR-E-SINGLE-TRANSOM",
+      "source_file": "thu vien tong hop 3.dwg",
+      "source_block_name": "D1b_elevation",
+      "group": "03_DOORS_WINDOWS_ELEV",
+      "view": "elevation",
+      "default_layer": "A-DOOR",
+      "is_dynamic": true,
+      "attribute_tags": [],
+      "entity_count": 16,
+      "description_vi": "Cửa đi 1 cánh có ô gió 2700 mặt đứng Dynamic"
+    },
+    {
+      "block_name": "DR-E-DOUBLE-2200",
+      "source_file": "thu vien tong hop 3.dwg",
+      "source_block_name": "D2a_elevation",
+      "group": "03_DOORS_WINDOWS_ELEV",
+      "view": "elevation",
+      "default_layer": "A-DOOR",
+      "is_dynamic": true,
+      "attribute_tags": [],
+      "entity_count": 28,
+      "description_vi": "Cửa đi 2 cánh cao 2200 mặt đứng Dynamic"
+    },
+    {
+      "block_name": "DR-E-DOUBLE-TRANSOM",
+      "source_file": "thu vien tong hop 3.dwg",
+      "source_block_name": "D2b_elevation",
+      "group": "03_DOORS_WINDOWS_ELEV",
+      "view": "elevation",
+      "default_layer": "A-DOOR",
+      "is_dynamic": true,
+      "attribute_tags": [],
+      "entity_count": 27,
+      "description_vi": "Cửa đi 2 cánh có ô gió 2700 mặt đứng Dynamic"
+    },
+    {
+      "block_name": "DR-E-SLIDE-4PANEL",
+      "source_file": "thu vien tong hop 3.dwg",
+      "source_block_name": "D4a_elevation",
+      "group": "03_DOORS_WINDOWS_ELEV",
+      "view": "elevation",
+      "default_layer": "A-GLAZ",
+      "is_dynamic": true,
+      "attribute_tags": [],
+      "entity_count": 36,
+      "description_vi": "Cửa lùa 4 cánh mặt đứng Dynamic"
+    },
+    {
+      "block_name": "DR-E-SINGLE-GLAZING",
+      "source_file": "thu vien tong hop 3.dwg",
+      "source_block_name": "D1+Glazing_Elevation",
+      "group": "03_DOORS_WINDOWS_ELEV",
+      "view": "elevation",
+      "default_layer": "A-GLAZ",
+      "is_dynamic": true,
+      "attribute_tags": [],
+      "entity_count": 11,
+      "description_vi": "Cửa 1 cánh kết hợp vách kính mặt đứng Dynamic"
+    },
+    {
+      "block_name": "DR-E-DOUBLE-GLAZING",
+      "source_file": "thu vien tong hop 3.dwg",
+      "source_block_name": "D2+Glazing_Elevation",
+      "group": "03_DOORS_WINDOWS_ELEV",
+      "view": "elevation",
+      "default_layer": "A-GLAZ",
+      "is_dynamic": true,
+      "attribute_tags": [],
+      "entity_count": 18,
+      "description_vi": "Cửa 2 cánh kết hợp vách kính mặt đứng Dynamic"
+    },
+    {
+      "block_name": "WIN-E-1PANEL-GLAZ",
+      "source_file": "thu vien tong hop 3.dwg",
+      "source_block_name": "W1+Glazing_Elevation",
+      "group": "03_DOORS_WINDOWS_ELEV",
+      "view": "elevation",
+      "default_layer": "A-GLAZ",
+      "is_dynamic": true,
+      "attribute_tags": [],
+      "entity_count": 10,
+      "description_vi": "Cửa sổ 1 cánh + fix kính mặt đứng Dynamic"
+    },
+    {
+      "block_name": "WIN-E-2PANEL-SLIDE",
+      "source_file": "thu vien tong hop 3.dwg",
+      "source_block_name": "W2_L_Elevation",
+      "group": "03_DOORS_WINDOWS_ELEV",
+      "view": "elevation",
+      "default_layer": "A-GLAZ",
+      "is_dynamic": true,
+      "attribute_tags": [],
+      "entity_count": 10,
+      "description_vi": "Cửa sổ lùa 2 cánh mặt đứng Dynamic"
+    },
+    {
+      "block_name": "WIN-E-2PANEL-AWNING",
+      "source_file": "thu vien tong hop 3.dwg",
+      "source_block_name": "W2_B_Elevation",
+      "group": "03_DOORS_WINDOWS_ELEV",
+      "view": "elevation",
+      "default_layer": "A-GLAZ",
+      "is_dynamic": true,
+      "attribute_tags": [],
+      "entity_count": 9,
+      "description_vi": "Cửa sổ bật 2 cánh mặt đứng Dynamic"
+    },
+    {
+      "block_name": "WIN-E-3PANEL-AWNING",
+      "source_file": "thu vien tong hop 3.dwg",
+      "source_block_name": "W3_B_Elevation",
+      "group": "03_DOORS_WINDOWS_ELEV",
+      "view": "elevation",
+      "default_layer": "A-GLAZ",
+      "is_dynamic": true,
+      "attribute_tags": [],
+      "entity_count": 13,
+      "description_vi": "Cửa sổ bật 3 cánh mặt đứng Dynamic"
+    },
+    {
+      "block_name": "SAN-P-WC-DYN",
+      "source_file": "thu vien tong hop 3.dwg",
+      "source_block_name": "TOILET 669X420",
+      "group": "04_SANITARY_PLUMBING",
+      "view": "plan",
+      "default_layer": "P-SANR-FIXT",
+      "is_dynamic": true,
+      "attribute_tags": [],
+      "entity_count": 659,
+      "description_vi": "Bồn cầu 669x420 Dynamic"
+    },
+    {
+      "block_name": "SAN-P-LAVABO-DYN",
+      "source_file": "thu vien tong hop 3.dwg",
+      "source_block_name": "LAVABO 450X600",
+      "group": "04_SANITARY_PLUMBING",
+      "view": "plan",
+      "default_layer": "P-SANR-FIXT",
+      "is_dynamic": true,
+      "attribute_tags": [],
+      "entity_count": 80,
+      "description_vi": "Lavabo 450x600 Dynamic"
+    },
+    {
+      "block_name": "SAN-P-URINAL-DYN",
+      "source_file": "thu vien tong hop 3.dwg",
+      "source_block_name": "URINAL 460X360X770",
+      "group": "04_SANITARY_PLUMBING",
+      "view": "plan",
+      "default_layer": "P-SANR-FIXT",
+      "is_dynamic": true,
+      "attribute_tags": [],
+      "entity_count": 62,
+      "description_vi": "Bồn tiểu nam Dynamic"
+    },
+    {
+      "block_name": "SAN-P-WC-ACCESSIBLE",
+      "source_file": "thu vien tong hop 3.dwg",
+      "source_block_name": "disablewc full",
+      "group": "04_SANITARY_PLUMBING",
+      "view": "plan",
+      "default_layer": "P-SANR-FIXT",
+      "is_dynamic": true,
+      "attribute_tags": [],
+      "entity_count": 512,
+      "description_vi": "WC người khuyết tật chuẩn Dynamic"
+    },
+    {
+      "block_name": "SAN-P-SHOWER-900",
+      "source_file": "thu vien tong hop 3.dwg",
+      "source_block_name": "15PSHW04",
+      "group": "04_SANITARY_PLUMBING",
+      "view": "plan",
+      "default_layer": "P-SANR-FIXT",
+      "is_dynamic": false,
+      "attribute_tags": [
+        "ROOM_NUMBER",
+        "ITEM"
+      ],
+      "entity_count": 18,
+      "description_vi": "Khay tắm đứng 900x900"
+    },
+    {
+      "block_name": "SAN-P-BATHTUB",
+      "source_file": "thu vien tong hop 3.dwg",
+      "source_block_name": "15PTUB05",
+      "group": "04_SANITARY_PLUMBING",
+      "view": "plan",
+      "default_layer": "P-SANR-FIXT",
+      "is_dynamic": false,
+      "attribute_tags": [
+        "ITEM",
+        "ROOM_NUMBER"
+      ],
+      "entity_count": 9,
+      "description_vi": "Bồn tắm nằm"
+    },
+    {
+      "block_name": "SAN-E-SHOWER-MIXER",
+      "source_file": "thu vien tong hop 3.dwg",
+      "source_block_name": "sen voi",
+      "group": "04_SANITARY_PLUMBING",
+      "view": "elevation",
+      "default_layer": "P-SANR-FIXT",
+      "is_dynamic": false,
+      "attribute_tags": [],
+      "entity_count": 113,
+      "description_vi": "Sen vòi tắm đứng"
+    },
+    {
+      "block_name": "SAN-P-WC-CLASSIC",
+      "source_file": "ICC-LAYER.dwg",
+      "source_block_name": "mb-boncau1",
+      "group": "04_SANITARY_PLUMBING",
+      "view": "plan",
+      "default_layer": "P-SANR-FIXT",
+      "is_dynamic": false,
+      "attribute_tags": [],
+      "entity_count": 42,
+      "description_vi": "Bồn cầu mặt bằng"
+    },
+    {
+      "block_name": "SAN-E-WC-FRONT",
+      "source_file": "ICC-LAYER.dwg",
+      "source_block_name": "md-boncau1",
+      "group": "04_SANITARY_PLUMBING",
+      "view": "elevation",
+      "default_layer": "P-SANR-FIXT",
+      "is_dynamic": false,
+      "attribute_tags": [],
+      "entity_count": 22,
+      "description_vi": "Bồn cầu mặt đứng"
+    },
+    {
+      "block_name": "SAN-S-WC-SIDE",
+      "source_file": "ICC-LAYER.dwg",
+      "source_block_name": "mc-boncau1",
+      "group": "04_SANITARY_PLUMBING",
+      "view": "section",
+      "default_layer": "P-SANR-FIXT",
+      "is_dynamic": false,
+      "attribute_tags": [],
+      "entity_count": 16,
+      "description_vi": "Bồn cầu mặt cắt bên"
+    },
+    {
+      "block_name": "FURN-P-BED-KING",
+      "source_file": "thu vien tong hop 3.dwg",
+      "source_block_name": "giuong 2",
+      "group": "05_FURNITURE_CASEWORK",
+      "view": "plan",
+      "default_layer": "A-FURN",
+      "is_dynamic": false,
+      "attribute_tags": [],
+      "entity_count": 59,
+      "description_vi": "Giường đôi master kèm tab đầu giường"
+    },
+    {
+      "block_name": "FURN-P-BED-SINGLE",
+      "source_file": "thu vien tong hop 3.dwg",
+      "source_block_name": "bed hotel-rm",
+      "group": "05_FURNITURE_CASEWORK",
+      "view": "plan",
+      "default_layer": "A-FURN",
+      "is_dynamic": false,
+      "attribute_tags": [],
+      "entity_count": 12,
+      "description_vi": "Giường đơn / phòng ngủ phụ"
+    },
+    {
+      "block_name": "FURN-P-SOFA-3SEAT",
+      "source_file": "thu vien tong hop 3.dwg",
+      "source_block_name": "SOFA 1",
+      "group": "05_FURNITURE_CASEWORK",
+      "view": "plan",
+      "default_layer": "A-FURN",
+      "is_dynamic": false,
+      "attribute_tags": [
+        "XSIZE",
+        "YSIZE",
+        "XSIZE",
+        "YSIZE"
+      ],
+      "entity_count": 74,
+      "description_vi": "Sofa 3 chỗ dài 2440"
+    },
+    {
+      "block_name": "FURN-P-SOFA-2SEAT",
+      "source_file": "thu vien tong hop 3.dwg",
+      "source_block_name": "SOFA 3",
+      "group": "05_FURNITURE_CASEWORK",
+      "view": "plan",
+      "default_layer": "A-FURN",
+      "is_dynamic": false,
+      "attribute_tags": [
+        "YSIZE",
+        "XSIZE",
+        "YSIZE",
+        "XSIZE"
+      ],
+      "entity_count": 58,
+      "description_vi": "Sofa 2 chỗ 1640"
+    },
+    {
+      "block_name": "FURN-P-ARMCHAIR-1",
+      "source_file": "thu vien tong hop 3.dwg",
+      "source_block_name": "single sofa",
+      "group": "05_FURNITURE_CASEWORK",
+      "view": "plan",
+      "default_layer": "A-FURN",
+      "is_dynamic": false,
+      "attribute_tags": [],
+      "entity_count": 35,
+      "description_vi": "Ghế sofa đơn 750x800"
+    },
+    {
+      "block_name": "FURN-P-COFFEE-TABLE",
+      "source_file": "thu vien tong hop 3.dwg",
+      "source_block_name": "TABLE SOFA 1",
+      "group": "05_FURNITURE_CASEWORK",
+      "view": "plan",
+      "default_layer": "A-FURN",
+      "is_dynamic": false,
+      "attribute_tags": [],
+      "entity_count": 4,
+      "description_vi": "Bàn trà phòng khách"
+    },
+    {
+      "block_name": "FURN-P-DINING-4",
+      "source_file": "thu vien tong hop 3.dwg",
+      "source_block_name": "BAN 4",
+      "group": "05_FURNITURE_CASEWORK",
+      "view": "plan",
+      "default_layer": "A-FURN",
+      "is_dynamic": false,
+      "attribute_tags": [],
+      "entity_count": 37,
+      "description_vi": "Bàn ăn 4 chỗ"
+    },
+    {
+      "block_name": "FURN-P-DINING-DYN",
+      "source_file": "thu vien tong hop 3.dwg",
+      "source_block_name": "table 4s 1",
+      "group": "05_FURNITURE_CASEWORK",
+      "view": "plan",
+      "default_layer": "A-FURN",
+      "is_dynamic": true,
+      "attribute_tags": [],
+      "entity_count": 6,
+      "description_vi": "Bàn ăn Dynamic"
+    },
+    {
+      "block_name": "FURN-P-DESK-MEETING",
+      "source_file": "thu vien tong hop 3.dwg",
+      "source_block_name": "meeting desk 1",
+      "group": "05_FURNITURE_CASEWORK",
+      "view": "plan",
+      "default_layer": "A-FURN",
+      "is_dynamic": true,
+      "attribute_tags": [],
+      "entity_count": 3,
+      "description_vi": "Bàn họp / bàn làm việc Dynamic"
+    },
+    {
+      "block_name": "CASE-P-WARDROBE-DYN",
+      "source_file": "ICC-LAYER.dwg",
+      "source_block_name": "tu1",
+      "group": "05_FURNITURE_CASEWORK",
+      "view": "plan",
+      "default_layer": "A-FURN-CASE",
+      "is_dynamic": true,
+      "attribute_tags": [],
+      "entity_count": 6,
+      "description_vi": "Tủ quần áo kéo giãn Dynamic"
+    },
+    {
+      "block_name": "CASE-P-TV-CONSOLE",
+      "source_file": "ICC-LAYER.dwg",
+      "source_block_name": "tutivi",
+      "group": "05_FURNITURE_CASEWORK",
+      "view": "plan",
+      "default_layer": "A-FURN-CASE",
+      "is_dynamic": true,
+      "attribute_tags": [],
+      "entity_count": 5,
+      "description_vi": "Kệ tivi Dynamic"
+    },
+    {
+      "block_name": "LAND-P-TREE-1",
+      "source_file": "thu vien tong hop 3.dwg",
+      "source_block_name": "TREE56",
+      "group": "06_GREENERY_PARKING_ELEV",
+      "view": "plan",
+      "default_layer": "L-PLNT",
+      "is_dynamic": false,
+      "attribute_tags": [],
+      "entity_count": 375,
+      "description_vi": "Cây xanh mặt bằng đường kính ~1.2m"
+    },
+    {
+      "block_name": "LAND-P-TREE-2",
+      "source_file": "thu vien tong hop 3.dwg",
+      "source_block_name": "mb-cay02",
+      "group": "06_GREENERY_PARKING_ELEV",
+      "view": "plan",
+      "default_layer": "L-PLNT",
+      "is_dynamic": false,
+      "attribute_tags": [],
+      "entity_count": 126,
+      "description_vi": "Cây xanh mặt bằng ~1.5m"
+    },
+    {
+      "block_name": "LAND-P-TREE-LARGE",
+      "source_file": "thu vien tong hop 3.dwg",
+      "source_block_name": "caynhieumau",
+      "group": "06_GREENERY_PARKING_ELEV",
+      "view": "plan",
+      "default_layer": "L-PLNT",
+      "is_dynamic": false,
+      "attribute_tags": [],
+      "entity_count": 805,
+      "description_vi": "Cây tán lớn ~2.8m"
+    },
+    {
+      "block_name": "SITE-P-CAR-PARKING",
+      "source_file": "thu vien tong hop 3.dwg",
+      "source_block_name": "parking parallel",
+      "group": "06_GREENERY_PARKING_ELEV",
+      "view": "plan",
+      "default_layer": "A-DETL-THIN",
+      "is_dynamic": true,
+      "attribute_tags": [],
+      "entity_count": 80,
+      "description_vi": "Ô đỗ xe ô tô Dynamic"
+    },
+    {
+      "block_name": "SITE-P-MOTO-PARKING",
+      "source_file": "thu vien tong hop 3.dwg",
+      "source_block_name": "moto lot parking",
+      "group": "06_GREENERY_PARKING_ELEV",
+      "view": "plan",
+      "default_layer": "A-DETL-THIN",
+      "is_dynamic": true,
+      "attribute_tags": [],
+      "entity_count": 3,
+      "description_vi": "Ô đỗ xe máy Dynamic"
+    },
+    {
+      "block_name": "SITE-P-MOTORBIKE",
+      "source_file": "thu vien tong hop 3.dwg",
+      "source_block_name": "xe may",
+      "group": "06_GREENERY_PARKING_ELEV",
+      "view": "plan",
+      "default_layer": "A-DETL-THIN",
+      "is_dynamic": false,
+      "attribute_tags": [],
+      "entity_count": 130,
+      "description_vi": "Xe máy mặt bằng"
+    },
+    {
+      "block_name": "STRS-P-NOTE-DYN",
+      "source_file": "thu vien tong hop 3.dwg",
+      "source_block_name": "NOTE THANG 1",
+      "group": "06_GREENERY_PARKING_ELEV",
+      "view": "plan",
+      "default_layer": "A-FLOR-STRS",
+      "is_dynamic": true,
+      "attribute_tags": [],
+      "entity_count": 6,
+      "description_vi": "Ghi chú cầu thang Dynamic"
+    },
+    {
+      "block_name": "ELEV-P-1600x1800",
+      "source_file": "KTS_BUILTIN",
+      "source_block_name": "ELEV-P-1600x1800",
+      "group": "06_GREENERY_PARKING_ELEV",
+      "view": "plan",
+      "default_layer": "A-FLOR-STRS",
+      "is_dynamic": false,
+      "attribute_tags": [
+        "MARK"
+      ],
+      "entity_count": 8,
+      "description_vi": "Thang máy 450kg (1600x1800)"
+    },
+    {
+      "block_name": "ELEV-P-2000x2200",
+      "source_file": "KTS_BUILTIN",
+      "source_block_name": "ELEV-P-2000x2200",
+      "group": "06_GREENERY_PARKING_ELEV",
+      "view": "plan",
+      "default_layer": "A-FLOR-STRS",
+      "is_dynamic": false,
+      "attribute_tags": [
+        "MARK"
+      ],
+      "entity_count": 8,
+      "description_vi": "Thang máy 750kg (2000x2200)"
+    },
+    {
+      "block_name": "MEP-E-PANEL-DB",
+      "source_file": "thu vien tong hop 3.dwg",
+      "source_block_name": "TU DIEN",
+      "group": "07_MEP_ARCH_LAYOUT",
+      "view": "plan",
+      "default_layer": "E-POWR-SYMB",
+      "is_dynamic": true,
+      "attribute_tags": [],
+      "entity_count": 3,
+      "description_vi": "Tủ điện phân phối Dynamic"
+    },
+    {
+      "block_name": "MEP-E-SWITCH-1G",
+      "source_file": "thu vien tong hop 3.dwg",
+      "source_block_name": "Switch 1",
+      "group": "07_MEP_ARCH_LAYOUT",
+      "view": "plan",
+      "default_layer": "E-POWR-SYMB",
+      "is_dynamic": true,
+      "attribute_tags": [],
+      "entity_count": 2,
+      "description_vi": "Công tắc đơn 1 hạt Dynamic"
+    },
+    {
+      "block_name": "MEP-E-SWITCH-2G",
+      "source_file": "thu vien tong hop 3.dwg",
+      "source_block_name": "Switch 02",
+      "group": "07_MEP_ARCH_LAYOUT",
+      "view": "plan",
+      "default_layer": "E-POWR-SYMB",
+      "is_dynamic": true,
+      "attribute_tags": [],
+      "entity_count": 3,
+      "description_vi": "Công tắc đôi 2 hạt Dynamic"
+    },
+    {
+      "block_name": "MEP-E-SWITCH-3G",
+      "source_file": "thu vien tong hop 3.dwg",
+      "source_block_name": "Switch 03",
+      "group": "07_MEP_ARCH_LAYOUT",
+      "view": "plan",
+      "default_layer": "E-POWR-SYMB",
+      "is_dynamic": true,
+      "attribute_tags": [],
+      "entity_count": 4,
+      "description_vi": "Công tắc 3 hạt Dynamic"
+    },
+    {
+      "block_name": "MEP-E-DIMMER-1G",
+      "source_file": "thu vien tong hop 3.dwg",
+      "source_block_name": "Switch 01 With Dimmer",
+      "group": "07_MEP_ARCH_LAYOUT",
+      "view": "plan",
+      "default_layer": "E-POWR-SYMB",
+      "is_dynamic": true,
+      "attribute_tags": [],
+      "entity_count": 4,
+      "description_vi": "Công tắc Dimmer Dynamic"
+    },
+    {
+      "block_name": "MEP-E-SOCKET-1",
+      "source_file": "thu vien tong hop 3.dwg",
+      "source_block_name": "Socket 1",
+      "group": "07_MEP_ARCH_LAYOUT",
+      "view": "plan",
+      "default_layer": "E-POWR-SYMB",
+      "is_dynamic": true,
+      "attribute_tags": [],
+      "entity_count": 2,
+      "description_vi": "Ổ cắm đơn mặt bằng Dynamic"
+    },
+    {
+      "block_name": "MEP-E-SOCKET-2",
+      "source_file": "thu vien tong hop 3.dwg",
+      "source_block_name": "Socket 2",
+      "group": "07_MEP_ARCH_LAYOUT",
+      "view": "plan",
+      "default_layer": "E-POWR-SYMB",
+      "is_dynamic": true,
+      "attribute_tags": [],
+      "entity_count": 3,
+      "description_vi": "Ổ cắm đôi mặt bằng Dynamic"
+    },
+    {
+      "block_name": "MEP-E-SOCKET-WP",
+      "source_file": "thu vien tong hop 3.dwg",
+      "source_block_name": "2 Sockets waterproof",
+      "group": "07_MEP_ARCH_LAYOUT",
+      "view": "plan",
+      "default_layer": "E-POWR-SYMB",
+      "is_dynamic": true,
+      "attribute_tags": [],
+      "entity_count": 5,
+      "description_vi": "Ổ cắm chống nước WC/Ban công Dynamic"
+    },
+    {
+      "block_name": "MEP-E-LAN-DATA",
+      "source_file": "thu vien tong hop 3.dwg",
+      "source_block_name": "Voice-data",
+      "group": "07_MEP_ARCH_LAYOUT",
+      "view": "plan",
+      "default_layer": "E-POWR-SYMB",
+      "is_dynamic": true,
+      "attribute_tags": [],
+      "entity_count": 6,
+      "description_vi": "Ổ mạng LAN / Data Dynamic"
+    },
+    {
+      "block_name": "MEP-E-TV-OUTLET",
+      "source_file": "thu vien tong hop 3.dwg",
+      "source_block_name": "TV Point",
+      "group": "07_MEP_ARCH_LAYOUT",
+      "view": "plan",
+      "default_layer": "E-POWR-SYMB",
+      "is_dynamic": true,
+      "attribute_tags": [],
+      "entity_count": 5,
+      "description_vi": "Ổ tivi mặt bằng Dynamic"
+    },
+    {
+      "block_name": "MEP-E-ELV-SWITCH",
+      "source_file": "thu vien tong hop 3.dwg",
+      "source_block_name": "E-Light Swich",
+      "group": "07_MEP_ARCH_LAYOUT",
+      "view": "elevation",
+      "default_layer": "E-POWR-SYMB",
+      "is_dynamic": false,
+      "attribute_tags": [],
+      "entity_count": 9,
+      "description_vi": "Công tắc mặt đứng nội thất"
+    },
+    {
+      "block_name": "MEP-E-ELV-SOCKET2",
+      "source_file": "thu vien tong hop 3.dwg",
+      "source_block_name": "elv-Double Socket",
+      "group": "07_MEP_ARCH_LAYOUT",
+      "view": "elevation",
+      "default_layer": "E-POWR-SYMB",
+      "is_dynamic": false,
+      "attribute_tags": [],
+      "entity_count": 43,
+      "description_vi": "Ổ cắm đôi mặt đứng nội thất"
+    },
+    {
+      "block_name": "MEP-L-DOWNLIGHT",
+      "source_file": "thu vien tong hop 3.dwg",
+      "source_block_name": "DOWNLIGHT 1",
+      "group": "07_MEP_ARCH_LAYOUT",
+      "view": "plan",
+      "default_layer": "A-CLNG-LGHT",
+      "is_dynamic": false,
+      "attribute_tags": [],
+      "entity_count": 4,
+      "description_vi": "Đèn Downlight âm trần"
+    },
+    {
+      "block_name": "MEP-L-PENDANT",
+      "source_file": "thu vien tong hop 3.dwg",
+      "source_block_name": "Suspended Light",
+      "group": "07_MEP_ARCH_LAYOUT",
+      "view": "plan",
+      "default_layer": "A-CLNG-LGHT",
+      "is_dynamic": false,
+      "attribute_tags": [],
+      "entity_count": 5,
+      "description_vi": "Đèn thả trần"
+    },
+    {
+      "block_name": "MEP-L-WALL-SCONCE",
+      "source_file": "thu vien tong hop 3.dwg",
+      "source_block_name": "Wall Light",
+      "group": "07_MEP_ARCH_LAYOUT",
+      "view": "plan",
+      "default_layer": "A-CLNG-LGHT",
+      "is_dynamic": true,
+      "attribute_tags": [],
+      "entity_count": 8,
+      "description_vi": "Đèn gắn tường Dynamic"
+    },
+    {
+      "block_name": "MEP-L-CEILING-SPOT",
+      "source_file": "thu vien tong hop 3.dwg",
+      "source_block_name": "DEN DAU TRAN",
+      "group": "07_MEP_ARCH_LAYOUT",
+      "view": "plan",
+      "default_layer": "A-CLNG-LGHT",
+      "is_dynamic": true,
+      "attribute_tags": [],
+      "entity_count": 11,
+      "description_vi": "Đèn chiếu điểm trần Dynamic"
+    },
+    {
+      "block_name": "MEP-M-AC-CASSETTE",
+      "source_file": "thu vien tong hop 3.dwg",
+      "source_block_name": "cassette am tran",
+      "group": "07_MEP_ARCH_LAYOUT",
+      "view": "plan",
+      "default_layer": "M-SHFT-DUCT",
+      "is_dynamic": false,
+      "attribute_tags": [],
+      "entity_count": 43,
+      "description_vi": "Điều hòa âm trần Cassette 950x950"
+    },
+    {
+      "block_name": "MEP-M-DIFFUSER-600",
+      "source_file": "thu vien tong hop 3.dwg",
+      "source_block_name": "Air-supply diffusers",
+      "group": "07_MEP_ARCH_LAYOUT",
+      "view": "plan",
+      "default_layer": "M-SHFT-DUCT",
+      "is_dynamic": false,
+      "attribute_tags": [],
+      "entity_count": 4,
+      "description_vi": "Miệng gió cấp điều hòa 600x600"
+    },
+    {
+      "block_name": "MEP-M-EXHAUST-FAN",
+      "source_file": "thu vien tong hop 3.dwg",
+      "source_block_name": "Exhauster",
+      "group": "07_MEP_ARCH_LAYOUT",
+      "view": "plan",
+      "default_layer": "M-SHFT-DUCT",
+      "is_dynamic": false,
+      "attribute_tags": [],
+      "entity_count": 6,
+      "description_vi": "Quạt hút mùi WC 300x300"
+    },
+    {
+      "block_name": "MEP-M-CEILING-FAN",
+      "source_file": "thu vien tong hop 3.dwg",
+      "source_block_name": "Fan T",
+      "group": "07_MEP_ARCH_LAYOUT",
+      "view": "plan",
+      "default_layer": "A-CLNG-LGHT",
+      "is_dynamic": true,
+      "attribute_tags": [],
+      "entity_count": 4,
+      "description_vi": "Quạt trần Dynamic"
+    },
+    {
+      "block_name": "MEP-F-SMOKE-DET",
+      "source_file": "thu vien tong hop 3.dwg",
+      "source_block_name": "smoke detector",
+      "group": "07_MEP_ARCH_LAYOUT",
+      "view": "plan",
+      "default_layer": "A-CLNG-LGHT",
+      "is_dynamic": true,
+      "attribute_tags": [],
+      "entity_count": 2,
+      "description_vi": "Đầu báo khói Dynamic"
+    },
+    {
+      "block_name": "MEP-F-SPRINKLER",
+      "source_file": "thu vien tong hop 3.dwg",
+      "source_block_name": "Sprinkler",
+      "group": "07_MEP_ARCH_LAYOUT",
+      "view": "plan",
+      "default_layer": "A-CLNG-LGHT",
+      "is_dynamic": false,
+      "attribute_tags": [],
+      "entity_count": 13,
+      "description_vi": "Đầu phun chữa cháy Sprinkler"
+    },
+    {
+      "block_name": "MEP-E-CCTV",
+      "source_file": "thu vien tong hop 3.dwg",
+      "source_block_name": "Security Camera",
+      "group": "07_MEP_ARCH_LAYOUT",
+      "view": "plan",
+      "default_layer": "E-POWR-SYMB",
+      "is_dynamic": false,
+      "attribute_tags": [],
+      "entity_count": 4,
+      "description_vi": "Camera an ninh"
+    }
+  ]
+}

@@ -246,6 +246,7 @@ pub fn collect_referenced_handles(operations: &[CadOperation]) -> Vec<String> {
                     }
                 }
             }
+            CadOperation::ImportBlockFromDwg { .. } => {}
             CadOperation::ModifyEntities { modifications } => {
                 for m in modifications {
                     let key = m.handle.to_uppercase();
@@ -448,6 +449,40 @@ pub fn build_preview_with_context(
                     preserves_existing_attribute_values: true,
                     requires_high_risk_confirmation: false,
                 });
+            }
+            CadOperation::ImportBlockFromDwg { import } => {
+                let pfx = import.prefix.as_deref().unwrap_or("").trim();
+                for raw in &import.block_names {
+                    let src = raw.trim();
+                    let tgt = import
+                        .rename_map
+                        .get(src)
+                        .map(|s| s.trim().to_string())
+                        .unwrap_or_else(|| format!("{pfx}{src}"));
+                    let exists = ctx
+                        .map(|c| c.blocks.contains_key(&tgt.to_lowercase()))
+                        .unwrap_or(false);
+                    if exists && import.skip_existing {
+                        continue;
+                    }
+                    blocks_to_create += 1;
+                    block_impacts.push(BlockMutationPreview {
+                        operation: "import_block_from_dwg".into(),
+                        block_name: tgt,
+                        new_name: None,
+                        affected_reference_count: 0,
+                        model_space_reference_count: 0,
+                        layout_reference_count: 0,
+                        nested_reference_count: 0,
+                        existing_attribute_tags: Vec::new(),
+                        resulting_attribute_tags: Vec::new(),
+                        added_attribute_tags: Vec::new(),
+                        removed_attribute_tags: Vec::new(),
+                        locked_layer_skipped_handles: Vec::new(),
+                        preserves_existing_attribute_values: true,
+                        requires_high_risk_confirmation: false,
+                    });
+                }
             }
             CadOperation::EditBlockDefinition { block } => {
                 blocks_to_edit += 1;
@@ -1489,6 +1524,23 @@ pub fn verify_block_definition_mutations(
 
     for op in operations {
         match op {
+            CadOperation::ImportBlockFromDwg { import } => {
+                let pfx = import.prefix.as_deref().unwrap_or("").trim();
+                for raw in &import.block_names {
+                    let src = raw.trim();
+                    let tgt = import
+                        .rename_map
+                        .get(src)
+                        .map(|s| s.trim().to_string())
+                        .unwrap_or_else(|| format!("{pfx}{src}"));
+                    if !blocks_by_lower.contains_key(&tgt.to_lowercase()) {
+                        discrepancies.push(format!(
+                            "Imported block definition '{}' was not found in post-execution list_blocks.",
+                            tgt
+                        ));
+                    }
+                }
+            }
             CadOperation::CreateBlockDefinition { block } => {
                 let bname = block.name.trim();
                 let Some(binfo) = blocks_by_lower.get(&bname.to_lowercase()) else {

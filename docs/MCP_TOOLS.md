@@ -1,6 +1,6 @@
-# MCP_AutoCAD v0.3.0-alpha.14 — Tool API Reference
+# MCP_AutoCAD v0.4.0-alpha.1 — Tool API Reference
 
-All **51** tools are exposed by `autocad-mcp-server` over MCP `stdio` with strongly typed `schemars` JSON Schemas, crash-safe idempotent write receipts (`idempotency_key` + in-DWG `NOD["KTS_OP_RECEIPTS"]`), and structured error payloads (`ErrorCode`, `message`, optional `handle` and `layer`). Companion offline verification and synchronization CLIs live in `scripts/` (`evaluate_architectural_predictions.py`, `sync_resolved_model.py`, `export_takeoff_excel.py`, `stair_section_verifier.py`, `verify_plot_pdf.py`).
+All **53** tools are exposed by `autocad-mcp-server` over MCP `stdio` with strongly typed `schemars` JSON Schemas, crash-safe idempotent write receipts (`idempotency_key` + in-DWG `NOD["KTS_OP_RECEIPTS"]`), and structured error payloads (`ErrorCode`, `message`, optional `handle` and `layer`). Companion offline verification and synchronization CLIs live in `scripts/` (`evaluate_architectural_predictions.py`, `sync_resolved_model.py`, `export_takeoff_excel.py`, `stair_section_verifier.py`, `verify_plot_pdf.py`).
 
 ---
 
@@ -285,6 +285,21 @@ Every direct mutation tool internally runs the full `Inspect -> Validate -> Plan
   6. **Stage 6:** Elevations & sections (`elevations_and_sections`)
   7. **Stage 7:** General project notes & conventions (`general_notes_and_conventions`)
 - Returns per-stage audit status (`hit` | `searched_no_hit` | `no_sheet_available_in_dossier`), recovered door marks/dimensions/levels/conventions with full provenance (`source_drawing`, `source_sheet`, `source_handles`, `stage_found`), per-sheet `grid_axes`, `key_dimensions_mm`, `section_callouts`, `detail_callouts`, `material_notes`, and `hatch_summaries`, `cross_drawing_alignment` (linking plans, elevations, sections, and detail sheets by grid/bay/dimension/level/callout with Anti-False-Identity `non_equivalent_same_material_separations[]` preventing distinct elements sharing the same material from being conflated), `door_schedule_origin_audit`, and per-claim `dossier_resolutions[]` (`verified_from_dossier` | `candidate_requires_confirmation` | `conflict_needs_architect` | `unknown_after_7_stage_search`). Concludes `UNKNOWN` only after all 7 stages are audited.
+
+### 52. `validate_architectural_layout` (`v0.4.0-alpha.1`)
+- **Read-only pre-write & active-drawing architectural collision validator** (`from_active_drawing?`, `window?`, `layers?`, `proposed_layout?`, `fixture_wall_tolerance_mm?`, `swing_clearance_mm?`, `unhosted_wall_distance_mm?`).
+- Checks 5 architectural drafting defect classes:
+  1. `FIXTURE_OVERLAP`: Overlapping equipment/sanitary/furniture footprints (permits inset fixtures like sink/cooktop hosted inside `casework`).
+  2. `FIXTURE_WALL_COLLISION`: Fixtures penetrating wall/column solids beyond tolerance.
+  3. `DOOR_SWING_COLLISION`: Exact 2D circular door-swing sector intersecting fixtures, walls, or opposing door leaves.
+  4. `UNHOSTED_OPENING`: Floating doors/windows whose jamb endpoints lie beyond `unhosted_wall_distance_mm` (default `180 mm`) from any structural wall.
+  5. `ROOM_TAG_CLASH`: Room labels/tags colliding with fixtures, walls, or other annotations.
+- Returns `ready_to_write`, `blocker_count`, `warning_count`, and detailed `issues[]` with severity, overlap dimensions, and involved handles/IDs.
+
+### 53. `import_block_from_dwg` (`v0.4.0-alpha.1`)
+- **Preview-first (`dry_run` defaults to `true`)** external CAD library block inspector & importer (`source_dwg_path`, `block_names?`, `inspect_only?`, `overwrite_existing?`, `insert_instances[]?`, `drawing_token?`, `dry_run?`, `confirm_high_risk?`, `idempotency_key?`).
+- **Inspect mode (`inspect_only = true`):** Reads external `.dwg`/`.dwt` via side-database `OpenForReadAndAllShare` (never modifies or locks the library DWG), reporting units, `suggested_scale_to_mm`, and all user blocks (`name`, `is_dynamic`, `attribute_tags`, `entity_count`).
+- **Import & optional insert mode:** Clones selected block definitions (preserving Dynamic Block parameters & Attribute Definitions) via native AutoCAD `WblockCloneObjects` inside a rollback-capable transaction (`createdBlockJournal`), optionally inserts `BlockReference`s at requested WCS coordinates/rotations/scales/layers, verifies via re-read, and supports full `rollback_operations`.
 
 ---
 

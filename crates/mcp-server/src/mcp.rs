@@ -12,7 +12,7 @@ use project_schema::{
     BlockInsertSpec, BlocksResult, BoundingBox3D, CadOperation, CaptureViewResult, CircleSpec,
     CopyEntitySpec, CreateBlockDefinitionSpec, DimensionSpec, DrawingInfo,
     EditBlockDefinitionSpec, EntityModification, EntityQueryFilter, HatchSpec,
-    InspectBlockDefinitionResult, InspectEntitiesResult, LayerMutationSpec, LayersResult, LineSpec,
+    ImportBlockFromDwgSpec, InspectBlockDefinitionResult, InspectEntitiesResult, LayerMutationSpec, LayersResult, LineSpec,
     ListLayoutsResult, ListStylesResult, MTextSpec, MirrorEntitySpec, OpenDrawingsResult, Point3D,
     PolylineSpec, QueryEntitiesResult, RemoteStatusResult, RollbackResult, SaveDrawingResult,
     SelectionResult, SplineSpec, StructuredError, TableSpec, TextSpec,
@@ -892,6 +892,66 @@ pub struct ExportTakeoffSummaryArgs {
     /// Optional `space_id` filter (e.g. `"SP-06"`) to export rows linked to one target room while keeping full provenance.
     #[serde(default)]
     pub space_id_filter: Option<String>,
+}
+
+/// Arguments for `import_block_from_dwg` (browse external library DWG blocks or import 1..=20 blocks into the active drawing).
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ImportBlockFromDwgArgs {
+    /// Absolute path to an existing external `.dwg` or `.dwt` library file.
+    pub source_dwg_path: String,
+    /// When true, lists user blocks inside `source_dwg_path` (plus unit mismatch & suggested scale) without modifying the active drawing.
+    #[serde(default)]
+    pub list_only: bool,
+    /// Optional case-insensitive substring filter used when `list_only=true`.
+    #[serde(default)]
+    pub filter: Option<String>,
+    /// Maximum blocks returned when `list_only=true` (default 100, max 500).
+    #[serde(default)]
+    pub limit: Option<usize>,
+    /// 1..=20 block names to import from `source_dwg_path` (required when `list_only=false`).
+    #[serde(default)]
+    pub block_names: Vec<String>,
+    /// Optional prefix prepended to each imported block name.
+    #[serde(default)]
+    pub prefix: Option<String>,
+    /// Optional explicit mapping `source_block_name -> target_block_name`.
+    #[serde(default)]
+    pub rename_map: std::collections::BTreeMap<String, String>,
+    /// When true, skips blocks whose target name already exists instead of failing.
+    #[serde(default)]
+    pub skip_existing: bool,
+    /// When true, normalizes top-level entities inside newly imported blocks to layer `"0"` and color `ByLayer` (256).
+    #[serde(default)]
+    pub normalize_layers_to_zero: bool,
+    #[serde(default)]
+    pub drawing_token: Option<String>,
+    /// Defaults to `true` (dry-run preview before importing into the active drawing).
+    #[serde(default = "default_true")]
+    pub dry_run: bool,
+    #[serde(default)]
+    pub confirm_high_risk: bool,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+/// Arguments for `validate_architectural_layout` (pre-write or active-drawing collision & hosting validator).
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ValidateArchitecturalLayoutArgs {
+    /// Optional explicit pre-write layout (`walls`, `columns`, `openings`, `fixtures`, `room_tags`) to validate BEFORE drawing.
+    #[serde(default)]
+    pub proposed_layout: Option<recognition::ArchitecturalLayoutInput>,
+    /// When true (and `proposed_layout` is omitted), scans and validates the live active AutoCAD drawing in `window`.
+    #[serde(default)]
+    pub from_active_drawing: bool,
+    /// Optional 2D WCS window when `from_active_drawing=true`.
+    #[serde(default)]
+    pub window: Option<BoundingBox3D>,
+    /// Optional layer filter when `from_active_drawing=true`.
+    #[serde(default)]
+    pub layers: Option<Vec<String>>,
+    /// Maximum entities to fetch when `from_active_drawing=true` (default 20000).
+    #[serde(default = "default_recognition_max_entities")]
+    pub max_entities: usize,
 }
 
 /// MCP Server handler exposing AutoCAD tools over stdio (or future remote transport).
@@ -1982,6 +2042,66 @@ impl AutoCadMcpServer {
                 args.max_entities,
                 args.max_block_depth,
                 args.space_id_filter,
+            )
+            .await
+            .map(Json)
+            .map_err(to_mcp_error)
+    }
+
+    #[tool(
+        name = "import_block_from_dwg",
+        description = "Inspect (`list_only=true`, read-only with unit mismatch & suggested scale) or import 1..=20 named block definitions from an external DWG/DWT library file into the active drawing via WblockCloneObjects (defaults to dry_run=true; rejects overwrite unless skip_existing=true or rename_map/prefix; supports optional normalize_layers_to_zero and full rollback)."
+    )]
+    async fn import_block_from_dwg(
+        &self,
+        Parameters(args): Parameters<ImportBlockFromDwgArgs>,
+    ) -> Result<Json<serde_json::Value>, ErrorData> {
+        if args.list_only {
+            let res = self
+                .service
+                .inspect_external_dwg_blocks(args.source_dwg_path, args.filter, args.limit)
+                .await
+                .map_err(to_mcp_error)?;
+            return Ok(Json(res));
+        }
+        let outcome = self
+            .service
+            .import_block_from_dwg(
+                args.drawing_token,
+                ImportBlockFromDwgSpec {
+                    source_dwg_path: args.source_dwg_path,
+                    block_names: args.block_names,
+                    prefix: args.prefix,
+                    rename_map: args.rename_map,
+                    skip_existing: args.skip_existing,
+                    normalize_layers_to_zero: args.normalize_layers_to_zero,
+                },
+                args.dry_run,
+                args.confirm_high_risk,
+                args.idempotency_key,
+            )
+            .await
+            .map_err(to_mcp_error)?;
+        let val = serde_json::to_value(outcome)
+            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+        Ok(Json(val))
+    }
+
+    #[tool(
+        name = "validate_architectural_layout",
+        description = "Read-only pre-write & active-drawing architectural layout collision gate. Detects FIXTURE_OVERLAP (e.g. lavabo overlapping shower while allowing sink/cooktop inside kitchen casework), FIXTURE_WALL_COLLISION, DOOR_SWING_COLLISION (exact circular swing sector vs fixtures/walls), UNHOSTED_OPENING (floating door/window jambs), and ROOM_TAG_CLASH. Returns PASS or BLOCKED with exact locations and handles."
+    )]
+    async fn validate_architectural_layout(
+        &self,
+        Parameters(args): Parameters<ValidateArchitecturalLayoutArgs>,
+    ) -> Result<Json<recognition::ArchitecturalLayoutValidationReport>, ErrorData> {
+        self.service
+            .validate_architectural_layout_tool(
+                args.proposed_layout,
+                args.from_active_drawing,
+                args.window,
+                args.layers,
+                args.max_entities,
             )
             .await
             .map(Json)

@@ -29,7 +29,8 @@ use project_schema::{
     CopyEntitySpec, CreateBlockDefinitionSpec, DimensionSpec, DrawingInfo,
     EditBlockDefinitionSpec, EntityGeometry, EntityKind, EntityModification, EntityQueryFilter,
     ErrorCode, ExecuteBatchParams, ExecuteBatchResult, ExecutionReceiptLookupResult,
-    GetExecutionReceiptParams, HatchSpec, InspectBlockDefinitionResult, InspectEntitiesResult,
+    GetExecutionReceiptParams, HatchSpec, ImportBlockFromDwgSpec, InspectBlockDefinitionResult,
+    InspectEntitiesResult,
     LayerMutationSpec, LayersResult, LineSpec, ListLayoutsResult, ListStylesResult, MLeaderSpec,
     MTextSpec, MirrorEntitySpec, OpenDrawingsResult, PermissionMode, Point3D, PolylineSpec,
     QueryEntitiesResult, RemoteStatusResult, RollbackParams, RollbackResult, SaveDrawingResult,
@@ -38,8 +39,9 @@ use project_schema::{
 };
 use recognition::{
     recognize_plan, rect_inside_space_polygon, run_full_dossier_search,
-    DossierDrawingScan, DossierSearchQuery, DossierSearchReport, RecognitionOptions,
-    RecognitionReport,
+    validate_active_drawing_layout, validate_architectural_layout, ArchitecturalLayoutInput,
+    ArchitecturalLayoutValidationReport, DossierDrawingScan, DossierSearchQuery,
+    DossierSearchReport, RecognitionOptions, RecognitionReport,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -718,6 +720,77 @@ impl AutoCadMcpService {
         .await
     }
 
+    pub async fn inspect_external_dwg_blocks(
+        &self,
+        source_dwg_path: String,
+        filter: Option<String>,
+        limit: Option<usize>,
+    ) -> Result<serde_json::Value, StructuredError> {
+        let params = serde_json::json!({
+            "source_dwg_path": source_dwg_path,
+            "filter": filter,
+            "limit": limit.unwrap_or(100).clamp(1, 500),
+        });
+        let resp: serde_json::Value = self
+            .bridge_call("inspect_external_dwg_blocks", params, Some(30_000))
+            .await?;
+        Ok(resp)
+    }
+
+    pub async fn import_block_from_dwg(
+        &self,
+        drawing_token: Option<String>,
+        import: ImportBlockFromDwgSpec,
+        dry_run: bool,
+        confirm_high_risk: bool,
+        idempotency_key: Option<String>,
+    ) -> Result<DirectMutationOutcome, StructuredError> {
+        self.run_direct_mutation_idempotent(
+            drawing_token,
+            "Direct import_block_from_dwg",
+            CadOperation::ImportBlockFromDwg { import },
+            dry_run,
+            confirm_high_risk,
+            idempotency_key,
+        )
+        .await
+    }
+
+    pub async fn validate_architectural_layout_tool(
+        &self,
+        proposed_layout: Option<ArchitecturalLayoutInput>,
+        from_active_drawing: bool,
+        window: Option<BoundingBox3D>,
+        layers: Option<Vec<String>>,
+        max_entities: usize,
+    ) -> Result<ArchitecturalLayoutValidationReport, StructuredError> {
+        if let Some(layout) = proposed_layout {
+            return Ok(validate_architectural_layout(&layout, "proposed_layout"));
+        }
+        if !from_active_drawing {
+            return Err(StructuredError::new(
+                ErrorCode::InvalidParameters,
+                "validate_architectural_layout requires either 'proposed_layout' or 'from_active_drawing: true'.",
+            ));
+        }
+        let info = self.drawing_info().await?;
+        let top = self
+            .fetch_entities_for_analysis(layers.clone(), window, max_entities, false, None)
+            .await?;
+        let expanded = self
+            .fetch_entities_for_analysis(layers, window, max_entities, true, Some(3))
+            .await?;
+        let opts = RecognitionOptions {
+            source_drawing_name: info.name,
+            drawing_id: info.drawing_id,
+            drawing_revision: info.drawing_token,
+            units: info.units,
+            scope_window: window,
+            ..Default::default()
+        };
+        Ok(validate_active_drawing_layout(&top.entities, &expanded.entities, &opts))
+    }
+
     // -------------------------------------------------------------------------
     // Live Context Inspection Helper (Stages 1-3)
     // -------------------------------------------------------------------------
@@ -749,6 +822,7 @@ impl AutoCadMcpService {
                 op,
                 CadOperation::CreateBlockDefinition { .. }
                     | CadOperation::EditBlockDefinition { .. }
+                    | CadOperation::ImportBlockFromDwg { .. }
                     | CadOperation::InsertBlocks { .. }
             )
         });
@@ -949,6 +1023,7 @@ impl AutoCadMcpService {
                     op,
                     CadOperation::CreateBlockDefinition { .. }
                         | CadOperation::EditBlockDefinition { .. }
+                        | CadOperation::ImportBlockFromDwg { .. }
                 )
             });
             if has_block_def_ops {

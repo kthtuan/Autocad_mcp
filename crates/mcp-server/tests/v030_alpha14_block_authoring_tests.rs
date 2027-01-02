@@ -835,16 +835,18 @@ async fn alpha14_block_03_high_risk_over_50_refs_and_all_rejections_including_cy
         .iter()
         .any(|d| d.code == ErrorCode::InvalidParameters && d.message.contains("cycle")));
 
-    // 4. MCP tool list exposes all 51 tools including all 3 new alpha.14 authoring tools
+    // 4. MCP tool list exposes all 53 tools including alpha.14 authoring + v0.4 layout validator & DWG block import
     let mcp = AutoCadMcpServer::new(svc);
     let names: HashSet<String> = mcp.list_tool_names().into_iter().collect();
-    assert_eq!(names.len(), 51, "Expected 51 MCP tools, got {}: {:?}", names.len(), names);
+    assert_eq!(names.len(), 53, "Expected 53 MCP tools, got {}: {:?}", names.len(), names);
     for required in [
         "array_entities",
         "create_block_definition",
         "edit_block_definition",
+        "import_block_from_dwg",
+        "validate_architectural_layout",
     ] {
-        assert!(names.contains(required), "Missing alpha.14 tool '{required}'");
+        assert!(names.contains(required), "Missing required tool '{required}'");
     }
 }
 
