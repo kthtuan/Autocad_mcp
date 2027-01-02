@@ -367,7 +367,7 @@
                     <ComboBoxItem Content="Hatch: AR-CONC (Bê tông)" Tag="AR-CONC"/>
                     <ComboBoxItem Content="Hatch: NET (Lưới vuông)" Tag="NET"/>
                   </ComboBox>
-                  <TextBox x:Name="TxtWallHatchScale" Grid.Column="1" Style="{StaticResource CadInput}" Text="100" FontFamily="Consolas" ToolTip="Tỉ lệ Hatch (mặc định 100 cho bản vẽ mm)"/>
+                  <TextBox x:Name="TxtWallHatchScale" Grid.Column="1" Style="{StaticResource CadInput}" Text="100" FontFamily="Consolas" ToolTip="Tỉ lệ Hatch (vd 20–100 cho bản vẽ mm/acadiso, 200–500 cho bản vẽ acad.dwt; số càng lớn nét càng thưa)"/>
                 </Grid>
                 <WrapPanel Margin="0,0,0,6">
                   <CheckBox x:Name="ChkWallClosed" Content="Khép kín phòng" Foreground="#CBD5E1" FontSize="10.5" Margin="0,0,10,4"/>

@@ -1144,20 +1144,18 @@ public static class KtsCadActions
             KtsBimStandards.EnsureLayer(db, tr, "A-DOOR-IDEN");
             var boldId = KtsBimStandards.EnsureTextStyle(db, tr, "ARIAL-BOLD", true);
             var space = (BlockTableRecord)tr.GetObject(db.CurrentSpaceId, OpenMode.ForWrite);
-            var txt = new DBText
-            {
-                Position = pr.Value,
-                AlignmentPoint = pr.Value,
-                HorizontalMode = TextHorizontalMode.TextCenter,
-                VerticalMode = TextVerticalMode.TextVerticalMid,
-                Height = 180.0,
-                TextString = code,
-                Layer = "A-DOOR-IDEN",
-                ColorIndex = 256,
-                TextStyleId = boldId
-            };
+            var txt = new DBText();
+            txt.SetDatabaseDefaults(db);
+            txt.Height = 180.0;
+            txt.TextString = code;
+            txt.Layer = "A-DOOR-IDEN";
+            txt.ColorIndex = 256;
+            txt.TextStyleId = boldId;
+            txt.Justify = AttachmentPoint.MiddleCenter;
+            txt.AlignmentPoint = pr.Value;
             space.AppendEntity(txt);
             tr.AddNewlyCreatedDBObject(txt, true);
+            txt.AdjustAlignment(db);
             tr.Commit();
             placed++;
             cur++;
@@ -1268,19 +1266,17 @@ public static class KtsCadActions
     {
         var cir = new Circle(center, Vector3d.ZAxis, r) { Layer = "G-GRID-IDEN", ColorIndex = 256 };
         space.AppendEntity(cir); tr.AddNewlyCreatedDBObject(cir, true);
-        var txt = new DBText
-        {
-            Position = center,
-            AlignmentPoint = center,
-            HorizontalMode = TextHorizontalMode.TextCenter,
-            VerticalMode = TextVerticalMode.TextVerticalMid,
-            Height = r * 0.9,
-            TextString = text,
-            Layer = "G-GRID-IDEN",
-            ColorIndex = 256,
-            TextStyleId = styleId
-        };
+        var txt = new DBText();
+        txt.SetDatabaseDefaults(space.Database);
+        txt.Height = r * 0.9;
+        txt.TextString = text;
+        txt.Layer = "G-GRID-IDEN";
+        txt.ColorIndex = 256;
+        txt.TextStyleId = styleId;
+        txt.Justify = AttachmentPoint.MiddleCenter;
+        txt.AlignmentPoint = center;
         space.AppendEntity(txt); tr.AddNewlyCreatedDBObject(txt, true);
+        txt.AdjustAlignment(space.Database);
     }
 
     private static List<double> ParseCsvDoubles(string csv)

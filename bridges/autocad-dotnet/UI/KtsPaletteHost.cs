@@ -50,10 +50,13 @@ public static class KtsPaletteHost
         {
             string msg = action();
             cb?.Invoke(msg);
+            AcadApp.DocumentManager.MdiActiveDocument?.Editor.WriteMessage($"\n[KTS] {msg}\n");
         }
         catch (Exception ex)
         {
-            cb?.Invoke($"Lỗi: {ex.Message}");
+            string err = $"Lỗi: {ex.Message}";
+            cb?.Invoke(err);
+            AcadApp.DocumentManager.MdiActiveDocument?.Editor.WriteMessage($"\n[KTS] {err}\n");
         }
     }
 

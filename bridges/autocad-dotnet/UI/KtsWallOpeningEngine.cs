@@ -390,21 +390,22 @@ public static class KtsWallOpeningEngine
         {
             double sideSign = swingLeft ? 1.0 : -1.0;
             var tagPos = midWorld + vWorld * (sideSign * (worldWallThk * 0.5 + (openingKind == "door" ? worldOpenW * 0.48 : 260.0)));
-            var txt = new DBText
-            {
-                Position = tagPos,
-                AlignmentPoint = tagPos,
-                HorizontalMode = TextHorizontalMode.TextCenter,
-                VerticalMode = TextVerticalMode.TextVerticalMid,
-                Height = 180.0,
-                TextString = mark.Trim(),
-                Layer = (openingKind == "window" || openingKind == "sliding_door") ? "A-GLAZ-IDEN" : "A-DOOR-IDEN",
-                ColorIndex = 256,
-                TextStyleId = arialId
-            };
+            var txt = new DBText();
+            txt.SetDatabaseDefaults(db);
+            txt.Height = 180.0;
+            txt.TextString = mark.Trim();
+            txt.Layer = (openingKind == "window" || openingKind == "sliding_door") ? "A-GLAZ-IDEN" : "A-DOOR-IDEN";
+            txt.ColorIndex = 256;
+            txt.TextStyleId = arialId;
+            txt.Justify = AttachmentPoint.MiddleCenter;
+            txt.AlignmentPoint = tagPos;
             modelSpace.AppendEntity(txt);
             tr.AddNewlyCreatedDBObject(txt, true);
+            txt.AdjustAlignment(db);
         }
+
+        if (isWallBlock && hostEnt is BlockReference brToRefresh)
+            brToRefresh.RecordGraphicsModified(true);
 
         tr.Commit();
         ed.Regen();
@@ -652,18 +653,30 @@ public static class KtsWallOpeningEngine
         try
         {
             string pat = string.IsNullOrWhiteSpace(patternName) ? "ANSI31" : patternName.Trim().ToUpperInvariant();
-            double sc = Math.Clamp(patternScale <= 0 ? 100.0 : patternScale, 1.0, 2000.0);
+            double sc = Math.Clamp(patternScale <= 0 ? 100.0 : patternScale, 0.5, 5000.0);
 
-            var hatch = new Hatch { Layer = "A-WALL-PATT", ColorIndex = 256 };
-            owner.AppendEntity(hatch);
-            tr.AddNewlyCreatedDBObject(hatch, true);
-            hatch.SetHatchPattern(HatchPatternType.PreDefined, pat);
+            var hatch = new Hatch();
+            hatch.SetDatabaseDefaults(owner.Database);
+            hatch.Layer = "A-WALL-PATT";
+            hatch.ColorIndex = 256;
             if (!pat.Equals("SOLID", StringComparison.OrdinalIgnoreCase))
                 hatch.PatternScale = sc;
+            hatch.SetHatchPattern(HatchPatternType.PreDefined, pat);
+
+            owner.AppendEntity(hatch);
+            tr.AddNewlyCreatedDBObject(hatch, true);
+
             hatch.Associative = false;
             hatch.AppendLoop(HatchLoopTypes.External, new ObjectIdCollection { loopPolyIds[0] });
             for (int i = 1; i < loopPolyIds.Count; i++)
                 hatch.AppendLoop(HatchLoopTypes.Default, new ObjectIdCollection { loopPolyIds[i] });
+
+            // Re-apply PatternScale + SetHatchPattern AFTER AppendLoop so AutoCAD compiles the exact spacing!
+            if (!pat.Equals("SOLID", StringComparison.OrdinalIgnoreCase))
+            {
+                hatch.PatternScale = sc;
+                hatch.SetHatchPattern(HatchPatternType.PreDefined, pat);
+            }
             hatch.EvaluateHatch(true);
         }
         catch { /* non-fatal: keep wall geometry even if hatch pattern fails */ }
@@ -912,7 +925,7 @@ public static class KtsWallOpeningEngine
         double sB1 = (b1 - a0).DotProduct(uA);
         double ovMin = Math.Max(0.0, Math.Min(sB0, sB1));
         double ovMax = Math.Min(lenA, Math.Max(sB0, sB1));
-        if (ovMax - ovMin < openingWidthMm - 2.0) return null;
+        if (ovMax - ovMin < openingWidthMm) return null;
 
         double sClick = (clickPt - a0).DotProduct(uA);
         if (sClick < ovMin - 180.0 || sClick > ovMax + 180.0) return null;
