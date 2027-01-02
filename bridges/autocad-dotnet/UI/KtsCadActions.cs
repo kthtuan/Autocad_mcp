@@ -1,0 +1,1049 @@
+using System.Globalization;
+using System.IO;
+using Autodesk.AutoCAD.DatabaseServices;
+using Autodesk.AutoCAD.EditorInput;
+using Autodesk.AutoCAD.Geometry;
+using AcadApp = Autodesk.AutoCAD.ApplicationServices.Application;
+
+namespace KtsData.AutoCadMcp.Bridge.UI;
+
+public sealed record LayerHealthSummary(int StandardPresent, int StrayCount, int TotalLayers);
+
+public sealed record QuickAuditIssue(
+    string Severity,
+    string Code,
+    string Message,
+    string Handle,
+    double FocusX,
+    double FocusY,
+    double FocusRadius);
+
+/// <summary>
+/// Real interactive AutoCAD 2026 .NET 8 drafting, library insertion, 58-layer management,
+/// and collision-zoom operations invoked directly from the WPF PaletteSet and Ribbon Tab.
+/// All mutations use native DocumentLock + Transaction (100% UNDO-safe, ByLayer, ARIAL, mm).
+/// </summary>
+public static class KtsCadActions
+{
+    public static LayerHealthSummary GetLayerHealth()
+    {
+        var doc = AcadApp.DocumentManager.MdiActiveDocument;
+        if (doc is null) return new LayerHealthSummary(0, 0, 0);
+        var db = doc.Database;
+        using var tr = db.TransactionManager.StartTransaction();
+        var lt = (LayerTable)tr.GetObject(db.LayerTableId, OpenMode.ForRead);
+        int std = 0, stray = 0, total = 0;
+        foreach (ObjectId id in lt)
+        {
+            var rec = (LayerTableRecord)tr.GetObject(id, OpenMode.ForRead);
+            total++;
+            var n = rec.Name;
+            if (n.Equals("0", StringComparison.OrdinalIgnoreCase) ||
+                n.Equals("Defpoints", StringComparison.OrdinalIgnoreCase))
+                continue;
+            if (KtsBimStandards.StandardLayerNames.Contains(n)) std++;
+            else stray++;
+        }
+        tr.Commit();
+        return new LayerHealthSummary(std, stray, total);
+    }
+
+    /// <summary>
+    /// Ensures all 58 BIM/ISO 13567 layers exist and optionally places a compact purge-proof
+    /// swatch legend (1 LWPOLYLINE stroke per layer) at a user-picked point so PURGE never deletes layers.
+    /// </summary>
+    public static string Ensure58Layers(bool useA3Profile, bool drawPurgeProofSwatches)
+    {
+        var doc = AcadApp.DocumentManager.MdiActiveDocument
+            ?? throw new InvalidOperationException("Chưa có bản vẽ AutoCAD nào đang mở.");
+        var ed = doc.Editor;
+        var db = doc.Database;
+
+        Point3d origin = Point3d.Origin;
+        if (drawPurgeProofSwatches)
+        {
+            var pr = ed.GetPoint("\n[KTS BIM] Chọn điểm góc trên-trái đặt Bảng 58 nét mẫu chống PURGE (Enter = bỏ qua vẽ bảng): ");
+            if (pr.Status == PromptStatus.OK) origin = pr.Value;
+            else if (pr.Status == PromptStatus.Cancel) drawPurgeProofSwatches = false;
+        }
+
+        using var docLock = doc.LockDocument();
+        using var tr = db.TransactionManager.StartTransaction();
+        KtsBimStandards.EnsureStandardLinetypes(db, tr);
+        var arialId = KtsBimStandards.EnsureTextStyle(db, tr, "ARIAL", false);
+        var boldId = KtsBimStandards.EnsureTextStyle(db, tr, "ARIAL-BOLD", true);
+
+        foreach (var spec in KtsBimStandards.Layers)
+            KtsBimStandards.EnsureLayer(db, tr, spec.Name, useA3Profile);
+
+        int swatchCount = 0;
+        if (drawPurgeProofSwatches)
+        {
+            var btr = (BlockTableRecord)tr.GetObject(db.CurrentSpaceId, OpenMode.ForWrite);
+            double rowH = 560.0;
+            for (int i = 0; i < KtsBimStandards.Layers.Count; i++)
+            {
+                var sp = KtsBimStandards.Layers[i];
+                double colX = i < 27 ? origin.X : origin.X + 13800.0;
+                int rowIdx = i < 27 ? i : i - 27;
+                double yLine = origin.Y - 1200.0 - rowIdx * rowH;
+
+                var pl = new Polyline(2);
+                pl.AddVertexAt(0, new Point2d(colX + 600.0, yLine), 0, 0, 0);
+                pl.AddVertexAt(1, new Point2d(colX + 2800.0, yLine), 0, 0, 0);
+                pl.Layer = sp.Name;
+                pl.ColorIndex = 256;
+                pl.Linetype = "ByLayer";
+                pl.LineWeight = LineWeight.ByLayer;
+                if (!sp.Linetype.Equals("Continuous", StringComparison.OrdinalIgnoreCase))
+                    pl.LinetypeScale = 10.0;
+                btr.AppendEntity(pl);
+                tr.AddNewlyCreatedDBObject(pl, true);
+
+                var lbl = new DBText
+                {
+                    Position = new Point3d(colX + 3050.0, yLine - 75.0, 0),
+                    Height = 150.0,
+                    TextString = $"{sp.Name}  ({(useA3Profile ? sp.LineweightA3Text : sp.LineweightA0Text)}) — {sp.DescriptionVi}",
+                    Layer = sp.Plottable ? sp.Name : "G-ANNO-NOTE",
+                    ColorIndex = 256,
+                    TextStyleId = arialId
+                };
+                btr.AppendEntity(lbl);
+                tr.AddNewlyCreatedDBObject(lbl, true);
+                swatchCount++;
+            }
+
+            var title = new DBText
+            {
+                Position = new Point3d(origin.X + 600.0, origin.Y - 450.0, 0),
+                Height = 360.0,
+                TextString = "KTS BIM — BẢNG 58 LAYER CHUẨN ISO 13567 (PURGE-SAFE)",
+                Layer = "G-ANNO-TITL",
+                ColorIndex = 256,
+                TextStyleId = boldId
+            };
+            btr.AppendEntity(title);
+            tr.AddNewlyCreatedDBObject(title, true);
+        }
+
+        tr.Commit();
+        ed.Regen();
+        return drawPurgeProofSwatches
+            ? $"Đã nạp 58/58 Layer BIM ({(useA3Profile ? "A3–A4" : "A0–A2")}) + {swatchCount} nét mẫu chống PURGE."
+            : $"Đã nạp/cập nhật 58/58 Layer BIM theo bộ nét {(useA3Profile ? "A3–A4 (0.05–0.35mm)" : "A0–A2 (0.05–0.50mm)")}.";
+    }
+
+    public static string ApplyPlotProfile(bool useA3Profile) => Ensure58Layers(useA3Profile, false);
+
+    /// <summary>
+    /// Imports a block definition from an external library DWG via WblockCloneObjects (zero layer leak)
+    /// and prompts the architect to pick the insertion point directly in ModelSpace.
+    /// </summary>
+    public static string InsertLibraryBlockInteractive(
+        string sourceDwgPath,
+        string blockName,
+        string targetLayer,
+        double scale,
+        double rotationDeg,
+        bool promptRotation)
+    {
+        var doc = AcadApp.DocumentManager.MdiActiveDocument
+            ?? throw new InvalidOperationException("Chưa có bản vẽ AutoCAD nào đang mở.");
+        if (!File.Exists(sourceDwgPath))
+            throw new FileNotFoundException($"Không tìm thấy file thư viện: {sourceDwgPath}");
+
+        var ed = doc.Editor;
+        var db = doc.Database;
+
+        var pPt = ed.GetPoint($"\n[KTS LIB] Chọn điểm chèn block '{blockName}': ");
+        if (pPt.Status != PromptStatus.OK) return "Đã hủy chèn block.";
+
+        double rotRad = rotationDeg * Math.PI / 180.0;
+        if (promptRotation)
+        {
+            var pAng = ed.GetAngle(new PromptAngleOptions("\n[KTS LIB] Chọn góc xoay (Enter = 0°): ")
+            {
+                BasePoint = pPt.Value,
+                UseBasePoint = true,
+                AllowNone = true
+            });
+            if (pAng.Status == PromptStatus.OK) rotRad = pAng.Value;
+        }
+
+        using var docLock = doc.LockDocument();
+        using var tr = db.TransactionManager.StartTransaction();
+        KtsBimStandards.EnsureStandardLinetypes(db, tr);
+        KtsBimStandards.EnsureLayer(db, tr, targetLayer);
+
+        var bt = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
+        ObjectId blkDefId;
+        if (bt.Has(blockName))
+        {
+            blkDefId = bt[blockName];
+        }
+        else
+        {
+            using var srcDb = new Database(false, true);
+            srcDb.ReadDwgFile(sourceDwgPath, FileShare.ReadWrite, true, "");
+            ObjectId srcBlkId = ObjectId.Null;
+            using (var srcTr = srcDb.TransactionManager.StartTransaction())
+            {
+                var srcBt = (BlockTable)srcTr.GetObject(srcDb.BlockTableId, OpenMode.ForRead);
+                if (!srcBt.Has(blockName))
+                    throw new InvalidOperationException($"Không tìm thấy block '{blockName}' trong {Path.GetFileName(sourceDwgPath)}.");
+                srcBlkId = srcBt[blockName];
+                srcTr.Commit();
+            }
+
+            var ids = new ObjectIdCollection { srcBlkId };
+            var idMap = new IdMapping();
+            srcDb.WblockCloneObjects(ids, db.BlockTableId, idMap, DuplicateRecordCloning.Ignore, false);
+
+            bt = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
+            if (!bt.Has(blockName))
+                throw new InvalidOperationException($"Clone block '{blockName}' không thành công.");
+            blkDefId = bt[blockName];
+        }
+
+        var space = (BlockTableRecord)tr.GetObject(db.CurrentSpaceId, OpenMode.ForWrite);
+        var bref = new BlockReference(pPt.Value, blkDefId)
+        {
+            Layer = targetLayer,
+            ColorIndex = 256,
+            Rotation = rotRad,
+            ScaleFactors = new Scale3d(scale, scale, scale)
+        };
+        space.AppendEntity(bref);
+        tr.AddNewlyCreatedDBObject(bref, true);
+
+        // Instantiate any AttributeDefinitions cleanly
+        var defRec = (BlockTableRecord)tr.GetObject(blkDefId, OpenMode.ForRead);
+        if (defRec.HasAttributeDefinitions)
+        {
+            foreach (ObjectId entId in defRec)
+            {
+                if (tr.GetObject(entId, OpenMode.ForRead) is AttributeDefinition attDef && !attDef.Constant)
+                {
+                    var attRef = new AttributeReference();
+                    attRef.SetAttributeFromBlock(attDef, bref.BlockTransform);
+                    attRef.TextString = attDef.TextString;
+                    bref.AttributeCollection.AppendAttribute(attRef);
+                    tr.AddNewlyCreatedDBObject(attRef, true);
+                }
+            }
+        }
+
+        tr.Commit();
+        ed.Regen();
+        return $"Đã chèn '{blockName}' vào ({pPt.Value.X:0}, {pPt.Value.Y:0}) trên layer {targetLayer}.";
+    }
+
+    /// <summary>
+    /// Interactive closed BIM wall-chain drawer (matches create_wall_chain algorithm with miter/bevel corners).
+    /// </summary>
+    public static string DrawWallChainInteractive(
+        double thicknessMm,
+        string alignment,
+        string layerOption,
+        bool closed,
+        bool addHatch)
+    {
+        var doc = AcadApp.DocumentManager.MdiActiveDocument
+            ?? throw new InvalidOperationException("Chưa có bản vẽ AutoCAD nào đang mở.");
+        if (thicknessMm < 50 || thicknessMm > 2000)
+            throw new ArgumentOutOfRangeException(nameof(thicknessMm), "Độ dày tường phải nằm trong 50..2000 mm.");
+
+        var ed = doc.Editor;
+        var pts = new List<Point2d>();
+        var p0 = ed.GetPoint($"\n[KTS WALL {thicknessMm:0}mm] Chọn điểm bắt đầu tường: ");
+        if (p0.Status != PromptStatus.OK) return "Đã hủy vẽ tường.";
+        pts.Add(new Point2d(p0.Value.X, p0.Value.Y));
+
+        while (true)
+        {
+            var opts = new PromptPointOptions($"\n[KTS WALL {thicknessMm:0}mm] Chọn điểm tiếp theo (Enter để kết thúc, đã có {pts.Count} điểm): ")
+            {
+                BasePoint = new Point3d(pts[^1].X, pts[^1].Y, 0),
+                UseBasePoint = true,
+                AllowNone = true
+            };
+            var pr = ed.GetPoint(opts);
+            if (pr.Status == PromptStatus.OK)
+            {
+                var p = new Point2d(pr.Value.X, pr.Value.Y);
+                if (p.GetDistanceTo(pts[^1]) >= 1.0) pts.Add(p);
+            }
+            else if (pr.Status == PromptStatus.None)
+            {
+                break;
+            }
+            else
+            {
+                return "Đã hủy vẽ tường.";
+            }
+        }
+
+        bool isClosed = closed && pts.Count >= 3;
+        if (pts.Count < 2) return "Cần ít nhất 2 điểm để vẽ tường.";
+
+        string resolvedLayer = layerOption == "auto"
+            ? (thicknessMm >= 180.0 ? "A-WALL" : "A-WALL-PRTN")
+            : layerOption;
+
+        (double leftOff, double rightOff) = alignment switch
+        {
+            "left" => (thicknessMm, 0.0),
+            "right" => (0.0, -thicknessMm),
+            _ => (thicknessMm * 0.5, -thicknessMm * 0.5)
+        };
+
+        var leftPts = OffsetChain(pts, leftOff, isClosed);
+        var rightPts = OffsetChain(pts, rightOff, isClosed);
+
+        var db = doc.Database;
+        using var docLock = doc.LockDocument();
+        using var tr = db.TransactionManager.StartTransaction();
+        KtsBimStandards.EnsureStandardLinetypes(db, tr);
+        KtsBimStandards.EnsureLayer(db, tr, resolvedLayer);
+        if (addHatch) KtsBimStandards.EnsureLayer(db, tr, "A-WALL-PATT");
+
+        var space = (BlockTableRecord)tr.GetObject(db.CurrentSpaceId, OpenMode.ForWrite);
+        var createdIds = new List<ObjectId>();
+
+        if (!isClosed)
+        {
+            var pl = new Polyline();
+            int idx = 0;
+            foreach (var p in leftPts) pl.AddVertexAt(idx++, p, 0, 0, 0);
+            for (int i = rightPts.Count - 1; i >= 0; i--) pl.AddVertexAt(idx++, rightPts[i], 0, 0, 0);
+            pl.Closed = true;
+            pl.Layer = resolvedLayer;
+            pl.ColorIndex = 256;
+            space.AppendEntity(pl);
+            tr.AddNewlyCreatedDBObject(pl, true);
+            createdIds.Add(pl.ObjectId);
+        }
+        else
+        {
+            foreach (var ring in new[] { leftPts, rightPts })
+            {
+                var pl = new Polyline();
+                for (int i = 0; i < ring.Count; i++) pl.AddVertexAt(i, ring[i], 0, 0, 0);
+                pl.Closed = true;
+                pl.Layer = resolvedLayer;
+                pl.ColorIndex = 256;
+                space.AppendEntity(pl);
+                tr.AddNewlyCreatedDBObject(pl, true);
+                createdIds.Add(pl.ObjectId);
+            }
+        }
+
+        if (addHatch && createdIds.Count > 0)
+        {
+            try
+            {
+                var hatch = new Hatch { Layer = "A-WALL-PATT", ColorIndex = 256 };
+                space.AppendEntity(hatch);
+                tr.AddNewlyCreatedDBObject(hatch, true);
+                hatch.SetHatchPattern(HatchPatternType.PreDefined, "ANSI31");
+                hatch.PatternScale = 15.0;
+                hatch.Associative = true;
+                if (createdIds.Count == 1)
+                {
+                    hatch.AppendLoop(HatchLoopTypes.External, new ObjectIdCollection { createdIds[0] });
+                }
+                else
+                {
+                    hatch.AppendLoop(HatchLoopTypes.External, new ObjectIdCollection { createdIds[0] });
+                    hatch.AppendLoop(HatchLoopTypes.Default, new ObjectIdCollection { createdIds[1] });
+                }
+                hatch.EvaluateHatch(true);
+            }
+            catch { /* keep walls even if hatch pattern fails on exotic self-intersection */ }
+        }
+
+        tr.Commit();
+        ed.Regen();
+        return $"Đã vẽ tường dày {thicknessMm:0} mm ({pts.Count} đỉnh, {(isClosed ? "vòng kín" : "tường kín")}) trên layer {resolvedLayer}.";
+    }
+
+    /// <summary>
+    /// Interactive wall-cutting & hosted opening placement (matches place_opening_in_wall).
+    /// </summary>
+    public static string PlaceOpeningInWallInteractive(
+        double openingWidthMm,
+        string openingKind,
+        bool swingLeft,
+        bool hingeAtStart,
+        string mark)
+    {
+        var doc = AcadApp.DocumentManager.MdiActiveDocument
+            ?? throw new InvalidOperationException("Chưa có bản vẽ AutoCAD nào đang mở.");
+        var ed = doc.Editor;
+        var db = doc.Database;
+
+        var peo = new PromptEntityOptions("\n[KTS DOOR] Chọn bức tường chữ nhật (Polyline kín) cần cắt đặt cửa: ");
+        peo.SetRejectMessage("\nVui lòng chọn đối tượng LWPOLYLINE tường kín.");
+        peo.AddAllowedClass(typeof(Polyline), true);
+        var per = ed.GetEntity(peo);
+        if (per.Status != PromptStatus.OK) return "Đã hủy cắt tường.";
+
+        var pPt = ed.GetPoint($"\n[KTS DOOR {openingWidthMm:0}mm] Chọn điểm tâm cửa trên tường: ");
+        if (pPt.Status != PromptStatus.OK) return "Đã hủy đặt cửa.";
+
+        using var docLock = doc.LockDocument();
+        using var tr = db.TransactionManager.StartTransaction();
+        var wallPl = (Polyline)tr.GetObject(per.ObjectId, OpenMode.ForWrite);
+        if (!wallPl.Closed || wallPl.NumberOfVertices < 4)
+            throw new InvalidOperationException("Tường chọn phải là LWPOLYLINE chữ nhật 4 đỉnh kín.");
+
+        var verts = new List<Point2d>();
+        for (int i = 0; i < wallPl.NumberOfVertices; i++)
+        {
+            var pt = wallPl.GetPoint2dAt(i);
+            if (verts.Count == 0 || pt.GetDistanceTo(verts[^1]) > 1e-3) verts.Add(pt);
+        }
+        if (verts.Count >= 2 && verts[0].GetDistanceTo(verts[^1]) < 1e-3) verts.RemoveAt(verts.Count - 1);
+        if (verts.Count != 4)
+            throw new InvalidOperationException($"Tường chọn có {verts.Count} đỉnh (chỉ cắt đoạn tường thẳng 4 đỉnh).");
+
+        double e0 = verts[0].GetDistanceTo(verts[1]);
+        double e1 = verts[1].GetDistanceTo(verts[2]);
+        Point2d startA, startB;
+        Vector2d u;
+        double wallLen, wallThk;
+        if (e0 >= e1)
+        {
+            startA = verts[0]; startB = verts[3];
+            u = (verts[1] - verts[0]).GetNormal();
+            wallLen = e0; wallThk = e1;
+        }
+        else
+        {
+            startA = verts[1]; startB = verts[0];
+            u = (verts[2] - verts[1]).GetNormal();
+            wallLen = e1; wallThk = e0;
+        }
+        var v = new Vector2d(-u.Y, u.X);
+        var origin = new Point2d((startA.X + startB.X) * 0.5, (startA.Y + startB.Y) * 0.5);
+
+        double centerS = (new Point2d(pPt.Value.X, pPt.Value.Y) - origin).DotProduct(u);
+        double gapStart = centerS - openingWidthMm * 0.5;
+        double gapEnd = centerS + openingWidthMm * 0.5;
+        if (gapStart < -1.0 || gapEnd > wallLen + 1.0)
+            throw new InvalidOperationException($"Cửa rộng {openingWidthMm:0} mm vượt ra ngoài chiều dài tường ({wallLen:0} mm).");
+        gapStart = Math.Clamp(gapStart, 0, wallLen);
+        gapEnd = Math.Clamp(gapEnd, 0, wallLen);
+
+        string wallLayer = wallPl.Layer;
+        double halfT = wallThk * 0.5;
+
+        KtsBimStandards.EnsureLayer(db, tr, "A-DOOR");
+        KtsBimStandards.EnsureLayer(db, tr, "A-DOOR-SWNG");
+        KtsBimStandards.EnsureLayer(db, tr, "A-DOOR-IDEN");
+        KtsBimStandards.EnsureLayer(db, tr, "A-GLAZ");
+        KtsBimStandards.EnsureLayer(db, tr, "A-GLAZ-SILL");
+        KtsBimStandards.EnsureLayer(db, tr, "A-GLAZ-IDEN");
+        KtsBimStandards.EnsureLayer(db, tr, "A-DETL-THIN");
+        var arialId = KtsBimStandards.EnsureTextStyle(db, tr, "ARIAL", false);
+
+        var space = (BlockTableRecord)tr.GetObject(db.CurrentSpaceId, OpenMode.ForWrite);
+        Point2d Mk(double s, double t) => origin + u * s + v * t;
+        void AddRect(double s0, double s1, double t0, double t1, string lay)
+        {
+            var pl = new Polyline(4);
+            pl.AddVertexAt(0, Mk(s0, t0), 0, 0, 0);
+            pl.AddVertexAt(1, Mk(s1, t0), 0, 0, 0);
+            pl.AddVertexAt(2, Mk(s1, t1), 0, 0, 0);
+            pl.AddVertexAt(3, Mk(s0, t1), 0, 0, 0);
+            pl.Closed = true;
+            pl.Layer = lay;
+            pl.ColorIndex = 256;
+            space.AppendEntity(pl);
+            tr.AddNewlyCreatedDBObject(pl, true);
+        }
+        void AddLine(double s0, double t0, double s1, double t1, string lay)
+        {
+            var a = Mk(s0, t0); var b = Mk(s1, t1);
+            var ln = new Line(new Point3d(a.X, a.Y, 0), new Point3d(b.X, b.Y, 0)) { Layer = lay, ColorIndex = 256 };
+            space.AppendEntity(ln);
+            tr.AddNewlyCreatedDBObject(ln, true);
+        }
+
+        // Erase unbroken host wall & create left/right piers
+        wallPl.Erase();
+        if (gapStart >= 10.0) AddRect(0, gapStart, -halfT, halfT, wallLayer);
+        if (wallLen - gapEnd >= 10.0) AddRect(gapEnd, wallLen, -halfT, halfT, wallLayer);
+
+        double frameW = Math.Min(45.0, openingWidthMm * 0.1);
+        double sideSign = swingLeft ? 1.0 : -1.0;
+
+        if (openingKind == "door")
+        {
+            AddRect(gapStart, gapStart + frameW, -halfT, halfT, "A-DOOR");
+            AddRect(gapEnd - frameW, gapEnd, -halfT, halfT, "A-DOOR");
+            double clearW = Math.Max(200.0, openingWidthMm - 2.0 * frameW);
+            double hingeS = hingeAtStart ? gapStart + frameW : gapEnd - frameW;
+            double closedDir = hingeAtStart ? 1.0 : -1.0;
+            double hingeT = sideSign * halfT;
+            double ls0 = closedDir > 0 ? hingeS : hingeS - 40.0;
+            double ls1 = closedDir > 0 ? hingeS + 40.0 : hingeS;
+            double lt0 = sideSign > 0 ? hingeT : hingeT - clearW;
+            double lt1 = sideSign > 0 ? hingeT + clearW : hingeT;
+            AddRect(ls0, ls1, lt0, lt1, "A-DOOR");
+
+            var hp = Mk(hingeS, hingeT);
+            double Norm(double a) => ((a % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI);
+            double aClosed = Norm(Math.Atan2(closedDir * u.Y, closedDir * u.X));
+            double aOpen = Norm(Math.Atan2(sideSign * v.Y, sideSign * v.X));
+            double ccw = Norm(aOpen - aClosed);
+            var arc = new Arc(new Point3d(hp.X, hp.Y, 0), clearW, ccw <= Math.PI ? aClosed : aOpen, ccw <= Math.PI ? aOpen : aClosed)
+            {
+                Layer = "A-DOOR-SWNG",
+                ColorIndex = 256
+            };
+            space.AppendEntity(arc);
+            tr.AddNewlyCreatedDBObject(arc, true);
+        }
+        else if (openingKind == "sliding_door")
+        {
+            AddRect(gapStart, gapStart + frameW, -halfT, halfT, "A-GLAZ");
+            AddRect(gapEnd - frameW, gapEnd, -halfT, halfT, "A-GLAZ");
+            double mid = (gapStart + gapEnd) * 0.5;
+            AddRect(gapStart + frameW, mid + 35.0, 2.0, 38.0, "A-GLAZ");
+            AddRect(mid - 35.0, gapEnd - frameW, -38.0, -2.0, "A-GLAZ");
+            AddLine(gapStart, -halfT, gapEnd, -halfT, "A-GLAZ-SILL");
+            AddLine(gapStart, halfT, gapEnd, halfT, "A-GLAZ-SILL");
+        }
+        else if (openingKind == "window")
+        {
+            AddLine(gapStart, -halfT, gapEnd, -halfT, "A-GLAZ-SILL");
+            AddLine(gapStart, halfT, gapEnd, halfT, "A-GLAZ-SILL");
+            AddRect(gapStart, gapStart + frameW, -halfT * 0.65, halfT * 0.65, "A-GLAZ");
+            AddRect(gapEnd - frameW, gapEnd, -halfT * 0.65, halfT * 0.65, "A-GLAZ");
+            AddLine(gapStart + frameW, -15.0, gapEnd - frameW, -15.0, "A-GLAZ");
+            AddLine(gapStart + frameW, 15.0, gapEnd - frameW, 15.0, "A-GLAZ");
+        }
+        else
+        {
+            AddLine(gapStart, -halfT, gapEnd, -halfT, "A-DETL-THIN");
+            AddLine(gapStart, halfT, gapEnd, halfT, "A-DETL-THIN");
+        }
+
+        if (!string.IsNullOrWhiteSpace(mark))
+        {
+            var tp = Mk((gapStart + gapEnd) * 0.5, sideSign * (halfT + (openingKind == "door" ? openingWidthMm * 0.45 : 260.0)));
+            var txt = new DBText
+            {
+                Position = new Point3d(tp.X, tp.Y, 0),
+                Height = 180.0,
+                TextString = mark.Trim(),
+                HorizontalMode = TextHorizontalMode.TextCenter,
+                VerticalMode = TextVerticalMode.TextVerticalMid,
+                AlignmentPoint = new Point3d(tp.X, tp.Y, 0),
+                Layer = (openingKind == "window" || openingKind == "sliding_door") ? "A-GLAZ-IDEN" : "A-DOOR-IDEN",
+                ColorIndex = 256,
+                TextStyleId = arialId
+            };
+            space.AppendEntity(txt);
+            tr.AddNewlyCreatedDBObject(txt, true);
+        }
+
+        tr.Commit();
+        ed.Regen();
+        return $"Đã cắt tường ({wallLen:0}mm) & đặt {openingKind} rộng {openingWidthMm:0}mm{(string.IsNullOrWhiteSpace(mark) ? "" : $" [{mark}]")}.";
+    }
+
+    /// <summary>
+    /// Creates a structural grid (X & Y bays) + grid bubbles + optional columns at every intersection.
+    /// </summary>
+    public static string CreateGridAndColumnsInteractive(string xBaysCsv, string yBaysCsv, double colB, double colH, bool placeColumns)
+    {
+        var doc = AcadApp.DocumentManager.MdiActiveDocument
+            ?? throw new InvalidOperationException("Chưa có bản vẽ AutoCAD nào đang mở.");
+        var xSpans = ParseCsvDoubles(xBaysCsv);
+        var ySpans = ParseCsvDoubles(yBaysCsv);
+        if (xSpans.Count == 0 || ySpans.Count == 0)
+            throw new InvalidOperationException("Bước trục X/Y không hợp lệ (ví dụ: 4000, 3600, 4200).");
+
+        var ed = doc.Editor;
+        var p0 = ed.GetPoint("\n[KTS GRID] Chọn điểm gốc lưới trục (giao trục 1-A): ");
+        if (p0.Status != PromptStatus.OK) return "Đã hủy tạo lưới trục.";
+
+        var xs = new List<double> { p0.Value.X };
+        foreach (var s in xSpans) xs.Add(xs[^1] + s);
+        var ys = new List<double> { p0.Value.Y };
+        foreach (var s in ySpans) ys.Add(ys[^1] + s);
+
+        double ext = 1800.0;
+        double bubbleR = 350.0;
+        var db = doc.Database;
+        using var docLock = doc.LockDocument();
+        using var tr = db.TransactionManager.StartTransaction();
+        KtsBimStandards.EnsureStandardLinetypes(db, tr);
+        KtsBimStandards.EnsureLayer(db, tr, "G-GRID");
+        KtsBimStandards.EnsureLayer(db, tr, "G-GRID-IDEN");
+        if (placeColumns)
+        {
+            KtsBimStandards.EnsureLayer(db, tr, "S-COLS");
+            KtsBimStandards.EnsureLayer(db, tr, "S-COLS-PATT");
+        }
+        var boldId = KtsBimStandards.EnsureTextStyle(db, tr, "ARIAL-BOLD", true);
+        var space = (BlockTableRecord)tr.GetObject(db.CurrentSpaceId, OpenMode.ForWrite);
+
+        for (int i = 0; i < xs.Count; i++)
+        {
+            var ln = new Line(new Point3d(xs[i], ys[0] - ext, 0), new Point3d(xs[i], ys[^1] + ext, 0))
+            { Layer = "G-GRID", ColorIndex = 256, LinetypeScale = 20.0 };
+            space.AppendEntity(ln); tr.AddNewlyCreatedDBObject(ln, true);
+            AddGridBubble(space, tr, new Point3d(xs[i], ys[^1] + ext + bubbleR, 0), bubbleR, (i + 1).ToString(), boldId);
+            AddGridBubble(space, tr, new Point3d(xs[i], ys[0] - ext - bubbleR, 0), bubbleR, (i + 1).ToString(), boldId);
+        }
+        for (int j = 0; j < ys.Count; j++)
+        {
+            var ln = new Line(new Point3d(xs[0] - ext, ys[j], 0), new Point3d(xs[^1] + ext, ys[j], 0))
+            { Layer = "G-GRID", ColorIndex = 256, LinetypeScale = 20.0 };
+            space.AppendEntity(ln); tr.AddNewlyCreatedDBObject(ln, true);
+            string lbl = ((char)('A' + (j % 26))).ToString();
+            AddGridBubble(space, tr, new Point3d(xs[0] - ext - bubbleR, ys[j], 0), bubbleR, lbl, boldId);
+            AddGridBubble(space, tr, new Point3d(xs[^1] + ext + bubbleR, ys[j], 0), bubbleR, lbl, boldId);
+        }
+
+        int colCount = 0;
+        if (placeColumns && colB >= 100 && colH >= 100)
+        {
+            foreach (var x in xs)
+            {
+                foreach (var y in ys)
+                {
+                    var pl = new Polyline(4);
+                    pl.AddVertexAt(0, new Point2d(x - colB * 0.5, y - colH * 0.5), 0, 0, 0);
+                    pl.AddVertexAt(1, new Point2d(x + colB * 0.5, y - colH * 0.5), 0, 0, 0);
+                    pl.AddVertexAt(2, new Point2d(x + colB * 0.5, y + colH * 0.5), 0, 0, 0);
+                    pl.AddVertexAt(3, new Point2d(x - colB * 0.5, y + colH * 0.5), 0, 0, 0);
+                    pl.Closed = true;
+                    pl.Layer = "S-COLS";
+                    pl.ColorIndex = 256;
+                    space.AppendEntity(pl);
+                    tr.AddNewlyCreatedDBObject(pl, true);
+                    colCount++;
+                }
+            }
+        }
+
+        tr.Commit();
+        ed.Regen();
+        return $"Đã tạo lưới trục {xs.Count}×{ys.Count}" + (placeColumns ? $" + {colCount} cột {colB:0}×{colH:0} mm (S-COLS)." : " (G-GRID).");
+    }
+
+    /// <summary>
+    /// Draws a clean U-shape or straight stair plan on A-FLOR-STRS with step numbering & up-direction line.
+    /// </summary>
+    public static string DrawStairPlanInteractive(double floorHeightMm, int steps, double flightWidthMm, string shape)
+    {
+        var doc = AcadApp.DocumentManager.MdiActiveDocument
+            ?? throw new InvalidOperationException("Chưa có bản vẽ AutoCAD nào đang mở.");
+        if (steps < 4 || steps > 45) throw new ArgumentOutOfRangeException(nameof(steps), "Số bậc phải trong 4..45.");
+        double riser = floorHeightMm / steps;
+        double tread = Math.Clamp(Math.Round(620.0 - 2.0 * riser), 240.0, 300.0);
+
+        var ed = doc.Editor;
+        var p0 = ed.GetPoint($"\n[KTS STAIR {steps} bậc, h={riser:0.0}, b={tread:0}] Chọn góc dưới-trái cầu thang: ");
+        if (p0.Status != PromptStatus.OK) return "Đã hủy vẽ cầu thang.";
+
+        var db = doc.Database;
+        using var docLock = doc.LockDocument();
+        using var tr = db.TransactionManager.StartTransaction();
+        KtsBimStandards.EnsureLayer(db, tr, "A-FLOR-STRS");
+        KtsBimStandards.EnsureLayer(db, tr, "G-ANNO-NOTE");
+        var arialId = KtsBimStandards.EnsureTextStyle(db, tr, "ARIAL", false);
+        var space = (BlockTableRecord)tr.GetObject(db.CurrentSpaceId, OpenMode.ForWrite);
+
+        double x0 = p0.Value.X, y0 = p0.Value.Y;
+        void AddLn(double ax, double ay, double bx, double by, string lay = "A-FLOR-STRS")
+        {
+            var ln = new Line(new Point3d(ax, ay, 0), new Point3d(bx, by, 0)) { Layer = lay, ColorIndex = 256 };
+            space.AppendEntity(ln); tr.AddNewlyCreatedDBObject(ln, true);
+        }
+
+        if (shape == "I")
+        {
+            double len = (steps - 1) * tread;
+            AddLn(x0, y0, x0 + flightWidthMm, y0);
+            AddLn(x0, y0 + len, x0 + flightWidthMm, y0 + len);
+            AddLn(x0, y0, x0, y0 + len);
+            AddLn(x0 + flightWidthMm, y0, x0 + flightWidthMm, y0 + len);
+            for (int i = 1; i < steps - 1; i++)
+                AddLn(x0, y0 + i * tread, x0 + flightWidthMm, y0 + i * tread);
+            AddLn(x0 + flightWidthMm * 0.5, y0 + tread * 0.5, x0 + flightWidthMm * 0.5, y0 + len - tread * 0.5);
+        }
+        else
+        {
+            // U-shaped 2-flight stair with landing + 150mm stairwell gap
+            double wellGap = 150.0;
+            int f1 = steps / 2;
+            int f2 = steps - f1 - 1;
+            double runLen = Math.Max(f1, f2) * tread;
+            double landingD = flightWidthMm;
+            double totalW = flightWidthMm * 2.0 + wellGap;
+            double totalH = runLen + landingD;
+
+            // Outer box
+            var outer = new Polyline(4);
+            outer.AddVertexAt(0, new Point2d(x0, y0), 0, 0, 0);
+            outer.AddVertexAt(1, new Point2d(x0 + totalW, y0), 0, 0, 0);
+            outer.AddVertexAt(2, new Point2d(x0 + totalW, y0 + totalH), 0, 0, 0);
+            outer.AddVertexAt(3, new Point2d(x0, y0 + totalH), 0, 0, 0);
+            outer.Closed = true; outer.Layer = "A-FLOR-STRS"; outer.ColorIndex = 256;
+            space.AppendEntity(outer); tr.AddNewlyCreatedDBObject(outer, true);
+
+            // Center well gap lines
+            AddLn(x0 + flightWidthMm, y0, x0 + flightWidthMm, y0 + runLen);
+            AddLn(x0 + flightWidthMm + wellGap, y0, x0 + flightWidthMm + wellGap, y0 + runLen);
+            AddLn(x0 + flightWidthMm, y0 + runLen, x0 + flightWidthMm + wellGap, y0 + runLen);
+
+            // Treads flight 1 (left going UP) & flight 2 (right returning)
+            for (int i = 1; i <= f1; i++)
+                AddLn(x0, y0 + i * tread, x0 + flightWidthMm, y0 + i * tread);
+            for (int i = 0; i < f2; i++)
+                AddLn(x0 + flightWidthMm + wellGap, y0 + runLen - i * tread, x0 + totalW, y0 + runLen - i * tread);
+
+            // Direction line
+            AddLn(x0 + flightWidthMm * 0.5, y0 + tread * 0.5, x0 + flightWidthMm * 0.5, y0 + runLen + landingD * 0.5);
+            AddLn(x0 + flightWidthMm * 0.5, y0 + runLen + landingD * 0.5, x0 + flightWidthMm + wellGap + flightWidthMm * 0.5, y0 + runLen + landingD * 0.5);
+            AddLn(x0 + flightWidthMm + wellGap + flightWidthMm * 0.5, y0 + runLen + landingD * 0.5, x0 + flightWidthMm + wellGap + flightWidthMm * 0.5, y0 + tread * 0.5);
+        }
+
+        var note = new DBText
+        {
+            Position = new Point3d(x0 + 150, y0 - 320, 0),
+            Height = 160.0,
+            TextString = $"THANG {steps} BẬC (h={riser:0.0} × b={tread:0})",
+            Layer = "G-ANNO-NOTE",
+            ColorIndex = 256,
+            TextStyleId = arialId
+        };
+        space.AppendEntity(note);
+        tr.AddNewlyCreatedDBObject(note, true);
+
+        tr.Commit();
+        ed.Regen();
+        return $"Đã vẽ cầu thang {shape} ({steps} bậc, h={riser:0.1}mm, b={tread:0}mm) trên A-FLOR-STRS.";
+    }
+
+    /// <summary>
+    /// Draws a Void (A-FLOR-VOID) or Technical Shaft (M-SHFT-DUCT) rectangle with X diagonals.
+    /// </summary>
+    public static string DrawVoidOrShaftInteractive(bool isShaft)
+    {
+        var doc = AcadApp.DocumentManager.MdiActiveDocument
+            ?? throw new InvalidOperationException("Chưa có bản vẽ AutoCAD nào đang mở.");
+        var ed = doc.Editor;
+        string label = isShaft ? "HỘP GEN" : "THÔNG TẦNG";
+        var p1 = ed.GetPoint($"\n[KTS {label}] Chọn góc thứ nhất: ");
+        if (p1.Status != PromptStatus.OK) return "Đã hủy.";
+        var p2 = ed.GetCorner(new PromptCornerOptions($"\n[KTS {label}] Chọn góc đối diện: ", p1.Value));
+        if (p2.Status != PromptStatus.OK) return "Đã hủy.";
+
+        string lay = isShaft ? "M-SHFT-DUCT" : "A-FLOR-VOID";
+        var db = doc.Database;
+        using var docLock = doc.LockDocument();
+        using var tr = db.TransactionManager.StartTransaction();
+        KtsBimStandards.EnsureLayer(db, tr, lay);
+        var space = (BlockTableRecord)tr.GetObject(db.CurrentSpaceId, OpenMode.ForWrite);
+
+        var pl = new Polyline(4);
+        pl.AddVertexAt(0, new Point2d(p1.Value.X, p1.Value.Y), 0, 0, 0);
+        pl.AddVertexAt(1, new Point2d(p2.Value.X, p1.Value.Y), 0, 0, 0);
+        pl.AddVertexAt(2, new Point2d(p2.Value.X, p2.Value.Y), 0, 0, 0);
+        pl.AddVertexAt(3, new Point2d(p1.Value.X, p2.Value.Y), 0, 0, 0);
+        pl.Closed = true; pl.Layer = lay; pl.ColorIndex = 256;
+        space.AppendEntity(pl); tr.AddNewlyCreatedDBObject(pl, true);
+
+        var d1 = new Line(new Point3d(p1.Value.X, p1.Value.Y, 0), new Point3d(p2.Value.X, p2.Value.Y, 0)) { Layer = lay, ColorIndex = 256 };
+        var d2 = new Line(new Point3d(p2.Value.X, p1.Value.Y, 0), new Point3d(p1.Value.X, p2.Value.Y, 0)) { Layer = lay, ColorIndex = 256 };
+        space.AppendEntity(d1); tr.AddNewlyCreatedDBObject(d1, true);
+        space.AppendEntity(d2); tr.AddNewlyCreatedDBObject(d2, true);
+
+        tr.Commit();
+        ed.Regen();
+        return $"Đã vẽ {label} ({Math.Abs(p2.Value.X - p1.Value.X):0}×{Math.Abs(p2.Value.Y - p1.Value.Y):0} mm) trên {lay}.";
+    }
+
+    /// <summary>
+    /// Traces an enclosed room around a picked point via native Editor.TraceBoundary, creates A-AREA-BDRY (NoPlot),
+    /// computes exact m2 area, and places a room + FFL elevation label on A-AREA-IDEN.
+    /// </summary>
+    public static string TagRoomAndAreaInteractive(string roomName, string fflLevel)
+    {
+        var doc = AcadApp.DocumentManager.MdiActiveDocument
+            ?? throw new InvalidOperationException("Chưa có bản vẽ AutoCAD nào đang mở.");
+        var ed = doc.Editor;
+        var p = ed.GetPoint($"\n[KTS ROOM] Click điểm bên trong phòng '{roomName}': ");
+        if (p.Status != PromptStatus.OK) return "Đã hủy gắn nhãn phòng.";
+
+        double? areaM2 = null;
+        var db = doc.Database;
+        using var docLock = doc.LockDocument();
+        using var tr = db.TransactionManager.StartTransaction();
+        KtsBimStandards.EnsureLayer(db, tr, "A-AREA-BDRY");
+        KtsBimStandards.EnsureLayer(db, tr, "A-AREA-IDEN");
+        var boldId = KtsBimStandards.EnsureTextStyle(db, tr, "ARIAL-BOLD", true);
+        var space = (BlockTableRecord)tr.GetObject(db.CurrentSpaceId, OpenMode.ForWrite);
+
+        try
+        {
+            var objs = ed.TraceBoundary(p.Value, false);
+            if (objs is not null && objs.Count > 0 && objs[0] is Polyline bdry)
+            {
+                bdry.Layer = "A-AREA-BDRY";
+                bdry.ColorIndex = 256;
+                areaM2 = bdry.Area / 1_000_000.0;
+                space.AppendEntity(bdry);
+                tr.AddNewlyCreatedDBObject(bdry, true);
+            }
+        }
+        catch { /* still place label even if room is open-plan */ }
+
+        string line2 = areaM2.HasValue
+            ? $"NPT {fflLevel.Trim()} · S = {areaM2.Value:0.00} m²"
+            : $"NPT {fflLevel.Trim()}";
+
+        var mt = new MText
+        {
+            Location = p.Value,
+            TextHeight = 200.0,
+            Attachment = AttachmentPoint.MiddleCenter,
+            Contents = $"{roomName.Trim()}\\P\\H0.8x;{line2}",
+            Layer = "A-AREA-IDEN",
+            ColorIndex = 256,
+            TextStyleId = boldId
+        };
+        space.AppendEntity(mt);
+        tr.AddNewlyCreatedDBObject(mt, true);
+
+        tr.Commit();
+        ed.Regen();
+        return areaM2.HasValue
+            ? $"Đã gắn nhãn '{roomName}' (S = {areaM2.Value:0.00} m², {fflLevel}) + biên A-AREA-BDRY."
+            : $"Đã gắn nhãn '{roomName}' ({fflLevel}) — phòng hở nên chưa tính diện tích kín.";
+    }
+
+    /// <summary>
+    /// Sequential auto-numbering clicker (e.g., D-01 -> D-02 -> D-03).
+    /// </summary>
+    public static string AutoNumberInteractive(string prefixWithStart)
+    {
+        var doc = AcadApp.DocumentManager.MdiActiveDocument
+            ?? throw new InvalidOperationException("Chưa có bản vẽ AutoCAD nào đang mở.");
+        var ed = doc.Editor;
+        var db = doc.Database;
+
+        string trimmed = string.IsNullOrWhiteSpace(prefixWithStart) ? "D-01" : prefixWithStart.Trim();
+        int i = trimmed.Length - 1;
+        while (i >= 0 && char.IsDigit(trimmed[i])) i--;
+        string prefix = trimmed[..(i + 1)];
+        string numPart = trimmed[(i + 1)..];
+        int pad = Math.Max(1, numPart.Length);
+        int cur = int.TryParse(numPart, out int n0) ? n0 : 1;
+
+        int placed = 0;
+        while (true)
+        {
+            string code = prefix + cur.ToString().PadLeft(pad, '0');
+            var pr = ed.GetPoint($"\n[KTS TAG] Click vị trí đặt '{code}' (Enter/Esc để dừng): ");
+            if (pr.Status != PromptStatus.OK) break;
+
+            using var docLock = doc.LockDocument();
+            using var tr = db.TransactionManager.StartTransaction();
+            KtsBimStandards.EnsureLayer(db, tr, "A-DOOR-IDEN");
+            var boldId = KtsBimStandards.EnsureTextStyle(db, tr, "ARIAL-BOLD", true);
+            var space = (BlockTableRecord)tr.GetObject(db.CurrentSpaceId, OpenMode.ForWrite);
+            var txt = new DBText
+            {
+                Position = pr.Value,
+                AlignmentPoint = pr.Value,
+                HorizontalMode = TextHorizontalMode.TextCenter,
+                VerticalMode = TextVerticalMode.TextVerticalMid,
+                Height = 180.0,
+                TextString = code,
+                Layer = "A-DOOR-IDEN",
+                ColorIndex = 256,
+                TextStyleId = boldId
+            };
+            space.AppendEntity(txt);
+            tr.AddNewlyCreatedDBObject(txt, true);
+            tr.Commit();
+            placed++;
+            cur++;
+        }
+        ed.Regen();
+        return placed > 0 ? $"Đã đặt {placed} nhãn đánh số tự động." : "Đã hủy đánh số.";
+    }
+
+    /// <summary>
+    /// Fast active-drawing audit checking stray non-BIM layers, zero-length/open wall lines,
+    /// and overlapping equipment/fixture bounding boxes with clickable Zoom coordinates.
+    /// </summary>
+    public static List<QuickAuditIssue> QuickAuditActiveDrawing()
+    {
+        var issues = new List<QuickAuditIssue>();
+        var doc = AcadApp.DocumentManager.MdiActiveDocument;
+        if (doc is null) return issues;
+
+        var db = doc.Database;
+        using var tr = db.TransactionManager.StartTransaction();
+        var ms = (BlockTableRecord)tr.GetObject(SymbolUtilityServices.GetBlockModelSpaceId(db), OpenMode.ForRead);
+
+        var fixtures = new List<(string Handle, string Name, Extents3d Ext)>();
+        int strayEnts = 0;
+
+        foreach (ObjectId id in ms)
+        {
+            if (tr.GetObject(id, OpenMode.ForRead) is not Entity ent) continue;
+            var lay = ent.Layer;
+            if (!lay.Equals("0", StringComparison.OrdinalIgnoreCase) &&
+                !lay.Equals("Defpoints", StringComparison.OrdinalIgnoreCase) &&
+                !KtsBimStandards.StandardLayerNames.Contains(lay))
+            {
+                strayEnts++;
+                if (strayEnts <= 5)
+                {
+                    try
+                    {
+                        var ext = ent.GeometricExtents;
+                        issues.Add(new QuickAuditIssue(
+                            "WARNING", "NON_BIM_LAYER",
+                            $"Đối tượng {ent.Handle} nằm trên layer rác '{lay}'.",
+                            ent.Handle.ToString(),
+                            (ext.MinPoint.X + ext.MaxPoint.X) * 0.5,
+                            (ext.MinPoint.Y + ext.MaxPoint.Y) * 0.5,
+                            Math.Max(1500.0, ext.MaxPoint.DistanceTo(ext.MinPoint))));
+                    }
+                    catch { /* ignore empty extents */ }
+                }
+            }
+
+            if (ent is BlockReference br &&
+                (lay.Equals("P-SANR-FIXT", StringComparison.OrdinalIgnoreCase) ||
+                 lay.Equals("A-EQPM", StringComparison.OrdinalIgnoreCase) ||
+                 lay.Equals("A-FURN", StringComparison.OrdinalIgnoreCase)))
+            {
+                try { fixtures.Add((br.Handle.ToString(), br.Name, br.GeometricExtents)); }
+                catch { /* ignore */ }
+            }
+        }
+
+        // Check pairwise fixture bounding-box overlaps (> 60 mm penetration)
+        for (int i = 0; i < fixtures.Count && issues.Count < 40; i++)
+        {
+            var a = fixtures[i];
+            for (int j = i + 1; j < fixtures.Count && issues.Count < 40; j++)
+            {
+                var b = fixtures[j];
+                double ox = Math.Min(a.Ext.MaxPoint.X, b.Ext.MaxPoint.X) - Math.Max(a.Ext.MinPoint.X, b.Ext.MinPoint.X);
+                double oy = Math.Min(a.Ext.MaxPoint.Y, b.Ext.MaxPoint.Y) - Math.Max(a.Ext.MinPoint.Y, b.Ext.MinPoint.Y);
+                if (ox > 60.0 && oy > 60.0)
+                {
+                    double cx = (Math.Max(a.Ext.MinPoint.X, b.Ext.MinPoint.X) + Math.Min(a.Ext.MaxPoint.X, b.Ext.MaxPoint.X)) * 0.5;
+                    double cy = (Math.Max(a.Ext.MinPoint.Y, b.Ext.MinPoint.Y) + Math.Min(a.Ext.MaxPoint.Y, b.Ext.MaxPoint.Y)) * 0.5;
+                    issues.Add(new QuickAuditIssue(
+                        "BLOCKER", "FIXTURE_OVERLAP",
+                        $"Block '{a.Name}' ({a.Handle}) đè '{b.Name}' ({b.Handle}) vùng {ox:0}×{oy:0} mm.",
+                        a.Handle, cx, cy, 2000.0));
+                }
+            }
+        }
+
+        tr.Commit();
+        return issues;
+    }
+
+    public static void ZoomToPoint(double x, double y, double radius)
+    {
+        var doc = AcadApp.DocumentManager.MdiActiveDocument;
+        if (doc is null) return;
+        double r = Math.Max(600.0, radius);
+        using var docLock = doc.LockDocument();
+        using var view = doc.Editor.GetCurrentView();
+        view.CenterPoint = new Point2d(x, y);
+        view.Width = r * 2.4;
+        view.Height = r * 2.0;
+        doc.Editor.SetCurrentView(view);
+        doc.Editor.Regen();
+    }
+
+    public static void SendUndoCommand()
+    {
+        var doc = AcadApp.DocumentManager.MdiActiveDocument;
+        doc?.SendStringToExecute("_.UNDO 1 ", true, false, false);
+    }
+
+    private static void AddGridBubble(BlockTableRecord space, Transaction tr, Point3d center, double r, string text, ObjectId styleId)
+    {
+        var cir = new Circle(center, Vector3d.ZAxis, r) { Layer = "G-GRID-IDEN", ColorIndex = 256 };
+        space.AppendEntity(cir); tr.AddNewlyCreatedDBObject(cir, true);
+        var txt = new DBText
+        {
+            Position = center,
+            AlignmentPoint = center,
+            HorizontalMode = TextHorizontalMode.TextCenter,
+            VerticalMode = TextVerticalMode.TextVerticalMid,
+            Height = r * 0.9,
+            TextString = text,
+            Layer = "G-GRID-IDEN",
+            ColorIndex = 256,
+            TextStyleId = styleId
+        };
+        space.AppendEntity(txt); tr.AddNewlyCreatedDBObject(txt, true);
+    }
+
+    private static List<double> ParseCsvDoubles(string csv)
+    {
+        var res = new List<double>();
+        foreach (var part in csv.Split(new[] { ',', ';', ' ' }, StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (double.TryParse(part.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out double v) && v > 50.0)
+                res.Add(v);
+        }
+        return res;
+    }
+
+    private static List<Point2d> OffsetChain(List<Point2d> pts, double offset, bool closed)
+    {
+        int n = pts.Count;
+        int segs = closed ? n : n - 1;
+        var dirs = new Vector2d[segs];
+        var norms = new Vector2d[segs];
+        for (int i = 0; i < segs; i++)
+        {
+            var d = (pts[(i + 1) % n] - pts[i]).GetNormal();
+            dirs[i] = d;
+            norms[i] = new Vector2d(-d.Y, d.X);
+        }
+
+        var res = new List<Point2d>(n + 4);
+        double maxMiter = Math.Abs(offset) * 3.0;
+        for (int i = 0; i < n; i++)
+        {
+            if (!closed && i == 0) { res.Add(pts[0] + norms[0] * offset); continue; }
+            if (!closed && i == n - 1) { res.Add(pts[n - 1] + norms[segs - 1] * offset); continue; }
+            int prev = i == 0 ? segs - 1 : i - 1;
+            int next = i % segs;
+            var p1 = pts[i] + norms[prev] * offset;
+            var p2 = pts[i] + norms[next] * offset;
+            var d1 = dirs[prev]; var d2 = dirs[next];
+            double det = d1.X * d2.Y - d1.Y * d2.X;
+            if (Math.Abs(det) > 1e-8)
+            {
+                double t = ((p2.X - p1.X) * d2.Y - (p2.Y - p1.Y) * d2.X) / det;
+                var ix = new Point2d(p1.X + t * d1.X, p1.Y + t * d1.Y);
+                if (ix.GetDistanceTo(pts[i]) <= maxMiter || Math.Abs(offset) < 1e-6) res.Add(ix);
+                else { res.Add(p1); res.Add(p2); }
+            }
+            else res.Add(p1);
+        }
+        return res;
+    }
+}

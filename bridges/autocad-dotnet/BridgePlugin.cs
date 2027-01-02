@@ -1,4 +1,5 @@
 using Autodesk.AutoCAD.Runtime;
+using KtsData.AutoCadMcp.Bridge.UI;
 using AcadApp = Autodesk.AutoCAD.ApplicationServices.Application;
 
 [assembly: ExtensionApplication(typeof(KtsData.AutoCadMcp.Bridge.BridgePlugin))]
@@ -41,6 +42,8 @@ public sealed class BridgePlugin : IExtensionApplication
             {
                 WriteMessage($"[MCP_AutoCAD v{ProtocolJson.BridgeVersion}] Loaded. Run MCPSTART to start bridge.");
             }
+
+            KtsPaletteHost.EnsureRibbonTabDeferred();
         }
         catch (System.Exception ex)
         {
@@ -120,6 +123,21 @@ public sealed class BridgePlugin : IExtensionApplication
         _router.IsReadOnly = false;
         WriteMessage("[MCP_AutoCAD] Permission mode switched to READ_WRITE.");
     }
+
+    [CommandMethod("KTSUI", CommandFlags.Session)]
+    public void CommandKtsUi() => KtsPaletteHost.TogglePalette(() => _router);
+
+    [CommandMethod("KTSLIB", CommandFlags.Session)]
+    public void CommandKtsLib() => KtsPaletteHost.ShowPalette(() => _router, "lib");
+
+    [CommandMethod("KTSWALL", CommandFlags.Session)]
+    public void CommandKtsWall() => KtsPaletteHost.ShowPalette(() => _router, "draft");
+
+    [CommandMethod("KTSLAYERS", CommandFlags.Session)]
+    public void CommandKtsLayers() => KtsPaletteHost.ShowPalette(() => _router, "layer");
+
+    [CommandMethod("KTSCHECK", CommandFlags.Session)]
+    public void CommandKtsCheck() => KtsPaletteHost.ShowPalette(() => _router, "qa");
 
     private static void WriteMessage(string message)
     {
