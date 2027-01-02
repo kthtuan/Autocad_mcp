@@ -47,10 +47,22 @@ public partial class KtsBimPaletteControl : System.Windows.Controls.UserControl
 
         UpdatePlotButtons();
         UpdateStairCalc();
+        AssignRailIcons();
         LoadLibraryManifest();
         PopulateLayerList();
         RefreshMcpStatus();
         SwitchToTab("draft");
+    }
+
+    private void AssignRailIcons()
+    {
+        ImgRailLib.Source = KtsIcons.GetRailIcon(KtsIconKind.Library);
+        ImgRailDraft.Source = KtsIcons.GetRailIcon(KtsIconKind.Draft);
+        ImgRailLayer.Source = KtsIcons.GetRailIcon(KtsIconKind.Layers);
+        ImgRailQa.Source = KtsIcons.GetRailIcon(KtsIconKind.Audit);
+        ImgRailAi.Source = KtsIcons.GetRailIcon(KtsIconKind.Mcp);
+        ImgRailUndo.Source = KtsIcons.GetRailIcon(KtsIconKind.Undo);
+        ImgRailCollapse.Source = KtsIcons.GetRailIcon(KtsIconKind.Collapse);
     }
 
     public void SwitchToTab(string tabId)
@@ -84,9 +96,8 @@ public partial class KtsBimPaletteControl : System.Windows.Controls.UserControl
 
     private static void HighlightRail(System.Windows.Controls.Button btn, bool active)
     {
-        btn.Background = active ? new SolidColorBrush(MediaColor.FromArgb(48, 59, 130, 246)) : MediaBrushes.Transparent;
-        btn.Foreground = active ? new SolidColorBrush(MediaColor.FromRgb(96, 165, 250)) : new SolidColorBrush(MediaColor.FromRgb(147, 157, 174));
-        btn.BorderBrush = active ? new SolidColorBrush(MediaColor.FromArgb(140, 59, 130, 246)) : MediaBrushes.Transparent;
+        btn.Background = active ? new SolidColorBrush(MediaColor.FromArgb(64, 232, 163, 61)) : MediaBrushes.Transparent;
+        btn.BorderBrush = active ? new SolidColorBrush(MediaColor.FromRgb(232, 163, 61)) : MediaBrushes.Transparent;
     }
 
     private void OnSwitchTab(object sender, RoutedEventArgs e)
@@ -102,9 +113,7 @@ public partial class KtsBimPaletteControl : System.Windows.Controls.UserControl
         _isCollapsed = collapsed;
         DrawerHost.Visibility = collapsed ? Visibility.Collapsed : Visibility.Visible;
         ColDrawer.Width = collapsed ? new GridLength(0) : new GridLength(1, GridUnitType.Star);
-        IconCollapsePath.Data = Geometry.Parse(collapsed
-            ? "M11,4 L6,8.5 L11,13 M6,4 L1,8.5 L6,13"
-            : "M6,4 L11,8.5 L6,13 M11,4 L16,8.5 L11,13");
+        ImgRailCollapse.Source = KtsIcons.GetRailIcon(collapsed ? KtsIconKind.Expand : KtsIconKind.Collapse);
         BtnToggleCollapse.ToolTip = collapsed
             ? "Mở rộng ngăn điều khiển KTS BIM Studio"
             : "Thu gọn bảng về thanh Icon dọc 42px";

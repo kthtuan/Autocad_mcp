@@ -122,21 +122,21 @@ public static class KtsPaletteHost
 
         // Panel 1: Chuẩn hóa BIM
         var pStd = MakePanel("Chuẩn hóa BIM",
-            MakeCmdButton("KTS_RIB_UI", "KTS Studio\n(Panel)", "KTSUI", "Mở/Ẩn bảng KTS BIM Studio (Icon Rail dọc 42px)"),
-            MakeCmdButton("KTS_RIB_LAY", "58 Layer\nBIM", "KTSLAYERS", "Mở quản lý 58 Layer BIM & đổi nét in A0–A2 / A3–A4"));
+            MakeCmdButton("KTS_RIB_UI", "KTS Studio\n(Panel)", "KTSUI", KtsIconKind.Studio, "Mở/Ẩn bảng KTS BIM Studio (Icon Rail dọc 42px)"),
+            MakeCmdButton("KTS_RIB_LAY", "58 Layer\nBIM", "KTSLAYERS", KtsIconKind.Layers, "Mở quản lý 58 Layer BIM & đổi nét in A0–A2 / A3–A4"));
 
         // Panel 2: Vẽ nhanh KTS
         var pDraft = MakePanel("Vẽ nhanh KTS",
-            MakeCmdButton("KTS_RIB_WALL", "Vẽ Tường\n& Cửa", "KTSWALL", "Mở bộ công cụ Vẽ Kiến trúc (Tường, Cắt cửa, Trục/Cột, Thang, Phòng)"));
+            MakeCmdButton("KTS_RIB_WALL", "Vẽ Tường\n& Cửa", "KTSWALL", KtsIconKind.Draft, "Mở bộ công cụ Vẽ Kiến trúc (Tường, Cắt cửa, Trục/Cột, Thang, Phòng)"));
 
         // Panel 3: Kho Thư viện Block
         var pLib = MakePanel("Kho Block BIM",
-            MakeCmdButton("KTS_RIB_LIB", "Thư viện\nBlock", "KTSLIB", "Duyệt & chèn 1.744 block chuẩn BIM (0 layer rác)"));
+            MakeCmdButton("KTS_RIB_LIB", "Thư viện\nBlock", "KTSLIB", KtsIconKind.Library, "Duyệt & chèn 1.744 block chuẩn BIM (0 layer rác)"));
 
         // Panel 4: Kiểm lỗi & AI MCP
         var pQa = MakePanel("Kiểm lỗi & AI",
-            MakeCmdButton("KTS_RIB_CHK", "Soi lỗi\n& Excel", "KTSCHECK", "Quét lỗi va chạm, Zoom tới lỗi và xuất Excel BIM"),
-            MakeCmdButton("KTS_RIB_MCP", "Trạng thái\nMCP", "MCPSTATUS", "Kiểm tra kết nối cầu nối AI (Claude / ChatGPT / Antigravity)"));
+            MakeCmdButton("KTS_RIB_CHK", "Soi lỗi\n& Excel", "KTSCHECK", KtsIconKind.Audit, "Quét lỗi va chạm, Zoom tới lỗi và xuất Excel BIM"),
+            MakeCmdButton("KTS_RIB_MCP", "Trạng thái\nMCP", "MCPSTATUS", KtsIconKind.Mcp, "Kiểm tra kết nối cầu nối AI (Claude / ChatGPT / Antigravity)"));
 
         tab.Panels.Add(pStd);
         tab.Panels.Add(pDraft);
@@ -153,13 +153,16 @@ public static class KtsPaletteHost
         return new RibbonPanel { Source = src };
     }
 
-    private static RibbonButton MakeCmdButton(string id, string text, string commandName, string tooltip)
+    private static RibbonButton MakeCmdButton(string id, string text, string commandName, KtsIconKind iconKind, string tooltip)
     {
         return new RibbonButton
         {
             Id = id,
             Text = text,
             ShowText = true,
+            ShowImage = true,
+            LargeImage = KtsIcons.GetRibbonLarge(iconKind),
+            Image = KtsIcons.GetRibbonSmall(iconKind),
             Orientation = System.Windows.Controls.Orientation.Vertical,
             Size = RibbonItemSize.Large,
             ToolTip = tooltip,

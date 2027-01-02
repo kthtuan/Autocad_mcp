@@ -125,39 +125,37 @@
       <ColumnDefinition Width="*" x:Name="ColDrawer"/>
     </Grid.ColumnDefinitions>
 
-    <!-- SLIM VERTICAL ICON RAIL (42 px) WITH HOVER TOOLTIPS -->
+    <!-- SLIM VERTICAL ICON RAIL (42 px) WITH HOVER TOOLTIPS (SYNCED WITH MCP_SKETCHUP ICON FAMILY) -->
     <Border Grid.Column="0" Background="{StaticResource RailBg}" BorderBrush="{StaticResource BorderBrushCad}" BorderThickness="0,0,1,0">
       <DockPanel LastChildFill="False" Margin="0,6">
-        <Border DockPanel.Dock="Top" Width="28" Height="24" CornerRadius="5" Margin="0,0,0,6" Background="#3B82F6" ToolTip="KTS BIM Architect Studio v0.4">
-          <TextBlock Text="KTS" Foreground="White" FontWeight="Bold" FontSize="9.5" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+        <Border DockPanel.Dock="Top" Width="28" Height="24" CornerRadius="5" Margin="0,0,0,6"
+                Background="#243B4A" BorderBrush="#E8A33D" BorderThickness="1"
+                ToolTip="KTS BIM Architect Studio v0.4 (đồng bộ bộ icon KTS Suite)">
+          <TextBlock Text="KTS" Foreground="#F6F3EA" FontWeight="Bold" FontSize="9.5" HorizontalAlignment="Center" VerticalAlignment="Center"/>
         </Border>
 
         <!-- Tab 1: Library -->
         <Button x:Name="RailBtnLib" DockPanel.Dock="Top" Style="{StaticResource RailIconBtn}"
                 ToolTip="Thư viện Block BIM (6 danh mục · 1.744 block)" Click="OnSwitchTab" Tag="lib">
-          <Path Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="1.6"
-                Data="M2,2 H7 V7 H2 Z M10,2 H15 V7 H10 Z M2,10 H7 V15 H2 Z M10,10 H15 V15 H10 Z" Width="17" Height="17"/>
+          <Image x:Name="ImgRailLib" Width="22" Height="22" RenderOptions.BitmapScalingMode="HighQuality"/>
         </Button>
 
         <!-- Tab 2: Architectural Drafting -->
         <Button x:Name="RailBtnDraft" DockPanel.Dock="Top" Style="{StaticResource RailIconBtn}"
                 ToolTip="Vẽ Kiến trúc (Tường · Cửa · Trục/Cột · Thang · Phòng · Đánh số)" Click="OnSwitchTab" Tag="draft">
-          <Path Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="1.6"
-                Data="M2,15 L5,14 L14,5 L12,3 L3,12 Z M10,5 L12,7" Width="17" Height="17"/>
+          <Image x:Name="ImgRailDraft" Width="22" Height="22" RenderOptions.BitmapScalingMode="HighQuality"/>
         </Button>
 
         <!-- Tab 3: 58 Layers -->
         <Button x:Name="RailBtnLayer" DockPanel.Dock="Top" Style="{StaticResource RailIconBtn}"
                 ToolTip="Quản lý 58 Layer BIM &amp; Bộ nét in A0–A2 / A3–A4" Click="OnSwitchTab" Tag="layer">
-          <Path Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="1.6"
-                Data="M8.5,2 L15.5,5.5 L8.5,9 L1.5,5.5 Z M1.5,9 L8.5,12.5 L15.5,9 M1.5,12.5 L8.5,16 L15.5,12.5" Width="17" Height="17"/>
+          <Image x:Name="ImgRailLayer" Width="22" Height="22" RenderOptions.BitmapScalingMode="HighQuality"/>
         </Button>
 
         <!-- Tab 4: QA & Export -->
         <Button x:Name="RailBtnQa" DockPanel.Dock="Top" Style="{StaticResource RailIconBtn}"
                 ToolTip="Soi lỗi va chạm AI &amp; Xuất hồ sơ Excel BIM" Click="OnSwitchTab" Tag="qa">
-          <Path Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="1.6"
-                Data="M8.5,1.5 L14.5,4 V8.5 C14.5,12.2 11.8,14.8 8.5,16 C5.2,14.8 2.5,12.2 2.5,8.5 V4 Z M6,8.5 L8,10.5 L11.5,6.5" Width="17" Height="17"/>
+          <Image x:Name="ImgRailQa" Width="22" Height="22" RenderOptions.BitmapScalingMode="HighQuality"/>
         </Button>
 
         <Border DockPanel.Dock="Top" Height="1" Width="22" Background="#3A414E" Margin="0,5"/>
@@ -165,20 +163,17 @@
         <!-- Tab 5: AI & Settings -->
         <Button x:Name="RailBtnAi" DockPanel.Dock="Top" Style="{StaticResource RailIconBtn}"
                 ToolTip="AI Bridge (MCP) · Hoàn tác · Đường dẫn Kho Thư viện" Click="OnSwitchTab" Tag="ai">
-          <Path Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="1.6"
-                Data="M3,5 H14 V14 H3 Z M8.5,2 V5 M6,9.5 H6.5 M11,9.5 H11.5" Width="17" Height="17"/>
+          <Image x:Name="ImgRailAi" Width="22" Height="22" RenderOptions.BitmapScalingMode="HighQuality"/>
         </Button>
 
         <!-- Bottom Quick Actions -->
         <Button x:Name="BtnToggleCollapse" DockPanel.Dock="Bottom" Style="{StaticResource RailIconBtn}"
                 ToolTip="Thu gọn bảng về thanh Icon dọc 42px (hoặc mở rộng)" Click="OnToggleCollapseClick">
-          <Path x:Name="IconCollapsePath" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="1.6"
-                Data="M6,4 L11,8.5 L6,13 M11,4 L16,8.5 L11,13" Width="17" Height="17"/>
+          <Image x:Name="ImgRailCollapse" Width="22" Height="22" RenderOptions.BitmapScalingMode="HighQuality"/>
         </Button>
         <Button DockPanel.Dock="Bottom" Style="{StaticResource RailIconBtn}"
                 ToolTip="Hoàn tác 1 bước trên AutoCAD (UNDO 1)" Click="OnUndoClick">
-          <Path Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="1.6"
-                Data="M6,5 L2,8.5 L6,12 M2,8.5 H11 C13.5,8.5 15,10 15,12.5 V14" Width="17" Height="17"/>
+          <Image x:Name="ImgRailUndo" Width="22" Height="22" RenderOptions.BitmapScalingMode="HighQuality"/>
         </Button>
       </DockPanel>
     </Border>
