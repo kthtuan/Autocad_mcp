@@ -33,6 +33,11 @@
         <Command Local="MCPSTATUS" Global="MCPSTATUS" />
         <Command Local="MCPREADONLY" Global="MCPREADONLY" />
         <Command Local="MCPREADWRITE" Global="MCPREADWRITE" />
+        <Command Local="KTSUI" Global="KTSUI" />
+        <Command Local="KTSLIB" Global="KTSLIB" />
+        <Command Local="KTSWALL" Global="KTSWALL" />
+        <Command Local="KTSLAYERS" Global="KTSLAYERS" />
+        <Command Local="KTSCHECK" Global="KTSCHECK" />
       </Commands>
     </ComponentEntry>
   </Components>

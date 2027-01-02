@@ -333,3 +333,19 @@ Every direct mutation tool internally runs the full `Inspect -> Validate -> Plan
 | `OUTCOME_UNCERTAIN_SCOPE_LOCKED` | Previous write timed out or lost connection before response; scope is locked until `get_execution_receipt` / in-DWG `NOD["KTS_OP_RECEIPTS"]` reconciles actual commit status (`v0.3.0-alpha.13` P0.4). |
 | `PROTOCOL_MISMATCH` | Server and Bridge protocol/version handshake incompatible (`v0.3.0-alpha.13` P0.4). |
 | `TIMEOUT` | AutoCAD did not respond within timeout (e.g., modal dialog open). |
+
+---
+
+## Native AutoCAD 2026 WPF Plugin UI (`KTS BIM Studio`, `v0.4.0-alpha.3`)
+
+In addition to the 55 MCP tools, `AutoCadMcpBridge.dll` registers a native dockable **WPF `.NET 8` PaletteSet** (`KTS BIM Studio`) with a collapsible 42 px vertical vector icon rail + hover tooltips and a native **`KTS BIM` Ribbon Tab**:
+
+| AutoCAD Command | Action |
+|---|---|
+| `KTSUI` | Toggle the dockable `KTS BIM Studio` PaletteSet (5 tabs: Library, Architectural Drafting, 58 BIM Layers, QA & Excel, AI Bridge & Settings). |
+| `KTSLIB` | Open `KTS BIM Studio` directly on **Thư viện Block BIM** (reads the shared `library_manifest.json` used by MCP tool `import_block_from_dwg`, inserts via `WblockCloneObjects` with zero stray layer leak). |
+| `KTSWALL` | Open **Vẽ Kiến trúc (KTS)** (custom numeric `mm` wall chain, wall-cut & hosted opening, structural grid & columns, stair U/I with live `2h+b` formula, void/shaft `X`, room boundary area + FFL `NPT`, and auto-numbering). |
+| `KTSLAYERS` | Open **58 Layer BIM** (live standard/stray layer audit, 1-click load 58 layers + purge-proof swatch legend, instant `A0–A2` ↔ `A3–A4` plot lineweight switcher). |
+| `KTSCHECK` | Open **Kiểm lỗi & Xuất Excel** (active-drawing audit with click-to-zoom issue list). |
+
+Headless safety: `EnsureRibbonTabDeferred()` checks `AUTOCAD_MCP_NO_UI=1` and guards `ComponentManager.Ribbon` so `accoreconsole.exe` batch sessions remain unaffected.

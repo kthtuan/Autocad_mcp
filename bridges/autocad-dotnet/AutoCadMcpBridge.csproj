@@ -53,6 +53,11 @@
       <Private>False</Private>
       <SpecificVersion>False</SpecificVersion>
     </Reference>
+    <Reference Include="AdWindows">
+      <HintPath>$(AutoCadDir)\AdWindows.dll</HintPath>
+      <Private>False</Private>
+      <SpecificVersion>False</SpecificVersion>
+    </Reference>
   </ItemGroup>
 
   <Target Name="GenerateBuildProvenance" BeforeTargets="CoreCompile">

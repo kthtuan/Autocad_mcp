@@ -1,0 +1,678 @@
+<UserControl x:Class="KtsData.AutoCadMcp.Bridge.UI.KtsBimPaletteControl"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             Background="#22262D" Foreground="#EEF1F5"
+             FontFamily="Segoe UI" FontSize="12">
+  <UserControl.Resources>
+    <SolidColorBrush x:Key="RailBg" Color="#181B21"/>
+    <SolidColorBrush x:Key="PanelBg" Color="#22262D"/>
+    <SolidColorBrush x:Key="HeaderBg" Color="#1C2027"/>
+    <SolidColorBrush x:Key="CardBg" Color="#2A2F38"/>
+    <SolidColorBrush x:Key="InputBg" Color="#171B21"/>
+    <SolidColorBrush x:Key="BorderBrushCad" Color="#3A414E"/>
+    <SolidColorBrush x:Key="AccentBrush" Color="#3B82F6"/>
+    <SolidColorBrush x:Key="AccentSoft" Color="#2B3B82F6"/>
+    <SolidColorBrush x:Key="MutedBrush" Color="#939DAE"/>
+    <SolidColorBrush x:Key="OkBrush" Color="#10B981"/>
+    <SolidColorBrush x:Key="WarnBrush" Color="#F59E0B"/>
+    <SolidColorBrush x:Key="ErrBrush" Color="#EF4444"/>
+
+    <!-- Slim Vertical Icon Rail Button with Hover Tooltip -->
+    <Style x:Key="RailIconBtn" TargetType="Button">
+      <Setter Property="Width" Value="32"/>
+      <Setter Property="Height" Value="32"/>
+      <Setter Property="Margin" Value="0,2"/>
+      <Setter Property="Background" Value="Transparent"/>
+      <Setter Property="Foreground" Value="#939DAE"/>
+      <Setter Property="BorderBrush" Value="Transparent"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Border x:Name="bd" Background="{TemplateBinding Background}"
+                    BorderBrush="{TemplateBinding BorderBrush}"
+                    BorderThickness="{TemplateBinding BorderThickness}"
+                    CornerRadius="6">
+              <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="bd" Property="Background" Value="#2A2F38"/>
+                <Setter TargetName="bd" Property="BorderBrush" Value="#475569"/>
+                <Setter Property="Foreground" Value="#FFFFFF"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <Style x:Key="CadBtn" TargetType="Button">
+      <Setter Property="Background" Value="#323946"/>
+      <Setter Property="Foreground" Value="#EEF1F5"/>
+      <Setter Property="BorderBrush" Value="#3A414E"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="Padding" Value="8,5"/>
+      <Setter Property="FontSize" Value="11"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Border x:Name="bd" Background="{TemplateBinding Background}"
+                    BorderBrush="{TemplateBinding BorderBrush}"
+                    BorderThickness="{TemplateBinding BorderThickness}"
+                    CornerRadius="5" Padding="{TemplateBinding Padding}">
+              <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="bd" Property="Opacity" Value="0.88"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <Style x:Key="PrimaryBtn" TargetType="Button" BasedOn="{StaticResource CadBtn}">
+      <Setter Property="Background" Value="#3B82F6"/>
+      <Setter Property="BorderBrush" Value="#3B82F6"/>
+      <Setter Property="Foreground" Value="#FFFFFF"/>
+    </Style>
+
+    <Style x:Key="ChipBtn" TargetType="Button" BasedOn="{StaticResource CadBtn}">
+      <Setter Property="Background" Value="#1D2128"/>
+      <Setter Property="Foreground" Value="#939DAE"/>
+      <Setter Property="Padding" Value="6,2"/>
+      <Setter Property="Margin" Value="0,0,4,4"/>
+      <Setter Property="FontFamily" Value="Consolas"/>
+      <Setter Property="FontSize" Value="10.5"/>
+    </Style>
+
+    <Style x:Key="CadInput" TargetType="TextBox">
+      <Setter Property="Background" Value="#171B21"/>
+      <Setter Property="Foreground" Value="#FFFFFF"/>
+      <Setter Property="CaretBrush" Value="#60A5FA"/>
+      <Setter Property="BorderBrush" Value="#3A414E"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="Padding" Value="6,4"/>
+      <Setter Property="FontSize" Value="11.5"/>
+    </Style>
+
+    <Style x:Key="CadCombo" TargetType="ComboBox">
+      <Setter Property="Background" Value="#171B21"/>
+      <Setter Property="Foreground" Value="#111111"/>
+      <Setter Property="BorderBrush" Value="#3A414E"/>
+      <Setter Property="FontSize" Value="11"/>
+      <Setter Property="Padding" Value="5,3"/>
+    </Style>
+
+    <Style x:Key="CadExpander" TargetType="Expander">
+      <Setter Property="Background" Value="#2A2F38"/>
+      <Setter Property="Foreground" Value="#F1F5F9"/>
+      <Setter Property="BorderBrush" Value="#3A414E"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="Margin" Value="0,0,0,7"/>
+      <Setter Property="Padding" Value="8,6"/>
+    </Style>
+  </UserControl.Resources>
+
+  <Grid>
+    <Grid.ColumnDefinitions>
+      <ColumnDefinition Width="42"/>
+      <ColumnDefinition Width="*" x:Name="ColDrawer"/>
+    </Grid.ColumnDefinitions>
+
+    <!-- SLIM VERTICAL ICON RAIL (42 px) WITH HOVER TOOLTIPS (SYNCED WITH MCP_SKETCHUP ICON FAMILY) -->
+    <Border Grid.Column="0" Background="{StaticResource RailBg}" BorderBrush="{StaticResource BorderBrushCad}" BorderThickness="0,0,1,0">
+      <DockPanel LastChildFill="False" Margin="0,6">
+        <Border DockPanel.Dock="Top" Width="28" Height="24" CornerRadius="5" Margin="0,0,0,6"
+                Background="#243B4A" BorderBrush="#E8A33D" BorderThickness="1"
+                ToolTip="KTS BIM Architect Studio v0.4 (đồng bộ bộ icon KTS Suite)">
+          <TextBlock Text="KTS" Foreground="#F6F3EA" FontWeight="Bold" FontSize="9.5" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+        </Border>
+
+        <!-- Tab 1: Library -->
+        <Button x:Name="RailBtnLib" DockPanel.Dock="Top" Style="{StaticResource RailIconBtn}"
+                ToolTip="Thư viện Block BIM (6 danh mục · 1.744 block)" Click="OnSwitchTab" Tag="lib">
+          <Image x:Name="ImgRailLib" Width="22" Height="22" RenderOptions.BitmapScalingMode="HighQuality"/>
+        </Button>
+
+        <!-- Tab 2: Architectural Drafting -->
+        <Button x:Name="RailBtnDraft" DockPanel.Dock="Top" Style="{StaticResource RailIconBtn}"
+                ToolTip="Vẽ Kiến trúc (Tường · Cửa · Trục/Cột · Thang · Phòng · Đánh số)" Click="OnSwitchTab" Tag="draft">
+          <Image x:Name="ImgRailDraft" Width="22" Height="22" RenderOptions.BitmapScalingMode="HighQuality"/>
+        </Button>
+
+        <!-- Tab 3: 58 Layers -->
+        <Button x:Name="RailBtnLayer" DockPanel.Dock="Top" Style="{StaticResource RailIconBtn}"
+                ToolTip="Quản lý 58 Layer BIM &amp; Bộ nét in A0–A2 / A3–A4" Click="OnSwitchTab" Tag="layer">
+          <Image x:Name="ImgRailLayer" Width="22" Height="22" RenderOptions.BitmapScalingMode="HighQuality"/>
+        </Button>
+
+        <!-- Tab 4: QA & Export -->
+        <Button x:Name="RailBtnQa" DockPanel.Dock="Top" Style="{StaticResource RailIconBtn}"
+                ToolTip="Soi lỗi va chạm AI &amp; Xuất hồ sơ Excel BIM" Click="OnSwitchTab" Tag="qa">
+          <Image x:Name="ImgRailQa" Width="22" Height="22" RenderOptions.BitmapScalingMode="HighQuality"/>
+        </Button>
+
+        <Border DockPanel.Dock="Top" Height="1" Width="22" Background="#3A414E" Margin="0,5"/>
+
+        <!-- Tab 5: AI & Settings -->
+        <Button x:Name="RailBtnAi" DockPanel.Dock="Top" Style="{StaticResource RailIconBtn}"
+                ToolTip="AI Bridge (MCP) · Hoàn tác · Đường dẫn Kho Thư viện" Click="OnSwitchTab" Tag="ai">
+          <Image x:Name="ImgRailAi" Width="22" Height="22" RenderOptions.BitmapScalingMode="HighQuality"/>
+        </Button>
+
+        <!-- Bottom Quick Actions -->
+        <Button x:Name="BtnToggleCollapse" DockPanel.Dock="Bottom" Style="{StaticResource RailIconBtn}"
+                ToolTip="Thu gọn bảng về thanh Icon dọc 42px (hoặc mở rộng)" Click="OnToggleCollapseClick">
+          <Image x:Name="ImgRailCollapse" Width="22" Height="22" RenderOptions.BitmapScalingMode="HighQuality"/>
+        </Button>
+        <Button DockPanel.Dock="Bottom" Style="{StaticResource RailIconBtn}"
+                ToolTip="Hoàn tác 1 bước trên AutoCAD (UNDO 1)" Click="OnUndoClick">
+          <Image x:Name="ImgRailUndo" Width="22" Height="22" RenderOptions.BitmapScalingMode="HighQuality"/>
+        </Button>
+      </DockPanel>
+    </Border>
+
+    <!-- MAIN CONTENT DRAWER -->
+    <Grid x:Name="DrawerHost" Grid.Column="1" Background="{StaticResource PanelBg}">
+      <Grid.RowDefinitions>
+        <RowDefinition Height="Auto"/>
+        <RowDefinition Height="*"/>
+        <RowDefinition Height="Auto"/>
+      </Grid.RowDefinitions>
+
+      <!-- Header -->
+      <Border Grid.Row="0" Background="{StaticResource HeaderBg}" BorderBrush="{StaticResource BorderBrushCad}" BorderThickness="0,0,0,1" Padding="10,7">
+        <DockPanel>
+          <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+            <Button x:Name="BtnPlotA0" Content="A0–A2" Style="{StaticResource ChipBtn}" Margin="0,0,2,0" Click="OnPlotA0Click" ToolTip="Bộ nét in 0.05–0.50 mm cho khổ A0/A1/A2"/>
+            <Button x:Name="BtnPlotA3" Content="A3–A4" Style="{StaticResource ChipBtn}" Margin="0" Click="OnPlotA3Click" ToolTip="Bộ nét in 0.05–0.35 mm cho khổ A3/A4"/>
+          </StackPanel>
+          <StackPanel>
+            <TextBlock x:Name="TxtHeaderTitle" Text="Vẽ Kiến trúc (KTS)" FontWeight="Bold" FontSize="12.5" Foreground="#F8FAFC"/>
+            <TextBlock x:Name="TxtHeaderSub" Text="Nhập số tùy chỉnh · Chuẩn 58 Layer BIM" FontSize="10" Foreground="{StaticResource MutedBrush}"/>
+          </StackPanel>
+        </DockPanel>
+      </Border>
+
+      <!-- Scrollable Body -->
+      <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" Padding="9">
+        <Grid>
+          <!-- TAB 1: THƯ VIỆN BLOCK (2-COLUMN CAD THUMBNAIL GRID + DRAG & DROP) -->
+          <StackPanel x:Name="PaneLib" Visibility="Collapsed">
+            <TextBox x:Name="TxtLibSearch" Style="{StaticResource CadInput}" Margin="0,0,0,6"
+                     TextChanged="OnLibFilterChanged" ToolTip="Gõ tên block hoặc từ khóa cần tìm (cửa, bồn cầu, tủ, thang...)"/>
+            <WrapPanel Margin="0,0,0,4">
+              <Button Content="Tất cả" Style="{StaticResource ChipBtn}" Tag="all" Click="OnLibCatClick"/>
+              <Button Content="01 Ký hiệu" Style="{StaticResource ChipBtn}" Tag="01" Click="OnLibCatClick"/>
+              <Button Content="02 Cửa/Kính" Style="{StaticResource ChipBtn}" Tag="02" Click="OnLibCatClick"/>
+              <Button Content="03 Bếp/WC" Style="{StaticResource ChipBtn}" Tag="03" Click="OnLibCatClick"/>
+              <Button Content="04 Tủ/NT" Style="{StaticResource ChipBtn}" Tag="04" Click="OnLibCatClick"/>
+              <Button Content="05 Thang/Cây" Style="{StaticResource ChipBtn}" Tag="05" Click="OnLibCatClick"/>
+              <Button Content="06 Mở rộng" Style="{StaticResource ChipBtn}" Tag="06" Click="OnLibCatClick"/>
+            </WrapPanel>
+            <DockPanel Margin="0,0,0,5">
+              <StackPanel Orientation="Horizontal">
+                <CheckBox x:Name="ChkHideJunk" Content="Ẩn block rác" IsChecked="True" Foreground="#34D399" FontSize="10.5" Margin="0,0,10,0"
+                          Checked="OnLibFilterChanged" Unchecked="OnLibFilterChanged"
+                          ToolTip="Lọc bỏ A$C*, _ArchTick, tên số vô nghĩa; ưu tiên Dynamic Block lên đầu"/>
+                <CheckBox x:Name="ChkDynamicOnly" Content="Chỉ Dynamic" Foreground="#FBBF24" FontSize="10.5"
+                          Checked="OnLibFilterChanged" Unchecked="OnLibFilterChanged"/>
+              </StackPanel>
+              <TextBlock x:Name="TxtLibCount" Text="0 block" DockPanel.Dock="Right" HorizontalAlignment="Right" FontSize="10.5" Foreground="{StaticResource MutedBrush}"/>
+            </DockPanel>
+
+            <ListBox x:Name="LstBlocks" Height="340" Background="#141820" Foreground="#EEF1F5"
+                     BorderBrush="#3A414E" Padding="3"
+                     ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                     SelectionChanged="OnBlockSelectionChanged"
+                     PreviewMouseLeftButtonUp="OnBlockCardClick">
+              <ListBox.ItemsPanel>
+                <ItemsPanelTemplate>
+                  <UniformGrid Columns="2" VerticalAlignment="Top"/>
+                </ItemsPanelTemplate>
+              </ListBox.ItemsPanel>
+              <ListBox.ItemContainerStyle>
+                <Style TargetType="ListBoxItem">
+                  <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+                  <Setter Property="Padding" Value="0"/>
+                  <Setter Property="Margin" Value="3"/>
+                  <Setter Property="Background" Value="Transparent"/>
+                  <Setter Property="BorderThickness" Value="0"/>
+                  <Setter Property="Template">
+                    <Setter.Value>
+                      <ControlTemplate TargetType="ListBoxItem">
+                        <Border x:Name="CardBd" Background="#1D222B" BorderBrush="#313948"
+                                BorderThickness="1" CornerRadius="6" Padding="5" Cursor="Hand">
+                          <ContentPresenter/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                          <Trigger Property="IsMouseOver" Value="True">
+                            <Setter TargetName="CardBd" Property="BorderBrush" Value="#60A5FA"/>
+                            <Setter TargetName="CardBd" Property="Background" Value="#242B37"/>
+                          </Trigger>
+                          <Trigger Property="IsSelected" Value="True">
+                            <Setter TargetName="CardBd" Property="BorderBrush" Value="#3B82F6"/>
+                            <Setter TargetName="CardBd" Property="BorderThickness" Value="1.6"/>
+                            <Setter TargetName="CardBd" Property="Background" Value="#1E2C42"/>
+                          </Trigger>
+                        </ControlTemplate.Triggers>
+                      </ControlTemplate>
+                    </Setter.Value>
+                  </Setter>
+                </Style>
+              </ListBox.ItemContainerStyle>
+              <ListBox.ItemTemplate>
+                <DataTemplate>
+                  <StackPanel ToolTip="{Binding Name}">
+                    <Border Background="#0E1218" BorderBrush="#263041" BorderThickness="1" CornerRadius="4" Height="64" Margin="0,0,0,4" ClipToBounds="True">
+                      <Image Source="{Binding Thumbnail}" Stretch="Uniform" RenderOptions.BitmapScalingMode="HighQuality" Margin="2"/>
+                    </Border>
+                    <TextBlock Text="{Binding Name}" FontWeight="SemiBold" FontSize="10.5" Foreground="#F8FAFC" TextTrimming="CharacterEllipsis"/>
+                    <DockPanel Margin="0,2,0,0">
+                      <Border DockPanel.Dock="Right" Background="#252B36" CornerRadius="3" Padding="4,1" Margin="4,0,0,0">
+                        <TextBlock Text="{Binding BadgeText}" FontSize="8.5" FontWeight="Bold" Foreground="#FBBF24"/>
+                      </Border>
+                      <TextBlock Text="{Binding DefaultLayer}" FontFamily="Consolas" FontSize="9" Foreground="#38BDF8" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
+                    </DockPanel>
+                  </StackPanel>
+                </DataTemplate>
+              </ListBox.ItemTemplate>
+            </ListBox>
+
+            <DockPanel Margin="0,4,0,0">
+              <Button x:Name="BtnLoadMoreBlocks" DockPanel.Dock="Right" Content="Tải thêm (+60)" Style="{StaticResource ChipBtn}" Margin="6,0,0,0" Visibility="Collapsed" Click="OnLoadMoreBlocksClick"/>
+              <TextBlock Text="Nhấp 1 lần vào thẻ block để gọi ra con trỏ chuột (như Blocks from Libraries)" FontSize="9.5" Foreground="{StaticResource MutedBrush}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+            </DockPanel>
+
+            <Border Background="{StaticResource CardBg}" BorderBrush="{StaticResource BorderBrushCad}" BorderThickness="1" CornerRadius="6" Padding="8" Margin="0,6,0,0">
+              <StackPanel>
+                <Grid Margin="0,0,0,5">
+                  <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="68"/><ColumnDefinition Width="68"/></Grid.ColumnDefinitions>
+                  <StackPanel Grid.Column="0" Margin="0,0,5,0">
+                    <TextBlock Text="Tỷ lệ chèn" FontSize="9.5" Foreground="{StaticResource MutedBrush}"/>
+                    <TextBox x:Name="TxtInsertScale" Style="{StaticResource CadInput}" Text="1.0" FontFamily="Consolas"/>
+                  </StackPanel>
+                  <StackPanel Grid.Column="1" Margin="0,0,5,0">
+                    <TextBlock Text="Xoay (°)" FontSize="9.5" Foreground="{StaticResource MutedBrush}"/>
+                    <TextBox x:Name="TxtInsertRot" Style="{StaticResource CadInput}" Text="0" FontFamily="Consolas"/>
+                  </StackPanel>
+                  <CheckBox x:Name="ChkPickRot" Grid.Column="2" Content="Pick góc" Foreground="#CBD5E1" FontSize="10" VerticalAlignment="Bottom" Margin="0,0,0,5"/>
+                </Grid>
+                <WrapPanel Margin="0,0,0,6">
+                  <CheckBox x:Name="ChkOneClickInsert" Content="1-Click gọi ngay" IsChecked="True" Foreground="#38BDF8" FontSize="10" Margin="0,0,8,3"
+                            ToolTip="Nhấp 1 lần vào thẻ là block gắn ngay vào chuột (không cần kéo thả)"/>
+                  <CheckBox x:Name="ChkAutoCutWall" Content="Tự cắt tường (Cửa)" IsChecked="True" Foreground="#34D399" FontSize="10" Margin="0,0,8,3"
+                            ToolTip="Khi đặt block cửa/vách kính lên tường (Polyline hoặc Block tường), tự động cắt tường + cắt Hatch + xoay khớp góc tường"/>
+                  <CheckBox x:Name="ChkRepeatInsert" Content="Đặt liên tiếp" Foreground="#CBD5E1" FontSize="10" Margin="0,0,8,3"
+                            ToolTip="Repeat Placement: đặt xong 1 cái tự gắn tiếp cái sau, Esc để dừng"/>
+                  <CheckBox x:Name="ChkExplodeInsert" Content="Explode" Foreground="#CBD5E1" FontSize="10" Margin="0,0,0,3"/>
+                </WrapPanel>
+                <Grid>
+                  <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                  <Button Grid.Column="0" Content="Chèn Block đang chọn (0 layer rác)" Style="{StaticResource PrimaryBtn}" Margin="0,0,5,0" Click="OnInsertBlockClick"/>
+                  <Button Grid.Column="1" Content="Blocks CAD" Style="{StaticResource CadBtn}" Click="OnOpenAcadBlocksPaletteClick"
+                          ToolTip="Mở bảng Blocks mặc định của AutoCAD (BLOCKSPALETTE)"/>
+                </Grid>
+              </StackPanel>
+            </Border>
+          </StackPanel>
+
+          <!-- TAB 2: VẼ KIẾN TRÚC (KTS) -->
+          <StackPanel x:Name="PaneDraft" Visibility="Visible">
+            <!-- 1. VẼ TƯỜNG KÍN (TÙY CHỈNH SỐ MM) -->
+            <Expander Style="{StaticResource CadExpander}" Header="1. Vẽ Tường &amp; Vách kín (create_wall_chain)" IsExpanded="True">
+              <StackPanel Margin="0,6,0,0">
+                <Grid Margin="0,0,0,5">
+                  <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="26"/><ColumnDefinition Width="26"/></Grid.ColumnDefinitions>
+                  <TextBox x:Name="TxtWallThk" Style="{StaticResource CadInput}" Text="220" FontFamily="Consolas" FontWeight="Bold" TextChanged="OnWallThkChanged" ToolTip="Nhập độ dày tường tùy chỉnh (50..2000 mm)"/>
+                  <Button Grid.Column="1" Content="−" Style="{StaticResource CadBtn}" Padding="0" Margin="3,0,0,0" Click="OnWallThkMinus"/>
+                  <Button Grid.Column="2" Content="+" Style="{StaticResource CadBtn}" Padding="0" Margin="3,0,0,0" Click="OnWallThkPlus"/>
+                </Grid>
+                <WrapPanel Margin="0,0,0,4">
+                  <Button Content="100" Style="{StaticResource ChipBtn}" Tag="100" Click="OnWallPresetClick"/>
+                  <Button Content="110" Style="{StaticResource ChipBtn}" Tag="110" Click="OnWallPresetClick"/>
+                  <Button Content="150" Style="{StaticResource ChipBtn}" Tag="150" Click="OnWallPresetClick"/>
+                  <Button Content="200" Style="{StaticResource ChipBtn}" Tag="200" Click="OnWallPresetClick"/>
+                  <Button Content="220" Style="{StaticResource ChipBtn}" Tag="220" Click="OnWallPresetClick"/>
+                  <Button Content="300" Style="{StaticResource ChipBtn}" Tag="300" Click="OnWallPresetClick"/>
+                </WrapPanel>
+                <Grid Margin="0,0,0,6">
+                  <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                  <ComboBox x:Name="CmbWallAlign" Grid.Column="0" Style="{StaticResource CadCombo}" Margin="0,0,4,0" SelectedIndex="0">
+                    <ComboBoxItem Content="Tim giữa (Center)" Tag="center"/>
+                    <ComboBoxItem Content="Mép trái (Left)" Tag="left"/>
+                    <ComboBoxItem Content="Mép phải (Right)" Tag="right"/>
+                  </ComboBox>
+                  <ComboBox x:Name="CmbWallLayer" Grid.Column="1" Style="{StaticResource CadCombo}" SelectedIndex="0">
+                    <ComboBoxItem Content="Auto (A-WALL/PRTN)" Tag="auto"/>
+                    <ComboBoxItem Content="A-WALL (Tường chính)" Tag="A-WALL"/>
+                    <ComboBoxItem Content="A-WALL-PRTN (Ngăn)" Tag="A-WALL-PRTN"/>
+                    <ComboBoxItem Content="S-WALL-CONC (BTCT)" Tag="S-WALL-CONC"/>
+                    <ComboBoxItem Content="A-WALL-LOW (Lửng)" Tag="A-WALL-LOW"/>
+                    <ComboBoxItem Content="A-WALL-GLAZ (Kính)" Tag="A-WALL-GLAZ"/>
+                  </ComboBox>
+                </Grid>
+                <Grid Margin="0,0,0,5">
+                  <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="74"/></Grid.ColumnDefinitions>
+                  <ComboBox x:Name="CmbWallHatchPattern" Grid.Column="0" Style="{StaticResource CadCombo}" Margin="0,0,4,0" SelectedIndex="0" ToolTip="Chọn mẫu Hatch mặt cắt tường">
+                    <ComboBoxItem Content="Hatch: ANSI31 (Gạch chéo)" Tag="ANSI31"/>
+                    <ComboBoxItem Content="Hatch: ANSI32 (Gạch đôi)" Tag="ANSI32"/>
+                    <ComboBoxItem Content="Hatch: SOLID (Tô đặc)" Tag="SOLID"/>
+                    <ComboBoxItem Content="Hatch: AR-CONC (Bê tông)" Tag="AR-CONC"/>
+                    <ComboBoxItem Content="Hatch: NET (Lưới vuông)" Tag="NET"/>
+                  </ComboBox>
+                  <TextBox x:Name="TxtWallHatchScale" Grid.Column="1" Style="{StaticResource CadInput}" Text="100" FontFamily="Consolas" ToolTip="Tỉ lệ Hatch (vd 20–100 cho bản vẽ mm/acadiso, 200–500 cho bản vẽ acad.dwt; số càng lớn nét càng thưa)"/>
+                </Grid>
+                <WrapPanel Margin="0,0,0,6">
+                  <CheckBox x:Name="ChkWallClosed" Content="Khép kín phòng" Foreground="#CBD5E1" FontSize="10.5" Margin="0,0,10,4"/>
+                  <CheckBox x:Name="ChkWallHatch" Content="Tự Hatch" IsChecked="True" Foreground="#CBD5E1" FontSize="10.5" Margin="0,0,10,4"/>
+                  <CheckBox x:Name="ChkWallAsBlock" Content="Đóng Block tường" Foreground="#FBBF24" FontSize="10.5" Margin="0,0,0,4"
+                            ToolTip="Tự gom tường + hatch thành 1 Block KTS_WALL_* sau khi vẽ xong (vẫn cắt đặt cửa được trực tiếp bằng Tool 2!)"/>
+                </WrapPanel>
+                <Grid>
+                  <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                  <Button Grid.Column="0" Content="Vẽ tường kín (Xem trước)" Style="{StaticResource PrimaryBtn}" Margin="0,0,5,0" Click="OnDrawWallClick"/>
+                  <Button Grid.Column="1" Content="Đóng Block chọn" Style="{StaticResource CadBtn}" Click="OnBlockSelectedClick"
+                          ToolTip="Gom các tường + hatch đang chọn trên CAD thành 1 Block sạch"/>
+                </Grid>
+              </StackPanel>
+            </Expander>
+
+            <!-- 2. CẮT TƯỜNG & ĐẶT CỬA (XEM TRƯỚC HÌNH CỬA + NHẬP SỐ LỖ BAN TÙY CHỈNH) -->
+            <Expander Style="{StaticResource CadExpander}" Header="2. Cắt tường &amp; Đặt Cửa / Cửa sổ" IsExpanded="True">
+              <StackPanel Margin="0,6,0,0">
+                <Grid Margin="0,0,0,6">
+                  <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="122"/>
+                    <ColumnDefinition Width="*"/>
+                  </Grid.ColumnDefinitions>
+
+                  <!-- Left: Live Visual Door / Dynamic Block Preview -->
+                  <Border Grid.Column="0" Background="#0E1218" BorderBrush="#313948" BorderThickness="1" CornerRadius="6" Margin="0,0,7,0" Padding="4">
+                    <DockPanel>
+                      <TextBlock x:Name="TxtDoorPreviewCaption" DockPanel.Dock="Bottom" Text="Block chuẩn KTS"
+                                 FontSize="9" FontFamily="Consolas" Foreground="#FBBF24" HorizontalAlignment="Center"
+                                 TextTrimming="CharacterEllipsis" Margin="0,3,0,0"/>
+                      <Image x:Name="ImgDoorPreview" Stretch="Uniform" Height="106" RenderOptions.BitmapScalingMode="HighQuality"/>
+                    </DockPanel>
+                  </Border>
+
+                  <!-- Right: Compact Opening Controls -->
+                  <StackPanel Grid.Column="1">
+                    <Grid Margin="0,0,0,4">
+                      <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="52"/></Grid.ColumnDefinitions>
+                      <StackPanel Grid.Column="0" Margin="0,0,4,0">
+                        <TextBlock Text="Rộng (mm)" FontSize="9" Foreground="{StaticResource MutedBrush}"/>
+                        <TextBox x:Name="TxtOpenW" Style="{StaticResource CadInput}" Text="900" Padding="5,3" FontFamily="Consolas" FontWeight="Bold" TextChanged="OnDoorPreviewTextChanged"/>
+                      </StackPanel>
+                      <StackPanel Grid.Column="1">
+                        <TextBlock Text="Mã cửa" FontSize="9" Foreground="{StaticResource MutedBrush}"/>
+                        <TextBox x:Name="TxtOpenMark" Style="{StaticResource CadInput}" Text="D1" Padding="5,3" FontFamily="Consolas" TextChanged="OnDoorPreviewTextChanged"/>
+                      </StackPanel>
+                    </Grid>
+                    <WrapPanel Margin="0,0,0,3">
+                      <Button Content="700" Style="{StaticResource ChipBtn}" Padding="4,1" Margin="0,0,3,3" FontSize="9.5" Tag="700" Click="OnOpenPresetClick"/>
+                      <Button Content="810" Style="{StaticResource ChipBtn}" Padding="4,1" Margin="0,0,3,3" FontSize="9.5" Tag="810" Click="OnOpenPresetClick"/>
+                      <Button Content="900" Style="{StaticResource ChipBtn}" Padding="4,1" Margin="0,0,3,3" FontSize="9.5" Tag="900" Click="OnOpenPresetClick"/>
+                      <Button Content="1200" Style="{StaticResource ChipBtn}" Padding="4,1" Margin="0,0,3,3" FontSize="9.5" Tag="1200" Click="OnOpenPresetClick"/>
+                      <Button Content="1600" Style="{StaticResource ChipBtn}" Padding="4,1" Margin="0,0,3,3" FontSize="9.5" Tag="1600" Click="OnOpenPresetClick"/>
+                      <Button Content="2400" Style="{StaticResource ChipBtn}" Padding="4,1" Margin="0,0,0,3" FontSize="9.5" Tag="2400" Click="OnOpenPresetClick"/>
+                    </WrapPanel>
+                    <Grid Margin="0,0,0,4">
+                      <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                      <ComboBox x:Name="CmbOpenKind" Grid.Column="0" Style="{StaticResource CadCombo}" Margin="0,0,3,0" SelectedIndex="0" FontSize="10" SelectionChanged="OnDoorPreviewSelectionChanged">
+                        <ComboBoxItem Content="Cửa mở quay" Tag="door"/>
+                        <ComboBoxItem Content="Cửa lùa kính" Tag="sliding_door"/>
+                        <ComboBoxItem Content="Cửa sổ" Tag="window"/>
+                        <ComboBoxItem Content="Ô mở thông" Tag="cased_opening"/>
+                      </ComboBox>
+                      <ComboBox x:Name="CmbOpenSwing" Grid.Column="1" Style="{StaticResource CadCombo}" SelectedIndex="0" FontSize="10" SelectionChanged="OnDoorPreviewSelectionChanged">
+                        <ComboBoxItem Content="Trái · Lề đầu" Tag="L_S"/>
+                        <ComboBoxItem Content="Trái · Lề cuối" Tag="L_E"/>
+                        <ComboBoxItem Content="Phải · Lề đầu" Tag="R_S"/>
+                        <ComboBoxItem Content="Phải · Lề cuối" Tag="R_E"/>
+                      </ComboBox>
+                    </Grid>
+                    <ComboBox x:Name="CmbDoorBlockSource" Style="{StaticResource CadCombo}" SelectedIndex="0" FontSize="10"
+                              SelectionChanged="OnDoorPreviewSelectionChanged"
+                              ToolTip="Chọn Block chuẩn KTS hoặc chọn trực tiếp Dynamic Block cửa từ thư viện 02 Cửa/Kính (xem hình trực tiếp bên trái)"/>
+                  </StackPanel>
+                </Grid>
+                <Button Content="Chọn tường (Polyline / Block) để cắt &amp; đặt cửa" Style="{StaticResource PrimaryBtn}" Click="OnPlaceOpeningClick"/>
+              </StackPanel>
+            </Expander>
+
+            <!-- 3. LƯỚI TRỤC & CỘT KẾT CẤU -->
+            <Expander Style="{StaticResource CadExpander}" Header="3. Lưới Trục &amp; Cột Kết cấu (G-GRID / S-COLS)" IsExpanded="False">
+              <StackPanel Margin="0,6,0,0">
+                <TextBlock Text="Bước trục X (mm, cách nhau dấu phẩy)" FontSize="9.5" Foreground="{StaticResource MutedBrush}"/>
+                <TextBox x:Name="TxtGridX" Style="{StaticResource CadInput}" Text="4000, 3600, 4200" FontFamily="Consolas" Margin="0,0,0,5"/>
+                <TextBlock Text="Bước trục Y (mm)" FontSize="9.5" Foreground="{StaticResource MutedBrush}"/>
+                <TextBox x:Name="TxtGridY" Style="{StaticResource CadInput}" Text="4500, 3800" FontFamily="Consolas" Margin="0,0,0,5"/>
+                <Grid Margin="0,0,0,6">
+                  <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                  <StackPanel Grid.Column="0" Margin="0,0,4,0">
+                    <TextBlock Text="Cột B (mm)" FontSize="9.5" Foreground="{StaticResource MutedBrush}"/>
+                    <TextBox x:Name="TxtColB" Style="{StaticResource CadInput}" Text="220" FontFamily="Consolas"/>
+                  </StackPanel>
+                  <StackPanel Grid.Column="1">
+                    <TextBlock Text="Cột H (mm)" FontSize="9.5" Foreground="{StaticResource MutedBrush}"/>
+                    <TextBox x:Name="TxtColH" Style="{StaticResource CadInput}" Text="350" FontFamily="Consolas"/>
+                  </StackPanel>
+                </Grid>
+                <Grid>
+                  <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                  <Button Grid.Column="0" Content="Chỉ tạo Trục" Style="{StaticResource CadBtn}" Margin="0,0,4,0" Click="OnCreateGridOnlyClick"/>
+                  <Button Grid.Column="1" Content="Trục + Rải Cột" Style="{StaticResource PrimaryBtn}" Click="OnCreateGridAndColsClick"/>
+                </Grid>
+              </StackPanel>
+            </Expander>
+
+            <!-- 4. CẦU THANG · THÔNG TẦNG · HỘP GEN -->
+            <Expander Style="{StaticResource CadExpander}" Header="4. Cầu thang · Thông tầng · Hộp Gen" IsExpanded="False">
+              <StackPanel Margin="0,6,0,0">
+                <Grid Margin="0,0,0,5">
+                  <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                  <StackPanel Grid.Column="0" Margin="0,0,4,0">
+                    <TextBlock Text="Cao tầng H" FontSize="9.5" Foreground="{StaticResource MutedBrush}"/>
+                    <TextBox x:Name="TxtStairH" Style="{StaticResource CadInput}" Text="3600" FontFamily="Consolas" TextChanged="OnStairInputChanged"/>
+                  </StackPanel>
+                  <StackPanel Grid.Column="1" Margin="0,0,4,0">
+                    <TextBlock Text="Số bậc" FontSize="9.5" Foreground="{StaticResource MutedBrush}"/>
+                    <TextBox x:Name="TxtStairN" Style="{StaticResource CadInput}" Text="21" FontFamily="Consolas" TextChanged="OnStairInputChanged"/>
+                  </StackPanel>
+                  <StackPanel Grid.Column="2">
+                    <TextBlock Text="Rộng vế" FontSize="9.5" Foreground="{StaticResource MutedBrush}"/>
+                    <TextBox x:Name="TxtStairW" Style="{StaticResource CadInput}" Text="1000" FontFamily="Consolas"/>
+                  </StackPanel>
+                </Grid>
+                <Border Background="#161A20" BorderBrush="#3B82F6" BorderThickness="1" CornerRadius="4" Padding="6,4" Margin="0,0,0,6">
+                  <TextBlock x:Name="TxtStairCalc" Text="h = 171.4 mm · b = 277 mm · 2h+b = 620 mm (Đạt)" FontFamily="Consolas" FontSize="10" Foreground="#93C5FD"/>
+                </Border>
+                <Grid Margin="0,0,0,5">
+                  <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                  <Button Grid.Column="0" Content="Vẽ Thang chữ U" Style="{StaticResource PrimaryBtn}" Margin="0,0,4,0" Click="OnDrawStairUClick"/>
+                  <Button Grid.Column="1" Content="Vẽ Thang thẳng I" Style="{StaticResource CadBtn}" Click="OnDrawStairIClick"/>
+                </Grid>
+                <Grid>
+                  <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                  <Button Grid.Column="0" Content="Ô Thông tầng (X)" Style="{StaticResource CadBtn}" Margin="0,0,4,0" Click="OnDrawVoidClick"/>
+                  <Button Grid.Column="1" Content="Hộp Gen KT (X)" Style="{StaticResource CadBtn}" Click="OnDrawShaftClick"/>
+                </Grid>
+              </StackPanel>
+            </Expander>
+
+            <!-- 5. NHÃN PHÒNG · DIỆN TÍCH M2 · CỐT NPT -->
+            <Expander Style="{StaticResource CadExpander}" Header="5. Nhãn Phòng · Tự tính m² · Cốt NPT" IsExpanded="False">
+              <StackPanel Margin="0,6,0,0">
+                <Grid Margin="0,0,0,6">
+                  <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="86"/></Grid.ColumnDefinitions>
+                  <TextBox x:Name="TxtRoomName" Grid.Column="0" Style="{StaticResource CadInput}" Text="PHÒNG NGỦ 01" Margin="0,0,4,0"/>
+                  <TextBox x:Name="TxtRoomFfl" Grid.Column="1" Style="{StaticResource CadInput}" Text="+3.600" FontFamily="Consolas"/>
+                </Grid>
+                <Button Content="Click trong phòng -> Tính m² &amp; Gắn Nhãn" Style="{StaticResource PrimaryBtn}" Click="OnTagRoomClick"/>
+              </StackPanel>
+            </Expander>
+
+            <!-- 6. ĐÁNH SỐ TỰ ĐỘNG -->
+            <Expander Style="{StaticResource CadExpander}" Header="6. Đánh số tự động tăng dần (D-01 → D-02)" IsExpanded="False">
+              <StackPanel Margin="0,6,0,0">
+                <Grid>
+                  <Grid.ColumnDefinitions><ColumnDefinition Width="96"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                  <TextBox x:Name="TxtAutoNum" Grid.Column="0" Style="{StaticResource CadInput}" Text="D-01" FontFamily="Consolas" Margin="0,0,5,0"/>
+                  <Button Grid.Column="1" Content="Click đặt số liên tiếp" Style="{StaticResource PrimaryBtn}" Click="OnAutoNumberClick"/>
+                </Grid>
+              </StackPanel>
+            </Expander>
+          </StackPanel>
+
+          <!-- TAB 3: 58 LAYER BIM -->
+          <StackPanel x:Name="PaneLayer" Visibility="Collapsed">
+            <Grid Margin="0,0,0,7">
+              <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+              <Border Grid.Column="0" Background="#191D24" BorderBrush="#3A414E" BorderThickness="1" CornerRadius="5" Padding="6" Margin="0,0,4,0">
+                <StackPanel HorizontalAlignment="Center">
+                  <TextBlock x:Name="TxtStdLayCount" Text="0/58" FontSize="14" FontWeight="Bold" Foreground="#34D399" HorizontalAlignment="Center"/>
+                  <TextBlock Text="Layer chuẩn" FontSize="9.5" Foreground="{StaticResource MutedBrush}"/>
+                </StackPanel>
+              </Border>
+              <Border Grid.Column="1" Background="#191D24" BorderBrush="#3A414E" BorderThickness="1" CornerRadius="5" Padding="6" Margin="0,0,4,0">
+                <StackPanel HorizontalAlignment="Center">
+                  <TextBlock x:Name="TxtStrayLayCount" Text="0" FontSize="14" FontWeight="Bold" Foreground="#FBBF24" HorizontalAlignment="Center"/>
+                  <TextBlock Text="Layer rác" FontSize="9.5" Foreground="{StaticResource MutedBrush}"/>
+                </StackPanel>
+              </Border>
+              <Border Grid.Column="2" Background="#191D24" BorderBrush="#3A414E" BorderThickness="1" CornerRadius="5" Padding="6">
+                <StackPanel HorizontalAlignment="Center">
+                  <TextBlock x:Name="TxtPlotModeStat" Text="A0–A1" FontSize="13" FontWeight="Bold" Foreground="#60A5FA" HorizontalAlignment="Center"/>
+                  <TextBlock Text="Khổ giấy in" FontSize="9.5" Foreground="{StaticResource MutedBrush}"/>
+                </StackPanel>
+              </Border>
+            </Grid>
+
+            <Button Content="Nạp 58 Layer BIM + Bảng nét mẫu chống PURGE" Style="{StaticResource PrimaryBtn}" Margin="0,0,0,5" Click="OnLoad58LayersWithSwatchClick"/>
+            <Grid Margin="0,0,0,7">
+              <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+              <Button Grid.Column="0" Content="Chuẩn hóa Layer cũ" Style="{StaticResource CadBtn}" Margin="0,0,4,0" Click="OnNormalizeLegacyLayersClick"
+                      ToolTip="Chuyển các layer cũ (PPD/DQM/KX/11_/NLM/TUONG/CUA/DIM/TEXT...) về 58 Layer BIM chuẩn và xóa layer rỗng (hỗ trợ UNDO)"/>
+              <Button Grid.Column="1" Content="Chỉ nạp 58 Layer" Style="{StaticResource CadBtn}" Click="OnLoad58LayersOnlyClick"/>
+            </Grid>
+
+            <!-- PAPER SIZE & LINEWEIGHT TUNER -->
+            <Border Background="{StaticResource CardBg}" BorderBrush="{StaticResource BorderBrushCad}" BorderThickness="1" CornerRadius="6" Padding="8" Margin="0,0,0,7">
+              <StackPanel>
+                <DockPanel Margin="0,0,0,5">
+                  <Button DockPanel.Dock="Right" Content="Làm mới" Style="{StaticResource ChipBtn}" Margin="0" Padding="5,1" Click="OnRefreshLayersClick"/>
+                  <TextBlock Text="ĐỔI NÉT IN THEO KHỔ GIẤY" FontSize="9.5" FontWeight="Bold" Foreground="{StaticResource MutedBrush}" VerticalAlignment="Center"/>
+                </DockPanel>
+                <Grid Margin="0,0,0,6">
+                  <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                  <Button x:Name="BtnPaperA0" Grid.Column="0" Content="A0–A1" Style="{StaticResource ChipBtn}" Margin="0,0,3,0" Tag="A0_A1" Click="OnSelectPaperProfileClick" ToolTip="Nét đậm 0.05–0.50 mm cho khổ lớn A0/A1"/>
+                  <Button x:Name="BtnPaperA2" Grid.Column="1" Content="A2" Style="{StaticResource ChipBtn}" Margin="0,0,3,0" Tag="A2" Click="OnSelectPaperProfileClick" ToolTip="Nét trung bình 0.05–0.40 mm cho khổ A2"/>
+                  <Button x:Name="BtnPaperA3" Grid.Column="2" Content="A3" Style="{StaticResource ChipBtn}" Margin="0,0,3,0" Tag="A3" Click="OnSelectPaperProfileClick" ToolTip="Nét gọn 0.05–0.35 mm cho khổ A3"/>
+                  <Button x:Name="BtnPaperA4" Grid.Column="3" Content="A4" Style="{StaticResource ChipBtn}" Margin="0" Tag="A4" Click="OnSelectPaperProfileClick" ToolTip="Nét mảnh 0.05–0.30 mm cho khổ A4"/>
+                </Grid>
+                <Grid>
+                  <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="46"/><ColumnDefinition Width="22"/><ColumnDefinition Width="22"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                  <TextBlock Grid.Column="0" Text="Hệ số:" FontSize="10" Foreground="{StaticResource MutedBrush}" VerticalAlignment="Center" Margin="0,0,4,0"/>
+                  <TextBox x:Name="TxtLwScale" Grid.Column="1" Style="{StaticResource CadInput}" Text="1.0" FontFamily="Consolas" Padding="4,2" FontSize="10.5"/>
+                  <Button Grid.Column="2" Content="−" Style="{StaticResource CadBtn}" Padding="0" Margin="2,0,0,0" Click="OnLwScaleMinus"/>
+                  <Button Grid.Column="3" Content="+" Style="{StaticResource CadBtn}" Padding="0" Margin="2,0,5,0" Click="OnLwScalePlus"/>
+                  <CheckBox x:Name="ChkShowLwt" Grid.Column="4" Content="Hiện nét" Foreground="#CBD5E1" FontSize="10" VerticalAlignment="Center" Checked="OnToggleLwt" Unchecked="OnToggleLwt" ToolTip="Bật/tắt LWDISPLAY trên màn hình AutoCAD"/>
+                  <Button Grid.Column="5" Content="Áp dụng" Style="{StaticResource PrimaryBtn}" Padding="7,3" FontSize="10" Click="OnApplyPaperLineweightsClick"/>
+                </Grid>
+              </StackPanel>
+            </Border>
+
+            <ListBox x:Name="LstStandardLayers" Height="235" Background="#171B21" Foreground="#EEF1F5" BorderBrush="#3A414E">
+              <ListBox.ItemTemplate>
+                <DataTemplate>
+                  <DockPanel Margin="2,2">
+                    <Border DockPanel.Dock="Left" Width="10" Height="10" CornerRadius="2" Background="{Binding ColorBrush}" Margin="0,0,7,0" VerticalAlignment="Center"/>
+                    <TextBlock DockPanel.Dock="Right" Text="{Binding LineweightDisplay}" FontFamily="Consolas" FontSize="10" Foreground="#93C5FD" VerticalAlignment="Center" Margin="6,0,0,0"/>
+                    <StackPanel>
+                      <TextBlock Text="{Binding Name}" FontFamily="Consolas" FontWeight="SemiBold" FontSize="10.5" Foreground="#F1F5F9"/>
+                      <TextBlock Text="{Binding DescriptionVi}" FontSize="9.5" Foreground="#939DAE"/>
+                    </StackPanel>
+                  </DockPanel>
+                </DataTemplate>
+              </ListBox.ItemTemplate>
+            </ListBox>
+          </StackPanel>
+
+          <!-- TAB 4: KIỂM LỖI & XUẤT HỒ SƠ -->
+          <StackPanel x:Name="PaneQa" Visibility="Collapsed">
+            <Border Background="{StaticResource CardBg}" BorderBrush="{StaticResource BorderBrushCad}" BorderThickness="1" CornerRadius="6" Padding="8" Margin="0,0,0,8">
+              <StackPanel>
+                <TextBlock Text="SOI LỖI BẢN VẼ &amp; ZOOM TRỰC TIẾP" FontSize="10" FontWeight="Bold" Foreground="{StaticResource MutedBrush}" Margin="0,0,0,6"/>
+                <Button Content="Quét toàn bản vẽ hiện tại" Style="{StaticResource PrimaryBtn}" Margin="0,0,0,6" Click="OnRunQuickAuditClick"/>
+                <ListBox x:Name="LstAuditIssues" Height="220" Background="#171B21" Foreground="#EEF1F5"
+                         BorderBrush="#3A414E" SelectionChanged="OnAuditIssueSelected">
+                  <ListBox.ItemTemplate>
+                    <DataTemplate>
+                      <StackPanel Margin="2,3">
+                        <TextBlock Text="{Binding Code}" FontWeight="Bold" FontSize="10.5" Foreground="#FCA5A5"/>
+                        <TextBlock Text="{Binding Message}" FontSize="10.5" Foreground="#E2E8F0" TextWrapping="Wrap"/>
+                      </StackPanel>
+                    </DataTemplate>
+                  </ListBox.ItemTemplate>
+                </ListBox>
+                <TextBlock Text="Click vào từng dòng lỗi để AutoCAD tự động ZOOM thẳng tới đối tượng." FontSize="9.5" Foreground="{StaticResource MutedBrush}" Margin="0,5,0,0"/>
+              </StackPanel>
+            </Border>
+
+            <Border Background="{StaticResource CardBg}" BorderBrush="{StaticResource BorderBrushCad}" BorderThickness="1" CornerRadius="6" Padding="8">
+              <StackPanel>
+                <TextBlock Text="XUẤT DANH MỤC &amp; THỐNG KÊ EXCEL CHUẨN BIM" FontSize="10" FontWeight="Bold" Foreground="{StaticResource MutedBrush}" Margin="0,0,0,6"/>
+                <TextBlock Text="Hỗ trợ đủ 3 mẫu (Đầy đủ TKCS/BVTC · Rút gọn 5 cột · Rút gọn 4 cột) qua AI MCP hoặc script export_takeoff_excel.py."
+                           FontSize="10.5" Foreground="#CBD5E1" TextWrapping="Wrap" Margin="0,0,0,6"/>
+                <Button Content="Mở thư mục Thư viện &amp; Template" Style="{StaticResource CadBtn}" Click="OnOpenLibraryFolderClick"/>
+              </StackPanel>
+            </Border>
+          </StackPanel>
+
+          <!-- TAB 5: AI BRIDGE & CÀI ĐẶT -->
+          <StackPanel x:Name="PaneAi" Visibility="Collapsed">
+            <Border Background="{StaticResource CardBg}" BorderBrush="{StaticResource BorderBrushCad}" BorderThickness="1" CornerRadius="6" Padding="9" Margin="0,0,0,8">
+              <StackPanel>
+                <TextBlock Text="CẦU NỐI TRỢ LÝ AI (MCP BRIDGE)" FontSize="10" FontWeight="Bold" Foreground="{StaticResource MutedBrush}" Margin="0,0,0,5"/>
+                <TextBlock x:Name="TxtMcpStatus" Text="Pipe: đang kiểm tra..." FontFamily="Consolas" FontSize="10.5" Foreground="#34D399" TextWrapping="Wrap" Margin="0,0,0,6"/>
+                <Grid>
+                  <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                  <Button Grid.Column="0" Content="Chế độ Chỉ đọc" Style="{StaticResource CadBtn}" Margin="0,0,4,0" Click="OnSetReadOnlyClick"/>
+                  <Button Grid.Column="1" Content="Cho phép Ghi" Style="{StaticResource PrimaryBtn}" Click="OnSetReadWriteClick"/>
+                </Grid>
+              </StackPanel>
+            </Border>
+
+            <Border Background="{StaticResource CardBg}" BorderBrush="{StaticResource BorderBrushCad}" BorderThickness="1" CornerRadius="6" Padding="9">
+              <StackPanel>
+                <TextBlock Text="THƯ MỤC KHO THƯ VIỆN BIM (DÙNG CHUNG AI &amp; KTS)" FontSize="10" FontWeight="Bold" Foreground="{StaticResource MutedBrush}" Margin="0,0,0,5"/>
+                <TextBox x:Name="TxtLibraryRoot" Style="{StaticResource CadInput}" FontFamily="Consolas" FontSize="10" Margin="0,0,0,6"/>
+                <Grid Margin="0,0,0,5">
+                  <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                  <Button Grid.Column="0" Content="Chọn thư mục..." Style="{StaticResource CadBtn}" Margin="0,0,4,0" Click="OnBrowseLibraryClick"/>
+                  <Button Grid.Column="1" Content="Quét lại Manifest" Style="{StaticResource PrimaryBtn}" Click="OnReloadManifestClick"/>
+                </Grid>
+                <Button x:Name="BtnDownloadLibOnline" Content="Tự động tải / Cập nhật Thư viện (GitHub Release)" Style="{StaticResource PrimaryBtn}" Margin="0,0,0,5" Click="OnDownloadLibraryGitHubClick"
+                        ToolTip="Tự kiểm tra GitHub Releases của kthtuan/Autocad_mcp, tải gói KTS_BIM_Library mới nhất và giải nén tự động"/>
+                <Button Content="Cài thủ công từ file .zip cục bộ (Offline / LAN)..." Style="{StaticResource CadBtn}" Click="OnInstallLibraryZipClick"/>
+              </StackPanel>
+            </Border>
+          </StackPanel>
+        </Grid>
+      </ScrollViewer>
+
+      <!-- Status Footer -->
+      <Border Grid.Row="2" Background="#171B21" BorderBrush="{StaticResource BorderBrushCad}" BorderThickness="0,1,0,0" Padding="9,5">
+        <TextBlock x:Name="TxtStatus" Text="Sẵn sàng — KTS BIM Studio v0.4" FontSize="10.5" Foreground="#93C5FD" TextTrimming="CharacterEllipsis"/>
+      </Border>
+    </Grid>
+  </Grid>
+</UserControl>
