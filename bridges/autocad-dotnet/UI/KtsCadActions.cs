@@ -188,46 +188,9 @@ public static class KtsCadActions
     }
 
     /// <summary>
-    /// Direct point placement used by native AutoCAD Drag-and-Drop (KtsBlockDropTarget).
-    /// </summary>
-    public static string InsertLibraryBlockAtPoint(
-        string sourceDwgPath,
-        string blockName,
-        string targetLayer,
-        Point3d insertPt,
-        double scale,
-        double rotationDeg)
-    {
-        var doc = AcadApp.DocumentManager.MdiActiveDocument
-            ?? throw new InvalidOperationException("Chưa có bản vẽ AutoCAD nào đang mở.");
-        var db = doc.Database;
-        double rotRad = rotationDeg * Math.PI / 180.0;
-
-        using var docLock = doc.LockDocument();
-        using var tr = db.TransactionManager.StartTransaction();
-        KtsBimStandards.EnsureStandardLinetypes(db, tr);
-        KtsBimStandards.EnsureLayer(db, tr, targetLayer);
-
-        ObjectId blkDefId = EnsureBlockDefinitionImported(db, tr, sourceDwgPath, blockName);
-        var space = (BlockTableRecord)tr.GetObject(db.CurrentSpaceId, OpenMode.ForWrite);
-        var bref = new BlockReference(insertPt, blkDefId)
-        {
-            Layer = targetLayer,
-            ColorIndex = 256,
-            Rotation = rotRad,
-            ScaleFactors = new Scale3d(scale, scale, scale)
-        };
-        space.AppendEntity(bref);
-        tr.AddNewlyCreatedDBObject(bref, true);
-        AttachAttributes(bref, blkDefId, tr);
-        tr.Commit();
-        doc.Editor.Regen();
-        return $"Đã kéo thả '{blockName}' vào ({insertPt.X:0}, {insertPt.Y:0}) trên layer {targetLayer}.";
-    }
-
-    /// <summary>
     /// Imports a block definition from an external library DWG via WblockCloneObjects (zero layer leak)
-    /// and shows a live EntityJig ghost under the cursor before placing in ModelSpace.
+    /// and runs a native 1-click live EntityJig (exact Blocks-from-Libraries UX) with optional
+    /// Repeat Placement and Explode after insert.
     /// </summary>
     public static string InsertLibraryBlockInteractive(
         string sourceDwgPath,
@@ -235,7 +198,9 @@ public static class KtsCadActions
         string targetLayer,
         double scale,
         double rotationDeg,
-        bool promptRotation)
+        bool promptRotation,
+        bool repeatPlacement = false,
+        bool explodeAfterInsert = false)
     {
         var doc = AcadApp.DocumentManager.MdiActiveDocument
             ?? throw new InvalidOperationException("Chưa có bản vẽ AutoCAD nào đang mở.");
@@ -246,48 +211,90 @@ public static class KtsCadActions
         var db = doc.Database;
         double rotRad = rotationDeg * Math.PI / 180.0;
 
-        using var docLock = doc.LockDocument();
-        using var tr = db.TransactionManager.StartTransaction();
-        KtsBimStandards.EnsureStandardLinetypes(db, tr);
-        KtsBimStandards.EnsureLayer(db, tr, targetLayer);
-
-        ObjectId blkDefId = EnsureBlockDefinitionImported(db, tr, sourceDwgPath, blockName);
-        var bref = new BlockReference(Point3d.Origin, blkDefId)
+        // 1. Ensure layer + block definition imported once (zero layer leak)
+        ObjectId blkDefId;
+        using (var docLock = doc.LockDocument())
+        using (var tr = db.TransactionManager.StartTransaction())
         {
-            Layer = targetLayer,
-            ColorIndex = 256,
-            Rotation = rotRad,
-            ScaleFactors = new Scale3d(scale, scale, scale)
-        };
-
-        var jig = new KtsBlockInsertJig(bref, blockName);
-        var jigRes = ed.Drag(jig);
-        if (jigRes.Status != PromptStatus.OK)
-        {
-            bref.Dispose();
-            tr.Abort();
-            return "Đã hủy chèn block.";
+            KtsBimStandards.EnsureStandardLinetypes(db, tr);
+            KtsBimStandards.EnsureLayer(db, tr, targetLayer);
+            blkDefId = EnsureBlockDefinitionImported(db, tr, sourceDwgPath, blockName);
+            tr.Commit();
         }
 
-        if (promptRotation)
+        // 2. Interactive placement loop (single or Repeat Placement)
+        int placed = 0;
+        Point3d lastPt = Point3d.Origin;
+        do
         {
-            var pAng = ed.GetAngle(new PromptAngleOptions("\n[KTS LIB] Chọn góc xoay (Enter = giữ nguyên): ")
+            using var docLock = doc.LockDocument();
+            using var tr = db.TransactionManager.StartTransaction();
+            var bref = new BlockReference(Point3d.Origin, blkDefId)
             {
-                BasePoint = jig.Position,
-                UseBasePoint = true,
-                AllowNone = true
-            });
-            if (pAng.Status == PromptStatus.OK) bref.Rotation = pAng.Value;
+                Layer = targetLayer,
+                ColorIndex = 256,
+                Rotation = rotRad,
+                ScaleFactors = new Scale3d(scale, scale, scale)
+            };
+
+            var jig = new KtsBlockInsertJig(bref, blockName, repeatPlacement);
+            var jigRes = ed.Drag(jig);
+            if (jigRes.Status != PromptStatus.OK)
+            {
+                bref.Dispose();
+                tr.Abort();
+                break;
+            }
+
+            if (promptRotation)
+            {
+                var pAng = ed.GetAngle(new PromptAngleOptions("\n[KTS LIB] Chọn góc xoay (Enter = giữ nguyên): ")
+                {
+                    BasePoint = jig.Position,
+                    UseBasePoint = true,
+                    AllowNone = true
+                });
+                if (pAng.Status == PromptStatus.OK) bref.Rotation = pAng.Value;
+            }
+
+            var space = (BlockTableRecord)tr.GetObject(db.CurrentSpaceId, OpenMode.ForWrite);
+            if (explodeAfterInsert)
+            {
+                var exploded = new DBObjectCollection();
+                bref.Explode(exploded);
+                bref.Dispose();
+                foreach (DBObject obj in exploded)
+                {
+                    if (obj is Entity ent)
+                    {
+                        space.AppendEntity(ent);
+                        tr.AddNewlyCreatedDBObject(ent, true);
+                    }
+                    else
+                    {
+                        obj.Dispose();
+                    }
+                }
+            }
+            else
+            {
+                space.AppendEntity(bref);
+                tr.AddNewlyCreatedDBObject(bref, true);
+                AttachAttributes(bref, blkDefId, tr);
+            }
+
+            tr.Commit();
+            lastPt = jig.Position;
+            placed++;
+            ed.Regen();
         }
+        while (repeatPlacement);
 
-        var space = (BlockTableRecord)tr.GetObject(db.CurrentSpaceId, OpenMode.ForWrite);
-        space.AppendEntity(bref);
-        tr.AddNewlyCreatedDBObject(bref, true);
-        AttachAttributes(bref, blkDefId, tr);
-
-        tr.Commit();
-        ed.Regen();
-        return $"Đã chèn '{blockName}' vào ({jig.Position.X:0}, {jig.Position.Y:0}) trên layer {targetLayer}.";
+        if (placed == 0) return "Đã hủy chèn block.";
+        string modeNote = explodeAfterInsert ? " (đã Explode)" : string.Empty;
+        return placed == 1
+            ? $"Đã chèn '{blockName}' vào ({lastPt.X:0}, {lastPt.Y:0}) trên {targetLayer}{modeNote}."
+            : $"Đã chèn liên tiếp {placed} block '{blockName}' trên {targetLayer}{modeNote}.";
     }
 
     /// <summary>

@@ -1,12 +1,8 @@
-using System.Runtime.InteropServices;
 using Autodesk.AutoCAD.DatabaseServices;
 using Autodesk.AutoCAD.EditorInput;
 using Autodesk.AutoCAD.Geometry;
 using Autodesk.AutoCAD.GraphicsInterface;
-using Autodesk.AutoCAD.Windows;
-using AcadApp = Autodesk.AutoCAD.ApplicationServices.Application;
 using AcadPolyline = Autodesk.AutoCAD.DatabaseServices.Polyline;
-using WinForms = System.Windows.Forms;
 
 namespace KtsData.AutoCadMcp.Bridge.UI;
 
@@ -93,7 +89,7 @@ public sealed class KtsWallChainJig : DrawJig
         var leftPts = KtsCadActions.ComputeWallOffsetChain(livePts, leftOff, previewClosed);
         var rightPts = KtsCadActions.ComputeWallOffsetChain(livePts, rightOff, previewClosed);
 
-        // 1. Draw crisp bright yellow (ACI 2) live double-line wall outline
+        // 1. Bright yellow (ACI 2) live double-line wall outline
         draw.SubEntityTraits.Color = 2;
         if (!previewClosed)
         {
@@ -115,7 +111,7 @@ public sealed class KtsWallChainJig : DrawJig
             }
         }
 
-        // 2. Draw subtle cyan centerline & live segment indicator (ACI 4)
+        // 2. Crisp cyan centerline (ACI 4)
         draw.SubEntityTraits.Color = 4;
         using (var cl = new AcadPolyline())
         {
@@ -130,27 +126,31 @@ public sealed class KtsWallChainJig : DrawJig
 
 /// <summary>
 /// Live AutoCAD EntityJig showing the real BlockReference moving smoothly under the user's cursor
-/// before clicking to place (supports OSNAP, ORTHO, exact placement).
+/// (1-click Blocks-from-Libraries style placement with OSNAP/ORTHO/POLAR and Esc cancel).
 /// </summary>
 public sealed class KtsBlockInsertJig : EntityJig
 {
     private Point3d _position;
     private readonly string _blockName;
+    private readonly bool _repeatMode;
 
     public Point3d Position => _position;
 
-    public KtsBlockInsertJig(BlockReference br, string blockName) : base(br)
+    public KtsBlockInsertJig(BlockReference br, string blockName, bool repeatMode) : base(br)
     {
         _position = br.Position;
         _blockName = blockName;
+        _repeatMode = repeatMode;
     }
 
     protected override SamplerStatus Sampler(JigPrompts prompts)
     {
-        var opts = new JigPromptPointOptions($"\n[KTS LIB] Chọn điểm chèn block '{_blockName}' (Esc để hủy): ")
+        string hint = _repeatMode ? "Đặt liên tiếp — Esc/Enter để dừng" : "Esc để hủy";
+        var opts = new JigPromptPointOptions($"\n[KTS LIB] Chọn điểm đặt block '{_blockName}' ({hint}): ")
         {
             UserInputControls =
                 UserInputControls.Accept3dCoordinates
+                | UserInputControls.NullResponseAccepted
                 | UserInputControls.GovernedByOrthoMode
                 | UserInputControls.GovernedByUCSDetect
         };
@@ -165,68 +165,5 @@ public sealed class KtsBlockInsertJig : EntityJig
     {
         ((BlockReference)Entity).Position = _position;
         return true;
-    }
-}
-
-/// <summary>
-/// Native AutoCAD Drag-and-Drop target: allows dragging ANY block card from the WPF KTS BIM Studio
-/// palette directly onto AutoCAD ModelSpace and dropping it cleanly at the cursor WCS coordinate
-/// with zero stray layer leak.
-/// </summary>
-public sealed class KtsBlockDropTarget : DropTarget
-{
-    private readonly BlockListViewItem _item;
-    private readonly double _scale;
-    private readonly double _rotationDeg;
-    private readonly Action<string> _onStatus;
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct NativePoint { public int X; public int Y; }
-
-    [DllImport("user32.dll")]
-    private static extern bool ScreenToClient(IntPtr hWnd, ref NativePoint lpPoint);
-
-    public KtsBlockDropTarget(BlockListViewItem item, double scale, double rotationDeg, Action<string> onStatus)
-    {
-        _item = item;
-        _scale = scale > 0 ? scale : 1.0;
-        _rotationDeg = rotationDeg;
-        _onStatus = onStatus;
-    }
-
-    public override void OnDrop(WinForms.DragEventArgs e)
-    {
-        var doc = AcadApp.DocumentManager.MdiActiveDocument;
-        if (doc is null) return;
-
-        try
-        {
-            var ed = doc.Editor;
-            Point3d dropWcs = Point3d.Origin;
-            bool converted = false;
-
-            try
-            {
-                var pt = new NativePoint { X = e.X, Y = e.Y };
-                if (ScreenToClient(doc.Window.Handle, ref pt))
-                {
-                    int vpNum = Convert.ToInt32(AcadApp.GetSystemVariable("CVPORT"));
-                    dropWcs = ed.PointToWorld(new System.Drawing.Point(pt.X, pt.Y), vpNum);
-                    dropWcs = new Point3d(dropWcs.X, dropWcs.Y, 0.0);
-                    converted = true;
-                }
-            }
-            catch { /* fallback below */ }
-
-            string msg = converted
-                ? KtsCadActions.InsertLibraryBlockAtPoint(_item.DwgPath, _item.Name, _item.DefaultLayer, dropWcs, _scale, _rotationDeg)
-                : KtsCadActions.InsertLibraryBlockInteractive(_item.DwgPath, _item.Name, _item.DefaultLayer, _scale, _rotationDeg, false);
-
-            _onStatus(msg);
-        }
-        catch (Exception ex)
-        {
-            _onStatus($"Lỗi kéo thả block: {ex.Message}");
-        }
     }
 }

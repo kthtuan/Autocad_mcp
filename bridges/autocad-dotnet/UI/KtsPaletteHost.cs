@@ -16,6 +16,46 @@ public static class KtsPaletteHost
     private static KtsBimPaletteControl? _control;
     private static bool _ribbonBuilt;
     private static int _expandedWidth = 392;
+    private static Func<string>? _pendingCadAction;
+    private static Action<string>? _pendingStatusCallback;
+
+    /// <summary>
+    /// Dispatches an interactive CAD action cleanly into AutoCAD's native Modal Command Context
+    /// (via _KTSRUNPENDING), preventing WPF-to-AutoCAD focus/OLE deadlocks and ensuring OSNAP,
+    /// ORTHO, Jig preview, Esc cancel, and Undo work 100% natively.
+    /// </summary>
+    public static void DispatchCadAction(Func<string> action, Action<string> onStatus, bool preservePickSet = false)
+    {
+        var doc = AcadApp.DocumentManager.MdiActiveDocument;
+        if (doc is null)
+        {
+            onStatus("Chưa có bản vẽ AutoCAD nào đang mở.");
+            return;
+        }
+        _pendingCadAction = action;
+        _pendingStatusCallback = onStatus;
+        string prefix = preservePickSet ? string.Empty : "\x03\x03";
+        doc.SendStringToExecute($"{prefix}_KTSRUNPENDING ", true, false, false);
+    }
+
+    public static void ExecutePendingCadAction()
+    {
+        var action = _pendingCadAction;
+        var cb = _pendingStatusCallback;
+        _pendingCadAction = null;
+        _pendingStatusCallback = null;
+        if (action is null) return;
+
+        try
+        {
+            string msg = action();
+            cb?.Invoke(msg);
+        }
+        catch (Exception ex)
+        {
+            cb?.Invoke($"Lỗi: {ex.Message}");
+        }
+    }
 
     public static void ShowPalette(Func<DocumentRouter?> routerProvider, string? initialTab = null)
     {

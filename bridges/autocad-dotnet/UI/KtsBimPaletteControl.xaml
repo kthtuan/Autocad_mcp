@@ -217,18 +217,21 @@
               <Button Content="06 Mở rộng" Style="{StaticResource ChipBtn}" Tag="06" Click="OnLibCatClick"/>
             </WrapPanel>
             <DockPanel Margin="0,0,0,5">
-              <CheckBox x:Name="ChkDynamicOnly" Content="Chỉ Dynamic Block" Foreground="#FBBF24" FontSize="10.5"
-                        Checked="OnLibFilterChanged" Unchecked="OnLibFilterChanged"/>
+              <StackPanel Orientation="Horizontal">
+                <CheckBox x:Name="ChkHideJunk" Content="Ẩn block rác" IsChecked="True" Foreground="#34D399" FontSize="10.5" Margin="0,0,10,0"
+                          Checked="OnLibFilterChanged" Unchecked="OnLibFilterChanged"
+                          ToolTip="Lọc bỏ A$C*, _ArchTick, tên số vô nghĩa; ưu tiên Dynamic Block lên đầu"/>
+                <CheckBox x:Name="ChkDynamicOnly" Content="Chỉ Dynamic" Foreground="#FBBF24" FontSize="10.5"
+                          Checked="OnLibFilterChanged" Unchecked="OnLibFilterChanged"/>
+              </StackPanel>
               <TextBlock x:Name="TxtLibCount" Text="0 block" DockPanel.Dock="Right" HorizontalAlignment="Right" FontSize="10.5" Foreground="{StaticResource MutedBrush}"/>
             </DockPanel>
 
-            <ListBox x:Name="LstBlocks" Height="355" Background="#141820" Foreground="#EEF1F5"
+            <ListBox x:Name="LstBlocks" Height="340" Background="#141820" Foreground="#EEF1F5"
                      BorderBrush="#3A414E" Padding="3"
                      ScrollViewer.HorizontalScrollBarVisibility="Disabled"
                      SelectionChanged="OnBlockSelectionChanged"
-                     PreviewMouseLeftButtonDown="OnBlockListMouseDown"
-                     PreviewMouseMove="OnBlockListMouseMove"
-                     MouseDoubleClick="OnBlockListDoubleClick">
+                     PreviewMouseLeftButtonUp="OnBlockCardClick">
               <ListBox.ItemsPanel>
                 <ItemsPanelTemplate>
                   <UniformGrid Columns="2" VerticalAlignment="Top"/>
@@ -284,13 +287,13 @@
 
             <DockPanel Margin="0,4,0,0">
               <Button x:Name="BtnLoadMoreBlocks" DockPanel.Dock="Right" Content="Tải thêm (+60)" Style="{StaticResource ChipBtn}" Margin="6,0,0,0" Visibility="Collapsed" Click="OnLoadMoreBlocksClick"/>
-              <TextBlock Text="Kéo thả thẻ vào bản vẽ hoặc Nhấp đúp để đặt trực tiếp" FontSize="9.5" Foreground="{StaticResource MutedBrush}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+              <TextBlock Text="Nhấp 1 lần vào thẻ block để gọi ra con trỏ chuột (như Blocks from Libraries)" FontSize="9.5" Foreground="{StaticResource MutedBrush}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
             </DockPanel>
 
             <Border Background="{StaticResource CardBg}" BorderBrush="{StaticResource BorderBrushCad}" BorderThickness="1" CornerRadius="6" Padding="8" Margin="0,6,0,0">
               <StackPanel>
-                <Grid Margin="0,0,0,6">
-                  <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="72"/><ColumnDefinition Width="74"/></Grid.ColumnDefinitions>
+                <Grid Margin="0,0,0,5">
+                  <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="68"/><ColumnDefinition Width="68"/></Grid.ColumnDefinitions>
                   <StackPanel Grid.Column="0" Margin="0,0,5,0">
                     <TextBlock Text="Tỷ lệ chèn" FontSize="9.5" Foreground="{StaticResource MutedBrush}"/>
                     <TextBox x:Name="TxtInsertScale" Style="{StaticResource CadInput}" Text="1.0" FontFamily="Consolas"/>
@@ -301,7 +304,19 @@
                   </StackPanel>
                   <CheckBox x:Name="ChkPickRot" Grid.Column="2" Content="Pick góc" Foreground="#CBD5E1" FontSize="10" VerticalAlignment="Bottom" Margin="0,0,0,5"/>
                 </Grid>
-                <Button Content="Chèn Block vào AutoCAD (Xem trước · 0 layer rác)" Style="{StaticResource PrimaryBtn}" Click="OnInsertBlockClick"/>
+                <WrapPanel Margin="0,0,0,6">
+                  <CheckBox x:Name="ChkOneClickInsert" Content="1-Click gọi ngay" IsChecked="True" Foreground="#38BDF8" FontSize="10" Margin="0,0,10,3"
+                            ToolTip="Nhấp 1 lần vào thẻ là block gắn ngay vào chuột (không cần kéo thả)"/>
+                  <CheckBox x:Name="ChkRepeatInsert" Content="Đặt liên tiếp" Foreground="#CBD5E1" FontSize="10" Margin="0,0,10,3"
+                            ToolTip="Repeat Placement: đặt xong 1 cái tự gắn tiếp cái sau, Esc để dừng"/>
+                  <CheckBox x:Name="ChkExplodeInsert" Content="Explode" Foreground="#CBD5E1" FontSize="10" Margin="0,0,0,3"/>
+                </WrapPanel>
+                <Grid>
+                  <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                  <Button Grid.Column="0" Content="Chèn Block đang chọn (0 layer rác)" Style="{StaticResource PrimaryBtn}" Margin="0,0,5,0" Click="OnInsertBlockClick"/>
+                  <Button Grid.Column="1" Content="Blocks CAD" Style="{StaticResource CadBtn}" Click="OnOpenAcadBlocksPaletteClick"
+                          ToolTip="Mở bảng Blocks mặc định của AutoCAD (BLOCKSPALETTE)"/>
+                </Grid>
               </StackPanel>
             </Border>
           </StackPanel>

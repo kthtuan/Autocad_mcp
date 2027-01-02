@@ -139,6 +139,9 @@ public sealed class BridgePlugin : IExtensionApplication
     [CommandMethod("KTSCHECK", CommandFlags.Session)]
     public void CommandKtsCheck() => KtsPaletteHost.ShowPalette(() => _router, "qa");
 
+    [CommandMethod("KTSRUNPENDING", CommandFlags.Modal | CommandFlags.UsePickSet)]
+    public void CommandKtsRunPending() => KtsPaletteHost.ExecutePendingCadAction();
+
     private static void WriteMessage(string message)
     {
         try

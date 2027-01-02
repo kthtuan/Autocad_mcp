@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -10,7 +11,6 @@ using System.Windows.Threading;
 using AcadApp = Autodesk.AutoCAD.ApplicationServices.Application;
 using MediaBrushes = System.Windows.Media.Brushes;
 using MediaColor = System.Windows.Media.Color;
-using WpfPoint = System.Windows.Point;
 using WinForms = System.Windows.Forms;
 
 namespace KtsData.AutoCadMcp.Bridge.UI;
@@ -36,8 +36,6 @@ public partial class KtsBimPaletteControl : System.Windows.Controls.UserControl
     private int _visibleBlockLimit = 60;
     private bool _useA3Profile;
     private bool _isCollapsed;
-    private WpfPoint _dragStartPoint;
-    private BlockListViewItem? _dragCandidate;
 
     public event Action<bool>? CollapseToggled;
 
@@ -136,16 +134,29 @@ public partial class KtsBimPaletteControl : System.Windows.Controls.UserControl
         CollapseToggled?.Invoke(collapsed);
     }
 
-    private void SetStatus(string msg) => TxtStatus.Text = msg;
+    private void SetStatus(string msg)
+    {
+        if (Dispatcher.CheckAccess()) TxtStatus.Text = msg;
+        else Dispatcher.BeginInvoke(() => TxtStatus.Text = msg);
+    }
 
+    /// <summary>
+    /// Runs an interactive AutoCAD command cleanly in AutoCAD's native Modal Command Context
+    /// via _KTSRUNPENDING (zero WPF focus fights, zero OLE deadlocks, full OSNAP/ORTHO/Jig/Undo).
+    /// </summary>
+    private void RunCadInteractive(Func<string> action, bool preservePickSet = false)
+    {
+        SetStatus("Đang chuyển lệnh sang AutoCAD (nhấn Esc trên CAD để hủy)...");
+        KtsPaletteHost.DispatchCadAction(action, SetStatus, preservePickSet);
+    }
+
+    /// <summary>
+    /// Runs a fast non-interactive database operation (e.g., layer table update).
+    /// </summary>
     private void RunCadAction(Func<string> action)
     {
         try
         {
-            // Return focus to AutoCAD editor so interactive GetPoint/GetEntity works smoothly
-            var doc = Autodesk.AutoCAD.ApplicationServices.Application.DocumentManager.MdiActiveDocument;
-            if (doc is not null)
-                Autodesk.AutoCAD.Internal.Utils.SetFocusToDwgView();
             var result = action();
             SetStatus(result);
         }
@@ -236,18 +247,41 @@ public partial class KtsBimPaletteControl : System.Windows.Controls.UserControl
         }
     }
 
+    private static readonly Regex JunkNameRegex = new(
+        @"^(A\$C|_|[0-9]+$|[0-9]{4,}[a-z]{3,}|[a-z]{5,}[0-9]{2,}$|.*(tick|arrow|oblique|dot|blank|integral|origin))",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static bool IsJunkBlock(BlockListViewItem b)
+    {
+        if (b.EntityCount <= 0) return true;
+        string n = (b.Name ?? string.Empty).Trim();
+        if (n.Length <= 1) return true;
+        if (n.StartsWith("A$C", StringComparison.OrdinalIgnoreCase)) return true;
+        if (n.StartsWith("_", StringComparison.Ordinal)) return true;
+        if (n.StartsWith("*", StringComparison.Ordinal)) return true;
+        if (n.All(char.IsDigit)) return true;
+        if (JunkNameRegex.IsMatch(n) && !b.IsDynamic) return true;
+        return false;
+    }
+
     private void FilterBlocks()
     {
         if (TxtLibSearch is null || ChkDynamicOnly is null || LstBlocks is null || TxtLibCount is null) return;
         var q = (TxtLibSearch.Text ?? string.Empty).Trim();
         bool dynOnly = ChkDynamicOnly.IsChecked == true;
+        bool hideJunk = ChkHideJunk is null || ChkHideJunk.IsChecked == true;
+
         var allMatched = _allBlocks.Where(b =>
             (_selectedCategory == "all" || b.CategoryId == _selectedCategory) &&
             (!dynOnly || b.IsDynamic) &&
+            (!hideJunk || !IsJunkBlock(b)) &&
             (string.IsNullOrEmpty(q) ||
              b.Name.Contains(q, StringComparison.OrdinalIgnoreCase) ||
              b.CategoryShort.Contains(q, StringComparison.OrdinalIgnoreCase) ||
              b.DefaultLayer.Contains(q, StringComparison.OrdinalIgnoreCase)))
+            .OrderByDescending(b => b.IsDynamic)
+            .ThenByDescending(b => b.HasAttributes)
+            .ThenBy(b => b.Name, StringComparer.OrdinalIgnoreCase)
             .ToList();
 
         var page = allMatched.Take(_visibleBlockLimit).ToList();
@@ -330,40 +364,15 @@ public partial class KtsBimPaletteControl : System.Windows.Controls.UserControl
         FilterBlocks();
     }
 
-    private void OnBlockListMouseDown(object sender, MouseButtonEventArgs e)
+    private void OnBlockCardClick(object sender, MouseButtonEventArgs e)
     {
-        _dragStartPoint = e.GetPosition(LstBlocks);
-        _dragCandidate = FindAncestorBlockItem(e.OriginalSource as DependencyObject);
-    }
-
-    private void OnBlockListMouseMove(object sender, System.Windows.Input.MouseEventArgs e)
-    {
-        if (e.LeftButton != MouseButtonState.Pressed || _dragCandidate is null) return;
-        WpfPoint pos = e.GetPosition(LstBlocks);
-        if (Math.Abs(pos.X - _dragStartPoint.X) < 6 && Math.Abs(pos.Y - _dragStartPoint.Y) < 6) return;
-
-        var item = _dragCandidate;
-        _dragCandidate = null;
+        var item = FindAncestorBlockItem(e.OriginalSource as DependencyObject);
+        if (item is null) return;
         LstBlocks.SelectedItem = item;
-
-        double scale = double.TryParse(TxtInsertScale.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out var s) && s > 0 ? s : item.SuggestedScale;
-        double rot = double.TryParse(TxtInsertRot.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out var r) ? r : 0.0;
-
-        try
+        if (ChkOneClickInsert?.IsChecked == true)
         {
-            SetStatus($"Đang kéo '{item.Name}' — thả trực tiếp vào vùng vẽ AutoCAD...");
-            AcadApp.DoDragDrop(LstBlocks, item, System.Windows.DragDropEffects.Copy, new KtsBlockDropTarget(item, scale, rot, SetStatus));
+            TriggerInsertForItem(item);
         }
-        catch (Exception ex)
-        {
-            SetStatus($"Lỗi kéo thả: {ex.Message}");
-        }
-    }
-
-    private void OnBlockListDoubleClick(object sender, MouseButtonEventArgs e)
-    {
-        if (LstBlocks.SelectedItem is BlockListViewItem)
-            OnInsertBlockClick(sender, e);
     }
 
     private static BlockListViewItem? FindAncestorBlockItem(DependencyObject? current)
@@ -393,10 +402,25 @@ public partial class KtsBimPaletteControl : System.Windows.Controls.UserControl
             SetStatus("Hãy chọn 1 block trong danh sách trước.");
             return;
         }
-        double scale = double.TryParse(TxtInsertScale.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out var s) && s > 0 ? s : 1.0;
+        TriggerInsertForItem(item);
+    }
+
+    private void TriggerInsertForItem(BlockListViewItem item)
+    {
+        double scale = double.TryParse(TxtInsertScale.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out var s) && s > 0 ? s : item.SuggestedScale;
         double rot = double.TryParse(TxtInsertRot.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out var r) ? r : 0.0;
         bool pickRot = ChkPickRot.IsChecked == true;
-        RunCadAction(() => KtsCadActions.InsertLibraryBlockInteractive(item.DwgPath, item.Name, item.DefaultLayer, scale, rot, pickRot));
+        bool repeat = ChkRepeatInsert?.IsChecked == true;
+        bool explode = ChkExplodeInsert?.IsChecked == true;
+        RunCadInteractive(() => KtsCadActions.InsertLibraryBlockInteractive(
+            item.DwgPath, item.Name, item.DefaultLayer, scale, rot, pickRot, repeat, explode));
+    }
+
+    private void OnOpenAcadBlocksPaletteClick(object sender, RoutedEventArgs e)
+    {
+        var doc = AcadApp.DocumentManager.MdiActiveDocument;
+        doc?.SendStringToExecute("_BLOCKSPALETTE ", true, false, false);
+        SetStatus("Đã mở bảng Blocks Palette gốc của AutoCAD.");
     }
 
     // --- TAB 2: ARCHITECTURAL DRAFTING ---
@@ -441,12 +465,12 @@ public partial class KtsBimPaletteControl : System.Windows.Controls.UserControl
         bool wrapAsBlock = ChkWallAsBlock.IsChecked == true;
         _settings.DefaultWallThicknessMm = thk;
         _settings.Save();
-        RunCadAction(() => KtsCadActions.DrawWallChainInteractive(thk, align, layer, closed, hatch, wrapAsBlock));
+        RunCadInteractive(() => KtsCadActions.DrawWallChainInteractive(thk, align, layer, closed, hatch, wrapAsBlock));
     }
 
     private void OnBlockSelectedClick(object sender, RoutedEventArgs e)
     {
-        RunCadAction(KtsCadActions.BlockSelectedEntitiesInteractive);
+        RunCadInteractive(KtsCadActions.BlockSelectedEntitiesInteractive, preservePickSet: true);
     }
 
     private void OnPlaceOpeningClick(object sender, RoutedEventArgs e)
@@ -462,7 +486,7 @@ public partial class KtsBimPaletteControl : System.Windows.Controls.UserControl
         string mark = TxtOpenMark.Text ?? string.Empty;
         _settings.DefaultOpeningWidthMm = w;
         _settings.Save();
-        RunCadAction(() => KtsCadActions.PlaceOpeningInWallInteractive(w, kind, swingLeft, hingeStart, mark));
+        RunCadInteractive(() => KtsCadActions.PlaceOpeningInWallInteractive(w, kind, swingLeft, hingeStart, mark));
     }
 
     private void OnCreateGridOnlyClick(object sender, RoutedEventArgs e) => CreateGrid(false);
@@ -472,7 +496,9 @@ public partial class KtsBimPaletteControl : System.Windows.Controls.UserControl
     {
         double cb = double.TryParse(TxtColB.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out var b) ? b : 220;
         double ch = double.TryParse(TxtColH.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out var h) ? h : 350;
-        RunCadAction(() => KtsCadActions.CreateGridAndColumnsInteractive(TxtGridX.Text, TxtGridY.Text, cb, ch, withCols));
+        string gx = TxtGridX.Text;
+        string gy = TxtGridY.Text;
+        RunCadInteractive(() => KtsCadActions.CreateGridAndColumnsInteractive(gx, gy, cb, ch, withCols));
     }
 
     private void OnStairInputChanged(object sender, TextChangedEventArgs e) => UpdateStairCalc();
@@ -496,13 +522,22 @@ public partial class KtsBimPaletteControl : System.Windows.Controls.UserControl
         double h = double.TryParse(TxtStairH.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out var hv) ? hv : 3600;
         int n = int.TryParse(TxtStairN.Text, out var nv) ? nv : 21;
         double w = double.TryParse(TxtStairW.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out var wv) ? wv : 1000;
-        RunCadAction(() => KtsCadActions.DrawStairPlanInteractive(h, n, w, shape));
+        RunCadInteractive(() => KtsCadActions.DrawStairPlanInteractive(h, n, w, shape));
     }
 
-    private void OnDrawVoidClick(object sender, RoutedEventArgs e) => RunCadAction(() => KtsCadActions.DrawVoidOrShaftInteractive(false));
-    private void OnDrawShaftClick(object sender, RoutedEventArgs e) => RunCadAction(() => KtsCadActions.DrawVoidOrShaftInteractive(true));
-    private void OnTagRoomClick(object sender, RoutedEventArgs e) => RunCadAction(() => KtsCadActions.TagRoomAndAreaInteractive(TxtRoomName.Text, TxtRoomFfl.Text));
-    private void OnAutoNumberClick(object sender, RoutedEventArgs e) => RunCadAction(() => KtsCadActions.AutoNumberInteractive(TxtAutoNum.Text));
+    private void OnDrawVoidClick(object sender, RoutedEventArgs e) => RunCadInteractive(() => KtsCadActions.DrawVoidOrShaftInteractive(false));
+    private void OnDrawShaftClick(object sender, RoutedEventArgs e) => RunCadInteractive(() => KtsCadActions.DrawVoidOrShaftInteractive(true));
+    private void OnTagRoomClick(object sender, RoutedEventArgs e)
+    {
+        string rName = TxtRoomName.Text;
+        string rFfl = TxtRoomFfl.Text;
+        RunCadInteractive(() => KtsCadActions.TagRoomAndAreaInteractive(rName, rFfl));
+    }
+    private void OnAutoNumberClick(object sender, RoutedEventArgs e)
+    {
+        string seed = TxtAutoNum.Text;
+        RunCadInteractive(() => KtsCadActions.AutoNumberInteractive(seed));
+    }
 
     // --- TAB 3: LAYERS ---
     private void PopulateLayerList()
